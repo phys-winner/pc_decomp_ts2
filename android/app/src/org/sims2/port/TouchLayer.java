@@ -136,6 +136,13 @@ final class TouchLayer extends View {
     /** StylusInput: the pen is a mouse while this layer takes input; its hover waits for a finger gesture or click. */
     boolean acceptsStylus(){return !retired&&!blocked&&commandSerial==0;}
     boolean fingerOwnsCursor(){return stream||pending!=null||held;}
+    /** StylusInput: whether a drag from a point of this hit kind moves the camera, as a finger's does
+     *  (navigation() on the world or the HUD's background, not CAS), for the current context and tool. */
+    boolean stylusPans(int kind){
+        int c=GameActivity.nativeTouchContext(),t=(int)GameActivity.nativeTouchToolToken();
+        boolean navigation=(c&(TOWN|CAS))!=0&&!(c==TOWN&&t==TOWN_LOT_TOOL)||t==1||(c&LIVE)!=0&&t==0;
+        return navigation&&(c&(BLOCKERS|TEXT_FOCUS|CAS))==0&&((kind&3)==2||(kind&PAN_BACKGROUND)!=0);
+    }
     void pollCommands(){
         if(retired)return;
         if(flinging&&!stableOrigin())stopFling();

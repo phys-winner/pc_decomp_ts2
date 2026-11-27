@@ -3,8 +3,9 @@
     python -X utf8 -B tools/check_stylus.py
 
 Compiles android/app/src/org/sims2/port/StylusInput.java with a recording TouchLayer and
-GameActivity and checks the mouse events it sends: hover moves only, a contact is a left
-press (right with the side button), finger streams stay TouchLayer's, blocked input sends nothing.
+GameActivity and checks the mouse and camera events it sends: hover moves only, a contact is a
+left press (right with the side button), a drag moves the camera where a finger's would (and a
+tap there clicks as the pen lifts), finger streams stay TouchLayer's, blocked input sends nothing.
 """
 import os
 import subprocess
@@ -68,16 +69,21 @@ public class MotionEvent {
 }""",
     "org/sims2/port/TouchLayer.java": """package org.sims2.port;
 final class TouchLayer extends android.view.View {
-    boolean accepts=true,fingerCursor;int releases;
+    boolean accepts=true,fingerCursor,pans;int releases;
     TouchLayer(android.content.Context c){super(c);}
     boolean acceptsStylus(){return accepts;}
     boolean fingerOwnsCursor(){return fingerCursor;}
+    boolean stylusPans(int kind){return pans&&((kind&3)==2||(kind&8192)!=0);}
     void releaseAll(){releases++;}
 }""",
     "org/sims2/port/GameActivity.java": """package org.sims2.port;
 import java.util.*;
 final class GameActivity {
-    static final List<String> events=new ArrayList<>();static int hitKind=2;
+    static final List<String> events=new ArrayList<>();static int hitKind=2,context=128;static long token=0;
+    static int nativeTouchContext(){return context;}
+    static long nativeTouchToolToken(){return token;}
+    static boolean nativeTouchPan(float fx,float fy,float tx,float ty){events.add(String.format(Locale.ROOT,"pan %.3f %.3f %.3f %.3f",fx,fy,tx,ty));return true;}
+    static void nativeTouchCameraContact(boolean active){events.add("camera "+(active?"on":"off"));}
     static void nativeMouseMove(float x,float y,boolean relative){events.add(String.format(Locale.ROOT,"move %.3f %.3f%s",x,y,relative?" rel":""));}
     static void nativeMouseButton(int button,boolean down){events.add((button==0?"left ":button==1?"right ":"button"+button+" ")+(down?"down":"up"));}
     static int nativeTouchHitKind(float x,float y){return hitKind;}
@@ -98,7 +104,7 @@ public class StylusCheck {
     static void fresh(){
         Handler.advance(10000);
         t=new TouchLayer(new android.content.Context());StylusInput.attach(t);
-        GameActivity.events.clear();GameActivity.hitKind=2;
+        GameActivity.events.clear();GameActivity.hitKind=2;GameActivity.context=128;GameActivity.token=0;
     }
     static void hoverOnlyMoves(){
         fresh();
@@ -229,10 +235,67 @@ public class StylusCheck {
         Handler.advance(100);touch(one(MotionEvent.ACTION_UP,PEN,0,1100,200));Handler.advance(100);
         for(String s:GameActivity.events)assert !s.startsWith("text"):GameActivity.events;
     }
+    static void penDragMovesCamera(){
+        fresh();t.pans=true;
+        hover(MotionEvent.ACTION_HOVER_MOVE,0,400,400);Handler.advance(100);GameActivity.events.clear();
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));
+        Handler.advance(200);expect(GameActivity.events,"move 0.200 0.400");   // nothing pressed while it may still be a drag
+        touch(one(MotionEvent.ACTION_MOVE,PEN,0,410,400));                       // within the slop (16 px): still a possible tap
+        touch(one(MotionEvent.ACTION_MOVE,PEN,0,500,400));
+        touch(one(MotionEvent.ACTION_MOVE,PEN,0,600,500));
+        touch(one(MotionEvent.ACTION_UP,PEN,0,600,500));Handler.advance(500);
+        expect(GameActivity.events,"move 0.200 0.400","camera on","pan 0.200 0.400 0.250 0.400","pan 0.250 0.400 0.300 0.500","camera off");
+        // The hover takes the cursor again once the pen lifts.
+        hover(MotionEvent.ACTION_HOVER_ENTER,0,600,500);
+        expect(GameActivity.events,"move 0.200 0.400","camera on","pan 0.200 0.400 0.250 0.400","pan 0.250 0.400 0.300 0.500","camera off","move 0.300 0.500");
+        // The HUD's transparent background pans like the world.
+        fresh();t.pans=true;GameActivity.hitKind=1|8192;
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));touch(one(MotionEvent.ACTION_MOVE,PEN,0,500,400));touch(one(MotionEvent.ACTION_UP,PEN,0,500,400));
+        Handler.advance(500);expect(buttons(),"camera on","pan 0.200 0.400 0.250 0.400","camera off");
+    }
+    static void cameraTapClicks(){
+        fresh();t.pans=true;
+        hover(MotionEvent.ACTION_HOVER_MOVE,0,400,400);Handler.advance(100);GameActivity.events.clear();
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));touch(one(MotionEvent.ACTION_MOVE,PEN,0,406,403));
+        Handler.advance(120);touch(one(MotionEvent.ACTION_UP,PEN,0,406,403));
+        expect(GameActivity.events,"move 0.200 0.400","left down");          // a still contact clicks where it touched, as it lifts
+        Handler.advance(89);expect(buttons(),"left down");Handler.advance(1);expect(buttons(),"left down","left up");
+        // Without a hover the click waits for the game to pick under the fresh cursor, even after the lift.
+        fresh();t.pans=true;
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,500));Handler.advance(20);touch(one(MotionEvent.ACTION_UP,PEN,0,1000,500));
+        expect(GameActivity.events,"move 0.500 0.500");
+        Handler.advance(29);expect(buttons());Handler.advance(1);expect(buttons(),"left down");
+        // A hover right after the lift leaves the cursor on the click until it is done.
+        hover(MotionEvent.ACTION_HOVER_ENTER,0,1200,500);expect(GameActivity.events,"move 0.500 0.500","left down");
+        Handler.advance(90);expect(buttons(),"left down","left up");
+        // A new contact while that tap still waits completes its click first.
+        fresh();t.pans=true;
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,500));Handler.advance(10);touch(one(MotionEvent.ACTION_UP,PEN,0,1000,500));
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,500));expect(buttons(),"left down","left up");
+    }
+    static void cameraPanEnds(){
+        // A context change (a dialog, another tool) during the drag stops the camera and clicks nothing.
+        fresh();t.pans=true;
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));touch(one(MotionEvent.ACTION_MOVE,PEN,0,500,400));
+        GameActivity.context=1|128;
+        touch(one(MotionEvent.ACTION_MOVE,PEN,0,600,400));touch(one(MotionEvent.ACTION_UP,PEN,0,600,400));Handler.advance(500);
+        expect(GameActivity.events,"move 0.200 0.400","camera on","pan 0.200 0.400 0.250 0.400","camera off");
+        // A cancelled stream ends the camera contact.
+        fresh();t.pans=true;
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));touch(one(MotionEvent.ACTION_MOVE,PEN,0,500,400));
+        touch(one(MotionEvent.ACTION_CANCEL,PEN,0,500,400));Handler.advance(500);
+        expect(GameActivity.events,"move 0.200 0.400","camera on","pan 0.200 0.400 0.250 0.400","camera off");
+        // The side button keeps its right press where a drag would move the camera.
+        fresh();t.pans=true;hover(MotionEvent.ACTION_HOVER_MOVE,0,400,400);Handler.advance(100);GameActivity.events.clear();
+        touch(one(MotionEvent.ACTION_DOWN,PEN,SIDE,400,400));touch(one(MotionEvent.ACTION_MOVE,PEN,SIDE,500,400));
+        Handler.advance(100);touch(one(MotionEvent.ACTION_UP,PEN,SIDE,500,400));Handler.advance(500);
+        expect(GameActivity.events,"move 0.200 0.400","right down","move 0.250 0.400","move 0.250 0.400","right up");
+    }
     public static void main(String[] args){
         hoverOnlyMoves();steadyHoverTap();tapWithoutHoverSettles();upBeforeSettlePresses();penDrag();fingersStayTouchLayers();
         sideButtonContactIsRight();hoverSideButtonClicks();blockedSendsNothing();penJoinsFingerGesture();textFieldTap();
-        System.out.println("Stylus PASS: hover moves only, steady/settled/quick taps, pen drag, finger streams untouched, side-button right press (contact, hover, carried, exit grace), blocked/cancelled input, pen over finger gesture, text field tap");
+        penDragMovesCamera();cameraTapClicks();cameraPanEnds();
+        System.out.println("Stylus PASS: hover moves only, steady/settled/quick taps, pen drag, finger streams untouched, side-button right press (contact, hover, carried, exit grace), blocked/cancelled input, pen over finger gesture, text field tap, camera drag (world, HUD background), camera-context taps, camera stop on context change/cancel");
     }
 }
 """

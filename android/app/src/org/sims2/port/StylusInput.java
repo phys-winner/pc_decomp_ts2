@@ -10,10 +10,14 @@ import android.view.View;
  *
  *  Hover (the tip near the screen, not touching) moves the cursor only: WM_MOUSEMOVE at the tip,
  *  through the same view-to-game mapping as touch, so tooltips and the held catalog object follow it.
- *  A pen contact is a left button press at the tip and a pen drag is a left-button mouse drag; finger
- *  camera, pinch and swipe gestures never see it. With the side button (BUTTON_STYLUS_PRIMARY) held
- *  the contact is a right button press instead, and pressing the side button while hovering is a right
- *  click at the cursor.
+ *  A pen tap is a left click at the tip, without the finger's enlarged targets or target chooser.
+ *  Where a finger's drag moves the camera (TouchLayer.stylusPans: the world or the HUD's background
+ *  in Live without a tool, the neighborhood, the camera tool) a pen drag moves it the same way, and
+ *  the click waits for the pen to lift; everywhere else (the interface, Buy and Build tools, CAS) a
+ *  pen contact is a left press at once and a pen drag a left-button mouse drag. Finger pinch and
+ *  swipe gestures never see the pen. With the side button (BUTTON_STYLUS_PRIMARY) held the contact
+ *  is a right button press instead, and pressing the side button while hovering is a right click at
+ *  the cursor.
  *
  *  It is attached through View listeners (attach), so TouchLayer's own gesture code is unchanged:
  *  a touch stream that starts with a finger stays TouchLayer's, a stream that starts with the pen is
@@ -41,8 +45,10 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
     private int planned=NONE,held=NONE;     // the contact's button: waiting to press, pressed in the game
     private boolean hoverRight,side;        // a right press held from hover; the side button last seen
     private boolean moved,textField;
+    private boolean tapOrPan,panning,lifted;// a contact where a drag moves the camera: undecided, moving it; its tap lifted before the press
+    private int panContext;private long panToken;
     private long pressedAt,anchorAt;
-    private float downX,downY,penX,penY,anchorX=-1,anchorY=-1;
+    private float downX,downY,penX,penY,anchorX=-1,anchorY=-1,panX,panY;
 
     private final Runnable press=new Runnable(){public void run(){pressPlanned();}};
     private final Runnable release=new Runnable(){public void run(){releaseHeld(true);}};
@@ -98,7 +104,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         int a=e.getActionMasked(),index=e.getActionIndex();
         if(a==MotionEvent.ACTION_DOWN){
             owner=false;
-            if(held!=NONE)releaseHeld(true);               // a quick pen tap's held release ends before any new stream
+            flush();                                       // a quick pen tap's click ends before any new stream
             if(!stylus(e,index)){anchorX=-1;return false;} // a finger stream: TouchLayer's (it may move the cursor)
             if(!touch.acceptsStylus()){releaseHover();return false;}   // TouchLayer discards it as any blocked stream
             owner=true;begin(e,index);return true;
@@ -125,6 +131,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
 
     private void begin(MotionEvent e,int index){
         handler.removeCallbacks(exitRelease);
+        flush();
         touch.releaseAll();                // ends what a finger left: a posted click, a fling, a pinch
         pen=e.getPointerId(index);moved=false;
         float x=e.getX(index),y=e.getY(index);downX=penX=x;downY=penY=y;
@@ -136,25 +143,60 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         if(right&&hoverRight){hoverRight=false;held=RIGHT;pressedAt=SystemClock.uptimeMillis();return;}
         releaseHover();
         planned=right?RIGHT:LEFT;
+        // Where a finger's drag moves the camera the pen's does too: nothing is pressed until it is a tap.
+        tapOrPan=!right&&touch.stylusPans(kind);
+        if(tapOrPan){panContext=GameActivity.nativeTouchContext();panToken=GameActivity.nativeTouchToolToken();return;}
         long wait=SETTLE_MS-(SystemClock.uptimeMillis()-anchorAt);
         if(wait>0)handler.postDelayed(press,wait);else pressPlanned();
     }
     private void pressPlanned(){
         handler.removeCallbacks(press);
+        boolean tap=lifted;lifted=false;
         if(planned==NONE)return;
         if(!touch.acceptsStylus()){planned=NONE;return;}   // blocked while the press waited
         // The press goes where the pen touched; a drag started meanwhile follows once it is down.
         held=planned;planned=NONE;pressedAt=SystemClock.uptimeMillis();
         button(held,true);
         if(penX!=downX||penY!=downY)cursor(penX,penY);
+        if(tap)handler.postDelayed(release,MIN_HOLD_MS);   // the pen has lifted already: the click completes itself
+    }
+    /** A pen tap's click still in progress completes before anything new: pressed if it waited, then released. */
+    private void flush(){
+        if(lifted)pressPlanned();
+        if(held!=NONE)releaseHeld(true);
     }
     private void drag(float x,float y){
         penX=x;penY=y;
-        if(!moved&&Math.hypot(x-downX,y-downY)>slop)moved=true;
-        if(held!=NONE)cursor(x,y);
+        if(!moved&&Math.hypot(x-downX,y-downY)>slop){moved=true;if(tapOrPan)startPan();}
+        if(panning)panTo(x,y);
+        else if(held!=NONE)cursor(x,y);
+    }
+    private void startPan(){
+        tapOrPan=false;planned=NONE;panning=true;panX=downX;panY=downY;
+        GameActivity.nativeTouchCameraContact(true);
+    }
+    /** The camera follows the pen as TouchLayer.pan has it follow a finger, while the game stays as it was at the contact. */
+    private void panTo(float x,float y){
+        int w=touch.getWidth(),h=touch.getHeight();
+        if(w<=0||h<=0||!touch.acceptsStylus()||GameActivity.nativeTouchContext()!=panContext
+                ||GameActivity.nativeTouchToolToken()!=panToken){endPan();return;}
+        if(x!=panX||y!=panY)GameActivity.nativeTouchPan(unit(panX/w),unit(panY/h),unit(x/w),unit(y/h));
+        panX=x;panY=y;
+    }
+    private void endPan(){
+        if(!panning)return;
+        panning=false;GameActivity.nativeTouchCameraContact(false);
     }
     private void finish(float x,float y){
         drag(x,y);pen=-1;
+        if(panning){endPan();return;}
+        if(tapOrPan){
+            // A tap where a drag would have moved the camera: the click goes where the pen touched,
+            // once the game can pick there (TouchLayer's taps click at their down point too).
+            tapOrPan=false;penX=downX;penY=downY;
+            long wait=SETTLE_MS-(SystemClock.uptimeMillis()-anchorAt);
+            if(wait>0){lifted=true;handler.postDelayed(press,wait);return;}
+        }
         if(planned!=NONE)pressPlanned();
         if(held==NONE)return;
         long remaining=MIN_HOLD_MS-(SystemClock.uptimeMillis()-pressedAt);
@@ -177,7 +219,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         if(hoverRight){hoverRight=false;button(RIGHT,false);}
     }
     private void cancel(){
-        handler.removeCallbacks(press);planned=NONE;pen=-1;
-        releaseHeld(false);releaseHover();
+        handler.removeCallbacks(press);planned=NONE;pen=-1;tapOrPan=lifted=false;
+        endPan();releaseHeld(false);releaseHover();
     }
 }
