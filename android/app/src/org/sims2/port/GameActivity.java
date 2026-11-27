@@ -720,6 +720,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         surface.getHolder().addCallback(this);
         root.addView(surface, new FrameLayout.LayoutParams(-1, -1));
         root.addView(touch, new FrameLayout.LayoutParams(-1, -1));
+        StylusInput.attach(touch);   // S Pen hover/contact/side button as a mouse (StylusInput.java)
         gamepad=new GamepadLayer(this,touch);root.addView(gamepad,new FrameLayout.LayoutParams(-1,-1));
         ((android.hardware.input.InputManager)getSystemService(Context.INPUT_SERVICE)).registerInputDeviceListener(gamepad,controlHandler);
         createObjectControls(root);

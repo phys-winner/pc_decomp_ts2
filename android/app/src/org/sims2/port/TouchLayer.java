@@ -133,6 +133,9 @@ final class TouchLayer extends View {
         if(targetAreaRadius!=radius){targetAreaRadius=radius;invalidate();}
     }
     void setBlocked(boolean value){if(value){swipeNotice=null;releaseAll();}blocked=retired||value;GameActivity.touchObjectControlsChanged();}
+    /** StylusInput: the pen is a mouse while this layer takes input; its hover waits for a finger gesture or click. */
+    boolean acceptsStylus(){return !retired&&!blocked&&commandSerial==0;}
+    boolean fingerOwnsCursor(){return stream||pending!=null||held;}
     void pollCommands(){
         if(retired)return;
         if(flinging&&!stableOrigin())stopFling();
