@@ -16,14 +16,17 @@ from build_android import CLANG, ROOT
 
 
 def check_package(base):
+    def make_engine(payload, elf_class=2, machine=183):
+        return b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little') + payload
+
     default = base / 'build/arm64/libsims2.so'
     default.parent.mkdir(parents=True)
-    default.write_bytes(b'production')
+    default.write_bytes(make_engine(b'production'))
     arm32 = base / 'build/arm32/libsims2.so'
     arm32.parent.mkdir(parents=True)
-    arm32.write_bytes(b'production-arm32')
+    arm32.write_bytes(make_engine(b'production-arm32', 1, 40))
     chosen = base / 'instrumented.so'
-    chosen.write_bytes(b'profile')
+    chosen.write_bytes(make_engine(b'profile'))
     key = base / 'build/android/debug.keystore'
     key.parent.mkdir(parents=True)
     key.touch()
@@ -35,6 +38,9 @@ def check_package(base):
         (base / f'build/{target}-texconv').mkdir()
         (base / f'build/{target}-texconv/libs2texconv.so').write_bytes(target.encode())
     (base / 'android/host').mkdir(parents=True)
+    (base / 'android/port.json').write_bytes((ROOT / 'android/port.json').read_bytes())
+    (base / 'android/app').mkdir()
+    (base / 'android/app/AndroidManifest.xml').write_bytes((ROOT / 'android/app/AndroidManifest.xml').read_bytes())
     (base / 'android/host/fsr1.h').write_text('FSR1 fixture license')
     for encoder in ('astcenc', 'etcpak'):
         folder = base / 'reference' / encoder
@@ -63,6 +69,13 @@ def check_package(base):
     (base / 'dependencies.json').write_text(json.dumps(pins), encoding='utf-8')
 
     def prepare(spec, manifest, out):
+        # A checkout without the optional CS report must keep a usable Legacy
+        # launcher, including when an explicit/profile engine is being packed.
+        prepared_spec = json.loads(Path(spec).read_text(encoding='utf-8'))
+        assert [d['id'] for d in prepared_spec['distributions']] == ['legacy']
+        assert all(o.get('only') != ['castaway'] for o in prepared_spec['options'])
+        assert 'castaway' not in json.dumps(prepared_spec).lower()
+        assert 'CastawayActivity' not in Path(manifest).read_text(encoding='utf-8')
         assets = out / 'assets'
         assets.mkdir(parents=True)
         return dict(assets=str(assets), manifest=str(manifest), sources=[], package='org.sims2.port.launcher')
@@ -106,14 +119,24 @@ def check_package(base):
             patch.object(port_launcher, 'prepare', prepare), patch.object(port_launcher, 'build_probe', probe), \
             patch.object(apk.subprocess, 'run') as native:
         for args, expected in [([], b'production'), (['--library', str(chosen)], b'profile'),
+                               (['--no-castaway'], b'production'),
                                (['--skip-native', '--library', str(chosen)], b'profile'),
                                (['--skip-native', '--install', '--serial', 'TEST_SERIAL'], b'production')]:
+            expected = make_engine(expected)
             native.reset_mock()
+            report = base / 'generated/castaway-x86/report.json'
+            if '--no-castaway' in args:
+                report.parent.mkdir(parents=True, exist_ok=True)
+                report.write_text('{}')
+            else:
+                report.unlink(missing_ok=True)
             with patch.object(sys, 'argv', ['build_game_apk.py', *args]):
                 apk.main()
             both = '--library' not in args
             # Two common builds, one converter per ABI, plus requested native builds or cleanup.
-            assert native.call_count == 3 + both + 2 * int(not args) + int('--install' in args), args
+            assert native.call_count == 3 + both + 2 * int('--library' not in args and '--skip-native' not in args) + int('--install' in args), args
+            if '--no-castaway' in args:
+                assert all('--no-castaway' in call.args[0] for call in native.call_args_list[:2])
             with zipfile.ZipFile(apk.OUT / 'sims2.apk') as archive:
                 assert 'lib/arm64-v8a/libsims2.so' not in archive.namelist()
                 assert archive.read('lib/arm64-v8a/libs2xz.so') == b'unpacker'

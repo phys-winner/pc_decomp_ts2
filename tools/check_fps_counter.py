@@ -1,4 +1,4 @@
-"""Check the UT3 counter's formatting and frame-time scale on the JVM."""
+"""Check the launcher's FPS formatting and graph scale on the JVM."""
 
 import os
 import subprocess
@@ -19,9 +19,11 @@ public class FpsCounterCheck {
         assert FpsCounter.frameRate(100, 1_500_000).equals("66.6");
         assert FpsCounter.frameRate(1, 0).equals("0.0");
         assert FpsCounter.milliseconds(FpsCounter.tenths(16_666)).equals("16.6");
-        assert FpsCounter.height(1_000) == 1f / 40;
-        assert FpsCounter.height(100_000) == 1;
-        assert FpsCounter.height(20_000) < FpsCounter.height(50_000);
+        assert FpsCounter.fpsHeight(0, 60) == 0f;
+        assert FpsCounter.fpsHeight(1_000, 60) == 1f;
+        assert FpsCounter.fpsHeight(50_000, 60) == 1f / 3;
+        assert FpsCounter.fpsHeight(50_000, 120) == 1f / 6;
+        assert FpsCounter.fpsHeight(20_000, 60) > FpsCounter.fpsHeight(50_000, 60);
         assert FpsCounter.color(16_666) == 0xff00ff00;
         assert FpsCounter.color(66_667) == 0xffff0000;
         assert FpsCounter.hudScale(2.625f) == 2.0f;
@@ -41,7 +43,7 @@ def main():
         subprocess.run([JDK / "bin/javac.exe", "--release", "8", "-encoding", "UTF-8", "-d", folder,
                         source, check], check=True)
         subprocess.run([JDK / "bin/java.exe", "-ea", "-cp", folder, "port.launcher.FpsCounterCheck"], check=True)
-    print("PASS UT3 FPS formatting, frame-time graph, and diagnostic parsing")
+    print("PASS launcher FPS formatting, 60/120 Hz graph scale, and diagnostic parsing")
 
 
 if __name__ == "__main__":

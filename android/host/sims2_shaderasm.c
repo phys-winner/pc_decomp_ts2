@@ -160,6 +160,7 @@ void sub_A001E89E(void)
         sub_A001E89E_lifted();
         const uint32_t result = g_eax, ecx = g_ecx, edx = g_edx;
         const uint32_t fk = g_flag_k, fa = g_flag_a, fb = g_flag_b, fc = g_flag_cf;
+        const uint32_t ac_id = g_flag_ac_id;
         uint32_t pointer, size;
         if (text && (int32_t)result >= 0 && shader && asm_buffer(MEM32(shader), &pointer, &size)) {
             const uint8_t *tokens = (const uint8_t *)GPTR(pointer);
@@ -195,6 +196,7 @@ void sub_A001E89E(void)
         }
         g_eax = result; g_ecx = ecx; g_edx = edx;
         g_flag_k = fk; g_flag_a = fa; g_flag_b = fb; g_flag_cf = fc;   /* as the lifted body returned */
+        recomp_restore_ac_id(ac_id);
     }
     free(text);
     asm_ns += void_monotonic_ns() - started;

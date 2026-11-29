@@ -7,6 +7,7 @@ MSVC 2022 handler stubs (/GS cookie check before `mov eax, FuncInfo; jmp
 __CxxFrameHandler3`) and drops The Void's FirstRun gate.
 """
 import hashlib
+import bisect
 from dataclasses import replace
 import json
 import re
@@ -20,7 +21,7 @@ from prepare_dependencies import prepare
 prepare("pcrecomp")
 sys.path.insert(0, str(ROOT / "reference/pcrecomp"))
 from tools.pe.pe_analyze import analyze_pe, build_iat_map
-from tools.disasm.disasm32 import Disassembler
+from tools.disasm.disasm32 import Disassembler, Instruction
 from tools.lift.lift32 import Lifter
 from tools.lift.generate import lift_function_linear as _vendor_lift_function_linear
 from sse_ext import lift_ext
@@ -79,6 +80,31 @@ class CheckedLifter(Lifter):
 
     def lift_instruction(self, instruction):
         mnemonic = instruction.mnemonic.split()[-1]
+        if self.computed_ret and not self.dos and mnemonic == "jmp" and len(instruction.operands) == 1:
+            operand = instruction.operands[0]
+            if operand.type == X86_OP_MEM and operand.size == 4:
+                mem = operand.mem
+                slot = mem.disp & 0xFFFFFFFF
+                if not (mem.base or mem.index or mem.segment) and slot in self.iat_map:
+                    # A C-return import consumes the existing guest frame. Save
+                    # its return word before calling the live IAT binding, even
+                    # for a thin thunk with no PUSH of its own.
+                    # ITAIL reloads registers but not flags. Dispatch a real
+                    # guest return with the import's flags, then run the normal
+                    # EH/register epilogue (also taken for the synthetic marker).
+                    self._flag_state = None
+                    return ["{ uint32_t _rt = MEM32(esp);",
+                            f"  RECOMP_ITAIL(MEM32(0x{slot:08X}u));",
+                            "  RECOMP_FLAGS_IN(); RECOMP_FLAGS_OUT();",
+                            "  if (_rt != RECOMP_RETADDR) RECOMP_RET_JUMP(_rt);",
+                            f"  return; }} /* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
+        if self.computed_ret and not self.dos and mnemonic in ("ret", "retn"):
+            # Pop the real guest target and the callee-cleanup bytes before
+            # dispatching. Only the synthetic return marker returns straight to C.
+            cleanup = (instruction.operands[0].imm & 0xFFFF) if instruction.operands else 0
+            return [f"{{ uint32_t _rt = MEM32(esp); esp += {4 + cleanup}; RECOMP_FLAGS_OUT(); "
+                    f"if (_rt != RECOMP_RETADDR) RECOMP_RET_JUMP(_rt); return; }} "
+                    f"/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
         if mnemonic == "pause":
             # Spin-wait hint. The spinning loop's back edge already yields the machine.
             return [f"/* pause */ /* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
@@ -124,6 +150,11 @@ class CheckedLifter(Lifter):
         if ext is not None:
             return ext
         lines = super().lift_instruction(instruction)
+        if mnemonic == "popfd" and not self.dos:
+            # Share the vendor's pop, lazy tuple, DF/CF and pairing reset.
+            # Older/non-ARM headers retain their existing POPFD lowering.
+            lines[1:1] = ["#ifdef recomp_restore_ac_id",
+                          "  recomp_restore_ac_id(_fl);", "#endif"]
         unsupported = ("UNIMPLEMENTED:", "unknown reg ", "unknown condition:")
         if any(marker in line for line in lines for marker in unsupported) or instruction.mnemonic == "int3":
             text = instruction.mnemonic + " " + instruction.op_str
@@ -144,8 +175,16 @@ class BoundedDisassembler(Disassembler):
     """Fail visibly on an excessive decode rather than silently truncate it."""
     max_windows = 16384
 
-    def __init__(self, *args, jump_tables=None, switches=None, **kwargs):
+    def __init__(self, *args, jump_tables=None, switches=None, function_boundaries=None,
+                 computed_ret=False, **kwargs):
         super().__init__(*args, **kwargs)
+        self.computed_ret = computed_ret
+        boundaries = sorted(function_boundaries or [])
+        self.function_starts = [start for start, _ in boundaries]
+        self.function_ends = [end for _, end in boundaries]
+        self.function_entries = set(self.function_starts)
+        self._function_scope = None
+        self._decoded_ends = {}
         # IDA's switch tables by `jmp` address: (table, entries). Read to the
         # exact size; the base class scans for code addresses, which stops at
         # 256 entries (Sims2EP9's 293-way 0xA006A02C lost its last 37 arms)
@@ -175,6 +214,16 @@ class BoundedDisassembler(Disassembler):
         return targets
 
     def jump_table_targets(self, instruction, limit=256):
+        # Explicit source declarations can correct IDA's partial table bounds.
+        for operand in instruction.operands or ():
+            if operand.type == X86_OP_MEM:
+                memory = operand.mem
+                address = memory.disp & 0xFFFFFFFF
+                if not memory.base and memory.index and memory.scale == 4 and address in self.jump_tables:
+                    first_index, count = self.jump_tables[address]
+                    if count > limit:
+                        raise ValueError(f"Declared jump table {address:#x} exceeds scan limit {limit}")
+                    return self._declared_table(address, first_index, count)
         switch = self.switches.get(instruction.address)
         if switch:
             table, count = switch
@@ -185,31 +234,151 @@ class BoundedDisassembler(Disassembler):
                 continue
             memory = operand.mem
             address = memory.disp & 0xFFFFFFFF
-            if not memory.base and memory.index and memory.scale == 4 and address in self.jump_tables:
-                first_index, count = self.jump_tables[address]
-                if count > limit:
-                    raise ValueError(f"Declared jump table {address:#x} exceeds scan limit {limit}")
-                return self._declared_table(address, first_index, count)
+            if not memory.base and memory.index and memory.scale == 4:
+                # MSVC's byte-index table can resemble low image VAs; stop
+                # the address table where the preceding movzx reads indices.
+                cursor, count = instruction.address, None
+                for _ in range(6):
+                    previous = self._decoded_ends.get(cursor)
+                    if previous is None:
+                        break
+                    cursor = previous.address
+                    if previous.mnemonic == 'ja':
+                        for _ in range(4):
+                            compare = self._decoded_ends.get(cursor)
+                            if compare is None:
+                                break
+                            cursor = compare.address
+                            if compare.mnemonic == 'cmp' and len(compare.operands) == 2:
+                                dst, src = compare.operands
+                                if (dst.type == X86_OP_REG and dst.reg == memory.index and src.type == X86_OP_IMM
+                                        and 0 <= src.imm < 8192):
+                                    count = src.imm + 1
+                                break
+                            if compare.mnemonic not in ('mov', 'lea', 'push', 'pop', 'movzx', 'movsx', 'nop'):
+                                break
+                            decoded = next(self.md.disasm(compare.bytes, compare.address, count=1), None)
+                            if decoded is None or self._writes_register(decoded, memory.index):
+                                break
+                        break
+                    if previous.is_jump or previous.is_call or previous.is_ret:
+                        break
+                    if previous.mnemonic == 'movzx' and len(previous.operands) == 2:
+                        dst, src = previous.operands
+                        if (dst.type == X86_OP_REG and dst.reg == memory.index and src.type == X86_OP_MEM
+                                and src.size == 1 and not src.mem.index):
+                            distance = (src.mem.disp & 0xFFFFFFFF) - address
+                            if 0 < distance <= 1024 and distance % 4 == 0:
+                                count = distance // 4
+                            break
+                    decoded = next(self.md.disasm(previous.bytes, previous.address, count=1), None)
+                    if decoded is None or self._writes_register(decoded, memory.index):
+                        break
+                if count:
+                    table = self.read_bytes(address, count * 4)
+                    if table and len(table) == count * 4:
+                        return [target for (target,) in struct.iter_unpack('<I', table)
+                                if self.is_code_address(target)]
         return super().jump_table_targets(instruction, limit)
+
+    def _writes_register(self, instruction, register):
+        name = self.md.reg_name(register)
+        aliases = {name, name[1:]}
+        if name in ('eax', 'ebx', 'ecx', 'edx'):
+            aliases.update((name[1] + 'l', name[1] + 'h'))
+        return any(self.md.reg_name(written) in aliases for written in instruction.regs_access()[1])
 
     def disassemble_function(self, address, imports=None):
         self._windows = 0
         self._start = address
-        return super().disassemble_function(address, imports)
+        self._decoded_ends = {}
+        index = bisect.bisect_right(self.function_starts, address) - 1
+        owner = (self.function_starts[index] if index >= 0 and address < self.function_ends[index]
+                 else address)
+        self._function_scope = (address, owner)
+        try:
+            function = super().disassemble_function(address, imports)
+        finally:
+            self._function_scope = None
+        if self.computed_ret and function is not None:
+            # Use unscoped code ranges: a dispatch may target another IDA function.
+            function.ret_dispatch_targets = set(self._ret_dispatch_targets(function))
+        return function
 
-    def disassemble_at(self, *args, **kwargs):
+    def _ret_dispatch_targets(self, function):
+        """Recognize push/RET calls and push-continuation/JMP calls.
+
+        Only inspect adjacent instructions in reachable blocks. RET still ends
+        the decode; the callee and continuation are separate dispatch entries.
+        """
+        def pushed_code_address(push, successor):
+            if push.end_address == successor.address and push.bytes[:1] == b"\x68":
+                target = push.operands[0].imm & 0xFFFFFFFF
+                if self.is_code_address(target):
+                    return target
+            return None
+
+        for block in function.blocks.values():
+            instructions = block.instructions
+            if len(instructions) < 2:
+                continue
+            push, branch = instructions[-2:]
+            if branch.is_uncond_jump:
+                continuation = pushed_code_address(push, branch)
+                if continuation is not None:
+                    branch.pushed_continuation = continuation
+                    yield continuation
+                continue
+            if branch.bytes[:1] not in (b"\xC3", b"\xC2"):
+                continue
+            target = pushed_code_address(push, branch)
+            if target is None:
+                continue
+            yield target
+            # With cleanup, the preceding pushed word may be discarded, not
+            # left on top as the destination's return address.
+            if len(instructions) >= 3 and (not branch.operands or branch.operands[0].imm == 0):
+                continuation = pushed_code_address(instructions[-3], push)
+                if continuation is not None:
+                    yield continuation
+
+    def is_code_address(self, address):
+        # A jump into a different IDA function is a tail call, not another block.
+        scope = getattr(self, '_function_scope', None)
+        if scope and address in self.function_entries and address not in scope:
+            return False
+        return super().is_code_address(address)
+
+    def disassemble_at(self, va, max_bytes=4096):
         self._windows += 1
         if self._windows > self.max_windows:
             raise ValueError(f"Decode window limit exceeded at {self._start:#x}")
-        return super().disassemble_at(*args, **kwargs)
+        limit = va + max_bytes
+        while va < limit:
+            end = va
+            for instruction in super().disassemble_at(va, max_bytes=limit - va):
+                end = instruction.end_address
+                self._decoded_ends[end] = instruction
+                yield instruction
+            raw = self.read_bytes(end, min(2, limit - end))
+            # Intel XED's FSTP_X87_ST0_DFD0/DFD1: register aliases of DD D8+i.
+            if not raw or len(raw) != 2 or raw[0] != 0xDF or not 0xD0 <= raw[1] <= 0xDF:
+                return
+            decoded = next(self.md.disasm(bytes((0xDD, 0xD8 | (raw[1] & 7))), end, count=1))
+            instruction = Instruction(address=end, size=2, mnemonic=decoded.mnemonic, op_str=decoded.op_str,
+                                      bytes=raw, operands=list(decoded.operands))
+            self._decoded_ends[end + 2] = instruction
+            yield instruction
+            va = end + 2
 
 
 def function_dispatch_targets(function):
     """Targets which emitted calls/tails can reach outside this body's labels."""
     instructions = {i.address: i for b in function.blocks.values() for i in b.instructions}
     targets = set(function.calls_to) | (set(function.jump_targets) - instructions.keys())
+    targets.update(getattr(function, 'ret_dispatch_targets', ()))
     for instruction in instructions.values():
-        if instruction.is_jump:
+        if instruction.is_jump or instruction.is_call:
             target = instruction.get_branch_target()
             if target is not None and target not in instructions:
                 targets.add(target)
@@ -314,6 +483,8 @@ def complete_eh_owner(decoder, function, imports):
             function.blocks.update(resume.blocks)
             function.calls_to.update(resume.calls_to)
             function.jump_targets.update(resume.jump_targets)
+            if decoder.computed_ret:
+                function.ret_dispatch_targets.update(resume.ret_dispatch_targets)
             function.end = max(function.end, resume.end)
         function.eh_resume.add(entry)
     if verified:
@@ -324,15 +495,15 @@ def complete_eh_owner(decoder, function, imports):
 
 
 def collect_functions(binary, catalog, extra_entries=(), *, label="Game", max_entries=100000,
-                      jump_tables=None, trusted=None):
+                      jump_tables=None, trusted=None, computed_ret=False):
     """Close a module's call graph, including constructor/vtable/callback seeds.
 
     `trusted`: when given (IDA's function starts), a code-shaped dword in data
     or an immediate in code becomes an entry only if it is one of them. A
     large image's data is full of 32-bit hashes and IDs that land in .text by
     chance (Sims 2 resource types and instance IDs); decoded as functions they
-    only add dead code. Control-flow targets (calls, jumps, fallthroughs) are
-    always followed."""
+    only add dead code. Control-flow targets are always followed, including
+    proven push/ret targets when `computed_ret` is enabled."""
     raw = binary.read_bytes()
     entries = {f["address"] for f in catalog}
     entries.update(extra_entries)
@@ -340,7 +511,8 @@ def collect_functions(binary, catalog, extra_entries=(), *, label="Game", max_en
     info = analyze_pe(str(binary))
     entries.add(info.image_base + info.entry_point_rva)
     imports = build_iat_map(info)
-    decoder = BoundedDisassembler(raw, info.image_base, info.sections, jump_tables=jump_tables)
+    decoder = BoundedDisassembler(raw, info.image_base, info.sections, jump_tables=jump_tables,
+                                  computed_ret=computed_ret)
     # CRT constructor arrays and C++ vtables name entries with no direct callers.
     for section in info.sections:
         if section.is_code:
@@ -450,7 +622,7 @@ def emit_functions(generated, imports, decoder, functions, *, label="Game",
     addresses = sorted(functions)
     all_addresses = sorted(set(functions) | set(additional_entries))
     lifter = CheckedLifter(iat_map=imports, lifted=set(all_addresses),
-                           precise_sbb=True, precise_carry=True)
+                           precise_sbb=True, precise_carry=True, computed_ret=decoder.computed_ret)
     write_header(generated, header_name, all_addresses)
     emitted = 0
     traps = []

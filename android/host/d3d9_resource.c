@@ -215,17 +215,32 @@ COM_METHOD(surf, SetPriority, 2) { return 0; }
 COM_METHOD(surf, GetPriority, 1) { return 0; }
 COM_METHOD(surf, PreLoad, 1) { return 0; }
 COM_METHOD(surf, GetType, 1) { return D3DRTYPE_SURFACE; }
+/* GetContainer must answer for the requested interface, just as QI does. */
+static int texture_interface(d3d_texture *t, uint32_t iid)
+{
+    const uint8_t *own = t->rtype == D3DRTYPE_CUBETEXTURE ? IID_IDirect3DCubeTexture9
+                       : t->rtype == D3DRTYPE_VOLUMETEXTURE ? IID_IDirect3DVolumeTexture9 : IID_IDirect3DTexture9;
+    return void_guid_equal(iid, own) || void_guid_equal(iid, IID_IDirect3DBaseTexture9) ||
+        void_guid_equal(iid, IID_IDirect3DResource9) || void_guid_equal(iid, IID_IUnknown);
+}
+
 COM_METHOD(surf, GetContainer, 3)
 {
     d3d_surface *s = (d3d_surface *)void_com_host(THIS_);
-    if (s->container) {
+    if (!ARG(2)) return D3DERR_INVALIDCALL;
+    if (s->container && texture_interface(s->container, ARG(1))) {
         void_com_addref(&s->container->com);
         MEM32(ARG(2)) = s->container->com.guest;
-    } else {
+        return D3D_OK;
+    }
+    if (!s->container && (void_guid_equal(ARG(1), IID_IDirect3DDevice9) ||
+                          void_guid_equal(ARG(1), IID_IUnknown))) {
         void_com_addref(&s->dev->com);
         MEM32(ARG(2)) = s->dev->com.guest;
+        return D3D_OK;
     }
-    return D3D_OK;
+    MEM32(ARG(2)) = 0;
+    return E_NOINTERFACE_;
 }
 COM_METHOD(surf, GetDesc, 2)
 {
@@ -659,11 +674,7 @@ COM_METHOD(tex, QueryInterface, 3)
     d3d_texture *t = TEX;
     /* Each texture kind answers its own interface only: the renderer tells
      * 2D, cube and volume textures apart with these queries. */
-    const uint8_t *own = t->rtype == D3DRTYPE_CUBETEXTURE ? IID_IDirect3DCubeTexture9
-                       : t->rtype == D3DRTYPE_VOLUMETEXTURE ? IID_IDirect3DVolumeTexture9 : IID_IDirect3DTexture9;
-    if (void_guid_equal(ARG(1), own) ||
-        void_guid_equal(ARG(1), IID_IDirect3DBaseTexture9) || void_guid_equal(ARG(1), IID_IDirect3DResource9) ||
-        void_guid_equal(ARG(1), IID_IUnknown)) {
+    if (texture_interface(t, ARG(1))) {
         void_com_addref(&t->com);
         MEM32(ARG(2)) = THIS_;
         return 0;

@@ -1,8 +1,12 @@
 """Build a real-pthread probe for the production sync wrapper and guest scheduler.
 
-Run its binary on the selected device. GL queue completion is an explicit worker
-boundary; check_render_wait.py separately stresses the production queue.
+Run its binary on the selected device, or use --host on Linux/WSL. GL queue
+completion is an explicit worker boundary; check_render_wait.py separately
+stresses the production queue.
 """
+import argparse
+import platform
+import shutil
 import subprocess
 
 from build_android import CLANG, ROOT
@@ -11,12 +15,18 @@ from check_virtual_query import function
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--host', action='store_true', help='build and run the actual pthread fixture on Linux/WSL')
+    args = parser.parse_args()
+    if args.host and platform.system() != 'Linux':
+        parser.error('--host requires Linux/WSL')
     threads = (ROOT / 'android/host/threads.c').read_text(encoding='utf-8')
     render = (ROOT / 'android/host/d3d9_thread.c').read_text(encoding='utf-8')
     source = PRELUDE + '\n'
     source += '\n'.join(function(threads, signature) for signature in (
         'static uint64_t now_ns(', 'static int thread_urgent(', 'static void machine_poke(', 'static int park_ticket(', 'static void unpark_ticket(', 'static int skip_parked(', 'static void handoff_note(', 'static void machine_wait(', 'static uint64_t take_ticket(', 'static void machine_acquire(',
-        'static void machine_release(', 'static int machine_contended(', 'static void yield_hook('))
+        'static void machine_release(', 'static int machine_contended(',
+        'static void resume_guest_regs(const void_regs *regs)\n{', 'static void yield_hook('))
     source += r'''
 #include <string.h>
 typedef void (*d3d_rt_fn)(void *);
@@ -99,13 +109,16 @@ int main(void){
  return 0;
 }
 '''
-    output = ROOT / 'build/test/render-sync-yield'
+    output = ROOT / ('build/test/render-sync-yield-host' if args.host else 'build/test/render-sync-yield')
     output.mkdir(parents=True, exist_ok=True)
     fixture, binary = output / 'probe.c', output / 'check-render-sync-yield'
     fixture.write_text(source, encoding='utf-8')
-    subprocess.run([str(CLANG), '--target=aarch64-linux-android30', '-std=c11', '-O2',
-                    '-Wall', '-Wextra', '-Werror', '-Wl,-z,max-page-size=16384',
-                    str(fixture), '-o', str(binary)], check=True)
+    command = [shutil.which('clang') or shutil.which('clang-18') or 'clang', '-D_GNU_SOURCE', '-pthread'] if args.host else \
+              [str(CLANG), '--target=aarch64-linux-android30', '-Wl,-z,max-page-size=16384']
+    subprocess.run(command + ['-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
+                             str(fixture), '-o', str(binary)], check=True)
+    if args.host:
+        subprocess.run([str(binary)], check=True, timeout=35)
     print(binary)
 
 

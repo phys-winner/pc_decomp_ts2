@@ -40,11 +40,11 @@ def package(resources):
     return header + data + index
 
 
-def fixture(root):
-    probe = 'Base/TSData/Res/Sims3D/Objects06.package'
+def fixture(root, flat=False):
+    probe = 'TSData/Res/3D/Objects06.package' if flat else 'Base/TSData/Res/Sims3D/Objects06.package'
     files = {
         probe: package([(0x1C4A276C, txtr('inline', 0xF800)), (0x1C4A276C, txtr('large', 0, True))]),
-        'EP1/TSData/Res/Textures.package': package([
+        ('TSData/Res/3D/Textures.package' if flat else 'EP1/TSData/Res/Textures.package'): package([
             (0x1C4A276C, txtr('second', 0x07E0)),
             (0xED534136, rcol('cLevelInfo') + text('large') + u32(4, 4, 0, 8) + struct.pack('<HHI', 0x001F, 0, 0))]),
     }
@@ -75,6 +75,7 @@ def main():
     fixture_dir = ROOT / 'build/test/texconv-zip/fixture'
     fixture_dir.mkdir(parents=True, exist_ok=True)
     fixture(fixture_dir)
+    fixture(fixture_dir / 'castaway', flat=True)
     # build_texconv.py must have prepared these production objects first.
     objects = [OUT / 'obj' / (p.parent.name + '_' + p.stem + '.o') for p, _ in units()
                if p.name != 's2texconv.cpp']
@@ -84,7 +85,7 @@ def main():
     adb = Path(os.environ['LOCALAPPDATA']) / 'Android/Sdk/platform-tools/adb.exe'
     prefix = [str(adb), '-s', args.serial]
     remote = '/data/local/tmp/sims2/qa-texconv-zip'
-    for command in ([*prefix, 'shell', 'mkdir', '-p', remote + '/side'],
+    for command in ([*prefix, 'shell', 'mkdir', '-p', remote + '/side', remote + '/castaway/side'],
                     [*prefix, 'shell', 'rm', '-f', remote + '/side/Base/TSData/Res/Sims3D/Objects06.package'],
                     [*prefix, 'push', str(fixture_dir) + '/.', remote],
                     [*prefix, 'push', str(program), remote + '/test'],

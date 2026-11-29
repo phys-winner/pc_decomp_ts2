@@ -27,6 +27,9 @@ import android.widget.TextView;
 import java.io.File;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -82,8 +85,7 @@ public final class LauncherActivity extends Activity {
     private boolean initializing = true, autoLaunchPending, playRequestedPending, finishAfterLaunch;
     /** The HyperOS tip (hyperOsTip) is still to be offered by this window. */
     private boolean hyperosPending;
-    /** The renderer failure offer (rendererFailureOffer) is on screen. */
-    private boolean rendererFailureShowing;
+    private boolean failureShowing;
     private TextureBackend textures;
     private TextureBackend.Scan textureScan;
     private boolean textureScanning;
@@ -122,6 +124,7 @@ public final class LauncherActivity extends Activity {
     private ProgressBar workBar;
 
     @Override protected void onCreate(Bundle state) {
+        Failure.installLauncherHandler(this);
         super.onCreate(state);
         spec = Spec.get(this);
         hooks = PortHooks.of(this);
@@ -232,8 +235,8 @@ public final class LauncherActivity extends Activity {
     }
 
     private boolean launchWhenReady() {
+        if (failureOffer()) return false;
         if (initializing || scanningFiles || (gpu == null && needsGpu(selected))) return false;
-        if (rendererFailureOffer()) return false;
         if (hyperOsTip()) return false;
         boolean automatic = autoLaunchPending;
         autoLaunchPending = false;
@@ -274,7 +277,7 @@ public final class LauncherActivity extends Activity {
             else {
                 refresh(Texts.RENDERER, Texts.TEXTURES, Texts.PLAY);
                 /* The renderer failure offer waits for the check: it names the next available renderer. */
-                if (!initializing && !finishAfterLaunch) rendererFailureOffer();
+                if (!initializing && !finishAfterLaunch) failureOffer();
             }
         }
     };
@@ -294,7 +297,7 @@ public final class LauncherActivity extends Activity {
         java.util.Properties launch = State.read(this, State.launch(selected.id));
         if (!Launch.reachedFrame(this, selected, launch) || !Launch.build(this).equals(launch.getProperty("build"))) return false;
         if (!ready(selected) || (needsAllFiles() && !Storage.allFiles(this))) return false;
-        if (Launch.lastExit(this, selected) != null) return false;
+        if (Failure.game(this, spec, selected) != null) return false;
         if (Probe.running(this) && probeDecides(selected)) { play(selected); return true; }
         if (offerTextures(selected) || offerModTextures(selected)) { refresh(); return true; }
         return startEdition(selected);
@@ -384,6 +387,7 @@ public final class LauncherActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        Failure.qaLauncherCrash();
         finishAfterLaunch = false;
         if (ui == null) return;
         visible = true;
@@ -408,12 +412,12 @@ public final class LauncherActivity extends Activity {
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if (focused && ui != null) checkRenderer();
-        /* The HyperOS tip and the renderer failure offer wait for this window to have the screen to itself. */
-        if (focused && ui != null && hyperosPending && !finishAfterLaunch) launchWhenReady();
-        else if (focused && ui != null && !finishAfterLaunch && !initializing && !scanningFiles) rendererFailureOffer();
+        if (focused && ui != null && !finishAfterLaunch && !failureOffer() && hyperosPending)
+            launchWhenReady();
     }
 
     @Override protected void onPause() {
+        handler.removeCallbacks(refreshRestoreAvailability);
         touching = false;
         refreshPending.clear();
         visible = false;
@@ -891,33 +895,22 @@ public final class LauncherActivity extends Activity {
             else status = Texts.fmt(this, Texts.MISSING, missingSummary(d)) + "\n" + Texts.t(this, Texts.CHOOSE_GAME_FILES);
             card.addView(ui.label(status, 13, ready ? ui.good : ui.muted));
             if (chooseFiles) addGameDataActions(card, d);
-            String refused = running ? null : Launch.refusal(this, d);
-            String failed = running ? null : Renderers.failed(this, d);
-            /* The game said its renderer failed: within the rules the offer (rendererFailureOffer) replaces the
-               crash report; outside them (a device loss after the window) lastExit names it as a crash. */
-            RendererFailure rendererFailure = running ? null : RendererFailure.last(this, spec, d);
+            Failure.Explanation failure = running ? null : Failure.game(this, spec, d);
+            if (failure != null)
+                card.addView(ui.label(Texts.t(this, Texts.LAST_CRASH) + " · " + failure.shortCause, 13, ui.error));
+            String refused = failure == null ? null : Launch.refusal(this, d);
             if (refused != null) {
-                card.addView(ui.label(Texts.fmt(this, Texts.REFUSED, refused), 13, ui.error));
-                if ("1".equals(State.get(this, State.launch(d.id), "storageFailure", "")))
+                card.addView(ui.label(refused, 13, ui.error));
+                if ("1".equals(State.get(this, State.launch(d.id), "storageFailure", ""))) {
                     card.addView(ui.buttons(recoveryButton(Texts.STORAGE_SETTINGS, () -> {
                         if (Build.VERSION.SDK_INT >= 30) Storage.requestAllFiles(this, ASK_PERMISSION);
                         else Storage.appSettings(this);
                     })));
-            } else if (rendererFailure != null && rendererFailure.inRules) {
-                Spec.Mode mode = spec.mode(rendererFailure.renderer);
-                card.addView(ui.label(Texts.fmt(this, Texts.RF_NOTE, mode != null ? rendererTitle(mode) : rendererFailure.renderer,
-                    rendererFailure.reason.isEmpty() ? rendererFailure.kind : rendererFailure.reason), 13, ui.error));
-            } else if (failed != null) {
-                String exit = Launch.lastExit(this, d);
-                String because = exit != null ? Texts.fmt(this, Texts.LAST_EXIT, exit) : "";
-                Spec.Mode mode = spec.mode(failed), fallback = spec.mode(spec.defaultMode);
-                card.addView(ui.label(failed.isEmpty() || failed.equals(spec.defaultMode)
-                    ? Texts.fmt(this, Texts.N_FAILED_DEFAULT, because)
-                    : Texts.fmt(this, Texts.N_FAILED, mode != null ? mode.title : failed, because,
-                        fallback != null ? fallback.title : spec.defaultMode), 13, ui.error));
-            } else if (!running) {
-                String exit = Launch.lastExit(this, d);
-                if (exit != null) card.addView(ui.label(Texts.t(this, Texts.LAST_CRASH) + " · " + exit, 13, ui.error));
+                }
+            }
+            if (d == selected) {
+                Failure.Explanation launcherFailure = Failure.launcher(this);
+                if (Failure.unseen(this, "launcher", launcherFailure)) card.addView(ui.label(Failure.launcherCard(this, launcherFailure), 13, ui.error));
             }
             if (!chooseFiles) {
                 TextView play = ui.button(Texts.t(this, running ? Texts.RETURN : Texts.PLAY), Ui.PRIMARY, d.theme,
@@ -990,7 +983,7 @@ public final class LauncherActivity extends Activity {
     private boolean offerBeforeStart(Spec.Distribution d) {
         String[] text;
         try {
-            text = hooks.startOffer(this);
+            text = hooks.startOffer(this, d.id);
         } catch (RuntimeException e) {
             android.util.Log.w("Launcher", "start offer: " + e);
             return false;
@@ -998,9 +991,9 @@ public final class LauncherActivity extends Activity {
         if (text == null || text.length != 4) return false;
         if (startOfferShowing) return true;
         String[] extra = null;
-        if (etc2OfferAvailable()) {
+        if (etc2OfferAvailable(d)) {
             try {
-                extra = hooks.startOfferEtc2(this);
+                extra = hooks.startOfferEtc2(this, d.id);
             } catch (RuntimeException e) {
                 android.util.Log.w("Launcher", "start offer: " + e);
             }
@@ -1029,7 +1022,7 @@ public final class LauncherActivity extends Activity {
 
     /** Probed formats, ETC2 supported, DXT/BC known missing, converter in the APK, and no cache yet.
      *  A missing scan still offers. No caps report keeps the plain graphics question. */
-    private boolean etc2OfferAvailable() {
+    private boolean etc2OfferAvailable(Spec.Distribution d) {
         Spec.Mode mode = textureMode();
         if (mode == null || textureBackend() == null) return false;
         Long caps = Launch.textureCaps(this, mode, gpu);
@@ -1044,7 +1037,7 @@ public final class LauncherActivity extends Activity {
             android.util.Log.w("Launcher", "etc2 offer: " + e);
         }
         try {
-            return hooks.offerEtc2(this, true, etc2, nativeBcUnsupported, already, converter);
+            return hooks.offerEtc2(this, d.id, true, etc2, nativeBcUnsupported, already, converter);
         } catch (RuntimeException e) {
             android.util.Log.w("Launcher", "etc2 offer: " + e);
             return false;
@@ -1077,7 +1070,7 @@ public final class LauncherActivity extends Activity {
         startOfferShowing = false;
         boolean saved;
         try {
-            saved = hooks.startOfferAnswer(this, accept);
+            saved = hooks.startOfferAnswer(this, d.id, accept);
         } catch (RuntimeException e) {
             android.util.Log.w("Launcher", "start offer: " + e);
             saved = false;
@@ -1176,49 +1169,73 @@ public final class LauncherActivity extends Activity {
             }));
     }
 
-    /** The selected renderer failed in the last start of the selected distribution (RendererFailure, within its
-     *  rules: Launch.rendererFailed or native/replacements/renderer_failure.h): the start stopped and no other
-     *  renderer was started. The launcher offers the next available renderer of its list once (owner's decision
-     *  of 24 November 2026). It waits for an idle launcher, the GPU and the driver check (the next renderer
-     *  depends on them) and this window's focus; true while it is up or waits, which holds an automatic start. */
-    private boolean rendererFailureOffer() {
-        if (rendererFailureShowing) return true;
-        RendererFailure failure = RendererFailure.pending(this, spec, selected);
-        if (failure == null) return false;
-        if (busy != null || Work.busy() || (gpu == null && needsGpu(selected)) || Probe.running(this) || !hasWindowFocus()) return true;
-        showRendererFailure(selected, failure);
+    /** Holds an automatic start while an unseen failure is waiting for the window or its dialog is open. */
+    private boolean failureOffer() {
+        if (failureShowing) return true;
+        if (finishAfterLaunch || isFinishing() || isDestroyed()) return false;
+        Spec.Distribution d = selected;
+        Failure.Explanation failure = Failure.launcher(this);
+        String slot = "launcher";
+        if (!Failure.unseen(this, slot, failure)) {
+            if (initializing || scanningFiles || Launch.running(this, d)) return false;
+            failure = Failure.game(this, spec, d);
+            slot = "game." + d.id;
+            if (!Failure.unseen(this, slot, failure) || (failure.renderer != null && failure.renderer.answered)) return false;
+        }
+        if (!visible || !hasWindowFocus()) return true;
+        boolean rendererOffer = Failure.rendererOffer(failure);
+        if (rendererOffer && (busy != null || Work.busy()
+                || (gpu == null && needsGpu(d)) || Probe.running(this))) return true;
+
+        failureShowing = true;
+        autoLaunchPending = playRequestedPending = false;
+        if (rendererOffer) {
+            showRendererFailure(d, failure);
+        } else {
+            android.app.AlertDialog.Builder dialog = Failure.dialog(this, ui, failure, null)
+                .setPositiveButton(Texts.t(this, Texts.OK), null)
+                .setOnDismissListener(dlg -> {
+                    failureShowing = false;
+                    handler.post(() -> { if (visible) failureOffer(); });
+                });
+            showFailureDialog(dialog, failure, slot.startsWith("game."));
+        }
+        /* The renderer offer counts as seen once answered (RendererFailure.answered): a window recreated while it is
+           up offers it again. */
+        if (!rendererOffer) Failure.shown(this, slot, failure);
         return true;
     }
 
-    /** The failed renderer's title (as its card row shows it) and what happened in plain words, the game's own
-     *  reason as a detail, and "Start with <next renderer>" / Cancel; OK alone when no other renderer is left. */
-    private void showRendererFailure(Spec.Distribution d, RendererFailure failure) {
-        Renderers.Status next = Renderers.next(rendererStatuses(d), failure.renderer);
-        Spec.Mode failedMode = spec.mode(failure.renderer);
-        String failedTitle = failedMode != null ? rendererTitle(failedMode) : failure.renderer.isEmpty() ? "?" : failure.renderer;
-        StringBuilder message = new StringBuilder(Texts.fmt(this,
-            RendererFailure.LOST.equals(failure.kind) ? Texts.RF_LOST : Texts.RF_START, failedTitle));
-        if (!failure.reason.isEmpty()) message.append("\n\n").append(Texts.fmt(this, Texts.RF_DETAIL, failure.reason));
+    private void showRendererFailure(Spec.Distribution d, Failure.Explanation failure) {
+        Renderers.Status next = Renderers.next(rendererStatuses(d), failure.renderer.renderer);
         String nextTitle = next == null ? null : rendererTitle(next.mode);
-        message.append("\n\n").append(next == null ? Texts.t(this, Texts.RF_NONE) : Texts.fmt(this, Texts.RF_OFFER, nextTitle));
-        rendererFailureShowing = true;
-        android.app.AlertDialog.Builder dialog = ui.dialog().setTitle(Texts.t(this, Texts.RF_TITLE)).setMessage(message.toString())
+        String offer = next == null ? Texts.t(this, Texts.RF_NONE) : Texts.fmt(this, Texts.RF_OFFER, nextTitle);
+        android.app.AlertDialog.Builder dialog = Failure.dialog(this, ui, failure, offer)
             .setOnCancelListener(dlg -> answerRendererFailure(d, null));
         if (next == null) {
             dialog.setPositiveButton(Texts.t(this, Texts.OK), (dlg, w) -> answerRendererFailure(d, null));
         } else {
             String id = next.mode.id;
-            dialog.setPositiveButton(Texts.fmt(this, Texts.RF_START_WITH, nextTitle), (dlg, w) -> answerRendererFailure(d, id))
+            dialog.setPositiveButton(Failure.start(this), (dlg, w) -> answerRendererFailure(d, id))
                 .setNegativeButton(Texts.t(this, Texts.CANCEL), (dlg, w) -> answerRendererFailure(d, null));
         }
-        ui.show(dialog);
+        showFailureDialog(dialog, failure, false);
+    }
+
+    private void showFailureDialog(android.app.AlertDialog.Builder dialog, Failure.Explanation failure, boolean gameFailure) {
+        java.util.function.Consumer<android.app.AlertDialog> actions = gameFailure
+                && "68".equals(State.get(this, State.launch(selected.id), "exit", ""))
+                ? hooks.failureActions(this, selected.id, dialog) : null;
+        android.app.AlertDialog shown = ui.show(dialog);
+        if (actions != null) actions.accept(shown);
+        else Failure.bindCopy(shown, () -> copyDiagnostics(failure));
     }
 
     /** next: the renderer the player starts, saved as the distribution's choice exactly as the renderer card
      *  saves it, then the normal Play path (its texture checks and offers for that renderer); null (Cancel, OK,
      *  back): nothing changes. Either way the offer is not repeated for this start. */
     private void answerRendererFailure(Spec.Distribution d, String next) {
-        rendererFailureShowing = false;
+        failureShowing = false;
         autoLaunchPending = playRequestedPending = false;
         RendererFailure.answered(this, d);
         if (next == null) {
@@ -1525,6 +1542,8 @@ public final class LauncherActivity extends Activity {
         folderDistribution = null;
         setBusy(Texts.t(this, Texts.SEARCHING));
         background(() -> {
+            for (Spec.Distribution d : spec.distributions)
+                if (Launch.running(this, d)) throw new IOException(Texts.t(this, Texts.GAME_RUNNING));
             List<Install.Found> found = Install.discover(spec.distributions, choosing, dir);
             for (Install.Found f : found) hooks.verifyInstallation(this, f.distribution.id, f.part.id, f.folder);
             List<List<Install.Found>> result = new ArrayList<>();
@@ -1887,8 +1906,8 @@ public final class LauncherActivity extends Activity {
         String importing = State.get(this, State.CHOICES, "importing", "");
         boolean found = false;
         for (String path : importing.split("\n")) if (!path.isEmpty()) found |= Install.recover(new File(path));
-        for (Spec.Distribution d : spec.distributions)
-            for (Spec.Part p : d.parts) if (p.fixed && Storage.allFiles(this)) found |= Install.recover(Install.folder(this, spec, d, p));
+        if (Storage.allFiles(this)) for (Spec.Distribution d : spec.distributions)
+            for (Spec.Part p : d.parts) found |= Install.recover(Install.folder(this, spec, d, p));
         if (!importing.isEmpty()) State.put(this, State.CHOICES, "importing", null);
         return found;
     }
@@ -1921,6 +1940,21 @@ public final class LauncherActivity extends Activity {
     }
 
     private void runJob(Work.Job job) {
+        boolean importing = job instanceof Install.UnpackJob || job instanceof Install.CopyJob
+            || job instanceof Install.MoveJob || job instanceof Gog.Job;
+        if (importing) {
+            String pending = State.get(this, State.CHOICES, "importing", "");
+            recover();
+            if (!pending.isEmpty()) State.put(this, State.CHOICES, "importing", pending);
+        }
+        boolean touchesGame = importing || job instanceof Cleanup.Job
+            || job.section == Texts.TEXTURES || job.section == Texts.SPACE;
+        if (touchesGame) for (Spec.Distribution distribution : spec.distributions) {
+            if (Launch.running(this, distribution)) {
+                note(job.section, Texts.t(this, Texts.GAME_RUNNING), true);
+                return;
+            }
+        }
         if (!Work.start(this, job)) {
             if (job == offerTextureJob) clearOfferTexture();
             return;
@@ -2017,6 +2051,10 @@ public final class LauncherActivity extends Activity {
 
     private void askDeleteArchive(File target, String uri, String file) {
         if (uri.isEmpty() && file.isEmpty()) return;
+        for (Spec.Distribution distribution : spec.distributions) for (Spec.Part part : distribution.parts) {
+            String mounted = State.get(this, State.CHOICES, Install.key(distribution, part) + ".mount", "");
+            if ((!uri.isEmpty() && uri.equals(mounted)) || (!file.isEmpty() && file.equals(mounted))) return;
+        }
         String name = !file.isEmpty() ? new File(file).getName() : Uri.decode(Uri.parse(uri).getLastPathSegment());
         long size = !file.isEmpty() ? new File(file).length() : -1;
         ui.show(ui.dialog().setMessage(Texts.fmt(this, Texts.DELETE_ARCHIVE, target.getPath(), name, size >= 0 ? Texts.size(this, size) : "?"))
@@ -2755,16 +2793,151 @@ public final class LauncherActivity extends Activity {
 
     /* ------------------------------------------------------------ space */
 
+    private final Runnable refreshRestoreAvailability = () -> {
+        if (visible && !isFinishing()) refresh(Texts.SPACE);
+    };
+
     private void refreshSpace(boolean idle) {
+        handler.removeCallbacks(refreshRestoreAvailability);
         space.removeAllViews();
         if (initializing) return;
         boolean any = false;
         for (Spec.Category c : spec.categories) any |= c.part.isEmpty() || selected.part(c.part) != null;
-        if (!any || !ready(selected)) return;
+        boolean cleanup = any && ready(selected);
+        /* Deleting the player's profile does not depend on cleanup categories or installed game files. */
+        boolean userData = "legacy".equals(selected.id);
+        boolean restoreNeighborhoods = userData || "castaway".equals(selected.id);
+        if (!cleanup && !restoreNeighborhoods) return;
         LinearLayout card = section(space, Texts.SPACE);
-        TextView clean = ui.button(Texts.t(this, Texts.CLEAN), Ui.SECONDARY, this::scanCleanup);
-        card.addView(ui.buttons(clean));
-        Ui.enable(clean, idle);
+        TextView clean = cleanup ? ui.button(Texts.t(this, Texts.CLEAN), Ui.SECONDARY, this::scanCleanup) : null;
+        TextView deleteUserData = userData
+            ? ui.button(Texts.t(this, Texts.DELETE_USER_DATA), Ui.SECONDARY, this::askDeleteUserData) : null;
+        if (clean != null) {
+            card.addView(ui.buttons(clean));
+            Ui.enable(clean, idle);
+        }
+        if (restoreNeighborhoods) {
+            TextView restore = ui.button(Texts.t(this, Texts.RESTORE_NEIGHBORHOODS), Ui.SECONDARY,
+                this::askRestoreNeighborhoods);
+            boolean hasBackup = idle && !neighborhoodBackup().generations().isEmpty();
+            boolean playing = hasBackup && gameProcessAlive();
+            Ui.enable(restore, hasBackup && !playing);
+            if (playing && visible) handler.postDelayed(refreshRestoreAvailability, 1000);
+            if (deleteUserData != null) {
+                Ui.enable(deleteUserData, idle);
+                card.addView(ui.buttons(deleteUserData, restore));
+            } else card.addView(ui.buttons(restore));
+        }
+    }
+
+    private NeighborhoodBackup neighborhoodBackup() {
+        boolean castaway = "castaway".equals(selected.id);
+        String folder = castaway ? "Sims2/castaway-userdata" : "Sims2/userdata";
+        return new NeighborhoodBackup(new File(android.os.Environment.getExternalStorageDirectory(), folder), castaway);
+    }
+
+    private boolean gameProcessAlive() {
+        android.app.ActivityManager manager = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        for (Spec.Distribution distribution : spec.distributions) {
+            String process = Launch.process(this, distribution);
+            if (process != null && Launch.alive(manager, process)) return true;
+        }
+        return false;
+    }
+
+    private void askRestoreNeighborhoods() {
+        if (!idle()) return;
+        if (gameProcessAlive()) {
+            note(Texts.SPACE, Texts.t(this, Texts.GAME_RUNNING), true);
+            return;
+        }
+        NeighborhoodBackup backup = neighborhoodBackup();
+        java.util.List<NeighborhoodBackup.Manifest> generations = backup.generations();
+        if (generations.isEmpty()) {
+            refresh(Texts.SPACE);
+            return;
+        }
+        // Localized dates and sizes identify both generations without new language strings.
+        String[] labels = new String[generations.size()];
+        for (int i = 0; i < labels.length; ++i) {
+            NeighborhoodBackup.Manifest item = generations.get(i);
+            java.util.Date date = new java.util.Date(item.time);
+            labels[i] = (i + 1) + ". " + android.text.format.DateFormat.getDateFormat(this).format(date) + " "
+                + android.text.format.DateFormat.getTimeFormat(this).format(date) + " ("
+                + android.text.format.Formatter.formatFileSize(this, item.bytes) + ")";
+        }
+        ui.show(ui.dialog().setTitle(Texts.t(this, Texts.RESTORE_NEIGHBORHOODS))
+            .setItems(labels, (dialog, which) -> confirmRestoreNeighborhoods(backup, generations.get(which)))
+            .setNegativeButton(Texts.t(this, Texts.CANCEL), null));
+    }
+
+    private void confirmRestoreNeighborhoods(NeighborhoodBackup backup, NeighborhoodBackup.Manifest manifest) {
+        java.util.Date date = new java.util.Date(manifest.time);
+        String time = android.text.format.DateFormat.getDateFormat(this).format(date) + " "
+            + android.text.format.DateFormat.getTimeFormat(this).format(date);
+        String size = android.text.format.Formatter.formatFileSize(this, manifest.bytes);
+        ui.show(ui.dialog().setTitle(Texts.t(this, Texts.RESTORE_NEIGHBORHOODS))
+            .setMessage(Texts.fmt(this, Texts.RESTORE_NEIGHBORHOODS_WARNING, time, size))
+            .setPositiveButton(Texts.t(this, Texts.RESTORE_NEIGHBORHOODS), (dialog, which) -> {
+                if (!idle()) return;
+                setBusy(Texts.SPACE, Texts.t(this, Texts.RESTORING_NEIGHBORHOODS));
+                background(() -> {
+                    try (NeighborhoodBackup.Guard lock = NeighborhoodBackup.tryLock(getFilesDir())) {
+                        if (lock == null || gameProcessAlive()) return false;
+                        backup.restore(manifest);
+                    }
+                    return true;
+                }, done -> {
+                    setBusy(Texts.SPACE, null);
+                    note(Texts.SPACE, Texts.t(this, done ? Texts.NEIGHBORHOODS_RESTORED : Texts.GAME_RUNNING), !done);
+                }, failure -> {
+                    setBusy(Texts.SPACE, null);
+                    android.util.Log.w("Launcher", "Neighborhood restore", failure);
+                    note(Texts.SPACE, Texts.t(this, Texts.RESTORE_NEIGHBORHOODS_FAILED), true);
+                });
+            })
+            .setNegativeButton(Texts.t(this, Texts.CANCEL), null));
+    }
+
+    private void askDeleteUserData() {
+        if (!idle()) return;
+        File data = new File(android.os.Environment.getExternalStorageDirectory(), "Sims2/userdata");
+        ui.show(ui.dialog().setTitle(Texts.t(this, Texts.DELETE_USER_DATA_TITLE))
+            .setMessage(Texts.fmt(this, Texts.DELETE_USER_DATA_WARNING, data.getAbsolutePath()))
+            .setPositiveButton(Texts.t(this, Texts.DELETE), (dialog, which) -> deleteUserData(data))
+            .setNegativeButton(Texts.t(this, Texts.CANCEL), null));
+    }
+
+    private void deleteUserData(File data) {
+        if (!idle()) return;
+        background(() -> {
+            for (Spec.Distribution distribution : spec.distributions)
+                if (Launch.running(this, distribution)) throw new IOException(Texts.t(this, Texts.GAME_RUNNING));
+            File root = new File(android.os.Environment.getExternalStorageDirectory(), "Sims2");
+            String rootPath = root.getCanonicalPath();
+            String path = data.getCanonicalPath();
+            if (!data.getAbsoluteFile().toPath().normalize().startsWith(root.getAbsoluteFile().toPath().normalize())
+                    || !path.startsWith(rootPath + File.separator) || path.equals(rootPath)
+                    || path.equals(new File(root, "game").getCanonicalPath()))
+                throw new IOException("Refusing unsafe user-data path: " + data);
+            if (!Files.isDirectory(data.toPath(), LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("Not a directory: " + data);
+            return deleteUserDataTree(data);
+        }, count -> note(Texts.SPACE, Texts.fmt(this, Texts.USER_DATA_DELETED, count), false),
+        failure -> note(Texts.SPACE, Texts.fmt(this, Texts.USER_DATA_DELETE_FAILED,
+            failure.getMessage() == null ? failure.toString() : failure.getMessage()), true));
+    }
+
+    private int deleteUserDataTree(File file) throws IOException {
+        BasicFileAttributes attributes = Files.readAttributes(file.toPath(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        int count = 0;
+        if (attributes.isDirectory() && !attributes.isSymbolicLink()) {
+            File[] children = file.listFiles();
+            if (children == null) throw new IOException("Cannot list " + file);
+            for (File child : children) count += deleteUserDataTree(child);
+        } else if (!attributes.isDirectory()) count = 1;
+        if (!Files.deleteIfExists(file.toPath())) throw new IOException("Cannot remove " + file);
+        return count;
     }
 
     private void scanCleanup() {
@@ -2914,7 +3087,7 @@ public final class LauncherActivity extends Activity {
         if (spec.languages.size() > 1) {
             String current = State.get(this, State.CHOICES, "language", "");
             TextView language = ui.button(Texts.t(this, Texts.LANGUAGE) + ": " + (current.isEmpty() ? Texts.t(this, Texts.SYSTEM_LANGUAGE)
-                : current.toUpperCase(java.util.Locale.ROOT)), Ui.QUIET, this::chooseLanguage);
+                : Texts.languageName(current)), Ui.QUIET, this::chooseLanguage);
             card.addView(ui.buttons(language));
         }
         List<Spec.License> licenses = licenses();
@@ -2938,19 +3111,27 @@ public final class LauncherActivity extends Activity {
         }
     }
 
-    private void copyDiagnostics() {
+    private void copyDiagnostics() { copyDiagnostics(null); }
+
+    private void copyDiagnostics(Failure.Explanation failure) {
         String gpuText = gpu == null ? "not checked" : gpu.renderer + " (" + gpu.vendor + ") · GLES "
             + Renderers.glVersion(gpu.gles) + " · Vulkan " + Gpu.version(gpu.vulkan);
         String mode = effectiveRenderer(selected);
         Long caps = Launch.textureCaps(this, spec.mode(mode), gpu);
         String formats = String.join(", ", originalFormats());
-        String exit = Launch.lastExit(this, selected);
         String report = Diagnostics.report(this, Texts.of(this, selected.title), gpuText,
             mode == null ? "not checked" : mode, textureState() + " " + formats + " · missing: "
                 + (caps == null ? "unknown" : TextureFormats.missing(caps, originalFormats())), lastError);
-        if (exit != null) report += "\n" + Texts.t(this, Texts.LAST_CRASH) + ": " + exit;
-        boolean copied = Diagnostics.copy(this, report);
-        note(Texts.ABOUT, Texts.t(this, copied ? Texts.DIAGNOSTICS_COPIED : Texts.E_CLIPBOARD), !copied);
+        if (failure != null) {
+            Failure.copied(this, Diagnostics.copy(this, report + "\n\n" + failure.report(this)));
+        } else {
+            Failure.Explanation game = Launch.running(this, selected) ? null : Failure.game(this, spec, selected);
+            Failure.Explanation launcher = Failure.launcher(this);
+            if (game != null) report += "\n\n" + game.report(this);
+            if (launcher != null) report += "\n\n" + launcher.report(this);
+            boolean copied = Diagnostics.copy(this, report);
+            note(Texts.ABOUT, Texts.t(this, copied ? Texts.DIAGNOSTICS_COPIED : Texts.E_CLIPBOARD), !copied);
+        }
     }
 
     private void chooseLanguage() {
@@ -2961,7 +3142,7 @@ public final class LauncherActivity extends Activity {
         for (String code : spec.languages) {
             if (Texts.index(code) == 0 && !"en".equals(code)) continue;
             codes.add(code);
-            names.add(new java.util.Locale(code).getDisplayLanguage(new java.util.Locale(code)));
+            names.add(Texts.languageName(code));
         }
         ui.show(ui.dialog().setTitle(Texts.t(this, Texts.LANGUAGE)).setItems(names.toArray(new String[0]), (d, which) -> {
             State.put(this, State.CHOICES, "language", codes.get(which));

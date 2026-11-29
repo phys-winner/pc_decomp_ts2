@@ -27,7 +27,8 @@ public void setTextColor(int c){assert c==android.graphics.Color.BLACK;}public v
     'android/widget/CheckBox.java': '''package android.widget;public class CheckBox extends Button {
 private boolean checked;public CheckBox(android.content.Context c){super(c);}public boolean isChecked(){return checked;}
 public void setChecked(boolean value){checked=value;}public void performClick(){checked=!checked;super.performClick();}}''',
-    'android/widget/LinearLayout.java': '''package android.widget;public class LinearLayout {public java.util.List<Button> children=new java.util.ArrayList<>();
+    'android/widget/TextView.java': 'package android.widget;public class TextView extends Button {public TextView(android.content.Context c){super(c);}}',
+    'android/widget/LinearLayout.java': '''package android.widget;public class LinearLayout {public java.util.List<Button> children=new java.util.ArrayList<>();public android.content.Context getContext(){return new android.content.Context(null);}
 public void addView(Button b){children.add(b);}}''',
     'android/widget/Toast.java': '''package android.widget;public class Toast {public static final int LENGTH_LONG=1;public static String last;
 public static Toast makeText(android.content.Context c,String message,int duration){last=message;return new Toast();}public void show(){}}''',
@@ -56,7 +57,7 @@ public class OptionsCheck {
   Context context=new Context(new java.io.File(args[0]));Launch launch=new Launch();LinearLayout content=new LinearLayout();
   java.util.List<Spec.Option> visible=new java.util.ArrayList<>(Spec.instance.options);
   visible.removeIf(option->option.rendererSetting);
-  PortOptions.append(context,content,launch);assert content.children.size()==visible.size();
+  PortOptions.append(context,content,launch,null);assert content.children.size()==visible.size();
   int selections=0;
   for(int i=0;i<visible.size();i++){
    Spec.Option option=visible.get(i);Button button=content.children.get(i);
@@ -89,7 +90,7 @@ public class OptionsCheck {
   java.io.File blocked=new java.io.File(args[0],"file-instead-of-dir");assert blocked.createNewFile();context.files=blocked;
   dialog=open(button);dialog.callback.onClick(dialog,0);assert dialog.showing&&Toast.last.equals("message:2");dialog.dismiss();
   context.files=new java.io.File(args[0]);visible.get(0).arm64Only=true;android.os.Process.bit64=false;
-  content=new LinearLayout();PortOptions.append(context,content,launch);assert content.children.size()==visible.size()-1;
+  content=new LinearLayout();PortOptions.append(context,content,launch,null);assert content.children.size()==visible.size()-1;
   // FSR 3.1 left the port: a saved \"3\" becomes FSR 1; other choices stay.
   assert State.put(context,State.CHOICES,"option.render_upscaler","3");PortOptions.migrateUpscaler(context);
   assert State.get(context,State.CHOICES,"option.render_upscaler",null).equals("1");
@@ -106,7 +107,7 @@ def main():
     by_key = {option['key']: option for option in options}
     assert by_key['screen_resolution']['default'] == '100'
     assert by_key['regular_ui_layouts']['default'] == '0'
-    assert by_key['adpf']['default'] == '0'
+    assert by_key['adpf']['default'] == '1'
     workaround = by_key['mali_g51_workaround']
     assert workaround['type'] == 'bool' and workaround['default'] == '1' and workaround['rendererSetting'] is True
     assert {choice['value'] for choice in by_key['render_msaa']['choices']} == {'0', '2', '4'}

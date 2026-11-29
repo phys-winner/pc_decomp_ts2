@@ -12,6 +12,7 @@
 #define VOID_HOST_H
 
 #include "recomp_types.h"
+#include "sims2_edition.h"
 #include <stdarg.h>
 #include <stdbool.h>
 #include <pthread.h>
@@ -152,6 +153,7 @@ typedef struct void_regs {
     int64_t st_i64[8];
     int fp_top, fpu_cmp;
     uint16_t fpu_cw;
+    uint32_t flag_ac_id;
     uint64_t mm[8];
     xmm_t xmm[8];
     uint32_t mxcsr;
@@ -217,6 +219,15 @@ typedef void (*void_fn)(void);
 void void_dispatch_init(void);
 void void_dispatch_add(uint32_t va, void_fn fn);
 void_fn void_dispatch_find(uint32_t va);
+void void_unresolved_target(uint32_t va);
+#ifdef VOID_HAS_CASTAWAY
+recomp_func_t void_castaway_resolve(uint32_t va);
+void void_castaway_enter_static(uint32_t va);
+int void_castaway_protected(uint32_t va);
+void void_castaway_reset_thread(void);
+#else
+static inline void void_castaway_reset_thread(void) {}
+#endif
 /* A synthetic VA bound to a host function (imports, COM methods). */
 uint32_t void_thunk(void_fn fn, const char *name);
 const char *void_thunk_name(uint32_t va);
@@ -337,6 +348,9 @@ char *void_path_to_host(const char *windows_path);
 const char *void_root_dir(void);
 const char *void_data_dir(void);
 int void_files_init(const char *game_root, const char *data_root);
+/* Called with the guest machine held, after guest process detach. */
+int void_files_flush_on_exit(void);
+void void_files_flush_for_pause(void);
 void void_files_overlay(const char *dir);
 const char *void_overlay_path(const char *windows_path);
 uint32_t void_cwd_get(char *out, uint32_t cap);

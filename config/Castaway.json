@@ -1,0 +1,18 @@
+{
+  "name": "SimsCS",
+  "prefix": "castaway",
+  "file": "original/SimsCS.exe",
+  "source": "TSBin/SimsCS.exe",
+  "sha256": "cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081",
+  "base": "0x00400000",
+  "mapped_file_tail_bytes": 102,
+  "ida_catalog": "research/ida/SimsCS.ida.json",
+  "ida_switches": "research/ida/SimsCS.switches.json",
+  "resolver_graph": "research/ida/SimsCS.resolver.json",
+  "resolver_native_entries": [
+    "0x00507A0D",
+    "0x0052F975"
+  ],
+  "bound_function_tails": true,
+  "computed_ret": true
+}

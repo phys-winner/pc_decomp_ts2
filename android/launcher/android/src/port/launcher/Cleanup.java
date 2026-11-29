@@ -59,6 +59,7 @@ final class Cleanup {
         Arrays.sort(children, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
         for (File child : children) {
             String path = prefix + child.getName();
+            if (protectedPath(path)) continue;
             BasicFileAttributes a = Files.readAttributes(child.toPath(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             if (a.isSymbolicLink() || a.isOther()) continue;
             if (a.isDirectory()) {
@@ -69,6 +70,11 @@ final class Cleanup {
                 for (Glob g : globs) if (g.matches(path)) { out.add(new Entry(child, a)); break; }
             }
         }
+    }
+
+    private static boolean protectedPath(String path) {
+        for (String part : path.split("/")) if (part.equalsIgnoreCase("TSData")) return true;
+        return path.toLowerCase(java.util.Locale.ROOT).endsWith(".package");
     }
 
     static final class Job extends Work.Job {
@@ -85,6 +91,8 @@ final class Cleanup {
         @Override void work() throws IOException {
             String root = plan.root.getCanonicalPath() + File.separator;
             for (Entry e : plan.files) {
+                String relative = plan.root.toPath().relativize(e.file.toPath()).toString().replace(File.separatorChar, '/');
+                if (protectedPath(relative)) throw new Failure(Failure.UNSAFE, e.file.getPath());
                 BasicFileAttributes a;
                 try {
                     a = Files.readAttributes(e.file.toPath(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);

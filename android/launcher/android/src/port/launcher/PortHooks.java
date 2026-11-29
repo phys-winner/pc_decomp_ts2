@@ -12,6 +12,9 @@ import java.util.Set;
  *  "app.hooks" implements it (all methods are optional). The launcher's process loads it: it must
  *  not touch the game's activity or native library. */
 public interface PortHooks {
+    /** Optional game-failure dialog replacement; binds its actions after showing. Must not load the engine. */
+    default java.util.function.Consumer<android.app.AlertDialog> failureActions(android.app.Activity activity,
+            String distribution, android.app.AlertDialog.Builder dialog) { return null; }
     /** Game-specific tools below the launch card, e.g. Crashday's Workshop. */
     default void addLauncherActions(android.app.Activity activity, android.widget.LinearLayout parent) { }
     /** A reason an optional choice cannot be used yet; null when its files are available. */
@@ -98,6 +101,17 @@ public interface PortHooks {
 
     /** Title, body, continue, graphics choice, ETC2 choice for that dialog. Null keeps the plain one. */
     default String[] startOfferEtc2(Context context) { return null; }
+
+    /** Distribution-aware start offer hooks. Existing hooks apply to every distribution by default. */
+    default String[] startOffer(Context context, String distribution) { return startOffer(context); }
+    default boolean startOfferAnswer(Context context, String distribution, boolean accept) {
+        return startOfferAnswer(context, accept);
+    }
+    default boolean offerEtc2(Context context, String distribution, boolean probed, boolean etc2,
+            boolean nativeBcUnsupported, boolean alreadyConverted, boolean converterPresent) {
+        return offerEtc2(context, probed, etc2, nativeBcUnsupported, alreadyConverted, converterPresent);
+    }
+    default String[] startOfferEtc2(Context context, String distribution) { return startOfferEtc2(context); }
 
     /** Loads the hooks of port.json, or the defaults. */
     static PortHooks of(Context context) {

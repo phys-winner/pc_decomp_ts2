@@ -48,6 +48,7 @@ __attribute__((constructor)) static void hold_guest_images(void)
 {
     hold_guest_image(0xA0000000u, 0x0120F000u);
     hold_guest_image(0x60000000u, 0x00058000u);
+    hold_guest_image(0x00400000u, 0x01F9C000u);
 }
 #endif
 

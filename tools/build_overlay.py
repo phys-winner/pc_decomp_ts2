@@ -27,6 +27,7 @@ to the game's save list, so Apply keeps the chosen values across restarts.
 import argparse
 import hashlib
 import json
+import os
 import re
 import struct
 import sys
@@ -36,7 +37,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dbpf  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-GAME = Path(r"C:\Games\The Sims 2 Legacy")
+GAME = Path(os.environ.get("S2_GAME_DATA", r"C:\Games\The Sims 2 Legacy"))
+CASTAWAY_GAME = Path(os.environ.get("S2_CASTAWAY_DATA", r"C:\Games\The Sims 2\Castaway Stories"))
 PANEL_INSTANCE = 0x49060F03
 GROUPS = (0xA99D8A11, 0x08000600)
 CAPTURE_PANELS = (0x49001020, 0x49000000, 0x4905F85B)
@@ -313,6 +315,21 @@ def write_graphics_queries(game, out):
     return targets
 
 
+def write_castaway_defaults(game, out):
+    """The flat Stories layout has separate live-game and CAS config paths."""
+    targets = []
+    for folder in ('Config', 'CSConfig'):
+        for name, patch in (('globalProps.xml', patch_camera_defaults),
+                            ('Graphics Rules.sgr', patch_graphics_queries)):
+            relative = Path('TSData/Res') / folder / name
+            target = out / relative
+            data = patch((game / relative).read_bytes())
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            targets.append(target)
+    return targets
+
+
 def patch_neighborhood_warning(data):
     # The English original says missing associated neighborhoods, not missing installed packs.
     old = ('Похоже, некоторые дополнения еще не установлены на вашем компьютере, поэтому ваши подопечные не могут посетить новые учатски. '
@@ -339,6 +356,8 @@ def port_strings():
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", default=str(ROOT / "build/overlay"))
+    parser.add_argument("--castaway", action="store_true", help="Also build flat Castaway configuration overrides")
+    parser.add_argument("--castaway-out", default=str(ROOT / "build/overlay-castaway"))
     args = parser.parse_args()
     strings = PORT_STRING_PACKAGE
     rewrite_package(GAME / strings, Path(args.out) / strings, {},
@@ -393,6 +412,11 @@ def main():
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
     count = sum(p.is_file() for p in Path(args.out).rglob('*'))
+    if args.castaway:
+        targets = write_castaway_defaults(CASTAWAY_GAME, Path(args.castaway_out))
+        # The packager also supplies the pinned Castaway PE in this overlay root.
+        count += sum(p.is_file() for p in Path(args.castaway_out).rglob('*')) + 1
+        print(f'{len(targets)} Castaway live-game/CAS configurations: EVENT queries enabled; camera defaults patched')
     if count > 64:
         raise SystemExit(f'{count} overlay files exceed the host capacity of 64')
     print(f'{count} overlay files fit the host capacity of 64')

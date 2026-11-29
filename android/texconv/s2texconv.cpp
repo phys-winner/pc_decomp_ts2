@@ -139,15 +139,22 @@ struct PackageFile {
     Fd file;
     uint64_t size = 0;
     bool valid = false;
+    std::string why;
     PackageFile(const Source &s, const std::string &path) : source(s), entry(s.entry(path)) {
         file.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         struct stat st;
         if (file.fd >= 0) {
-            valid = !fstat(file.fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0;
-            if (valid) size = st.st_size;
-        } else if (entry && !(entry->flags & ZM_SIDECAR)) {
-            size = entry->size;
-            valid = true;
+            if (fstat(file.fd, &st)) why = strerror(errno);
+            else if (!S_ISREG(st.st_mode)) why = "not a regular file";
+            else if (st.st_size < 0) why = "invalid file size";
+            else { valid = true; size = st.st_size; }
+        } else {
+            why = strerror(errno);
+            if (entry && !(entry->flags & ZM_SIDECAR)) {
+                size = entry->size;
+                valid = true;
+                why.clear();
+            }
         }
     }
     bool read(void *buffer, size_t bytes, uint64_t at) const {
@@ -165,6 +172,12 @@ struct PackageFile {
 
 /* shortcut: sample this texture bank for availability and freshness; conversion alone scans all packages. */
 const char *probe_package = "Base/TSData/Res/Sims3D/Objects06.package";
+
+const char *texture_probe(const Source &source)
+{
+    PackageFile legacy(source, join(source.game, probe_package));
+    return legacy.valid ? probe_package : "TSData/Res/3D/Objects06.package";
+}
 
 /* The game's package files: every *.package below a pack's TSData folder
  * (<game>/<pack>/TSData/...), sorted. */
@@ -202,6 +215,10 @@ std::vector<std::string> game_packages(const Source &source)
     if (d) closedir(d);
     for (const std::string &pack : packs) {
         std::string pack_dir = join(game, pack);
+        if (!strcasecmp(pack.c_str(), "TSData")) {
+            collect_packages(pack_dir, out);
+            continue;
+        }
         DIR *p = opendir(pack_dir.c_str());
         if (!p) continue;
         std::string tsdata;
@@ -217,8 +234,9 @@ std::vector<std::string> game_packages(const Source &source)
             auto &v = *static_cast<Visit *>(user);
             std::string path(entry->path, entry->length);
             size_t slash = path.find('/');
-            if (slash == std::string::npos || strncasecmp(path.c_str() + slash + 1, "TSData/", 7)
-                    || !ends_with_ci(path, ".package")) return 0;
+            bool tsdata = !strncasecmp(path.c_str(), "TSData/", 7) ||
+                (slash != std::string::npos && !strncasecmp(path.c_str() + slash + 1, "TSData/", 7));
+            if (!tsdata || !ends_with_ci(path, ".package")) return 0;
             v.out.push_back(join(v.source.game, path));
             return 0;
         }, &visit);
@@ -230,9 +248,10 @@ std::vector<std::string> game_packages(const Source &source)
 
 uint64_t packages_signature(const Source &source)
 {
-    PackageFile file(source, join(source.game, probe_package));
+    const char *probe = texture_probe(source);
+    PackageFile file(source, join(source.game, probe));
     uint64_t crc = file.file.fd < 0 && file.entry ? file.entry->crc : 0;
-    return s2tc_xxh64(probe_package, strlen(probe_package), file.size ^ (crc << 32));
+    return s2tc_xxh64(probe, strlen(probe), file.size ^ (crc << 32));
 }
 
 /* --------------------------------------------------------------- QFS */
@@ -301,7 +320,7 @@ struct PackageIndex {
 bool read_index(const Source &source, const std::string &path, PackageIndex &out, std::string &why)
 {
     PackageFile f(source, path);
-    if (!f.valid) { why = "open"; return false; }
+    if (!f.valid) { why = f.why.empty() ? "cannot open or inspect file" : f.why; return false; }
     uint8_t header[96];
     if (!f.read(header, sizeof header, 0) || memcmp(header, "DBPF", 4)) { why = "not a DBPF package"; return false; }
     uint32_t count = le32(header + 36), offset = le32(header + 40), size = le32(header + 44);
@@ -748,7 +767,7 @@ int convert(const Source &source, const std::string &output, int format, int thr
 #endif
     std::vector<std::string> files = game_packages(source);
     if (cancelled) { set_state(S2TEXCONV_CANCELLED); return 1; }
-    if (files.empty()) return fail("No package files under %s/*/TSData", game.c_str());
+    if (files.empty()) return fail("No package files in TSData under %s", game.c_str());
     std::vector<PackageIndex> packages;
     int64_t total_bytes = 0;
     for (const std::string &path : files) {
@@ -912,8 +931,9 @@ int scan(const Source &source, const std::string &output, s2texconv_status *out)
     *out = s2texconv_status{};
     PackageIndex p;
     std::string why;
-    if (!read_index(source, join(game, probe_package), p, why))
-        return fail("Cannot read %s: %s", probe_package, why.c_str());
+    const char *probe = texture_probe(source);
+    if (!read_index(source, join(game, probe), p, why))
+        return fail("Cannot read %s: %s", probe, why.c_str());
     for (const Entry &e : p.textures) out->textures += e.type == TYPE_TXTR;
     out->bytes = p.bytes;
     s2tc_header h;

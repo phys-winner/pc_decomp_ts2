@@ -38,6 +38,7 @@ void void_regs_save(void_regs *r)
     r->esp = g_esp; r->ebp = g_ebp; r->esi = g_esi; r->edi = g_edi;
     r->fs = g_fs_base; r->cur = g_cur_func;
     r->flag_k = g_flag_k; r->flag_a = g_flag_a; r->flag_b = g_flag_b; r->flag_cf = g_flag_cf;
+    r->flag_ac_id = g_flag_ac_id;
     memcpy(r->st, g_stp, sizeof r->st);          /* ST(0)..ST(7) */
     memcpy(r->st_i64, X87_SHADOW(g_stp), sizeof r->st_i64);
     r->fp_top = X87_DEPTH(g_stp); r->fpu_cmp = void_fpu_cmp; r->fpu_cw = g_fpu_cw;
@@ -53,6 +54,7 @@ void void_regs_load(const void_regs *r)
     g_esp = r->esp; g_ebp = r->ebp; g_esi = r->esi; g_edi = r->edi;
     g_fs_base = r->fs; g_cur_func = r->cur;
     g_flag_k = r->flag_k; g_flag_a = r->flag_a; g_flag_b = r->flag_b; g_flag_cf = r->flag_cf;
+    recomp_restore_ac_id(r->flag_ac_id);
     g_stp = g_stbuf + X87_CENTRE;
     memcpy(g_stp, r->st, sizeof r->st);
     memcpy(X87_SHADOW(g_stp), r->st_i64, sizeof r->st_i64);
@@ -391,14 +393,22 @@ static void_fn trace_wrap(uint32_t va, void_fn fn)
     return fn;
 }
 
+
 /* Native pure-call specializations must leave observers and rebindings alone. */
 int void_native_call_allowed(uint32_t va, recomp_func_t expected)
 {
     return expected && count_thunks == 0 && trace_n == 0 && void_dispatch_find(va) == expected;
 }
 
-/* The generation the call sites' inline caches check (RECOMP_RESOLVE_CACHED). */
+void void_unresolved_target(uint32_t va)
+{
+    if (va == RECOMP_RETADDR) void_lift_trap(va, "return-address marker used as a call target");
+    if (va < 0x10000u) void_lift_trap(va, "null or low guest control-flow target");
+    if (in_image(va)) void_lift_trap(va, "unresolved guest control-flow target (not lifted)");
+    void_lift_trap(va, "control-flow target outside every lifted image and thunk");
+}
 
+/* The generation the call sites' inline caches check (RECOMP_RESOLVE_CACHED). */
 recomp_func_t void_resolve(uint32_t va)
 {
     if (__builtin_expect(count_thunks != 0, 0)) {
@@ -414,17 +424,27 @@ recomp_func_t void_resolve(uint32_t va)
     if (__builtin_expect(trace_n > 0, 0)) ++g_dispatch_gen;   /* traced targets: see every call */
     uint32_t slot = resolve_slot(va);
     if (__builtin_expect(resolve_cache[slot].va == va && va, 1)) return (recomp_func_t)resolve_cache[slot].fn;
-    void_fn fn = void_dispatch_find(va);
+    void_fn fn;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway() && void_castaway_protected(va)) {
+        /* Protected code and selected native loop continuations use CPS.
+         * Native computed RETs must resolve those return PCs to CPS entries. */
+        fn = void_castaway_resolve(va);
+    } else
+#endif
+    {
+        fn = void_dispatch_find(va);
+#ifdef VOID_HAS_CASTAWAY
+        if (!fn && s2_is_castaway()) fn = void_castaway_resolve(va);
+#endif
+    }
     if (__builtin_expect(fn != NULL, 1)) {
         if (__builtin_expect(trace_n != 0, 0)) fn = trace_wrap(va, fn);
         resolve_cache[slot].fn = fn;
         resolve_cache[slot].va = va;
         return (recomp_func_t)fn;
     }
-    if (va == RECOMP_RETADDR) void_lift_trap(va, "return-address marker used as a call target");
-    if (va < 0x10000u) void_lift_trap(va, "null or low guest control-flow target");
-    if (in_image(va)) void_lift_trap(va, "unresolved guest control-flow target (not lifted)");
-    void_lift_trap(va, "control-flow target outside every lifted image and thunk");
+    void_unresolved_target(va);
     return NULL;
 }
 

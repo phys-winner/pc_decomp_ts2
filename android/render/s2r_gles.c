@@ -21,6 +21,9 @@
 #include <time.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
+#ifdef VOID_DESKTOP_TEST
+#include "../host/sims2_settings.h"
+#endif
 
 void void_android_gpu_strings(const char *renderer, const char *version) __attribute__((weak));
 
@@ -408,7 +411,12 @@ static int gl_init(s2r_device *d)
         return 0;
     }
     /* RGBA8888 window buffers, as the Direct3D 9 layer asks (d3d9_gl.c) */
-    const EGLint attrs[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT_KHR, EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+    const EGLint attrs[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT_KHR, EGL_SURFACE_TYPE,
+#ifdef VOID_DESKTOP_TEST
+        EGL_PBUFFER_BIT,
+#else
+        EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+#endif
         EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 0, EGL_STENCIL_SIZE, 0, EGL_NONE };
     EGLint n = 0;
     if (!eglChooseConfig(G.display, attrs, &G.config, 1, &n) || n < 1) {
@@ -430,10 +438,17 @@ static int gl_init(s2r_device *d)
         s2r_fail_note("OpenGL ES: eglCreateContext for OpenGL ES 3.1 failed (EGL error 0x%04X)", error);
         return 0;
     }
-    const EGLint pb[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+    int pbuffer_width = 16, pbuffer_height = 16;
+#ifdef VOID_DESKTOP_TEST
+    s2_physical_size(&pbuffer_width, &pbuffer_height);
+#endif
+    const EGLint pb[] = { EGL_WIDTH, pbuffer_width, EGL_HEIGHT, pbuffer_height, EGL_NONE };
     G.pbuffer = eglCreatePbufferSurface(G.display, G.config, pb);
     G.surface = EGL_NO_SURFACE;
-    eglMakeCurrent(G.display, G.pbuffer, G.pbuffer, G.context);
+    if (G.pbuffer == EGL_NO_SURFACE || !eglMakeCurrent(G.display, G.pbuffer, G.pbuffer, G.context)) {
+        s2r_fail_note("OpenGL ES: pbuffer/current failed (EGL error 0x%04X)", eglGetError());
+        return 0;
+    }
     G.thread = gettid();
     uint32_t serial = 0;
     void *first = void_android_window_current(&serial, 1);   /* waits for the first window */
@@ -2160,8 +2175,12 @@ static void gl_present(s2r_device *d)
     d->async_links = atomic_load(&L.links);
     d->async_link_ns = atomic_load(&L.link_ns);
     follow_window();
+    EGLSurface surface = G.surface;
+#ifdef VOID_DESKTOP_TEST
+    surface = G.pbuffer;
+#endif
     s2r_image *shown = s2r_backbuffer_image(d);
-    if (G.surface == EGL_NO_SURFACE || !shown || !shown->backend) {
+    if (surface == EGL_NO_SURFACE || !shown || !shown->backend) {
         gpu_timer_end();
         frames_close();
         glFlush();
@@ -2171,8 +2190,8 @@ static void gl_present(s2r_device *d)
         return;
     }
     EGLint sw = 0, sh = 0;
-    eglQuerySurface(G.display, G.surface, EGL_WIDTH, &sw);
-    eglQuerySurface(G.display, G.surface, EGL_HEIGHT, &sh);
+    eglQuerySurface(G.display, surface, EGL_WIDTH, &sw);
+    eglQuerySurface(G.display, surface, EGL_HEIGHT, &sh);
     gl_tex *bb = (gl_tex *)shown->backend;
     gl_fbo_key fk;
     memset(&fk, 0, sizeof fk);
@@ -2229,8 +2248,11 @@ static void gl_present(s2r_device *d)
     s2r_pace();
     uint64_t start = s2r_now_ns();
     d3d_rt_wait_begin();
-    if (!eglSwapBuffers(G.display, G.surface)) {
+    if (!eglSwapBuffers(G.display, surface)) {
         EGLint error = eglGetError();
+#ifdef VOID_DESKTOP_TEST
+        s2r_renderer_failed("OpenGL ES desktop pbuffer swap failed", error == EGL_CONTEXT_LOST);
+#endif
         /* a lost context cannot draw again: the launcher's renderer failure (renderer_failure.h) */
         if (error == EGL_CONTEXT_LOST) s2r_renderer_lost("eglSwapBuffers: EGL_CONTEXT_LOST (0x300E)");
         LOGGL("eglSwapBuffers failed %04X: the surface is made again", error);

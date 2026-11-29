@@ -12,6 +12,7 @@
  *   bdown <b> / bup <b>   press / release mouse button b where the cursor is
  *   wheel <delta>
  *   memfind <word>        log guest addresses holding the word as UTF-16 (debugging)
+ *   memdump <hex-va> <words>  read at most 256 guest dwords (QA debugging)
  *   shot                  dump the next presented frame to <data>/frames
  *   trace                 trace the next frame (see VOID_TRACE_FRAME in d3d9_gl.c)
  *   resourceskip 0|1      compare original/native DBPF group enumeration
@@ -36,6 +37,7 @@
 #include "sims2_settings.h"
 #include <time.h>
 #include <unistd.h>
+#include <errno.h>
 
 void d3d_request_frame_dump(void);
 void d3d_request_trace(int frames);
@@ -72,6 +74,27 @@ static void sleep_until(double t)
 static void hold(double seconds)
 {
     sleep_until(now_seconds() + seconds);
+}
+
+static void dump_guest_words(uint32_t from, uint32_t words)
+{
+    if (!words || words > 256 || from > UINT32_MAX - words * 4u) {
+        void_log("[script] memdump rejected");
+        return;
+    }
+    void_machine_enter();
+    if (!void_vm_readable(from, words * 4u)) {
+        void_log("[script] memdump unreadable %08X (%u words)", from, words);
+    } else {
+        for (uint32_t i = 0; i < words; i += 4) {
+            char line[40];
+            size_t used = 0;
+            for (uint32_t j = i; j < words && j < i + 4; ++j)
+                used += (size_t)snprintf(line + used, sizeof line - used, "%08X ", MEM32(from + j * 4u));
+            void_log("[script] memdump %08X: %s", from + i * 4u, line);
+        }
+    }
+    void_machine_leave();
 }
 
 static void run_event(const script_event *e)
@@ -149,6 +172,8 @@ static void run_event(const script_event *e)
             tags & HUD_NO_LYMPHA ? " no-lympha" : "", tags & HUD_QUESTLOG ? " questlog" : "");
     } else if (!strcmp(e->action, "sleep")) {
         hold(e->seconds);
+    } else if (!strcmp(e->action, "memdump")) {
+        dump_guest_words((uint32_t)e->a, (uint32_t)e->b);
     } else if (!strcmp(e->action, "memfind")) {
         /* Debugging: where guest memory holds the UTF-16 text (ASCII word),
          * with the 40 code units before it. */
@@ -205,6 +230,16 @@ static int parse_line(char *line, script_event *e, int timed)
     e->c = (int)strtol(c, NULL, 10);
     e->seconds = strtod(a, NULL);
     snprintf(e->text, sizeof e->text, "%s", a);
+    if (!strcmp(e->action, "memdump")) {
+        char *end;
+        errno = 0;
+        unsigned long long address = strtoull(a, &end, 16);
+        if (errno || end == a || *end || address > UINT32_MAX) return 0;
+        unsigned long count = strtoul(b, &end, 10);
+        if (errno || end == b || *end || !count || count > 256) return 0;
+        e->a = (int)(uint32_t)address;
+        e->b = (int)count;
+    }
     if (!strcmp(e->action, "camset")) {
         char name[16];
         const char *rest = line;
@@ -274,7 +309,9 @@ void void_input_script_start(void)
 {
     const char *profile = strrchr(void_data_dir(), '/');
     profile = profile ? profile + 1 : void_data_dir();
-    if (strncmp(profile, "userdata-qa-", 12) || !profile[12]) return;
+    int qa = !strncmp(profile, "userdata-qa-", 12) && profile[12];
+    if (s2_is_castaway()) qa |= !strncmp(profile, "castaway-userdata-qa-", 21) && profile[21];
+    if (!qa) return;
     const char *live = getenv("VOID_INPUT_LIVE");
     char live_default[1024];
     if (!live || !*live) {

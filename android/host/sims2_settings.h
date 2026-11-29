@@ -22,6 +22,7 @@ void s2_ui_resized(void);
 /* The main thread's message pump: a fit that closed returns the UI to its scale. */
 void s2_fit_tick(void);
 void s2_load_present(uint64_t work_ns);
+const char *s2_neighborhood_failure_info(void);
 int s2_loading_animations(void);
 void s2_fit_scene_attached(void);
 enum { S2_UI_SCALE = 1, S2_UI_CAS_PAN = 2, S2_UI_TEXT_READ = 3, S2_UI_TEXT_WRITE = 4, S2_UI_CAMERA = 5, S2_UI_CATALOG = 6, S2_UI_CHEAT = 7, S2_UI_CLEAR_CATALOG = 8 };
@@ -56,7 +57,23 @@ uint64_t s2_touch_text_status(unsigned serial);
 void s2_touch_cancel_text(void);
 void s2_touch_text_pump(uint32_t manager);
 void s2_touch_text_owner(unsigned kind, unsigned serial, uint32_t manager);
-uint32_t s2_touch_owner_manager(void);
+uint32_t s2_touch_owner_manager(void); /* Legacy offsets only */
+#ifdef VOID_HAS_CASTAWAY
+typedef struct {
+    uint32_t root, modal, depth, hwnd, userdata, lifetime, layout, width, height;
+    struct { uint32_t window, origin[2], rect[4]; } path[32];
+} s2_cs_text_scope;
+int s2_touch_cs_text_editable(uint32_t window);
+uint32_t s2_touch_cs_text_field(uint32_t manager, int x, int y, s2_cs_text_scope *scope, int read);
+uint32_t void_cs_text_window(uint32_t *userdata, int idle);
+unsigned s2_touch_cs_text_click(uint32_t hwnd, uint32_t msg, uint32_t point);
+void s2_touch_cs_text_clicked(unsigned click);
+void s2_cs_text_native_changed(void);
+unsigned s2_cs_text_native_epoch(void);
+int s2_touch_cs_modal_active(void);
+void s2_touch_cs_invalidate(void);
+void s2_touch_cs_drop_marker(unsigned serial);
+#endif
 
 enum {
     S2_TOUCH_MODAL = 1, S2_TOUCH_OPTIONS = 2, S2_TOUCH_CAS = 4,
@@ -116,6 +133,8 @@ int s2_touch_fill_kind(void);
 /* One original mode2 Down/Up on release. UNKNOWN may have a partial effect after STARTED. */
 uint64_t s2_touch_fill_room(int x, int y, uint64_t tool, unsigned context, uint64_t size, unsigned epoch);
 int s2_touch_object_cost(void);
+int s2_touch_object_height_capable(uint64_t token);
+uint64_t s2_touch_height_object(int x, int y, uint64_t tool, unsigned context, uint64_t size, unsigned epoch, int direction);
 int s2_touch_object_preview(uint64_t token);
 void s2_touch_pump(void);
 int s2_ui_only_resize(void);

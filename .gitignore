@@ -93,4 +93,5 @@ local.properties
 port.json
 !/android/port.json
 STATE.md
+HANDOFF.md
 AGENTS.md

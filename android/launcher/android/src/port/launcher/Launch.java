@@ -2,7 +2,6 @@ package port.launcher;
 
 import android.app.Activity;
 import android.app.ActivityManager;
-import android.app.ApplicationExitInfo;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Context;
@@ -95,9 +94,7 @@ public final class Launch {
             Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
             Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
                 try {
-                    StackTraceElement[] trace = error.getStackTrace();
-                    String site = trace.length == 0 ? "" : " at " + trace[0];
-                    State.put(context, State.launch(monitoredEdition), "javaCrash", error.getClass().getName() + site);
+                    Failure.recordGameCrash(context, monitoredEdition, error, presentedAt != 0);
                 } finally {
                     if (previous != null) previous.uncaughtException(thread, error);
                 }
@@ -121,12 +118,12 @@ public final class Launch {
         return archiveUnavailable ? Texts.t(activity, Texts.ARCHIVE_UNAVAILABLE) : null;
     }
 
-    /** The launcher's language for the game's own messages: "en", "ru", "de" or "pl". */
+    /** The launcher's language tag for the game's own messages. */
     public String language() { return language(activity); }
 
     public static String language(Context context) { return Texts.language(context); }
 
-    /** The language the player picked in the launcher ("en", "ru", "de", "pl"), or null when the launcher follows
+    /** The language the player picked in the launcher as a BCP 47 tag, or null when the launcher follows
      *  the system. A port whose game text has one fixed language can show its in-game words in that language
      *  unless the player picked another one. */
     public String chosenLanguage() {
@@ -143,10 +140,29 @@ public final class Launch {
               TextureFormats.supports(textureCaps(activity, mode, Gpu.get(activity)), spec.formats(distribution)));
     }
 
+    /** Intent-only QA override, never saved: only debuggable APKs or a "-dev" versionName honour it. */
+    public static boolean qaNoBc(Context context) {
+        if (!(context instanceof Activity) || !qaBuild(context)) return false;
+        Intent intent = ((Activity)context).getIntent();
+        return intent != null && intent.getBooleanExtra("qa_no_bc", false);
+    }
+
+    private static boolean qaBuild(Context context) {
+        if ((context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) return true;
+        try {
+            String version = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
+            return version != null && version.contains("-dev");
+        } catch (android.content.pm.PackageManager.NameNotFoundException missing) {
+            return false;
+        }
+    }
+
     static Long textureCaps(Context context, Spec.Mode mode, Gpu gpu) {
         if (mode == null) return null;
-        if (mode.vulkanKind()) return TextureFormats.vulkan(Probe.report(context), mode.driverKey());
-        return gpu == null ? null : gpu.formats;
+        Long caps = mode.vulkanKind() ? TextureFormats.vulkan(Probe.report(context), mode.driverKey())
+            : gpu == null ? null : gpu.formats;
+        // BC1 through BC7 occupy bits 0..15. Preserve ETC2/ASTC and an unknown report.
+        return caps == null || !qaNoBc(context) ? caps : Long.valueOf(caps & ~0xffffL);
     }
 
     /** A part's folder (the game reads it by path). */
@@ -197,6 +213,7 @@ public final class Launch {
 
     /** PORT_* variables for the game's native code (native/port_env.h): no JNI names involved. */
     private void environment() {
+        set("S2_QA_NO_BC", qaNoBc(activity) ? "1" : "0");
         set("PORT_CRASH_JOURNAL", crashFile(State.folder(activity), distribution.id).getAbsolutePath());
         /* native/replacements/renderer_failure.h writes the failed renderer's record here (RendererFailure). */
         set("PORT_RENDERER_FAILURE", RendererFailure.file(State.folder(activity), distribution.id).getAbsolutePath());
@@ -297,8 +314,8 @@ public final class Launch {
         new Handler(Looper.getMainLooper()).postDelayed(() -> root.removeView(view), 7000);
     }
 
-    /** The game refused this start before its native code ran (files missing, no access, its
-     *  preparation failed): the reason in the player's words, shown on the distribution's card.
+    /** The game cannot continue (files missing, no access, preparation or data loading failed):
+     *  the reason in the player's words, shown on the distribution's card.
      *  The renderer is not blamed for it. */
     public void failed(String reason) { recordFailure(State.folder(activity), distribution.id, reason); }
 
@@ -387,7 +404,7 @@ public final class Launch {
     public static void openLauncher(Activity activity, String distribution, boolean play) {
         activity.startActivity(new Intent(activity, LauncherActivity.class)
             .putExtra(LauncherActivity.EXTRA_SHOW, true).putExtra(EXTRA_DISTRIBUTION, distribution)
-            .putExtra(EXTRA_PLAY, play)
+            .putExtra(EXTRA_PLAY, play).putExtra("qa_no_bc", qaNoBc(activity))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
     }
 
@@ -482,7 +499,9 @@ public final class Launch {
     }
 
     static String refusal(Properties launch, String build) {
-        if (!build.equals(launch.getProperty("build")) || "1".equals(launch.getProperty("reached"))) return null;
+        if (!build.equals(launch.getProperty("build"))) return null;
+        if ("1".equals(launch.getProperty("reached")) &&
+            State.getLong(launch, "failedTime", 0) < State.getLong(launch, "reachedTime", Long.MAX_VALUE)) return null;
         String reason = launch.getProperty("failed", "");
         return reason.isEmpty() ? null : reason;
     }
@@ -500,7 +519,7 @@ public final class Launch {
         });
     }
 
-    private static File crashFile(File dir, String edition) { return new File(dir, "fatal-" + edition + ".bin"); }
+    static File crashFile(File dir, String edition) { return new File(dir, "fatal-" + edition + ".bin"); }
 
     static int fatalSignal(File dir, String edition, long pid, long started) {
         return crashMarker(dir, edition, pid, started, 0);
@@ -517,8 +536,12 @@ public final class Launch {
     }
 
     static boolean reachedFrame(Context context, Spec.Distribution d, Properties launch) {
+        return reachedFrame(context, d.id, launch);
+    }
+
+    static boolean reachedFrame(Context context, String edition, Properties launch) {
         return "1".equals(launch.getProperty("reached")) ||
-            crashMarker(State.folder(context), d.id, State.getLong(launch, "pid", 0), State.getLong(launch, "time", 0), 5) == 1;
+            crashMarker(State.folder(context), edition, State.getLong(launch, "pid", 0), State.getLong(launch, "time", 0), 5) == 1;
     }
 
     /** Records and starts a distribution. */
@@ -529,6 +552,7 @@ public final class Launch {
         Intent intent = new Intent().setClassName(launcher.getPackageName(), d.activity).putExtra(EXTRA_DISTRIBUTION, d.id);
         if (renderer != null && !renderer.isEmpty()) intent.putExtra(EXTRA_RENDERER, renderer);
         if (d.intro) intent.putExtra(EXTRA_SKIP_INTRO, "1".equals(State.get(launcher, State.CHOICES, "intro." + d.id, d.introDefault ? "1" : "0")));
+        if (qaNoBc(launcher)) intent.putExtra("qa_no_bc", true);
         hooks.prepare(launcher, d.id, intent);
         launcher.startActivity(intent);
     }
@@ -578,55 +602,5 @@ public final class Launch {
                 return;
             }
         }
-    }
-
-    /** How Android saw the game's last process end (Android 11+), for the launcher's note. */
-    static String lastExit(Context context, Spec.Distribution d) {
-        Properties launch = State.read(context, State.launch(d.id));
-        if (!build(context).equals(launch.getProperty("build"))) return null;
-        /* The game stopped because its renderer failed (Launch.rendererFailed, renderer_failure.h): that cause,
-           told apart from crashes, whether or not it is inside the rules of the launcher's offer. */
-        RendererFailure failure = RendererFailure.last(State.folder(context), d.id, launch, build(context), false, 0);
-        if (failure != null) return failure.summary();
-        String code = launch.getProperty("exit");
-        if (code != null) return "0".equals(code) ? null : "exit " + code;
-        String javaCrash = launch.getProperty("javaCrash");
-        long started = State.getLong(launch, "time", 0);
-        long pid = State.getLong(launch, "pid", 0);
-        String gameProcess = launch.getProperty("process", process(context, d));
-        if (Build.VERSION.SDK_INT >= 30 && started > 0 && pid > 0 && gameProcess != null) {
-            String systemExit = systemExit(context, started, (int)pid, gameProcess, javaCrash);
-            if (systemExit != null) return systemExit;
-        }
-        if (javaCrash != null) return javaCrash;
-        int signal = fatalSignal(State.folder(context), d.id, pid, started);
-        return signal == 0 ? null : "native signal " + signal;
-    }
-
-    private static String systemExit(Context context, long started, int pid, String gameProcess, String javaCrash) {
-        ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
-        try {
-            List<ApplicationExitInfo> exits = manager.getHistoricalProcessExitReasons(context.getPackageName(), pid, 16);
-            for (ApplicationExitInfo exit : exits) {
-                if (exit.getTimestamp() < started) break;
-                if (!gameProcess.equals(exit.getProcessName())) continue;
-                String reason;
-                switch (exit.getReason()) {
-                case ApplicationExitInfo.REASON_CRASH:
-                    if (javaCrash != null) return javaCrash;
-                    reason = "Java crash"; break;
-                case ApplicationExitInfo.REASON_CRASH_NATIVE: reason = "native crash"; break;
-                case ApplicationExitInfo.REASON_ANR: reason = "ANR"; break;
-                case ApplicationExitInfo.REASON_LOW_MEMORY: reason = "low memory"; break;
-                case ApplicationExitInfo.REASON_EXIT_SELF:
-                    return exit.getStatus() == 0 ? null : "exit " + exit.getStatus();
-                default: continue;
-                }
-                return reason + (exit.getDescription() != null ? ": " + exit.getDescription() : "");
-            }
-        } catch (RuntimeException e) {
-            android.util.Log.w("Launcher", "exit reasons: " + e);
-        }
-        return null;
     }
 }

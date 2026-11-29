@@ -18,7 +18,7 @@ public final class PortOptions {
             State.put(context, State.CHOICES, "option.render_upscaler", "1");
     }
 
-    public static void append(Context context, LinearLayout content, Launch launch) {
+    public static void append(Context context, LinearLayout content, Launch launch, String backupSummary) {
         Spec spec = Spec.get(context);
         for (Spec.Option option : spec.options(launch.distribution())) {
             if (option.rendererSetting || (option.arm64Only && !android.os.Process.is64Bit())) continue;
@@ -35,6 +35,12 @@ public final class PortOptions {
                     }
                 });
                 content.addView(check);
+                if ("neighborhood_backups".equals(option.key) && backupSummary != null) {
+                    android.widget.TextView summary = new android.widget.TextView(content.getContext());
+                    summary.setTextColor(Color.BLACK);
+                    summary.setText(backupSummary);
+                    content.addView(summary);
+                }
                 continue;
             }
             if (!"choice".equals(option.type)) continue;

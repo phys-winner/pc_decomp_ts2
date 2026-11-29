@@ -37,9 +37,14 @@ public class RendererDefaultsCheck {
 def main():
     spec=json.loads((ROOT/'android/port.json').read_text(encoding='utf-8'))
     assert spec['renderers']['default']=='gles'
-    assert spec['distributions'][0]['renderers']==['gles','vulkan','vulkan-turnip','vulkan-panvk']
+    native=['gles','vulkan','vulkan-turnip','vulkan-panvk']
     modes={m['id']:m for m in spec['renderers']['modes']}
-    assert set(modes)=={'gles','vulkan','vulkan-turnip','vulkan-panvk'}, sorted(modes)
+    assert set(modes)==set(native), sorted(modes)
+    global_ids=[m['id'] for m in spec['renderers']['modes']]
+    assert global_ids==native, global_ids
+    for dist in spec['distributions']:
+        effective=dist['renderers'] if 'renderers' in dist else global_ids
+        assert effective==native, (dist['id'], effective)
     assert modes['gles']['kind']=='gles'
     assert modes['vulkan']['kind']=='vulkan' and modes['vulkan']['vulkan']=='1.0' and modes['vulkan']['probe']=='version'
     # The app-local drivers: the native renderer's own version check (not DXVK's 1.3), their libraries

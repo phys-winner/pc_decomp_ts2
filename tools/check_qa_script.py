@@ -18,7 +18,8 @@ typedef void FILE;
 #define F_OK 0
 typedef struct { int action; } script_event;
 static const char *data;
-static int reads, starts, environment;
+static int reads, starts, environment, castaway;
+static int s2_is_castaway(void) { return castaway; }
 const char *void_data_dir(void) { return data; }
 static char *strrchr(const char *s, int c) { const char *last=0; for (;*s;s++) if (*s==c) last=s; return (char *)last; }
 static int strncmp(const char *a,const char *b,size_t n) { while(n--){if(*a!=*b)return 1;if(!*a)return 0;a++;b++;}return 0; }
@@ -37,8 +38,8 @@ static void *script_thread(void *p) { return p; }
 static void start_detached(void *(*fn)(void *),void *p) { (void)fn;(void)p;++starts; }
 '''
     wrapper = r'''
-__declspec(dllexport) int check(const char *profile) {
-    data=profile; reads=starts=environment=0; void_input_script_start();
+__declspec(dllexport) int check(const char *profile, int edition) {
+    data=profile; castaway=edition; reads=starts=environment=0; void_input_script_start();
     return (reads?1:0)|(starts?2:0)|(environment?4:0);
 }
 '''
@@ -51,13 +52,18 @@ __declspec(dllexport) int check(const char *profile) {
         subprocess.run([str(CLANG.with_name('ld.lld.exe')),'-flavor','link','/dll','/noentry',
                         '/out:'+str(dll),str(obj)],check=True)
         library = ctypes.CDLL(str(dll))
-        library.check.argtypes = [ctypes.c_char_p]
+        library.check.argtypes = [ctypes.c_char_p,ctypes.c_int]
         try:
             for name in ('/sdcard/Sims2/userdata','userdata','/sdcard/Sims2/userdata-player',
                          '/sdcard/Sims2/userdata-qa-','/sdcard/Sims2/userdata-qa-old/userdata',''):
-                assert library.check(name.encode()) == 0, name
+                for edition in (0,1):assert library.check(name.encode(),edition) == 0, name
             for name in ('/sdcard/Sims2/userdata-qa-audit','userdata-qa-test'):
-                assert library.check(name.encode()) == 7, name
+                for edition in (0,1):assert library.check(name.encode(),edition) == 7, name
+            for name in ('/sdcard/Sims2/castaway-userdata','castaway-userdata-qa-',
+                         '/sdcard/Sims2/castaway-userdata-qa-test/castaway-userdata'):
+                for edition in (0,1):assert library.check(name.encode(),edition) == 0,name
+            assert library.check(b'castaway-userdata-qa-test',0) == 0
+            assert library.check(b'castaway-userdata-qa-test',1) == 7
         finally:
             _ctypes.FreeLibrary(library._handle)
     print('PASS: normal/empty/non-QA profiles cannot read files, environment or start command threads; isolated QA still works')

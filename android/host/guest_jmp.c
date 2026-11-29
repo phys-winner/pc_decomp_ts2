@@ -44,6 +44,7 @@ void void_guest_jmp_try_resume(void)
         g_cur_func = frame->caller;
         static __thread unsigned trace;
         if (trace++ < 16) void_log("[jmp] resume env=%08X eax=%08X caller=%08X", env, g_eax, g_cur_func);
+        void_castaway_reset_thread();
         longjmp(frame->host, 1);
     }
     void_fatal("longjmp without a live lifted caller for buffer %08X", env);

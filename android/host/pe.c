@@ -39,10 +39,15 @@ static pthread_mutex_t loader_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Lifted images, in the Windows build's order and bases. The Windows module
  * name is what the guest asks for; the file is the pre-based private copy. */
-typedef struct { const char *name; const char *file; uint32_t base; int exe; int optional; uint32_t bytes, crc; } lifted_spec;
+typedef struct { const char *name; const char *file; uint32_t base; int exe; int optional; uint32_t bytes, crc;
+    uint32_t mapped_file_tail_bytes;  /* zero unless explicitly opted in */
+} lifted_spec;
 static const lifted_spec lifted[] = {
     {"Sims2EP9.exe", "Sims2EP9.exe", 0xA0000000u, 1, 0, 18662744u, 0x503BF839u},
     {"ijl15.dll", "ijl15.dll", 0x60000000u, 0, 0, 352256u, 0x63A7E008u},
+#ifdef VOID_HAS_CASTAWAY
+    {"SimsCS.exe", "SimsCS.exe", 0x00400000u, 1, 0, 33143584u, 0x8936277Bu, 102u},
+#endif
 };
 
 static const char *pseudo_names[] = {
@@ -229,6 +234,14 @@ static int image_matches(const lifted_spec *spec, const uint8_t *data, size_t si
     return size == spec->bytes && (uint32_t)crc32(0, data, (uInt)size) == spec->crc;
 }
 
+static int tail_section_matches(const uint8_t *s, uint32_t image_size)
+{
+    uint32_t virtual_size = *(const uint32_t *)(s + 8), va = *(const uint32_t *)(s + 12);
+    uint32_t raw_size = *(const uint32_t *)(s + 16), raw = *(const uint32_t *)(s + 20);
+    return (*(const uint32_t *)(s + 36) & 0x20000000u) &&
+        raw && raw == va && raw_size && raw_size == virtual_size && (uint64_t)raw + raw_size == image_size;
+}
+
 static int map_image(void_module *m, const char *path, const lifted_spec *spec)
 {
     size_t file_size = 0;
@@ -240,7 +253,7 @@ static int map_image(void_module *m, const char *path, const lifted_spec *spec)
         return 0;
     }
     uint32_t lfanew = file_size > 0x40 ? *(uint32_t *)(file + 0x3C) : 0;
-    if (file_size < 0x40 || file[0] != 'M' || file[1] != 'Z' || lfanew + 0xF8 > file_size ||
+    if (file_size < 0x40 || file[0] != 'M' || file[1] != 'Z' || (uint64_t)lfanew + 0xF8 > file_size ||
         memcmp(file + lfanew, "PE\0\0", 4) || *(uint16_t *)(file + lfanew + 4) != 0x14C ||
         *(uint16_t *)(file + lfanew + 0x18) != 0x10B) {
         void_log("[void] %s is not a PE32 i386 image", path);
@@ -258,20 +271,41 @@ static int map_image(void_module *m, const char *path, const lifted_spec *spec)
         free(file);
         return 0;
     }
-    if (!void_vm_claim(image_base, image_size, 0x04u)) {
-        void_log("[void] cannot claim %08X+%08X for %s", image_base, image_size, path);
+    uint64_t table = (uint64_t)lfanew + 0x18 + optional;
+    if (optional < 0xE0 || table + 40u * sections > headers || headers > image_size || headers > file_size) {
+        void_log("[void] %s: PE headers out of bounds", path);
         free(file);
         return 0;
     }
-    memcpy(GPTR(image_base), file, headers < file_size ? headers : file_size);
-    uint32_t table = lfanew + 0x18 + optional;
+    uint32_t tail = spec->mapped_file_tail_bytes, mapped_size = image_size;
+    if (tail) {
+        /* On Windows the pinned Castaway .securom section's last page also
+         * contains the file bytes just past SizeOfImage. Never map overlays
+         * by default; the size/CRC pin and per-image opt-in above are required. */
+        uint64_t page_end = ((uint64_t)image_size + GUEST_PAGE - 1) & ~(uint64_t)(GUEST_PAGE - 1);
+        if ((image_base & (GUEST_PAGE - 1)) || page_end + image_base > UINT32_MAX ||
+            tail > page_end - image_size || (uint64_t)image_size + tail != file_size ||
+            !sections || !tail_section_matches(file + table + 40u * (sections - 1), image_size)) {
+            void_log("[void] %s: invalid pinned mapped file tail", path);
+            free(file);
+            return 0;
+        }
+        mapped_size = (uint32_t)page_end;
+    }
+    if (!void_vm_claim(image_base, mapped_size, 0x04u)) {
+        void_log("[void] cannot claim %08X+%08X for %s", image_base, mapped_size, path);
+        free(file);
+        return 0;
+    }
+    memcpy(GPTR(image_base), file, headers);
+    size_t section_file_end = tail ? image_size : file_size;
     for (uint16_t i = 0; i < sections; ++i) {
-        uint8_t *s = file + table + 40u * i;
+        const uint8_t *s = file + table + 40u * i;
         uint32_t va = *(uint32_t *)(s + 12), raw_size = *(uint32_t *)(s + 16), raw = *(uint32_t *)(s + 20);
         uint32_t virtual_size = *(uint32_t *)(s + 8);
         uint32_t copy = raw_size < virtual_size || !virtual_size ? raw_size : virtual_size;
         if (raw && copy) {
-            if ((uint64_t)raw + copy > file_size || (uint64_t)va + copy > image_size) {
+            if ((uint64_t)raw + copy > section_file_end || (uint64_t)va + copy > image_size) {
                 void_log("[void] %s: section %u out of bounds", path, i);
                 free(file);
                 return 0;
@@ -279,12 +313,17 @@ static int map_image(void_module *m, const char *path, const lifted_spec *spec)
             memcpy(GPTR(image_base + va), file + raw, copy);
         }
     }
+    if (tail) {
+        uint8_t *dest = GPTR(image_base + image_size);
+        memcpy(dest, file + image_size, tail);
+        memset(dest + tail, 0, mapped_size - image_size - tail);
+    }
     free(file);
     m->base = image_base;
-    m->size = image_size;
+    m->size = mapped_size;  /* also the extent of any pristine snapshot/restore */
     m->entry = entry_rva ? image_base + entry_rva : 0;
     m->state = ST_MAPPED;
-    void_dispatch_image(image_base, image_base + image_size);
+    void_dispatch_image(image_base, image_base + mapped_size);
     /* Static TLS (__declspec(thread); MSVC's thread-safe statics keep their
      * epoch there): every thread gets its own copy of the template, found
      * through TEB+0x2C [*AddressOfIndex]. */
@@ -366,10 +405,13 @@ int void_modules_init(const char *image_dir)
 {
     for (size_t i = 0; i < sizeof pseudo_names / sizeof pseudo_names[0]; ++i) add_pseudo(pseudo_names[i]);
     for (size_t i = 0; i < sizeof lifted / sizeof lifted[0]; ++i) {
+        int castaway_image = !strcmp(lifted[i].name, "SimsCS.exe");
+        if (castaway_image && !s2_is_castaway()) continue;
         void_module *m = &modules[module_count++];
         memset(m, 0, sizeof *m);
         snprintf(m->name, sizeof m->name, "%s", lifted[i].name);
-        snprintf(m->win_path, sizeof m->win_path, "%s\\%s", VIRTUAL_BIN, lifted[i].file);
+        snprintf(m->win_path, sizeof m->win_path, "%s\\%s",
+                 castaway_image ? s2_game_bin() : VIRTUAL_BIN, lifted[i].file);
         m->kind = lifted[i].exe ? MOD_LIFTED_EXE : MOD_LIFTED_DLL;
         /* Image mapping runs before the guest can enter the general file resolver. */
         char external[1024];
@@ -384,7 +426,11 @@ int void_modules_init(const char *image_dir)
             continue;
         }
         if (!map_image(m, path, &lifted[i])) return 0;
-        if (lifted[i].exe) { exe_base = m->base; m->state = ST_READY; m->refs = 1; }
+        if (lifted[i].exe) {
+            if (castaway_image == s2_is_castaway()) exe_base = m->base;
+            m->state = ST_READY;
+            m->refs = 1;
+        }
         void_log("[void] mapped %s at %08X size %08X entry %08X from %s",
                  m->name, m->base, m->size, m->entry, path);
     }

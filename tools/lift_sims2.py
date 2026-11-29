@@ -32,6 +32,14 @@ from liftlib import (ROOT, CHUNK_BITS, collect_functions, emit_dispatch, emit_fu
 
 CONFIG = json.loads((ROOT / "port.json").read_text())
 
+# Optional Castaway module (config/Castaway.json): merged into CONFIG when
+# the config exists; the default lift skips only the optional Castaway image.
+_CASTAWAY_CONFIG = ROOT / "config/Castaway.json"
+if _CASTAWAY_CONFIG.is_file():
+    _castaway = json.loads(_CASTAWAY_CONFIG.read_text())
+    if not any(m["name"] == _castaway["name"] for m in CONFIG["modules"]):
+        CONFIG["modules"].append(_castaway)
+
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
@@ -42,6 +50,11 @@ def module_spec(name):
         if module["name"] == name:
             return module
     raise SystemExit(f"unknown module {name}")
+
+
+def module_available(module):
+    """Missing required Legacy inputs must still fail in lift_module()."""
+    return module["name"] != "SimsCS" or (ROOT / module["file"]).is_file()
 
 
 NO_CATALOG = False
@@ -189,7 +202,11 @@ def load_tables(module):
     if patches_path.is_file():
         patches = [(int(r["va"], 0), bytes.fromhex(r["old"]), bytes.fromhex(r["new"]))
                    for r in json.loads(patches_path.read_text())]
-    return declared, switches, patches
+    boundaries = None
+    if module.get("bound_function_tails"):
+        catalog = json.loads((ROOT / module["ida_catalog"]).read_text())
+        boundaries = [(f["address"], f["end"]) for f in catalog["functions"]]
+    return declared, switches, patches, boundaries
 
 
 def patched_image(raw, info, patches):
@@ -208,11 +225,12 @@ def patched_image(raw, info, patches):
     return bytes(data)
 
 
-def make_decoder(raw, info, tables):
+def make_decoder(raw, info, tables, *, computed_ret=False):
     from liftlib import BoundedDisassembler
-    declared, switches, patches = tables
+    declared, switches, patches, boundaries = tables
     return BoundedDisassembler(patched_image(raw, info, patches), info.image_base, info.sections,
-                               jump_tables=declared, switches=switches)
+                               jump_tables=declared, switches=switches, function_boundaries=boundaries,
+                               computed_ret=computed_ret)
 
 
 def lift_module(module, revision):
@@ -270,11 +288,11 @@ _CLOSURE = {}
 
 def _closure_init(input_path, tables, module, catalog, extra):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from liftlib import BoundedDisassembler, analyze_pe, build_iat_map
+    from liftlib import analyze_pe, build_iat_map
     raw = Path(input_path).read_bytes()
     info = analyze_pe(str(input_path))
     imports = build_iat_map(info)
-    decoder = make_decoder(raw, info, tables)
+    decoder = make_decoder(raw, info, tables, computed_ret=module.get("computed_ret", False))
     trusted = TrustedEntries(module, raw, catalog, extra) if catalog else None
     _CLOSURE.update(decoder=decoder, imports=imports, trusted=trusted)
 
@@ -307,6 +325,8 @@ def _closure_batch(addresses):
                     if (pointer is not None and decoder.is_code_address(pointer)
                             and (trusted is None or trusted.accepts_immediate(pointer, stored))):
                         found.add(pointer)
+        # Decoded control-flow edges (including push/ret pairs) are not
+        # speculative immediates and need not be in the trusted catalog.
         for target in function_dispatch_targets(function):
             if decoder.is_code_address(target):
                 found.add(target)
@@ -344,10 +364,10 @@ def collect_parallel(module, input_path, catalog, extra, tables, jobs, label):
     """The same closure as liftlib.collect_functions, across processes."""
     from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from liftlib import BoundedDisassembler, analyze_pe
+    from liftlib import analyze_pe
     raw = Path(input_path).read_bytes()
     info = analyze_pe(str(input_path))
-    decoder = make_decoder(raw, info, tables)
+    decoder = make_decoder(raw, info, tables, computed_ret=module.get("computed_ret", False))
     trusted = TrustedEntries(module, raw, catalog, extra) if catalog else None
     entries = {r["address"] for r in catalog} | set(extra)
     catalog_entries = set(entries)
@@ -402,13 +422,14 @@ def collect_parallel(module, input_path, catalog, extra, tables, jobs, label):
 _WORKER = {}
 
 
-def _worker_init(input_path, tables, entries, prefix, directory):
+def _worker_init(input_path, tables, entries, prefix, directory, computed_ret=False):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from liftlib import BoundedDisassembler, CheckedLifter, analyze_pe, build_iat_map
+    from liftlib import CheckedLifter, analyze_pe, build_iat_map
     info = analyze_pe(str(input_path))
     imports = build_iat_map(info)
-    decoder = make_decoder(Path(input_path).read_bytes(), info, tables)
-    lifter = CheckedLifter(iat_map=imports, lifted=set(entries), precise_sbb=True, precise_carry=True)
+    decoder = make_decoder(Path(input_path).read_bytes(), info, tables, computed_ret=computed_ret)
+    lifter = CheckedLifter(iat_map=imports, lifted=set(entries), precise_sbb=True, precise_carry=True,
+                           computed_ret=computed_ret)
     _WORKER.update(decoder=decoder, imports=imports, lifter=lifter, prefix=prefix, directory=Path(directory))
 
 
@@ -445,7 +466,8 @@ def emit_parallel(module, jobs):
     write_header(directory, f"{prefix}_funcs.h", entries)
     sources, emitted, traps, owners, cold = [], 0, [], 0, 0
     with multiprocessing.Pool(jobs, initializer=_worker_init,
-                              initargs=(input_path, tables, entries, prefix, directory)) as pool:
+                              initargs=(input_path, tables, entries, prefix, directory,
+                                        module.get("computed_ret", False))) as pool:
         for done, (filename, count, chunk_traps, chunk_owners, chunk_cold) in enumerate(
                 pool.imap_unordered(_worker_bucket, work), 1):
             sources.append(filename)
@@ -506,10 +528,12 @@ def main():
     JOBS = args.jobs
     revision = json.loads((ROOT / "dependencies.json").read_text(encoding="utf-8"))["pcrecomp"]["revision"]
     if args.emit_only:
-        for name in args.module or [m["name"] for m in CONFIG["modules"]]:
+        for name in args.module or [m["name"] for m in CONFIG["modules"] if module_available(m)]:
             emit_parallel(module_spec(name), args.jobs)
     elif not args.finish:
-        names = args.module or [m["name"] for m in CONFIG["modules"]]
+        # When no --module given, lift every module whose source image exists.
+        # Castaway (SimsCS) is optional: missing original/SimsCS.exe is not an error.
+        names = args.module or [m["name"] for m in CONFIG["modules"] if module_available(m)]
         for name in names:
             lift_module(module_spec(name), revision)
     finish()

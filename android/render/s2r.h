@@ -1,7 +1,7 @@
 /* The native renderers as the port's Direct3D 9 front end sees them
  * (android/host/d3d9_*.c). Every function runs on the render thread, from the
- * calls the game's thread recorded, while s2r_on() (s2r_core.c); the front
- * end's d3d_gl_* path runs otherwise. */
+ * calls the game's thread recorded. A native backend must start successfully
+ * before the front end creates a device; failure does not start the old layer. */
 #ifndef S2R_H
 #define S2R_H
 #include <stdint.h>
@@ -14,7 +14,7 @@ typedef struct d3d_query d3d_query;
 typedef struct d3d_shader d3d_shader;
 
 int s2r_on(void);
-/* The device's context on the render thread (CreateDevice); 0: the old GLES layer renders. */
+/* The device's context on the render thread (CreateDevice); 0 fails device creation. */
 int s2r_init(d3d_device *mirror);
 void s2r_set_mode(int backend);                 /* the launcher's choice (JNI), before the game starts */
 int s2r_selected_backend(void);

@@ -54,6 +54,20 @@
   <string name="port_settings_restart">Настройки управления и счётчик FPS действуют сразу. Язык и параметры рендера применятся при следующем запуске. FSR, FXAA и MSAA требуют OpenGL ES. Игра отключает MSAA, если устройство его не поддерживает.</string>
   <string name="settings_save_failed">Не удалось сохранить настройку. Повторите попытку.</string>
   <string name="engine_start_failed">Не удалось запустить игровой движок. Подробности в sims2.log.</string>
+  <string name="neighborhood_load_failed">Не удалось прочитать данные городка: файл повреждён или недоступен.</string>
+  <string name="neighborhood_recovery_title">Игра вылетела</string>
+  <string name="neighborhood_recovery_cause">Не удалось прочитать данные городка %1$s: файл повреждён или недоступен.</string>
+  <string name="neighborhood_recovery_file">Убрать проблемный файл</string>
+  <string name="neighborhood_recovery_town">Убрать весь городок</string>
+  <string name="neighborhood_recovery_confirm">Убрать данные из игры?</string>
+  <string name="neighborhood_recovery_file_warning">Файл будет перенесён в резервную папку. Городок может стать недоступен.</string>
+  <string name="neighborhood_recovery_town_warning">Городок вместе с персонажами и участками будет перенесён в резервную папку.</string>
+  <string name="neighborhood_recovery_paths">Откуда: %1$s\n\nРезервная копия: %2$s</string>
+  <string name="neighborhood_recovery_remove">Убрать</string>
+  <string name="neighborhood_recovery_working">Перенос данных…</string>
+  <string name="neighborhood_recovery_done">Готово</string>
+  <string name="neighborhood_recovery_error">Не удалось перенести данные</string>
+  <string name="neighborhood_recovery_saved">Данные сохранены в резервной папке.\n\n%1$s</string>
   <string name="enable">Включить</string>
   <string name="swipe_paused">Пауза</string>
   <string name="swipe_speed1">Обычная скорость</string>
@@ -108,4 +122,13 @@
   <string name="mods_ui_title">Моды интерфейса</string>
   <string name="mods_ui_hint">Моды, изменяющие интерфейс игры, могут не работать: при этом масштабе интерфейса игра использует компактные макеты для 800×600, а большинство модов интерфейса меняют только обычные макеты (1024×768 и больше). Включите «Обычные макеты для модов интерфейса» в настройках порта и перезапустите игру.</string>
   <string name="unpacking_engine">Распаковка кода игры…</string>
+  <string name="neighborhood_backup_count">Количество копий: %1$d</string>
+  <string name="neighborhood_backup_generation">%1$s · %2$s</string>
+  <string name="neighborhood_backup_unavailable">Нет полной резервной копии районов</string>
+  <string name="neighborhood_backup_progress">Копирование районов… %1$d%%</string>
+    <string name="object_height_buttons">Кнопки высоты объекта</string>
+    <string name="object_height_buttons_summary">Показывать кнопки подъёма и опускания для удерживаемых объектов с регулируемой высотой.</string>
+    <string name="raise_object">Поднять объект</string>
+    <string name="lower_object">Опустить объект</string>
+    <string name="object_height_unconfirmed">Изменение высоты не подтверждено. Проверьте объект перед повторной попыткой.</string>
 </resources>

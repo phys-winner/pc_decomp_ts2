@@ -5,6 +5,9 @@
 #include "host.h"
 #include "input.h"
 #include "sims2_settings.h"
+#ifdef VOID_HAS_CASTAWAY
+#include "sims2_cs_drag.h"
+#endif
 
 static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t pump_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -24,9 +27,20 @@ static uint32_t sequence;
 typedef struct { void_input_event e[RING]; int head, count; } ring_t;
 static ring_t key_ring, mouse_ring;
 
-typedef struct { uint32_t msg, wparam, lparam; } pending_t;
+typedef struct { uint32_t msg, wparam, lparam, warp_hwnd; } pending_t;
 static pending_t pending[512];
 static int pending_count;
+#ifdef VOID_HAS_CASTAWAY
+static uint64_t pointer_generation = 1;
+#endif
+
+static int pending_limit(void)
+{
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return 511; /* one slot for guest recenter feedback */
+#endif
+    return 512;
+}
 
 void void_input_screen_size(int *w, int *h)
 {
@@ -37,10 +51,17 @@ void void_input_screen_size(int *w, int *h)
 void void_input_set_screen_size(int w, int h)
 {
     pthread_mutex_lock(&input_lock);
+#ifdef VOID_HAS_CASTAWAY
+    int changed = w != screen_w || h != screen_h;
+#endif
     screen_w = w; screen_h = h;
     if (cursor_x >= w) cursor_x = w / 2;
     if (cursor_y >= h) cursor_y = h / 2;
     pthread_mutex_unlock(&input_lock);
+#ifdef VOID_HAS_CASTAWAY
+    /* Producer order is pick_lock -> input_lock, never the reverse. */
+    if (changed && s2_is_castaway()) s2_touch_cs_invalidate();
+#endif
 }
 
 void void_input_cursor(uint32_t *x, uint32_t *y)
@@ -168,13 +189,59 @@ static uint32_t mouse_key_state(void)
 
 static void pend(uint32_t msg, uint32_t wparam, uint32_t lparam)
 {
-    if (pending_count < 512) { pending[pending_count].msg = msg; pending[pending_count].wparam = wparam; pending[pending_count].lparam = lparam; ++pending_count; }
+    if (pending_count < pending_limit()) pending[pending_count++] = (pending_t){msg, wparam, lparam, 0};
 }
+
+#ifdef VOID_HAS_CASTAWAY
+int void_input_cs_point_barrier(unsigned serial)
+{
+    pthread_mutex_lock(&input_lock);
+    int accepted = pending_count < pending_limit();
+    if (accepted) pend(VOID_TOUCH_QUERY_MESSAGE, VOID_CS_POINT_COOKIE, serial);
+    pthread_mutex_unlock(&input_lock);
+    return accepted;
+}
+
+uint64_t void_input_cs_idle_generation(void)
+{
+    pthread_mutex_lock(&input_lock);
+    /* Orbit bindings also consult the asynchronous modifiers, including Alt. */
+    uint64_t generation = (mouse_key_state() || vk_down[0x12]) ? 0 : pointer_generation;
+    pthread_mutex_unlock(&input_lock);
+    return generation;
+}
+
+int void_input_cs_position(uint64_t generation, int width, int height, int x, int y)
+{
+    pthread_mutex_lock(&input_lock);
+    int ok = generation == pointer_generation && !mouse_key_state() && !vk_down[0x12] &&
+        width == screen_w && height == screen_h;
+    if (ok) { cursor_x = x; cursor_y = y; }
+    pthread_mutex_unlock(&input_lock);
+    return ok;
+}
+
+void void_input_cs_recenter(uint32_t hwnd, int x, int y)
+{
+    pthread_mutex_lock(&input_lock);
+    x = x < 0 ? 0 : x >= screen_w ? screen_w - 1 : x;
+    y = y < 0 ? 0 : y >= screen_h ? screen_h - 1 : y;
+    int moved = x != cursor_x || y != cursor_y;
+    cursor_x = x;
+    cursor_y = y;
+    /* A guest warp is not DirectInput motion or another physical sample.
+     * If a physical up is already pending, don't manufacture a held move. */
+    if (moved && (mouse_key_state() & 0x10u) && pending_count < 512)
+        pending[pending_count++] = (pending_t){0x0200u, mouse_key_state(),
+            ((uint32_t)y << 16) | (uint16_t)x, hwnd};
+    pthread_mutex_unlock(&input_lock);
+}
+#endif
 
 int void_input_touch_barrier(uint32_t serial)
 {
     pthread_mutex_lock(&input_lock);
-    int accepted = pending_count < 512;
+    int accepted = pending_count < pending_limit();
     if (accepted) pend(VOID_TOUCH_QUERY_MESSAGE, VOID_TOUCH_QUERY_COOKIE, serial);
     pthread_mutex_unlock(&input_lock);
     return accepted;
@@ -195,7 +262,8 @@ int void_input_text(const uint16_t *text, uint32_t length)
         count += (uint32_t)void_utf8_encode(ch, bytes + count);
     }
     pthread_mutex_lock(&input_lock);
-    int accepted = count <= 512u - (uint32_t)pending_count;
+    int room = pending_limit() - pending_count;
+    int accepted = room >= 0 && count <= (uint32_t)room;
     if (accepted)
         for (uint32_t i = 0; i < count; ++i) pend(0x0102u, (uint8_t)bytes[i], 1u);
     pthread_mutex_unlock(&input_lock);
@@ -212,6 +280,10 @@ void void_input_key(uint32_t vk, int down)
     if (vk >= 0x10 && vk <= 0x12) vk = 0xA0 + 2 * (vk - 0x10);   /* SHIFT, CONTROL, MENU -> left */
     uint32_t message_vk = vk >= 0xA0 && vk <= 0xA5 ? 0x10 + (vk - 0xA0) / 2 : vk;
     pthread_mutex_lock(&input_lock);
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway() && (s2_cs_drag_busy() || message_vk == 1 || message_vk == 2 || message_vk == 4 ||
+        (message_vk >= 0x10 && message_vk <= 0x12))) ++pointer_generation;
+#endif
     int was = vk_down[vk];
     vk_down[vk] = (uint8_t)(down != 0);
     if (down && !was) vk_toggle[vk] ^= 1;
@@ -233,6 +305,9 @@ void void_input_mouse_move(int dx, int dy)
 {
     if (!dx && !dy) return;
     pthread_mutex_lock(&input_lock);
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) ++pointer_generation;
+#endif
     mouse_dx += dx; mouse_dy += dy;
     cursor_x += dx; cursor_y += dy;
     if (cursor_x < 0) cursor_x = 0;
@@ -248,6 +323,9 @@ void void_input_mouse_move(int dx, int dy)
 void void_input_mouse_warp(int x, int y)
 {
     pthread_mutex_lock(&input_lock);
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) ++pointer_generation;
+#endif
     cursor_x = x < 0 ? 0 : x >= screen_w ? screen_w - 1 : x;
     cursor_y = y < 0 ? 0 : y >= screen_h ? screen_h - 1 : y;
     pend(0x0200u, mouse_key_state(), ((uint32_t)(cursor_y & 0xFFFF) << 16) | (uint32_t)(cursor_x & 0xFFFF));
@@ -260,6 +338,9 @@ void void_input_mouse_button(int button, int down)
     VLOG("[input] button %d %s at %d,%d (%.3f s)", button, down ? "down" : "up", cursor_x, cursor_y,
          (double)void_monotonic_ns() / 1e9);
     pthread_mutex_lock(&input_lock);
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) ++pointer_generation;
+#endif
     mouse_buttons[button] = down ? 0x80 : 0;
     if (down) mouse_latched[button] = 0x80;
     static const uint8_t vks[3] = { 0x01, 0x02, 0x04 };
@@ -274,6 +355,9 @@ void void_input_mouse_button(int button, int down)
 void void_input_mouse_wheel(int delta)
 {
     pthread_mutex_lock(&input_lock);
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) ++pointer_generation;
+#endif
     mouse_dz += delta;
     ring_push(&mouse_ring, 8, (uint32_t)delta);
     pend(0x020Au, ((uint32_t)(delta & 0xFFFF) << 16) | mouse_key_state(),
@@ -315,6 +399,18 @@ void void_input_pump(void)
     pending_count = 0;
     pthread_mutex_unlock(&input_lock);
     uint32_t hwnd = void_window_main();
-    if (hwnd) for (int i = 0; i < n; ++i) void_post_message(hwnd, local[i].msg, local[i].wparam, local[i].lparam);
+    for (int i = 0; i < n; ++i) {
+        const pending_t *p = &local[i];
+#ifdef VOID_HAS_CASTAWAY
+        if (p->warp_hwnd) { void_cs_post_recenter(p->warp_hwnd, p->wparam, p->lparam); continue; }
+        if (s2_is_castaway()) {
+            if (hwnd) void_cs_post_input(hwnd, p->msg, p->wparam, p->lparam);
+            else if (p->msg == VOID_TOUCH_QUERY_MESSAGE && p->wparam == VOID_TOUCH_QUERY_COOKIE)
+                s2_touch_cs_drop_marker(p->lparam);
+            continue;
+        }
+#endif
+        if (hwnd) void_post_message(hwnd, p->msg, p->wparam, p->lparam);
+    }
     pthread_mutex_unlock(&pump_lock);
 }

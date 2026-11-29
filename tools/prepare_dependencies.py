@@ -26,7 +26,8 @@ def prepare(*names):
         expected = spec.get('patched_files', {})
         matches = all(hashlib.sha256((folder / p).read_bytes().replace(b'\r\n', b'\n')).hexdigest() == h
                       for p, h in expected.items())
-        changed = set(git(folder, 'diff', 'HEAD', '--name-only', '--ignore-submodules=none').splitlines())
+        # Match the normalized-byte hashes on shared Windows/WSL checkouts.
+        changed = set(git(folder, '-c', 'core.autocrlf=true', 'diff', 'HEAD', '--name-only', '--ignore-submodules=none').splitlines())
         if changed - expected.keys() or (changed and not matches):
             raise SystemExit(f'{name}: unexpected local source changes; preserve them before preparing dependencies')
         if not matches:

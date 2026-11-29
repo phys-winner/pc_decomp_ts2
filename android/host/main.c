@@ -13,23 +13,26 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* Sims2EP9.exe: image base 0xA0000000, AddressOfEntryPoint 0x008248A3. */
-#define GAME_ENTRY 0xA08248A3u
-
 void void_files_std_init(void);
 /* The activity's display size (android_main.c); the shell build has none. */
 __attribute__((weak)) void void_android_screen_size(int *w, int *h) { *w = 0; *h = 0; }
 extern const char *void_command_line;
 static int exiting;
 __attribute__((weak)) void void_android_game_exited(int code) { (void)code; }
+#ifdef VOID_HAS_CASTAWAY
+void void_castaway_lifetime_end(void);
+#endif
 
 void void_process_exit(uint32_t code, int run_detach)
 {
     if (!exiting && run_detach) {
         exiting = 1;
         void_modules_detach_all(1);
+#ifdef VOID_HAS_CASTAWAY
+        void_castaway_lifetime_end();
+#endif
     }
-    void_readcache_flush_all();
+    if (!void_files_flush_on_exit() && run_detach && !code) code = 74;
     void_registry_flush();
     void_android_game_exited((int)code);
     void_log("[void] process exit %u", code);
@@ -73,6 +76,18 @@ static int pack_present(const char *folder)
 
 static void seed_registry(uint32_t language)
 {
+    if (s2_is_castaway()) {
+        const char *key = "HKLM\\Software\\Electronic Arts\\The Sims Castaway Stories";
+        const char *app = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\SimsCS.exe";
+        void_reg_set_string(app, "", s2_game_image_path());
+        void_reg_set_string(app, "Path", s2_game_root());
+        void_reg_set_string(app, "Game Registry", key + 5); /* hive-relative, as installed on Windows */
+        void_reg_set_dword(app, "Installed", 1);
+        void_reg_set_string(key, "Install Dir", s2_game_root());
+        void_reg_set_string(key, "DisplayName", "The Sims Castaway Stories");
+        void_reg_set_dword("HKLM\\Software\\Electronic Arts\\The Sims Castaway Stories\\1.0", "Language", language);
+        return;
+    }
     char key[512], value[512], installed[1024] = "";
     for (size_t i = 0; i < sizeof packs / sizeof packs[0]; ++i) {
         if (!pack_present(packs[i][1])) continue;
@@ -95,6 +110,12 @@ void s2r_lib_set_folder(const char *folder);
 
 int void_game_main(const char *game, const char *data, const char *images, int selftest)
 {
+#ifndef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+        void_log("[void] Castaway engine is not included in this build");
+        return 77;
+    }
+#endif
     void_install_fault_handlers();
     mkdir(data, 0775);
     char log_path[1024];
@@ -102,7 +123,7 @@ int void_game_main(const char *game, const char *data, const char *images, int s
     void_log_open(log_path);
     void_log("[void] The Sims 2 ARM64 host: game=%s data=%s images=%s", game, data, images);
     void_log("[void] command line: %s", void_command_line);
-    s2_extender_init(data);
+    if (!s2_is_castaway()) s2_extender_init(data);
     void_stat_start();
     if (!void_guest_reserve()) return 65;
     void_threads_init();
@@ -128,12 +149,12 @@ int void_game_main(const char *game, const char *data, const char *images, int s
     const char *time_scale = getenv("VOID_TIME_SCALE");
     if (time_scale) void_set_time_scale(strtod(time_scale, NULL));
     char binaries[1100];
-    snprintf(binaries, sizeof binaries, "%s/EP9/TSBin", game);
+    snprintf(binaries, sizeof binaries, "%s/%s", game, s2_is_castaway() ? "TSBin" : "EP9/TSBin");
     if (!void_modules_init(binaries)) return 67;
     void_machine_enter();
-    s2_extender_guest_init();
+    if (!s2_is_castaway()) s2_extender_guest_init();
     int code;
-    if (getenv("S2_PROBE_MEMCMP")) {
+    if (!s2_is_castaway() && getenv("S2_PROBE_MEMCMP")) {
         /* Differential probe of the lifted CRT memcmp (0xA0826B4B) against
          * the host's, over equal and differing buffers of every length 0..80. */
         uint32_t a = void_galloc(128), b = void_galloc(128);
@@ -157,9 +178,11 @@ int void_game_main(const char *game, const char *data, const char *images, int s
         code = self_test();
     } else {
         void_input_script_start();
-        void_log("[void] starting lifted Sims2EP9.exe at %08X", GAME_ENTRY);
-        code = (int)void_call_guest(GAME_ENTRY, 0, NULL, 1);
-        void_log("[void] Sims2EP9.exe entry returned %d", code);
+        uint32_t base = void_module_exe_base();
+        uint32_t entry = base + MEM32(base + MEM32(base + 0x3C) + 0x28);
+        void_log("[void] starting lifted %s at %08X", s2_game_exe(), entry);
+        code = (int)void_call_guest(entry, 0, NULL, 1);
+        void_log("[void] %s entry returned %d", s2_game_exe(), code);
     }
     void_machine_leave();
     void_log_flush();
@@ -167,9 +190,15 @@ int void_game_main(const char *game, const char *data, const char *images, int s
 }
 
 #ifndef VOID_ANDROID_APP
+__attribute__((weak)) void *void_android_window_acquire(uint32_t *serial)
+{
+    *serial = 0;
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
-    const char *game = "/sdcard/Sims2/game", *data = "/sdcard/Sims2/userdata";
+    const char *game = NULL, *data = NULL;
     const char *images = ".";
     const char *args = NULL;
     int selftest = 0;
@@ -179,14 +208,19 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--images") && i + 1 < argc) images = argv[++i];
         else if (!strcmp(argv[i], "--args") && i + 1 < argc) args = argv[++i];
         else if (!strcmp(argv[i], "--selftest")) selftest = 1;
+        else if (!strcmp(argv[i], "--edition") && i + 1 < argc) {
+            const char *edition = argv[++i];
+            if (strcmp(edition, "legacy") && strcmp(edition, "castaway")) return 64;
+            setenv("PORT_DISTRIBUTION", edition, 1);
+        }
         else if (!strcmp(argv[i], "-v")) void_verbose = 1;
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 64; }
     }
-    if (args && *args) {
-        static char line[2048];
-        snprintf(line, sizeof line, "\"C:\\Games\\The Sims 2 Legacy\\EP9\\TSBin\\Sims2EP9.exe\" %s", args);
-        void_command_line = line;
-    }
+    if (!game) game = s2_is_castaway() ? "/sdcard/Sims2/castaway" : "/sdcard/Sims2/game";
+    if (!data) data = s2_is_castaway() ? "/sdcard/Sims2/castaway-userdata" : "/sdcard/Sims2/userdata";
+    static char line[2048];
+    snprintf(line, sizeof line, "\"%s\" %s", s2_game_image_path(), args ? args : "");
+    void_command_line = line;
     setvbuf(stderr, NULL, _IONBF, 0);
     int code = void_game_main(game, data, images, selftest);
     void_process_exit((uint32_t)code, 0);

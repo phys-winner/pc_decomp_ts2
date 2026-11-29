@@ -7,6 +7,9 @@ slice, and the owner of a mutex the urgent thread waits for (boosted_tid).
 
 Run the resulting binary on the selected device; building alone is not a pass.
 """
+import argparse
+import platform
+import shutil
 import subprocess
 from build_android import ROOT, CLANG
 from check_virtual_query import function
@@ -22,8 +25,12 @@ PRELUDE = r'''
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
-typedef struct { unsigned regs; int depth; uint32_t id; } void_thread;
-static __thread void_thread local = {0,1,0}, *t_self;
+typedef unsigned void_regs;
+typedef struct { unsigned regs; int depth; uint32_t id; unsigned suspended; } void_thread;
+static __thread void_thread local = {.depth=1}, *t_self;
+static void resume_guest_regs(const void_regs *regs);
+static pthread_mutex_t wait_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wait_cond = PTHREAD_COND_INITIALIZER;
 static __thread uint64_t t_lock_wait_ns, t_held_since;
 static __thread int t_main_thread;
 static pthread_mutex_t mlock = PTHREAD_MUTEX_INITIALIZER;
@@ -268,20 +275,30 @@ int main(void) {
 }
 '''
 
-def main():
-    source=(ROOT/'android/host/threads.c').read_text(encoding='utf-8')
-    signatures=('static uint64_t now_ns(', 'static int thread_urgent(', 'static void machine_poke(',
+SIGNATURES = ('static uint64_t now_ns(', 'static int thread_urgent(', 'static void machine_poke(',
                 'static int park_ticket(', 'static void unpark_ticket(', 'static int skip_parked(',
                 'static void machine_boost(', 'static void handoff_note(', 'static void machine_wait(',
                 'static uint64_t take_ticket(', 'static void machine_acquire(', 'static void machine_release(', 'static int machine_contended(',
+                'static void resume_guest_regs(const void_regs *regs)\n{',
                 'int void_machine_lend_urgent(', 'static void yield_hook(',
                 'void void_blocking_begin(', 'void void_blocking_end(', 'static void void_machine_owner_done(')
-    out=ROOT/'build/test/machine-yield'
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--host', action='store_true', help='build and run the actual pthread fixture on Linux/WSL')
+    args = parser.parse_args()
+    if args.host and platform.system() != 'Linux':
+        parser.error('--host requires Linux/WSL')
+    source=(ROOT/'android/host/threads.c').read_text(encoding='utf-8')
+    out=ROOT/('build/test/machine-yield-host' if args.host else 'build/test/machine-yield')
     out.mkdir(parents=True,exist_ok=True)
     fixture=out/'probe.c'
-    fixture.write_text(PRELUDE+'\n'.join(function(source,s) for s in signatures)+TEST,encoding='utf-8')
-    subprocess.run([str(CLANG),'--target=aarch64-linux-android30','-std=gnu11','-O2','-Wall','-Wextra','-Werror',
-                    '-Wl,-z,max-page-size=16384',str(fixture),'-o',str(out/'check-machine-yield')],check=True)
+    fixture.write_text(PRELUDE+'\n'.join(function(source,s) for s in SIGNATURES)+TEST,encoding='utf-8')
+    command = [shutil.which('clang') or shutil.which('clang-18') or 'clang', '-D_GNU_SOURCE', '-pthread'] if args.host else \
+              [str(CLANG), '--target=aarch64-linux-android30', '-Wl,-z,max-page-size=16384']
+    subprocess.run(command+['-std=gnu11','-O2','-Wall','-Wextra','-Werror',
+                           str(fixture),'-o',str(out/'check-machine-yield')],check=True)
+    if args.host:
+        subprocess.run([str(out/'check-machine-yield')], check=True, timeout=30)
     print(out/'check-machine-yield')
 
 if __name__=='__main__': main()

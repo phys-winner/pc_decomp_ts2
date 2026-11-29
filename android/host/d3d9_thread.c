@@ -98,7 +98,10 @@ static void publish(void)
 {
     unpublished = 0;
     if (atomic_load_explicit(&head, memory_order_relaxed) == written) return;
-    atomic_store_explicit(&head, written, memory_order_release);
+    /* Pair publication with the sleeping flag and its armed recheck in one
+     * SC order. Release/acquire alone allows both sides to see the old value:
+     * the publisher misses the sleeper, which then misses the published work. */
+    atomic_store_explicit(&head, written, memory_order_seq_cst);
     wake(&render_sleeping, &to_render);
 }
 
@@ -219,7 +222,7 @@ static void *render_main(void *unused)
                 pthread_mutex_lock(&lock);
                 for (;;) {
                     atomic_store(&render_sleeping, 1);
-                    if (atomic_load_explicit(&head, memory_order_acquire) != at) break;
+                    if (atomic_load_explicit(&head, memory_order_seq_cst) != at) break;
                     pthread_cond_wait(&to_render, &lock);
                 }
                 atomic_store(&render_sleeping, 0);
@@ -235,7 +238,8 @@ static void *render_main(void *unused)
                 r->fn((uint8_t *)r + sizeof *r);
                 at += r->size;
             }
-            atomic_store_explicit(&tail, at, memory_order_release);
+            /* The byte-wait predicate has the same publication/sleep protocol. */
+            atomic_store_explicit(&tail, at, memory_order_seq_cst);
             /* Byte waits finish at their target; frame waits only need a completed Present. */
             if (atomic_load(&game_sleeping) && game_waiting_done(atomic_load(&game_wait_until),
                 atomic_load(&game_wait_frames))) wake(&game_sleeping, &to_game);

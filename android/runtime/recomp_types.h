@@ -29,7 +29,8 @@
 #include <stdio.h>
 #include <math.h>
 
-#if defined(_MSC_VER) || (!defined(__aarch64__) && !defined(__arm__))
+#if defined(_MSC_VER) || (!defined(__aarch64__) && !defined(__arm__) && \
+    !(defined(VOID_DESKTOP_TEST) && defined(__linux__) && defined(__x86_64__)))
 #error "This header is the ARM runtime model; x86 builds use native/recomp_types.h"
 #endif
 
@@ -39,7 +40,7 @@
  * at VOID_GUEST_BASE (void_guest_reserve fails if it lands anywhere else).
  * On ARM32 the 4 GiB span does not fit in size_t and the host shares the
  * address space, so the VA is the host pointer and reservations are separate. */
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(VOID_DESKTOP_TEST) && defined(__x86_64__))
 #ifndef VOID_GUEST_BASE
 #define VOID_GUEST_BASE 0x2000000000ull
 #endif
@@ -85,6 +86,7 @@ typedef struct {
     uint16_t m_fpu_cw, m_pad16;
     double *m_stp;
     xmm_t m_xmm[8] __attribute__((aligned(16)));
+    uint32_t m_flag_ac_id; /* POPFD state, independent of the lazy ALU tuple. */
 } recomp_machine_t;
 extern VOID_HIDDEN recomp_machine_t g_m;
 #define g_eax (g_m.m_eax)
@@ -99,6 +101,7 @@ extern VOID_HIDDEN recomp_machine_t g_m;
 #define g_flag_a (g_m.m_flag_a)
 #define g_flag_b (g_m.m_flag_b)
 #define g_flag_cf (g_m.m_flag_cf)
+#define g_flag_ac_id (g_m.m_flag_ac_id)
 #define g_cur_func (g_m.m_cur_func)
 #define g_backedges (g_m.m_backedges)
 #define g_dispatch_gen (g_m.m_dispatch_gen)
@@ -665,6 +668,12 @@ static inline uint32_t recomp_carry(uint32_t kind, uint32_t a, uint32_t b, uint3
  * guest CPU-detection code notices. */
 #define RECOMP_EFLAGS_FIXED 0x00000202u
 
+/* AC and ID are writable by POPFD (CPU detection), not by ALU helpers
+ * that happen to return an FK_EFLAGS word. Whole-word restores replace
+ * these bits, including clearing them; IF remains fixed. */
+#define RECOMP_EFLAGS_AC_ID 0x00240000u
+#define recomp_restore_ac_id(word) (g_flag_ac_id = (uint32_t)(word) & RECOMP_EFLAGS_AC_ID)
+
 static inline uint32_t recomp_parity8(uint8_t v) {
     v ^= (uint8_t)(v >> 4);
     v ^= (uint8_t)(v >> 2);
@@ -711,18 +720,9 @@ static inline uint32_t recomp_eflags(uint32_t kind, uint32_t a, uint32_t b,
     kind = FK_KIND(kind);
 
     if (kind == FK_EFLAGS) {
-        /* Already a word. DF still comes from `_df`: a CLD after the POPFD
-           moved it and the saved word did not follow.
-
-           AC (18) and ID (21) ride along because a POPFD/PUSHFD pair is how
-           every 1990s binary asks the CPU a yes/no question about itself: write
-           the bit, read it back, see whether it stuck. ID is the CPUID probe --
-           drop it here and the readback matches the original word, the program
-           concludes there is no CPUID, and a game that needs MMX puts up "This
-           CPU does not have an MMX unit" and quits. They are the only two bits
-           user mode can actually toggle, so carrying them costs one mask. */
-        e = (a & (1u | 4u | 0x10u | 0x40u | 0x80u | 0x800u
-                  | 0x40000u | 0x200000u)) | RECOMP_EFLAGS_FIXED;
+        /* Only arithmetic bits come from this word. DF still comes from
+           `_df`: a CLD/STD may have moved it since the tuple was written. */
+        e = (a & 0x8D5u) | RECOMP_EFLAGS_FIXED | g_flag_ac_id;
         return (df < 0) ? (e | 0x400u) : e;
     }
 
@@ -747,7 +747,7 @@ static inline uint32_t recomp_eflags(uint32_t kind, uint32_t a, uint32_t b,
            this word cannot express). Report the carry we hold and leave the
            rest clear: deriving ZF and PF from an invented zero result would
            report two flags as set that no instruction ever set. */
-        e = RECOMP_EFLAGS_FIXED | cf;
+        e = RECOMP_EFLAGS_FIXED | cf | g_flag_ac_id;
         return (df < 0) ? (e | 0x400u) : e;
     default:                              /* FK_CMP, FK_DEC */
         r  = a - b;
@@ -761,7 +761,7 @@ static inline uint32_t recomp_eflags(uint32_t kind, uint32_t a, uint32_t b,
     if (sh)                               /* narrow: PF of the low byte, at bit sh */
         e = (e & ~4u) | (recomp_parity8((uint8_t)(r >> sh)) << 2);
     if (df < 0) e |= 0x400u;              /* DF */
-    return e;
+    return e | g_flag_ac_id;
 }
 
 /*

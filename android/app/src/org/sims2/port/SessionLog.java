@@ -112,8 +112,22 @@ final class SessionLog {
         if (exit.getDescription() != null) text.append(", \"").append(exit.getDescription()).append('"');
         text.append(", memory ").append(exit.getPss() / 1024).append(" MiB PSS / ").append(exit.getRss() / 1024)
             .append(" MiB RSS\n");
-        if (exit.getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE)
-            text.append("[exit] Android kept a tombstone of this native crash (adb bugreport)\n");
+        if (exit.getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+            /* Android 12+ hands the app debuggerd's report (org.sims2.port.launcher.Tombstone): signal, fault address, backtrace. */
+            org.sims2.port.launcher.Tombstone tombstone = null;
+            if (Build.VERSION.SDK_INT >= 31) {
+                try (InputStream trace = exit.getTraceInputStream()) {
+                    tombstone = org.sims2.port.launcher.Tombstone.read(trace);
+                } catch (IOException | RuntimeException e) {
+                    text.append("[exit] tombstone unreadable: ").append(e).append('\n');
+                }
+            }
+            if (tombstone != null) {
+                StringBuilder report = new StringBuilder();
+                tombstone.addTo(report);
+                for (String line : report.toString().split("\n")) if (!line.isEmpty()) text.append("[exit] ").append(line).append('\n');
+            } else text.append("[exit] Android kept a tombstone of this native crash (adb bugreport)\n");
+        }
         if (exit.getReason() == ApplicationExitInfo.REASON_ANR) {
             /* The ANR trace is text: the threads' stacks when the game stopped answering. */
             try (InputStream trace = exit.getTraceInputStream()) {

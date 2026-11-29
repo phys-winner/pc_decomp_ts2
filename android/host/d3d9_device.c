@@ -1518,10 +1518,11 @@ static void device_destroy(void_com_object *o)
     free(dev);
 }
 
-/* The native backend the launcher chose (android/render), else the Direct3D 9 -> GLES layer. */
+/* Native OpenGL ES or Vulkan only. A 0 from s2r_init fails CreateDevice;
+ * it does not start the old Direct3D 9 -> GLES layer. */
 static void run_gl_init(void *arg)
 {
-    *(int *)arg = s2r_init(d3d_rt_device()) || d3d_gl_init();
+    *(int *)arg = s2r_init(d3d_rt_device());
     if (*(int *)arg) d3d_rt_apply_cores();
 }
 

@@ -70,11 +70,15 @@ public class MotionEvent {
 }""",
     "org/sims2/port/TouchLayer.java": """package org.sims2.port;
 final class TouchLayer extends android.view.View {
-    boolean accepts=true,fingerCursor,pans;int releases;Runnable cancelStylus;
+    boolean accepts=true,fingerCursor,pans,castaway;int releases;Runnable cancelStylus;
+    static final int MODAL=1,OPTIONS=2,CAS=4,CHOOSER=8,LOADING=16,LOT_INFO=32;
+    static final int TOWN=64,LIVE=128,TEXT_FOCUS=1024,TOWN_LOT_TOOL=7,PAN_BACKGROUND=8192;
+    static final int BLOCKERS=MODAL|OPTIONS|CHOOSER|LOADING|LOT_INFO;
     TouchLayer(android.content.Context c){super(c);}
     boolean acceptsStylus(){return accepts;}
     boolean fingerOwnsCursor(){return fingerCursor;}
-    boolean stylusPans(int kind){return pans&&((kind&3)==2||(kind&8192)!=0);}
+    boolean stylusPans(int kind){return pans&&productionStylusPans(kind);}
+    boolean productionStylusPans(int kind){throw new AssertionError("production method not installed");}
     void releaseAll(){if(cancelStylus!=null)cancelStylus.run();releaseFingerInput();}
     void releaseFingerInput(){releases++;}
 }""",
@@ -147,6 +151,10 @@ public class StylusCheck {
         touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,500));Handler.advance(10);
         touch(one(MotionEvent.ACTION_MOVE,PEN,0,1100,500));      // no cursor motion before the press
         touch(one(MotionEvent.ACTION_UP,PEN,0,1100,500));
+        expect(GameActivity.events,"move 0.500 0.500");
+        Handler.advance(39);expect(buttons());                 // lift at t+10 does not bypass the t+50 settle
+        Handler.advance(1);
+        // Press at the down point, then replay the drag to the lift point with the button held.
         expect(GameActivity.events,"move 0.500 0.500","left down","move 0.550 0.500");
         Handler.advance(89);expect(buttons(),"left down");Handler.advance(1);expect(buttons(),"left down","left up");
     }
@@ -272,10 +280,79 @@ public class StylusCheck {
         // A hover right after the lift leaves the cursor on the click until it is done.
         hover(MotionEvent.ACTION_HOVER_ENTER,0,1200,500);expect(GameActivity.events,"move 0.500 0.500","left down");
         Handler.advance(90);expect(buttons(),"left down","left up");
-        // A new contact while that tap still waits completes its click first.
+        // A new contact while that tap still waits preserves its settle and hold deadlines.
         fresh();t.pans=true;
         touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,500));Handler.advance(10);touch(one(MotionEvent.ACTION_UP,PEN,0,1000,500));
-        touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,500));expect(buttons(),"left down","left up");
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,500));expect(buttons());
+        Handler.advance(39);expect(buttons());Handler.advance(1);expect(buttons(),"left down");
+        Handler.advance(89);expect(buttons(),"left down");Handler.advance(1);expect(buttons(),"left down","left up");
+        touch(one(MotionEvent.ACTION_UP,PEN,0,1000,500));expect(buttons(),"left down","left up","left down");
+        Handler.advance(90);expect(buttons(),"left down","left up","left down","left up");
+    }
+    static void rapidContactsRespectHold(){
+        for(boolean camera:new boolean[]{false,true}){
+            fresh();t.pans=camera;
+            hover(MotionEvent.ACTION_HOVER_MOVE,0,400,400);Handler.advance(100);GameActivity.events.clear();
+            touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));
+            long pressedAt=Handler.now+(camera?10:0);
+            Handler.advance(10);touch(one(MotionEvent.ACTION_UP,PEN,0,400,400));
+            Handler.advance(10);touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,500));
+            Handler.advance(10);touch(one(MotionEvent.ACTION_UP,PEN,0,1000,500));
+            // Plain drags repeat their final cursor position on UP; camera taps press on UP.
+            if(camera)expect(GameActivity.events,"move 0.200 0.400","left down");
+            else expect(GameActivity.events,"move 0.200 0.400","left down","move 0.200 0.400");
+            Handler.advance(pressedAt+89-Handler.now);expect(buttons(),"left down");
+            Handler.advance(1);
+            if(camera)expect(GameActivity.events,"move 0.200 0.400","left down","left up","move 0.500 0.500");
+            else expect(GameActivity.events,"move 0.200 0.400","left down","move 0.200 0.400","left up","move 0.500 0.500");
+            Handler.advance(49);expect(buttons(),"left down","left up");
+            Handler.advance(1);expect(buttons(),"left down","left up","left down");
+            Handler.advance(89);expect(buttons(),"left down","left up","left down");
+            Handler.advance(1);expect(buttons(),"left down","left up","left down","left up");
+        }
+    }
+    static void rapidContactsPreserveSettle(){
+        for(boolean camera:new boolean[]{false,true}){
+            fresh();t.pans=camera;
+            touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,500));Handler.advance(10);
+            touch(one(MotionEvent.ACTION_UP,PEN,0,1000,500));
+            touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,500));
+            touch(one(MotionEvent.ACTION_UP,PEN,0,1000,500));
+            expect(GameActivity.events,"move 0.500 0.500");
+            Handler.advance(39);expect(buttons());Handler.advance(1);expect(buttons(),"left down");
+            Handler.advance(89);expect(buttons(),"left down");
+            Handler.advance(1);expect(buttons(),"left down","left up","left down");
+            Handler.advance(89);expect(buttons(),"left down","left up","left down");
+            Handler.advance(1);expect(buttons(),"left down","left up","left down","left up");
+        }
+    }
+    static void nonCameraDeferredInvalidation(){
+        for(boolean afterLift:new boolean[]{false,true})for(int change=0;change<6;change++){
+            fresh(); // plain left press is still waiting for its initial cursor settle
+            touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));Handler.advance(10);
+            if(afterLift)touch(one(MotionEvent.ACTION_UP,PEN,0,400,400));
+            if(change==0)GameActivity.context=1|128;
+            if(change==1)GameActivity.token=2;
+            if(change==2)GameActivity.size++;
+            if(change==3)GameActivity.epoch++;
+            if(change==4)t.width++;
+            if(change==5)t.height++;
+            Handler.advance(40);expect(buttons());
+            if(!afterLift)touch(one(MotionEvent.ACTION_UP,PEN,0,400,400));
+            Handler.advance(1000);expect(buttons());
+        }
+    }
+    static void castawayPlainLeftDrag(){
+        for(int kind:new int[]{2,1|8192}){
+            fresh();t.pans=true;t.castaway=true;GameActivity.hitKind=kind;
+            assert !t.stylusPans(kind):"Castaway must use its plain mouse path";
+            hover(MotionEvent.ACTION_HOVER_MOVE,0,400,400);Handler.advance(100);GameActivity.events.clear();
+            touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));
+            touch(one(MotionEvent.ACTION_MOVE,PEN,0,500,400));
+            Handler.advance(100);touch(one(MotionEvent.ACTION_UP,PEN,0,600,500));Handler.advance(500);
+            // Exact events also exclude nativeTouchPan and camera-contact calls.
+            expect(GameActivity.events,"move 0.200 0.400","left down","move 0.250 0.400","move 0.300 0.500","left up");
+        }
     }
     static void cameraPanEnds(){
         // A context change (a dialog, another tool) during the drag stops the camera and clicks nothing.
@@ -349,7 +426,8 @@ public class StylusCheck {
         hoverOnlyMoves();steadyHoverTap();tapWithoutHoverSettles();upBeforeSettlePresses();penDrag();fingersStayTouchLayers();
         sideButtonContactIsRight();hoverSideButtonClicks();blockedSendsNothing();penJoinsFingerGesture();textFieldTap();
         penDragMovesCamera();cameraTapClicks();cameraPanEnds();
-        System.out.println("Stylus PASS: hover moves only, steady/settled/quick taps, pen drag, finger streams untouched, side-button right press (contact, hover, carried, exit grace), blocked/cancelled input, pen over finger gesture, text field tap, camera drag (world, HUD background), camera-context taps, camera stop on context change/cancel, lifecycle cancellation, camera tap context/tool/size/layout invalidation, immediate finger takeover");
+        rapidContactsRespectHold();rapidContactsPreserveSettle();nonCameraDeferredInvalidation();castawayPlainLeftDrag();
+        System.out.println("Stylus PASS: hover moves only, steady/settled/quick taps, pen drag, finger streams untouched, side-button right press (contact, hover, carried, exit grace), blocked/cancelled input, pen over finger gesture, text field tap, camera drag (world, HUD background), camera-context taps, camera stop on context change/cancel, lifecycle cancellation, camera tap context/tool/size/layout invalidation, immediate finger takeover, a: early lift and queued contacts preserve 50 ms settle, b: new DOWN preserves old 90 ms hold before next press, d: non-camera deferred context/tool/size/layout invalidation, f: Castaway plain left drag without nativeTouchPan");
     }
 }
 """
@@ -363,6 +441,12 @@ def main():
     sources = dict(STUBS)
     sources["org/sims2/port/TouchLayer.java"] = sources["org/sims2/port/TouchLayer.java"].replace(
         "void releaseAll(){if(cancelStylus!=null)cancelStylus.run();releaseFingerInput();}", layer[start:end])
+    # Exercise the actual edition guard, so the Castaway regression cannot pass on a stub-only policy.
+    start = layer.index("boolean stylusPans(int kind){")
+    end = layer.index("\n    }", start) + len("\n    }")
+    sources["org/sims2/port/TouchLayer.java"] = sources["org/sims2/port/TouchLayer.java"].replace(
+        'boolean productionStylusPans(int kind){throw new AssertionError("production method not installed");}',
+        layer[start:end].replace("boolean stylusPans(", "boolean productionStylusPans("))
     with tempfile.TemporaryDirectory(prefix="sims2-stylus-") as folder:
         base = Path(folder)
         paths = []

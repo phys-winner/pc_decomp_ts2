@@ -12,8 +12,8 @@
  *
  * Mesa's variables before the driver loads: Turnip renders without GMEM tiles on Adreno 6xx
  * (TU_DEBUG=sysmem: with tiles Turnip 26.0 hung or faulted an Adreno 650 within 10-100 s of a lot,
- * sysmem was faster; STATE.md, 2026-11-07); PanVK uses linear gralloc buffers on the two Mali
- * phones whose frames were corrupted without (begonia, TB373FU) and keeps its shader cache in the
+ * sysmem was faster; STATE.md, 2026-11-07); PanVK uses linear gralloc buffers by default, controlled
+ * by the launcher's rendering fix switch, and keeps its shader cache in the
  * app cache. <data>/../vulkan.env (/sdcard/Sims2/vulkan.env, also the older turnip.env) holds
  * NAME=VALUE lines for TU_, FD_, IR3_, PAN_, PANVK_, MESA_ and VK_ variables (diagnostics) and wins. */
 #define VK_NO_PROTOTYPES 1
@@ -26,7 +26,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/system_properties.h>
 #include <unistd.h>
 
 #define LOGVD(...) void_log("[s2r-vk] " __VA_ARGS__)
@@ -111,9 +110,10 @@ static void driver_environment(int kind)
             LOGVD("%s: the sysmem workaround is off in the launcher: Turnip may use GMEM tiles", model);
         }
     } else if (kind == S2R_VK_PANVK) {
-        char product[PROP_VALUE_MAX] = "";
-        __system_property_get("ro.product.device", product);
-        if (!strcmp(product, "TB373FU") || !strcmp(product, "begonia")) setenv("MESA_GRALLOC_LINEAR", "1", 0);
+        const char *option = getenv("PORT_OPTION_MESA_GRALLOC_LINEAR");
+        int wanted = !option || strcmp(option, "0");
+        setenv("MESA_GRALLOC_LINEAR", wanted ? "1" : "0", 1);
+        LOGVD("PanVK linear window buffers: %s", wanted ? "on" : "off");
     }
     const char *cache = s2r_cache_dir();
     if (cache && cache[0]) {

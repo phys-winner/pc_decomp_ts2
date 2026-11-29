@@ -21,6 +21,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/statvfs.h>
+#ifdef VOID_ANDROID_APP
+#include <jni.h>
+#endif
 
 #define WIN_MAX_PATH 260
 
@@ -28,6 +31,47 @@ typedef struct { const char *win; char host[1024]; } mount_t;
 static mount_t mounts[8];
 static int mount_count;
 static char game_root[1024], data_root[1024];
+typedef struct game_path_log { char *path; struct game_path_log *next; } game_path_log_t;
+static game_path_log_t *refused_paths;
+static game_path_log_t *created_paths;
+
+/* Resolved paths below game_root are originals. Overlay resolutions point
+ * elsewhere; userdata and data-root mounts are rooted outside game_root. */
+static int path_below(const char *path, const char *root)
+{
+    if (!path || !root) return 0;
+    size_t n = strlen(root), length = strlen(path);
+    while (n > 1 && root[n - 1] == '/') --n;
+    return n && length >= n && !strncmp(path, root, n) &&
+        (length == n || path[n] == '/');
+}
+
+static int original_game_path(const char *path);
+
+static void log_game_path_once(const char *path, int refused)
+{
+    if (!path) return;
+    game_path_log_t **list = refused ? &refused_paths : &created_paths;
+    for (game_path_log_t *entry = *list; entry; entry = entry->next)
+        if (!strcmp(entry->path, path)) return;
+    game_path_log_t *entry = calloc(1, sizeof *entry);
+    if (entry && (entry->path = strdup(path))) {
+        entry->next = *list;
+        *list = entry;
+    } else {
+        free(entry);
+    }
+    void_log(refused ? "[files] refused write to game data: %s" :
+        "[files] new file in game data: %s", path);
+}
+
+static int refuse_game_path(const char *path)
+{
+    if (!original_game_path(path)) return 0;
+    log_game_path_once(path, 1);
+    void_set_last_error(ERROR_ACCESS_DENIED_);
+    return 1;
+}
 /* <data>/pathtrace present at start: every resolution with its time (diagnostics). */
 static FILE *path_trace;
 /* <data>/iotrace present at start: every file call (diagnostics):
@@ -64,6 +108,7 @@ int void_files_init(const char *game, const char *data)
 {
     snprintf(game_root, sizeof game_root, "%s", game);
     snprintf(data_root, sizeof data_root, "%s", data);
+    snprintf(cwd, sizeof cwd, "%s", s2_game_bin());
     if (!s2_zip_init(game)) return 0;
     /* Longest prefixes first. */
     add_mount("C:\\Users\\Player\\AppData\\Local\\Temp", "%s/Temp", data);
@@ -71,7 +116,7 @@ int void_files_init(const char *game, const char *data)
     add_mount("C:\\Users\\Player\\AppData", "%s/AppData", data);
     add_mount("C:\\Users\\Public\\Documents", "%s/PublicDocuments", data);
     add_mount("C:\\ProgramData", "%s/ProgramData", data);
-    add_mount("C:\\Games\\The Sims 2 Legacy", "%s", game);
+    add_mount(s2_game_root(), "%s", game);
     add_mount("C:", "%s/drive_c", data);
     /* The drive root lists what a Windows C: has above the mounts (the game
      * walks a path from the root, testing each directory by enumerating it). */
@@ -80,6 +125,11 @@ int void_files_init(const char *game, const char *data)
         char path[1200];
         snprintf(path, sizeof path, "%s/drive_c/%s", data, root_dirs[i]);
         mkdirs(path);
+    }
+    if (s2_is_castaway()) {
+        char parent[1200];
+        snprintf(parent, sizeof parent, "%s/drive_c/Games/The Sims 2", data);
+        mkdirs(parent);
     }
     struct stat st;
     if (stat(game_root, &st) || !S_ISDIR(st.st_mode)) {
@@ -110,6 +160,21 @@ typedef struct { char win[600]; char host[1100]; } overlay_t;
 static overlay_t overlays[64];
 static int overlay_count;
 
+static int original_game_path(const char *path)
+{
+    if (!path_below(path, game_root) || path_below(path, data_root)) return 0;
+    for (int i = 0; i < overlay_count; ++i)
+        if (!strcmp(path, overlays[i].host)) return 0;
+    return 1;
+}
+
+static int original_game_object(const char *path)
+{
+    if (!original_game_path(path)) return 0;
+    struct stat st;
+    return !lstat(path, &st) || s2_zip_find(path) != NULL;
+}
+
 static void scan_overlay(const char *host_dir, const char *win_dir)
 {
     DIR *d = opendir(host_dir);
@@ -134,7 +199,15 @@ static void scan_overlay(const char *host_dir, const char *win_dir)
     closedir(d);
 }
 
-void void_files_overlay(const char *dir) { scan_overlay(dir, "C:\\Games\\The Sims 2 Legacy"); }
+void void_files_overlay(const char *dir)
+{
+    scan_overlay(dir, "C:\\Games\\The Sims 2 Legacy");
+    if (s2_is_castaway()) {
+        char castaway[1200];
+        snprintf(castaway, sizeof castaway, "%s/../castaway", dir);
+        scan_overlay(castaway, s2_game_root());
+    }
+}
 
 const char *void_overlay_path(const char *windows_path)
 {
@@ -399,6 +472,7 @@ typedef struct file_t {
     char *host_path;
     int delete_on_close;
     int writable;         /* counted in the directory cache's writers */
+    int game_readonly;    /* guest requested writes to an existing original */
     char line[512];       /* buffered guest console output */
     size_t line_len;
     /* Sequential WriteFile data not yet handed to the file system (see
@@ -416,6 +490,7 @@ typedef struct file_t {
     int lazy;
     int lazy_flags;       /* open(2) flags for then */
     off_t lazy_pos;       /* the file position until then */
+    uint64_t neighborhood_pending; /* mutation sequence of this handle's last write, not open mode */
     int cache_wrote;      /* wrote into readcache.c's blocks: written back when closed */
     const zm_entry *zip_entry;
     struct file_t *file_next;
@@ -424,7 +499,193 @@ typedef struct file_t {
 #define WBUF_CAP (256u << 10)
 static file_t *dirty_files;           /* handles holding buffered writes (machine held) */
 static file_t *live_files;            /* machine held; identities follow renamed paths */
+static int file_handles_ready;        /* published by the first guest file open */
 static pthread_mutex_t zip_copy_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* All save state is protected by the guest machine, including the lifecycle query.
+ * Package renames are intermediate publications. The game's successful whole-Save
+ * result, followed by flushing and syncing, commits all neighborhood/lot/character
+ * writes. Later neighborhood mutations invalidate it before doing I/O.
+ * Deleting obsolete TempDBSegmentPackedFile scratch files is only cleanup.
+ * Only unpublished live neighborhood writes block clean-on-background. Retained
+ * compaction handles are not pending saves. Active shared writable views block it
+ * while their inode is still linked (stores bypass WriteFile).
+ * Revoking a previously clean marker must succeed BEFORE another mutation proceeds.
+ */
+static int neighborhood_saved, neighborhood_clean, neighborhood_inflight;
+static uint64_t neighborhood_last_save, neighborhood_last_mutation;
+static uint64_t neighborhood_sequence, neighborhood_save_sequence;
+static void neighborhood_install_save_signal(void);
+static void neighborhood_save_post(void);
+static void_fn neighborhood_original_post;
+static char neighborhood_mutation_path[1200];
+typedef struct neighborhood_view {
+    uint32_t address;
+    int fd;
+    struct neighborhood_view *next;
+} neighborhood_view;
+static neighborhood_view *neighborhood_views;
+
+static uint64_t neighborhood_millis(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int neighborhood_mapping_count(void)
+{
+    int count = 0;
+    for (neighborhood_view *v = neighborhood_views; v; v = v->next) {
+        struct stat st;
+        if (fstat(v->fd, &st) || st.st_nlink) ++count;
+    }
+    return count;
+}
+
+static int neighborhood_path(const char *path)
+{
+    static const char suffix[] = "/Documents/EA Games/The Sims 2 Legacy/Neighborhoods";
+    size_t root = strlen(data_root), n = sizeof suffix - 1;
+    return path && root && strlen(path) >= root + n && !strncmp(path, data_root, root)
+        && !strncasecmp(path + root, suffix, n) && (!path[root + n] || path[root + n] == '/');
+}
+
+static int neighborhood_scratch(const char *path)
+{
+    const char *name = path ? strrchr(path, '/') : NULL;
+    return name && !strncasecmp(name + 1, "TempDBSegmentPackedFile", 23);
+}
+
+static int neighborhood_marker(const char *state)
+{
+    char temp[1200], marker[1200];
+    snprintf(temp, sizeof temp, "%s/Backups/Neighborhoods.session.native.tmp", data_root);
+    snprintf(marker, sizeof marker, "%s/Backups/Neighborhoods.session.properties", data_root);
+    int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0664);
+    if (fd < 0) return 0;
+    char text[32];
+    int size = snprintf(text, sizeof text, "state=%s\n", state);
+    int ok = write(fd, text, (size_t)size) == size && !fsync(fd);
+    if (close(fd)) ok = 0;
+    if (ok) ok = !rename(temp, marker);
+    if (!ok) unlink(temp);
+    return ok;
+}
+
+static int neighborhood_mutation(const char *path, file_t *file)
+{
+    if (!neighborhood_path(path) && !(path_below(path, data_root) && neighborhood_scratch(path))) return 1;
+    neighborhood_install_save_signal();
+    if (neighborhood_clean) {
+        if (!neighborhood_marker("running")) {
+            void_set_last_error(ERROR_ACCESS_DENIED_);
+            void_log("[files] cannot invalidate clean neighborhood session; write refused");
+            return 0;
+        }
+        neighborhood_clean = 0;
+    }
+    neighborhood_saved = 0;
+    neighborhood_last_mutation = neighborhood_millis();
+    snprintf(neighborhood_mutation_path, sizeof neighborhood_mutation_path, "%s", path ? path : "(input)");
+    ++neighborhood_sequence;
+    if (file) file->neighborhood_pending = neighborhood_sequence;
+    return 1;
+}
+
+/* The last DBPF publication in the save sequence is the candidate commit; it
+ * remains valid only while no later neighborhood/scratch write has begun.
+ */
+static void neighborhood_publish(const char *from, const char *to, int durable)
+{
+    size_t size = to ? strlen(to) : 0;
+    if (!durable || !neighborhood_path(to) || !neighborhood_scratch(from)
+            || size < 8 || strcasecmp(to + size - 8, ".package")) return;
+    for (file_t *f = live_files; f; f = f->file_next)
+        if (f->host_path && !strcmp(f->host_path, to)) f->neighborhood_pending = 0;
+    neighborhood_install_save_signal();
+    // A package publication is only one phase: the character files are written
+    // directly afterwards. The game's successful whole-Save result commits it.
+    void_log("[files] neighborhood package published: %s (sequence=%llu)", to,
+        (unsigned long long)neighborhood_sequence);
+}
+
+#ifdef VOID_ANDROID_APP
+/* Input can change the lot without touching a save file. Conservatively require
+ * a new completed save after subsequent interaction, and rearm on foreground
+ * before simulation resumes following a clean background transition. */
+JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodActive(JNIEnv *env, jclass cls, jboolean interaction)
+{
+    (void)env; (void)cls;
+    if (!__atomic_load_n(&file_handles_ready, __ATOMIC_ACQUIRE)) return JNI_TRUE;
+    void_machine_enter();
+    int ok = !neighborhood_clean || neighborhood_marker("running");
+    if (ok && (interaction || neighborhood_clean)) {
+        neighborhood_clean = neighborhood_saved = 0;
+        neighborhood_last_mutation = neighborhood_millis();
+        snprintf(neighborhood_mutation_path, sizeof neighborhood_mutation_path, "%s",
+            interaction ? "(interaction after save; possible unsaved state)" : "(foreground simulation resumed)");
+    }
+    if (!ok) void_log("[files] cannot rearm neighborhood session before activity resumes");
+    void_machine_leave();
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodInput(JNIEnv *env, jclass cls, jstring source)
+{
+    if (!__atomic_load_n(&file_handles_ready, __ATOMIC_ACQUIRE)) return JNI_TRUE;
+    const char *reason = source ? (*env)->GetStringUTFChars(env, source, NULL) : NULL;
+    if (!reason) return JNI_FALSE;
+    // Keep the gate and source publication in one machine transaction.
+    void_machine_enter();
+    int candidate = neighborhood_saved || neighborhood_clean;
+    int ok = !neighborhood_clean || neighborhood_marker("running");
+    if (ok) {
+        neighborhood_clean = neighborhood_saved = 0;
+        neighborhood_last_mutation = neighborhood_millis();
+        snprintf(neighborhood_mutation_path, sizeof neighborhood_mutation_path, "player %s", reason);
+        if (candidate) void_log("[files] neighborhood player input invalidated save: %s", reason);
+    }
+    void_machine_leave();
+    (*env)->ReleaseStringUTFChars(env, source, reason);
+    (void)cls;
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodBackground(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    int complete = 0;
+    if (!__atomic_load_n(&file_handles_ready, __ATOMIC_ACQUIRE)) {
+        void_log("[files] neighborhood background: handles not initialized");
+        return JNI_FALSE;
+    }
+    void_machine_enter();
+    int pending = 0, historical = 0, mapped = neighborhood_mapping_count();
+    const char *pending_path = "";
+    for (file_t *f = live_files; f; f = f->file_next) {
+        if (!neighborhood_path(f->host_path) || neighborhood_scratch(f->host_path)) continue;
+        if (f->neighborhood_pending > neighborhood_save_sequence || f->wlen || f->werr) {
+            ++pending;
+            pending_path = f->host_path;
+        } else if (f->neighborhood_pending) ++historical;
+    }
+    if (neighborhood_saved && !mapped && !neighborhood_inflight && !pending) {
+        complete = neighborhood_clean || neighborhood_marker("clean");
+        if (complete && !neighborhood_clean) {
+            neighborhood_clean = 1;
+            void_log("[files] neighborhood session clean on background after completed save");
+        }
+    }
+    void_log("[files] neighborhood background: clean=%d saved=%d last_save_ms=%llu last_mutation_ms=%llu mutation=%s pending=%d pending_path=%s mappings=%d inflight=%d historical=%d save_sequence=%llu sequence=%llu",
+        complete, neighborhood_saved, (unsigned long long)neighborhood_last_save,
+        (unsigned long long)neighborhood_last_mutation, neighborhood_mutation_path,
+        pending, pending_path, mapped, neighborhood_inflight, historical,
+        (unsigned long long)neighborhood_save_sequence, (unsigned long long)neighborhood_sequence);
+    void_machine_leave();
+    return complete ? JNI_TRUE : JNI_FALSE;
+}
+#endif
 
 /* Write the buffered data at the descriptor's position: every operation
  * that reads or moves that position flushes first, so it is still where
@@ -482,16 +743,165 @@ static off_t file_seek_in_place(file_t *f, int64_t distance, int whence)
 }
 
 /* Before anything another handle or a path can observe. */
-static void files_flush_all(void)
+static int files_flush_all(void)
 {
+    int ok = 1;
     file_t **link = &dirty_files;
     while (*link) {
         file_t *f = *link;
-        file_flush(f);
+        if (file_flush(f)) ok = 0;
         f->wlisted = 0;
         *link = f->wnext;
         f->wnext = NULL;
     }
+    return ok;
+}
+
+/* Return an errno and measure only time spent in the sync syscall. */
+static int sync_file_data(int fd, uint64_t *ns)
+{
+    uint64_t start = ns ? void_stat_now() : 0;
+    int result;
+    do { result = fsync(fd); } while (result < 0 && errno == EINTR);
+    int error = result < 0 ? errno : 0;
+    if (ns) *ns += void_stat_now() - start;
+    return error;
+}
+
+static void log_sync_failure_once(int *logged, const char *operation, int error)
+{
+    if (error && !__atomic_exchange_n(logged, 1, __ATOMIC_RELAXED))
+        void_log("[files] %s failed: %s", operation, strerror(error));
+}
+
+static int files_flush_writes(void)
+{
+    int ok = files_flush_all();
+    void_readcache_flush_all();
+    return ok;
+}
+
+static int file_can_sync(const file_t *f)
+{
+    return f->fd >= 0 && !f->is_dir && (f->lazy_flags & O_ACCMODE) != O_RDONLY;
+}
+
+/* A09C5A89 returns the message server at A10F519C. Every post in the normal
+ * Save result path is an indirect call through server vtable slot 10, so a
+ * dispatch wrapper observes it without changing generated code or guest data.
+ * A0C360C9 posts 6CCE5438 only after hood and lot result messages exist; this
+ * is the same verified result chain used by sims2_safe_quit.c, including the
+ * character writes that follow the lot's DBPF rename.
+ */
+static void neighborhood_install_save_signal(void)
+{
+    if (neighborhood_original_post || s2_is_castaway()
+            || !void_vm_readable(0xA10F519Cu, 4)) return;
+    uint32_t server = MEM32(0xA10F519Cu);
+    if (!server || !void_vm_readable(server, 4)) return;
+    uint32_t table = MEM32(server);
+    if (!table || !void_vm_readable(table, 0x14)) return;
+    uint32_t target = MEM32(table + 0x10);
+    void_fn original = void_dispatch_find(target);
+    if (!original || original == neighborhood_save_post) return;
+    neighborhood_original_post = original;
+    void_dispatch_add(target, neighborhood_save_post);
+    void_log("[files] installed normal Save completion signal: post=%08x", target);
+}
+
+static void neighborhood_save_post(void)
+{
+    int success = 0;
+    uint32_t caller = g_cur_func, message = ARG(0), hood = 0, lot = 0;
+    if ((caller == 0xA0C31A9Eu || caller == 0xA0C31AA2u)
+            && message && void_vm_readable(message, 0x28)
+            && MEM32(message) == 0xA0DA4064u && MEM32(message + 0xc) == 0x6CCE5438u
+            && void_vm_readable(g_ebp, 0x74)) {
+        hood = MEM32(g_ebp + 0x70);
+        lot = MEM32(g_ebp + 0x44);
+        uint32_t manager = g_edi - 4;
+        if (hood && lot && void_vm_readable(hood, 0x28) && void_vm_readable(lot, 0x28)
+                && void_vm_readable(manager, 0x18)) {
+            success = MEM32(hood) == 0xA0DA4064u && MEM32(lot) == 0xA0DA4064u
+                && MEM32(hood + 0xc) == 0xED51D9B3u && MEM32(lot + 0xc) == 0x2D0D20ADu
+                && MEM32(hood + 0x24) == lot && MEM32(hood + 0x14) == 1
+                && MEM32(lot + 0x14) == 1 && MEM32(lot + 0x18) == 1
+                && MEM32(manager + 0x14) == 0x0BEA28C2u;
+        }
+        void_log("[files] normal Save result: caller=%08x success=%d hood=%08x lot=%08x",
+            caller, success, hood, lot);
+    }
+    neighborhood_original_post(); // Preserve the original queueing and guest ABI.
+    if (!success) return;
+    void_regs registers;
+    void_regs_save(&registers);
+    int durable = files_flush_writes() && !neighborhood_mapping_count() && !neighborhood_inflight;
+    for (file_t *f = live_files; f; f = f->file_next) {
+        if (!neighborhood_path(f->host_path) || neighborhood_scratch(f->host_path)) continue;
+        if (f->werr || f->wlen) durable = 0;
+        if (file_can_sync(f) && sync_file_data(f->fd, NULL)) durable = 0;
+    }
+    if (durable) {
+        neighborhood_saved = 1;
+        neighborhood_last_save = neighborhood_millis();
+        neighborhood_save_sequence = neighborhood_sequence;
+        void_log("[files] neighborhood save complete: game Save finished (sequence=%llu)",
+            (unsigned long long)neighborhood_save_sequence);
+    } else void_log("[files] normal Save result not durable; keeping neighborhood session running");
+    void_regs_load(&registers);
+}
+
+int void_files_flush_on_exit(void)
+{
+    if (!__atomic_load_n(&file_handles_ready, __ATOMIC_ACQUIRE)) return 1;
+    void_machine_enter();
+    int ok = files_flush_writes();
+    for (file_t *f = live_files; f; f = f->file_next) {
+        if (!file_can_sync(f)) continue;
+        int error = sync_file_data(f->fd, NULL);
+        if (error) {
+            void_log("[files] exit flush of %s failed: %s", f->host_path, strerror(error));
+            ok = 0;
+        }
+        if (f->werr) ok = 0;
+    }
+    void_machine_leave();
+    return ok;
+}
+
+void void_files_flush_for_pause(void)
+{
+    static int sync_failed;
+    uint64_t ns = 0;
+    size_t count = 0;
+    if (__atomic_load_n(&file_handles_ready, __ATOMIC_ACQUIRE)) {
+        void_machine_enter();
+        files_flush_writes();
+        size_t capacity = 0;
+        for (file_t *f = live_files; f; f = f->file_next)
+            if (file_can_sync(f)) ++capacity;
+        int *fds = capacity ? calloc(capacity, sizeof *fds) : NULL;
+        for (file_t *f = live_files; f; f = f->file_next) {
+            if (!file_can_sync(f)) continue;
+            int fd = fds ? fcntl(f->fd, F_DUPFD_CLOEXEC, 0) : -1;
+            if (fd >= 0) {
+                fds[count++] = fd;
+            } else {
+                /* Still sync if memory or the process's fd table is full. */
+                log_sync_failure_once(&sync_failed, "pause fsync", sync_file_data(f->fd, &ns));
+            }
+        }
+        void_machine_leave();
+
+        /* A duplicate keeps the inode pinned if the game closes or renames
+         * the handle after resume. Keep the machine free during storage I/O. */
+        for (size_t i = 0; i < count; ++i) {
+            log_sync_failure_once(&sync_failed, "pause fsync", sync_file_data(fds[i], &ns));
+            close(fds[i]);
+        }
+        free(fds);
+    }
+    VLOG("[files] pause fsync %.3f ms", ns / 1000000.0);
 }
 
 static void file_unlist(file_t *f)
@@ -515,7 +925,7 @@ static void file_destroy(void_object *o)
     f->wbuf = NULL;
     if (f->fd >= 0 && !f->std_stream) { VSTAT_BEGIN(start); close(f->fd); VSTAT_END(start, VS_CLOSE, 0); }
     if (f->writable && f->host_path) dircache_writer(f->host_path, -1);
-    if (f->delete_on_close && f->host_path && !unlink(f->host_path)) {
+    if (f->delete_on_close && f->host_path && (neighborhood_scratch(f->host_path) || neighborhood_mutation(f->host_path, NULL)) && !unlink(f->host_path)) {
         dircache_removed(f->host_path);
         void_readcache_changed(f->host_path);
     }
@@ -529,7 +939,12 @@ static uint32_t file_handle(int fd, char *host_path, int std_stream)
     f->fd = fd;
     f->std_stream = std_stream;
     f->host_path = host_path;
-    if (f->host_path) { f->file_next = live_files; live_files = f; }
+    if (f->host_path) {
+        f->file_next = live_files;
+        live_files = f;
+        if (!__atomic_load_n(&file_handles_ready, __ATOMIC_RELAXED))
+            __atomic_store_n(&file_handles_ready, 1, __ATOMIC_RELEASE);
+    }
     o->destroy = file_destroy;
     o->signaled = 1;
     return void_handle_new(o);
@@ -762,6 +1177,21 @@ static uint32_t create_file_uncounted(const char *path, uint32_t access, uint32_
         return h;
     }
     int write = (access & (GENERIC_WRITE_ | FILE_WRITE_DATA_ | FILE_APPEND_DATA_ | 0x10000000u)) != 0;
+    const zm_entry *archived = s2_zip_find(host);
+    /* exists comes from the directory cache: no extra lstat on the hot read-open path. */
+    int original_exists = (exists || archived) && original_game_path(host);
+    int existing_original_write = original_exists && !is_dir && write &&
+        (disposition == OPEN_EXISTING_ || disposition == OPEN_ALWAYS_);
+    if (original_exists && !is_dir &&
+        (disposition == CREATE_ALWAYS_ || disposition == TRUNCATE_EXISTING_)) {
+        refuse_game_path(host); free(host); return WIN_INVALID_HANDLE;
+    }
+    if (!exists && original_game_path(host) && (disposition == CREATE_NEW_ ||
+        disposition == CREATE_ALWAYS_ || disposition == OPEN_ALWAYS_)) log_game_path_once(host, 0);
+    if ((flags & FILE_FLAG_DELETE_ON_CLOSE_) && original_game_path(host)) {
+        refuse_game_path(host); free(host); return WIN_INVALID_HANDLE;
+    }
+    if (existing_original_write) write = 0;
     int read = (access & (GENERIC_READ_ | 0x0001u | 0x10000000u)) != 0 || !write;
     int oflags = O_CLOEXEC | (write ? (read ? O_RDWR : O_WRONLY) : O_RDONLY);
     switch (disposition) {
@@ -780,11 +1210,11 @@ static uint32_t create_file_uncounted(const char *path, uint32_t access, uint32_
      * a name the kernel has not looked up yet is a CREATE request, which
      * MediaProvider answers in ~15 ms instead of ~1 ms. */
     int regular = exists && !is_dir && (type == DT_REG || (type != DT_DIR && S_ISREG(st.st_mode)));
-    if (regular && (disposition == OPEN_EXISTING_ || disposition == OPEN_ALWAYS_)) {
+    if ((regular || existing_original_write) &&
+        (disposition == OPEN_EXISTING_ || disposition == OPEN_ALWAYS_)) {
         oflags &= ~O_CREAT;
         if (!write) oflags = (oflags & ~O_ACCMODE) | O_RDONLY;
     }
-    const zm_entry *archived = s2_zip_find(host);
     if (archived && !stat(host, &st)) archived = NULL;
     if (archived && disposition == CREATE_NEW_) {
         free(host); void_set_last_error(ERROR_FILE_EXISTS_); return WIN_INVALID_HANDLE;
@@ -793,6 +1223,7 @@ static uint32_t create_file_uncounted(const char *path, uint32_t access, uint32_
         uint32_t h = file_handle(-1, host, 0);
         file_t *f = file_get(h);
         f->zip_entry = archived;
+        f->game_readonly = existing_original_write;
         f->path_key = file_path_key(host);
         f->cached_reads = (oflags & O_ACCMODE) != O_WRONLY;
         f->lazy = 1;
@@ -807,23 +1238,30 @@ static uint32_t create_file_uncounted(const char *path, uint32_t access, uint32_
         if (slash) { *slash = 0; mkdirs(parent); }
         oflags |= O_CREAT;
     }
+    if (((oflags & (O_CREAT | O_TRUNC)) || (flags & FILE_FLAG_DELETE_ON_CLOSE_))
+            && !neighborhood_mutation(host, NULL)) { free(host); return WIN_INVALID_HANDLE; }
     int fd, lazy = 0;
     errno = 0;
-    if (!exists && !(oflags & O_CREAT)) {
+    if (!exists && !original_exists && !(oflags & O_CREAT)) {
         /* Known absent (dircache.c): a FUSE open of a missing name costs ~0.5 ms. */
         fd = -1;
         errno = ENOENT;
-    } else if (regular && !(oflags & (O_CREAT | O_TRUNC)) && !(flags & FILE_FLAG_DELETE_ON_CLOSE_) && files_lazy_open()) {
+    } else if ((regular || existing_original_write) && !(oflags & (O_CREAT | O_TRUNC)) &&
+               !(flags & FILE_FLAG_DELETE_ON_CLOSE_) && files_lazy_open()) {
         fd = -1;                        /* see files_lazy_open */
         lazy = 1;
     } else {
         /* Before a truncation: written back blocks would land after it. */
         if (exists && (oflags & O_TRUNC)) void_readcache_flush_path(host);
+        /* A lifecycle check must not pass while an untracked new handle is opening. */
+        int saving = neighborhood_path(host) || (path_below(host, data_root) && neighborhood_scratch(host));
+        if (saving) ++neighborhood_inflight;
         /* Opening through FUSE waits on MediaProvider; the guest state is not touched. */
         void_blocking_begin();
         fd = open(host, oflags, 0664);
         int e = errno;
         void_blocking_end();
+        if (saving) --neighborhood_inflight;
         errno = e;
     }
     if (fd < 0 && !lazy) {
@@ -841,6 +1279,7 @@ static uint32_t create_file_uncounted(const char *path, uint32_t access, uint32_
         for (file_t *other = live_files; other; other = other->file_next)
             if (!strcmp(other->host_path, host)) other->zip_entry = NULL;
     if (flags & FILE_FLAG_DELETE_ON_CLOSE_) f->delete_on_close = 1;
+    f->game_readonly = existing_original_write;
     if (!exists) dircache_created(host, 0);
     f->path_key = file_path_key(host);
     f->cached_reads = (oflags & O_ACCMODE) != O_WRONLY;
@@ -994,6 +1433,8 @@ WINAPI_EXPORT(K32, WriteFile, 5)
         if (written_out) MEM32(written_out) = size;
         return 1;
     }
+    if (f->game_readonly) { refuse_game_path(f->host_path); return 0; }
+    if (size && !neighborhood_mutation(f->host_path, f)) return 0;
     if (file_open_now(f, h)) { void_set_last_error(void_errno_to_win32(errno)); return 0; }
     IOTRACE("W %08X %u %lld %lld %u\n", h, size, overlapped ? (long long)overlapped_offset(overlapped) : -1LL,
         io_trace ? (long long)lseek(f->fd, 0, SEEK_CUR) + f->wlen : 0LL, f->wlen);
@@ -1015,7 +1456,8 @@ WINAPI_EXPORT(K32, WriteFile, 5)
         if (put == -1) { void_set_last_error(void_errno_to_win32(errno)); return 0; }
         void_readcache_flush_key(f->path_key);      /* a big write lands after the dirty blocks */
     }
-    if (!overlapped && size && size < WBUF_CAP / 2 && !void_readcache_active()) {
+    /* DBPF handles must share writes immediately even with the block cache off. */
+    if (f->path_key && !overlapped && size && size < WBUF_CAP / 2 && !void_readcache_active()) {
         if (f->wlen + size > WBUF_CAP && file_flush(f)) { void_set_last_error(void_errno_to_win32(f->werr)); f->werr = 0; return 0; }
         if (!f->wbuf) f->wbuf = (uint8_t *)malloc(WBUF_CAP);
         if (f->wbuf) {
@@ -1148,7 +1590,21 @@ WINAPI_EXPORT(K32, FlushFileBuffers, 1)
     file_t *f = object ? object->data : NULL;
     if (!f) return 0;
     if (file_flush(f)) { void_set_last_error(void_errno_to_win32(f->werr)); f->werr = 0; return 0; }
+    if (f->lazy && (f->lazy_flags & O_ACCMODE) != O_RDONLY && file_open_now(f, ARG(0))) {
+        void_set_last_error(void_errno_to_win32(errno));
+        return 0;
+    }
     if (f->path_key) write_back_released(f->fd, f->path_key, -1);
+    if (file_can_sync(f)) {
+        int fd = f->fd;
+        void_blocking_begin();
+        int error = sync_file_data(fd, NULL);
+        void_blocking_end();
+        if (error) {
+            void_set_last_error(void_errno_to_win32(error));
+            return 0;
+        }
+    }
     return 1;
 }
 
@@ -1157,6 +1613,8 @@ WINAPI_EXPORT(K32, SetEndOfFile, 1)
     void_object *object __attribute__((cleanup(release_file_operation))) = void_handle_acquire(ARG(0), VOID_OBJ_FILE);
     file_t *f = object ? object->data : NULL;
     if (!f) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+    if (original_game_path(f->host_path)) { refuse_game_path(f->host_path); return 0; }
+    if (!neighborhood_mutation(f->host_path, f)) return 0;
     if (f->wlen && file_flush(f)) { void_set_last_error(void_errno_to_win32(f->werr)); f->werr = 0; return 0; }
     if (file_open_now(f, ARG(0))) { void_set_last_error(void_errno_to_win32(errno)); return 0; }
     off_t pos = lseek(f->fd, 0, SEEK_CUR);
@@ -1251,15 +1709,21 @@ static uint32_t delete_file(const char *path)
     VSTAT_BEGIN(start);
     char *host = to_host(path, NULL, NULL);
     int ok = 0, error = errno;
-    if (host) {
+    if (host && original_game_object(host) && refuse_game_path(host)) {
+        error = ERROR_ACCESS_DENIED_;
+    } else if (host) {
+        if (!neighborhood_scratch(host) && !neighborhood_mutation(host, NULL)) { free(host); return 0; }
         /* An unlink on FUSE storage took 20-30 ms while a neighborhood loaded:
          * not with the machine, which the audio producer waits for. The caches
          * keep their own locks; the last error goes to the guest afterwards. */
+        int saving = neighborhood_path(host) && !neighborhood_scratch(host);
+        if (saving) ++neighborhood_inflight;
         void_blocking_begin();
         ok = !unlink(host);
         error = errno;
         if (ok) { dircache_removed(host); void_readcache_changed(host); }
         void_blocking_end();
+        if (saving) { --neighborhood_inflight; neighborhood_saved = 0; }
     }
     VSTAT_END(start, VS_DIROP, 0);
     if (!ok) void_set_last_error(void_errno_to_win32(error));
@@ -1270,15 +1734,46 @@ static uint32_t delete_file(const char *path)
 WINAPI_EXPORT(K32, DeleteFileA, 1) { char *p = void_astr_utf8(ARG(0)); uint32_t r = delete_file(p); free(p); return r; }
 WINAPI_EXPORT(K32, DeleteFileW, 1) { char *p = void_wstr_utf8(ARG(0)); uint32_t r = delete_file(p); free(p); return r; }
 
+static int sync_move_source(const char *path, const struct stat *source, uint64_t *ns)
+{
+    for (file_t *f = live_files; f; f = f->file_next) {
+        struct stat opened;
+        if (file_can_sync(f) && !strcmp(f->host_path, path) && !fstat(f->fd, &opened) &&
+            opened.st_dev == source->st_dev && opened.st_ino == source->st_ino)
+            return sync_file_data(f->fd, ns);
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return errno;
+    int error = sync_file_data(fd, ns);
+    close(fd);
+    return error;
+}
+
+static int sync_move_directory(const char *path, uint64_t *ns)
+{
+    const char *slash = strrchr(path, '/');
+    char *parent = slash && slash != path ? strndup(path, (size_t)(slash - path)) : NULL;
+    if (slash && slash != path && !parent) return ENOMEM;
+    int fd = open(parent ? parent : slash ? "/" : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int error = fd < 0 ? errno : sync_file_data(fd, ns);
+    if (fd >= 0) close(fd);
+    free(parent);
+    return error;
+}
+
 static uint32_t move_file(const char *from, const char *to, int replace)
 {
-    files_flush_all();
     VSTAT_BEGIN(start);
     char *a = to_host(from, NULL, NULL), *b = to_host(to, NULL, NULL);
+    if (!neighborhood_mutation(a, NULL) || !neighborhood_mutation(b, NULL)) { free(a); free(b); return 0; }
+    /* Path resolution may yield the machine. Drain writes after it returns. */
+    files_flush_all();
     struct stat st;
     int ok = 0;
     struct moved_file { file_t *file; char *path; } *moved = NULL;
     size_t count = 0;
+    if (a && b && ((original_game_object(a) && refuse_game_path(a)) ||
+                   (original_game_object(b) && refuse_game_path(b)))) goto done;
     if (a && b) {
         int exists = !lstat(b, &st);
         if (exists && (!replace || S_ISDIR(st.st_mode))) {
@@ -1323,9 +1818,31 @@ static uint32_t move_file(const char *from, const char *to, int replace)
                 }
             }
         }
+        uint64_t sync_ns = 0;
+        int sync_move = 0, sync_ok = 1;
+        if (path_below(a, data_root)) {
+            static int source_sync_failed;
+            struct stat source;
+            if (lstat(a, &source)) {
+                int error = errno;
+                if (error != ENOENT)
+                    log_sync_failure_once(&source_sync_failed, "rename source stat", error);
+            } else if (S_ISREG(source.st_mode)) {
+                sync_move = 1;
+                int error = sync_move_source(a, &source, &sync_ns);
+                if (error) sync_ok = 0;
+                log_sync_failure_once(&source_sync_failed, "rename source fsync", error);
+            }
+        }
         if (rename(a, b)) void_set_last_error(void_errno_to_win32(errno));
         else {
             ok = 1;
+            if (sync_move) {
+                static int directory_sync_failed;
+                int error = sync_move_directory(b, &sync_ns);
+                if (error) sync_ok = 0;
+                log_sync_failure_once(&directory_sync_failed, "rename destination directory fsync", error);
+            }
             if (exists) {
                 for (file_t **link = &live_files; *link;) {
                     file_t *f = *link;
@@ -1335,7 +1852,7 @@ static uint32_t move_file(const char *from, const char *to, int replace)
                     free(f->host_path);
                     f->host_path = NULL;
                     f->path_key = 0;
-                    f->cached_reads = f->writable = f->delete_on_close = 0;
+                    f->cached_reads = f->writable = f->delete_on_close = f->neighborhood_pending = 0;
                 }
             }
             dircache_renamed(a, b);
@@ -1349,7 +1866,9 @@ static uint32_t move_file(const char *from, const char *to, int replace)
                 if (f->writable) dircache_writer(f->host_path, 1);
             }
             void_readcache_clear();
+            neighborhood_publish(a, b, sync_move && sync_ok);
         }
+        if (sync_move) VLOG("[files] rename fsync %.3f ms (rename %s)", sync_ns / 1000000.0, ok ? "ok" : "failed");
     } else void_set_last_error(ERROR_PATH_NOT_FOUND_);
 done:
     IOTRACE("N %d %d %s -> %s\n", replace, ok, from ? from : "", to ? to : "");
@@ -1383,6 +1902,8 @@ WINAPI_EXPORT(K32, CreateDirectoryW, 2)
     char *host = to_host(path, NULL, NULL);
     uint32_t ok = 0;
     if (host) {
+        if (original_game_path(host) && access(host, F_OK)) log_game_path_once(host, 0);
+        if (!neighborhood_mutation(host, NULL)) { free(host); free(path); return 0; }
         if (!mkdir(host, 0775)) { ok = 1; dircache_created(host, 1); }
         else void_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS_ : void_errno_to_win32(errno));
     } else {
@@ -1400,6 +1921,8 @@ WINAPI_EXPORT(K32, CreateDirectoryA, 2)
     char *host = to_host(path, NULL, NULL);
     uint32_t ok = 0;
     if (host) {
+        if (original_game_path(host) && access(host, F_OK)) log_game_path_once(host, 0);
+        if (!neighborhood_mutation(host, NULL)) { free(host); free(path); return 0; }
         if (!mkdir(host, 0775)) { ok = 1; dircache_created(host, 1); }
         else void_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS_ : void_errno_to_win32(errno));
     }
@@ -1689,7 +2212,7 @@ WINAPI_EXPORT(K32, FindClose, 1)
 }
 
 /* ------------------------------------------------------------- mappings */
-typedef struct { int fd; uint64_t size; uint32_t protect; uint64_t written_key; const zm_entry *zip_entry; } mapping_t;
+typedef struct { int fd; uint64_t size; uint32_t protect; uint64_t written_key; int copy_on_write; int neighborhood; const zm_entry *zip_entry; } mapping_t;
 
 static void mapping_destroy(void_object *o)
 {
@@ -1704,6 +2227,7 @@ WINAPI_EXPORT(K32, CreateFileMappingA, 6)
     uint64_t size = ((uint64_t)ARG(3) << 32) | ARG(4);
     int fd;
     uint64_t written_key = 0;
+    int neighborhood = 0;
     const zm_entry *zip_entry = NULL;
     if (file == WIN_INVALID_HANDLE) {
         char path[1100];
@@ -1725,7 +2249,10 @@ WINAPI_EXPORT(K32, CreateFileMappingA, 6)
             file_flush(f);
             if (f->is_dir || file_open_now(f, file)) { void_set_last_error(f->is_dir ? ERROR_ACCESS_DENIED_ : void_errno_to_win32(errno)); return 0; }
             void_readcache_flush_key(f->path_key);
-            if ((protect & 0xFFu) == 0x04u || (protect & 0xFFu) == 0x40u) {
+            if (!original_game_path(f->host_path) && ((protect & 0xFFu) == 0x04u || (protect & 0xFFu) == 0x40u)) {
+                if (!neighborhood_mutation(f->host_path, f)) return 0;
+                neighborhood = !s2_is_castaway() && (neighborhood_path(f->host_path)
+                    || (path_below(f->host_path, data_root) && neighborhood_scratch(f->host_path)));
                 written_key = f->path_key;
                 if (written_key) void_readcache_changed_key(written_key);
             }
@@ -1754,6 +2281,8 @@ WINAPI_EXPORT(K32, CreateFileMappingA, 6)
     m->size = size;
     m->protect = protect;
     m->written_key = written_key;
+    m->neighborhood = neighborhood;
+    m->copy_on_write = file != WIN_INVALID_HANDLE && file_get(file) && original_game_path(file_get(file)->host_path);
     m->zip_entry = zip_entry;
     o->destroy = mapping_destroy;
     void_set_last_error(0);
@@ -1792,13 +2321,55 @@ WINAPI_EXPORT(K32, MapViewOfFile, 5)
         if (!writable) void_vm_protect(va, (uint32_t)size, 0x02u, &old);
         return va;
     }
+    if (m->copy_on_write && writable) shared = 0; /* original game files never get shared writable mappings */
+    neighborhood_view *view = NULL;
+    if (m->neighborhood && writable && shared) {
+        // A retained mapping handle can be mapped again after a completed save.
+        if (neighborhood_clean && !neighborhood_marker("running")) {
+            void_set_last_error(ERROR_ACCESS_DENIED_);
+            return 0;
+        }
+        neighborhood_clean = neighborhood_saved = 0;
+        neighborhood_last_mutation = neighborhood_millis();
+        snprintf(neighborhood_mutation_path, sizeof neighborhood_mutation_path, "%s", "(shared writable view)");
+        view = calloc(1, sizeof *view);
+        if (!view) { void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0; }
+        view->fd = dup(m->fd);
+        if (view->fd < 0) { free(view); void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0; }
+    }
     uint32_t va = void_vm_map_file(m->fd, offset, (uint32_t)size, writable, shared);
+    if (view) {
+        if (va) { view->address = va; view->next = neighborhood_views; neighborhood_views = view; }
+        else { close(view->fd); free(view); }
+    }
     VLOG("[void] MapViewOfFile(%08X, off %llX, %llX) = %08X", ARG(0), (unsigned long long)offset,
         (unsigned long long)size, va);
     return va;
 }
 
-WINAPI_EXPORT(K32, UnmapViewOfFile, 1) { return (uint32_t)void_vm_unmap_file(ARG(0)); }
+WINAPI_EXPORT(K32, UnmapViewOfFile, 1)
+{
+    uint32_t address = ARG(0);
+    uint32_t ok = (uint32_t)void_vm_unmap_file(address);
+    if (ok) for (neighborhood_view **link = &neighborhood_views; *link; link = &(*link)->next) {
+        neighborhood_view *view = *link;
+        if (view->address != address) continue;
+        *link = view->next;
+        struct stat st;
+        if (fstat(view->fd, &st) || st.st_nlink) {
+            // Stores after publication bypass WriteFile. A linked writable view
+            // cannot turn a blocked candidate into a clean save just by unmapping.
+            neighborhood_saved = 0;
+            neighborhood_last_mutation = neighborhood_millis();
+            snprintf(neighborhood_mutation_path, sizeof neighborhood_mutation_path,
+                "%s", "(unmapped shared writable view)");
+        }
+        close(view->fd);
+        free(view);
+        break;
+    }
+    return ok;
+}
 
 /* ---------------------------------------------- more file APIs (Sims 2) */
 static int stat_path(const char *path, struct stat *st, int *parent_ok)
@@ -1880,6 +2451,8 @@ WINAPI_EXPORT(K32, SetFileTime, 4)
     file_flush(f);
     void_readcache_flush_key(f->path_key);
     if ((f->fd >= 0 || f->lazy) && (ARG(2) || ARG(3))) {
+        if (original_game_path(f->host_path)) { refuse_game_path(f->host_path); return 0; }
+        if (ARG(3) && !neighborhood_mutation(f->host_path, NULL)) return 0;
         struct timespec ts[2];
         for (int i = 0; i < 2; ++i) {
             uint32_t ft = i == 0 ? ARG(2) : ARG(3);
@@ -1930,16 +2503,22 @@ static uint32_t copy_file_uncounted(const char *from, const char *to, int fail_i
     char *a = from ? to_host(from, NULL, NULL) : NULL, *b = to ? to_host(to, NULL, NULL) : NULL;
     uint32_t r = 0;
     if (!a || !b) { void_set_last_error(ERROR_PATH_NOT_FOUND_); goto done; }
+    if (original_game_object(b)) { if (refuse_game_path(b)) goto done; }
+    else if (original_game_path(b)) log_game_path_once(b, 0);
     struct stat existing;
     if (fail_if_exists && !dircache_stat(b, &existing)) { void_set_last_error(ERROR_FILE_EXISTS_); goto done; }
+    if (!neighborhood_mutation(b, NULL)) goto done;
     void_readcache_flush_path(a);
     void_readcache_flush_path(b);
     const zm_entry *archived = s2_zip_find(a);
     if (archived && stat(a, &existing)) {
+        int saving = neighborhood_path(b) || (path_below(b, data_root) && neighborhood_scratch(b));
+        if (saving) ++neighborhood_inflight;
         void_blocking_begin();
         int copied = s2_zip_copy(archived, b);
         int error = errno;
         void_blocking_end();
+        if (saving) { --neighborhood_inflight; neighborhood_saved = 0; }
         r = copied == 0;
         if (r) { dircache_created(b, 0); void_readcache_changed(b); }
         else void_set_last_error(void_errno_to_win32(error));
@@ -1981,6 +2560,8 @@ WINAPI_EXPORT(K32, CopyFileW, 3)
 static uint32_t remove_directory(const char *path)
 {
     char *host = path ? to_host(path, NULL, NULL) : NULL;
+    if (host && original_game_object(host) && refuse_game_path(host)) { free(host); return 0; }
+    if (!neighborhood_mutation(host, NULL)) { free(host); return 0; }
     uint32_t r = host && !rmdir(host);
     if (r) dircache_removed(host);
     if (!r) void_set_last_error(host ? void_errno_to_win32(errno) : ERROR_PATH_NOT_FOUND_);
@@ -2003,8 +2584,36 @@ WINAPI_EXPORT(K32, SetFileAttributesW, 2) { char *p = void_wstr_utf8(ARG(0)); ui
 static uint32_t move_file_ex(const char *from, const char *to, uint32_t flags)
 {
     if (!to) { void_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    char *a = to_host(from, NULL, NULL), *b = to_host(to, NULL, NULL);
+    int blocked = (a && original_game_object(a) && refuse_game_path(a)) ||
+                  (b && original_game_object(b) && refuse_game_path(b));
+    free(a); free(b);
+    if (blocked) return 0;
     return move_file(from, to, (flags & 1u) != 0);   /* MOVEFILE_REPLACE_EXISTING */
 }
+WINAPI_EXPORT(K32, ReplaceFileA, 6)
+{
+    char *replaced = void_astr_utf8(ARG(0)), *replacement = void_astr_utf8(ARG(1));
+    char *a = to_host(replaced, NULL, NULL), *b = to_host(replacement, NULL, NULL);
+    int blocked = (a && original_game_object(a) && refuse_game_path(a)) ||
+                  (b && original_game_object(b) && refuse_game_path(b));
+    free(a); free(b);
+    uint32_t r = !blocked && move_file(replacement, replaced, 1);
+    free(replaced); free(replacement);
+    return r;
+}
+WINAPI_EXPORT(K32, ReplaceFileW, 6)
+{
+    char *replaced = void_wstr_utf8(ARG(0)), *replacement = void_wstr_utf8(ARG(1));
+    char *a = to_host(replaced, NULL, NULL), *b = to_host(replacement, NULL, NULL);
+    int blocked = (a && original_game_object(a) && refuse_game_path(a)) ||
+                  (b && original_game_object(b) && refuse_game_path(b));
+    free(a); free(b);
+    uint32_t r = !blocked && move_file(replacement, replaced, 1);
+    free(replaced); free(replacement);
+    return r;
+}
+
 WINAPI_EXPORT(K32, MoveFileExW, 3)
 {
     char *a = void_wstr_utf8(ARG(0)), *b = void_wstr_utf8(ARG(1));

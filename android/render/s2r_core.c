@@ -9,12 +9,13 @@
  * game's thread), a query's backend query, a shader's library entry.
  *
  * The backend is the launcher's choice (GameActivity.nativeRenderer, before
- * the game starts): OpenGL ES or Vulkan. It starts with the first device
- * (s2r_init from run_gl_init). When it cannot start, or later loses its GPU
- * device, the game stops and the launcher offers its next renderer (the
- * launcher's renderer failure policy: s2r_renderer_failed below); no other
- * renderer or driver takes over. The old Direct3D 9 -> GLES layer (d3d9_gl.c)
- * runs only when debug.s2.renderer=legacy asks for it. */
+ * the game starts): native OpenGL ES or native Vulkan (system, Mesa Turnip,
+ * or Mesa PanVK). With no JNI selection yet, including console bring-up, the
+ * session is native OpenGL ES. It starts with the first device (s2r_init from
+ * run_gl_init). When it cannot start, or later loses its GPU device, the game
+ * stops and the launcher offers its next renderer (s2r_renderer_failed); no
+ * other renderer or driver takes over inside this process. There is no
+ * Direct3D 9 GPU backend and no debug switch back to the old GLES layer. */
 #include "s2r_internal.h"
 #include "../host/d3d9_texcache.h"
 #include "s2r.h"
@@ -110,18 +111,38 @@ static void qa_failure_read(void)
         lost ? "GPU device loss at its first frame" : "start failure");
 }
 
-static int selected = S2R_BACKEND_NONE;   /* the launcher's choice */
+static int selected = S2R_BACKEND_GLES;   /* native OpenGL ES until JNI chooses GLES or Vulkan */
 static int active;                        /* the backend runs (render thread decided) */
 static s2r_device device;
 s2r_device *s2r_dev;
 static char cache_dir[600];
 
+/* Anything that is not native Vulkan is native OpenGL ES. Never the old layer. */
+static int s2r_native_backend(int backend)
+{
+    return backend == S2R_BACKEND_VULKAN ? S2R_BACKEND_VULKAN : S2R_BACKEND_GLES;
+}
+
+/* Launcher ids: 1 OpenGL ES, 2 Vulkan on the system driver, 3 Mesa Turnip,
+ * 4 Mesa PanVK. 0 is the retired legacy id and is native OpenGL ES as well.
+ * Returns 0 when mode is outside 0..4 and does not write *vk_kind. */
+static int s2r_jni_mode_backend(int mode, int *vk_kind)
+{
+    if (mode < 0 || mode > 4) return 0;
+    if (mode >= 2) {
+        *vk_kind = mode == 3 ? S2R_VK_TURNIP : mode == 4 ? S2R_VK_PANVK : S2R_VK_SYSTEM;
+        return S2R_BACKEND_VULKAN;
+    }
+    *vk_kind = S2R_VK_SYSTEM;
+    return S2R_BACKEND_GLES;
+}
+
 int s2r_on(void) { return active; }
 int s2r_selected_backend(void) { return selected; }
-void s2r_set_mode(int backend) { selected = backend; }
+void s2r_set_mode(int backend) { selected = s2r_native_backend(backend); }
 const char *s2r_backend_name(int backend)
 {
-    return backend == S2R_BACKEND_VULKAN ? "Vulkan" : backend == S2R_BACKEND_GLES ? "OpenGL ES" : "the GLES layer";
+    return backend == S2R_BACKEND_VULKAN ? "Vulkan" : "OpenGL ES";
 }
 const char *s2r_cache_dir(void) { return cache_dir; }
 
@@ -147,21 +168,30 @@ void s2r_gpu_stats(uint64_t *textures, uint64_t *texture_bytes, uint64_t *surfac
     *programs = runtime;
 }
 
-/* debug.s2.renderer=legacy|gles|vulkan|vulkan-turnip|vulkan-panvk (or the old turnip|panvk) overrides the launcher (development A/B runs;
-   turnip and panvk: the native Vulkan renderer on that app-local driver). */
+/* debug.s2.renderer=gles|vulkan|vulkan-turnip|vulkan-panvk (or the old turnip|panvk)
+ * overrides the launcher for development A/B runs. "legacy" and any other
+ * string do not: they leave the launcher's native backend in place. */
 static int property_override(int launcher)
 {
     char v[92] = "";
     __system_property_get("debug.s2.renderer", v);
-    if (!strcmp(v, "legacy")) return S2R_BACKEND_NONE;
-    if (!strcmp(v, "gles")) return S2R_BACKEND_GLES;
-    int turnip = !strcmp(v, "vulkan-turnip") || !strcmp(v, "turnip");
-    int panvk = !strcmp(v, "vulkan-panvk") || !strcmp(v, "panvk");
-    if (!strcmp(v, "vulkan") || turnip || panvk) {
-        s2r_set_vk_kind(turnip ? S2R_VK_TURNIP : panvk ? S2R_VK_PANVK : S2R_VK_SYSTEM);
-        return S2R_BACKEND_VULKAN;
+    int backend = launcher;
+    int vk_kind = -1;
+    if (!strcmp(v, "gles")) backend = S2R_BACKEND_GLES;
+    else {
+        int turnip = !strcmp(v, "vulkan-turnip") || !strcmp(v, "turnip");
+        int panvk = !strcmp(v, "vulkan-panvk") || !strcmp(v, "panvk");
+        if (!strcmp(v, "vulkan") || turnip || panvk) {
+            vk_kind = turnip ? S2R_VK_TURNIP : panvk ? S2R_VK_PANVK : S2R_VK_SYSTEM;
+            backend = S2R_BACKEND_VULKAN;
+        }
     }
-    return launcher;
+    backend = s2r_native_backend(backend);
+    if (vk_kind >= 0) s2r_set_vk_kind(vk_kind);
+    if (v[0] && strcmp(v, "gles") && strcmp(v, "vulkan") && strcmp(v, "vulkan-turnip") && strcmp(v, "turnip")
+        && strcmp(v, "vulkan-panvk") && strcmp(v, "panvk"))
+        S2R_LOG("debug.s2.renderer=%s is not a native renderer and is ignored; staying on %s", v, s2r_backend_name(backend));
+    return backend;
 }
 
 int s2r_init(d3d_device *mirror)
@@ -171,10 +201,6 @@ int s2r_init(d3d_device *mirror)
     if (tried) return 0;
     tried = 1;
     selected = property_override(selected);
-    if (selected == S2R_BACKEND_NONE) {
-        S2R_LOG("the Direct3D 9 -> GLES layer renders this session");
-        return 0;
-    }
     memset(&device, 0, sizeof device);
     device.dev = mirror;
     device.backend_kind = selected;
@@ -684,7 +710,9 @@ int s2r_read_rgba(d3d_surface *s, const uint32_t *rect, float *out)
     uint32_t count = (rect[2] - rect[0]) * (rect[3] - rect[1]);
     /* the GPU layout is the D3D format's GL layout (d3d_format_convert's output) */
     GLenum format = s->fmt->format, type = s->fmt->type;
-    if (s->fmt->conv == CONV_BGRA_TO_RGBA || (img->render_target && (s->format == 21 || s->format == 22 || s->format == 35)))
+    /* R8G8B8 uploads widen to RGBA8; decode the stored stride, retaining its BGR swizzle. */
+    if ((img->gpu == S2R_GPU_RGBA8 && format == GL_RGB && type == GL_UNSIGNED_BYTE) ||
+        s->fmt->conv == CONV_BGRA_TO_RGBA || (img->render_target && (s->format == 21 || s->format == 22 || s->format == 35)))
         format = GL_RGBA;
     d3d_gl_layout_to_rgba(format, type, buf, count, out);
     free(buf);
@@ -748,20 +776,23 @@ void s2r_present(d3d_device *d, uint64_t game_cpu_ns, uint64_t game_wait_ns, uin
 }
 
 /* ------------------------------------------------------------------ JNI */
-/* GameActivity, before nativeStart: the launcher's renderer (0 the old GLES
- * layer, 1 native OpenGL ES, 2 native Vulkan on the system driver, 3 on Mesa
- * Turnip, 4 on Mesa PanVK), where the APK's libraries were extracted (the
- * app-local drivers and adrenotools), the app cache (program binaries, SPIR-V,
- * the Vulkan pipeline cache). */
+/* GameActivity, before nativeStart: the launcher's renderer (0 retired legacy
+ * id, now native OpenGL ES; 1 native OpenGL ES; 2 native Vulkan on the system
+ * driver; 3 on Mesa Turnip; 4 on Mesa PanVK), where the APK's libraries were
+ * extracted (the app-local drivers and adrenotools), the app cache (program
+ * binaries, SPIR-V, the Vulkan pipeline cache). An id outside 0..4 does not
+ * change the selection or the Vulkan driver. */
 JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeRenderer(JNIEnv *env, jclass type, jint mode,
     jstring library_dir, jstring cache)
 {
     (void)type;
-    if (mode < 0 || mode > 4 || (void_android_game_started && void_android_game_started())) return;
+    int vk_kind = S2R_VK_SYSTEM;
+    int backend = s2r_jni_mode_backend(mode, &vk_kind);
+    if (!backend || (void_android_game_started && void_android_game_started())) return;
     port_renderer_failure_init();   /* after Launch.attach: the record's path and PORT_RENDERER */
-    selected = mode >= 2 ? S2R_BACKEND_VULKAN : mode == 1 ? S2R_BACKEND_GLES : S2R_BACKEND_NONE;
+    selected = backend;
     const char *dir = library_dir ? (*env)->GetStringUTFChars(env, library_dir, NULL) : NULL;
-    s2r_set_vk_driver(mode == 3 ? S2R_VK_TURNIP : mode == 4 ? S2R_VK_PANVK : S2R_VK_SYSTEM, dir);
+    s2r_set_vk_driver(vk_kind, dir);
     if (dir) (*env)->ReleaseStringUTFChars(env, library_dir, dir);
     if (cache) {
         const char *c = (*env)->GetStringUTFChars(env, cache, NULL);
@@ -775,14 +806,15 @@ JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeRenderer(JNIEnv *e
 /* The app's private cache folder (empty before nativeRenderer): the GLES program binaries go there too. */
 const char *void_app_cache_dir(void) { return cache_dir; }
 
-/* The renderer this session draws with once the device exists (-1 before): 0 the old GLES layer, 1 native GLES,
+/* -1 until a device and a live backend both exist. Then 1 native OpenGL ES,
  * 2 Vulkan on the system driver, 3 on Turnip, 4 on PanVK. */
 JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeRendererActive(JNIEnv *env, jclass type)
 {
     (void)env; (void)type;
-    if (!g_d3d_device) return -1;
-    if (!active) return 0;
-    if (device.backend_kind != S2R_BACKEND_VULKAN) return 1;
-    int driver = s2r_vk_active_driver();
-    return driver == S2R_VK_TURNIP ? 3 : driver == S2R_VK_PANVK ? 4 : 2;
+    if (!g_d3d_device || !active) return -1;
+    if (device.backend_kind == S2R_BACKEND_VULKAN) {
+        int driver = s2r_vk_active_driver();
+        return driver == S2R_VK_TURNIP ? 3 : driver == S2R_VK_PANVK ? 4 : 2;
+    }
+    return 1;
 }

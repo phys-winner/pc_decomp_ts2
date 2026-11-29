@@ -494,7 +494,11 @@ final class Install {
     /** Swaps a finished "<target>.part" in: the old target moves aside first and goes last. */
     static void commit(File staged, File target) throws IOException {
         File old = new File(target.getPath() + OLD);
-        if (old.exists()) delete(old);
+        if (old.exists()) {
+            if (!target.exists()) {
+                if (!old.renameTo(target)) throw new Failure(Failure.READ_ONLY, old.getPath());
+            } else throw new Failure(Failure.READ_ONLY, old.getPath());
+        }
         boolean had = target.exists();
         if (had && !target.renameTo(old)) throw new Failure(Failure.READ_ONLY, target.getPath());
         if (!staged.renameTo(target)) {
@@ -580,7 +584,7 @@ final class Install {
                     if (!parent.isDirectory() && !parent.mkdirs()) throw new Failure(Failure.READ_ONLY, parent.getPath());
                     CRC32 crc = new CRC32();
                     long written = 0;
-                    try (InputStream in = zip.open(e); OutputStream o = new FileOutputStream(out)) {
+                    try (InputStream in = zip.open(e); FileOutputStream o = new FileOutputStream(out)) {
                         for (int n; (n = in.read(buffer)) > 0;) {
                             check();
                             o.write(buffer, 0, n);
@@ -588,6 +592,7 @@ final class Install {
                             written += n;
                             done += n;
                         }
+                        o.getFD().sync();
                     }
                     if (written != e.size || crc.getValue() != e.crc) throw new Failure(Failure.CORRUPT, path);
                     if (e.time > 0) out.setLastModified(e.time);
@@ -642,12 +647,13 @@ final class Install {
                     File in = new File(source, path), out = new File(staged, path);
                     File parent = out.getParentFile();
                     if (!parent.isDirectory() && !parent.mkdirs()) throw new Failure(Failure.READ_ONLY, parent.getPath());
-                    try (InputStream i = new FileInputStream(in); OutputStream o = new FileOutputStream(out)) {
+                    try (InputStream i = new FileInputStream(in); FileOutputStream o = new FileOutputStream(out)) {
                         for (int n; (n = i.read(buffer)) > 0;) {
                             check();
                             o.write(buffer, 0, n);
                             done += n;
                         }
+                        o.getFD().sync();
                     }
                     out.setLastModified(in.lastModified());
                     ++itemsDone;

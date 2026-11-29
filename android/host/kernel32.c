@@ -1069,6 +1069,22 @@ WINAPI_EXPORT(K32, GetVersionExA, 1)
     return 1;
 }
 
+WINAPI_EXPORT(K32, GetSystemPowerStatus, 1)
+{
+    uint32_t out = ARG(0);
+    if (!out) { void_set_last_error(87); return 0; }
+    /* SYSTEM_POWER_STATUS has the 12-byte Win32 layout on either host ABI. Until battery
+     * telemetry is bridged, report the documented unknown values.
+     * https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-system_power_status */
+    MEM8(out) = 255;             /* ACLineStatus: unknown */
+    MEM8(out + 1) = 255;         /* BatteryFlag: unknown */
+    MEM8(out + 2) = 255;         /* BatteryLifePercent: unknown */
+    MEM8(out + 3) = 0;           /* Reserved1 / SystemStatusFlag */
+    MEM32(out + 4) = UINT32_MAX; /* remaining lifetime: unknown */
+    MEM32(out + 8) = UINT32_MAX; /* full lifetime: unknown */
+    return 1;
+}
+
 WINAPI_EXPORT(K32, GetSystemInfo, 1)
 {
     uint32_t out = ARG(0);
@@ -1108,6 +1124,7 @@ WINAPI_EXPORT(K32, IsProcessorFeaturePresent, 1)
 WINAPI_EXPORT(K32, GetSystemDirectoryA, 2) { return void_utf8_to_ga("C:\\Windows\\system32", ARG(0), ARG(1)); }
 WINAPI_EXPORT(K32, GetSystemDirectoryW, 2) { return void_utf8_to_gw("C:\\Windows\\system32", ARG(0), ARG(1)); }
 WINAPI_EXPORT(K32, GetWindowsDirectoryA, 2) { return void_utf8_to_ga("C:\\Windows", ARG(0), ARG(1)); }
+WINAPI_EXPORT(K32, GetWindowsDirectoryW, 2) { return void_utf8_to_gw("C:\\Windows", ARG(0), ARG(1)); }
 WINAPI_EXPORT(K32, GetComputerNameA, 2) { void_utf8_to_ga("ANDROID", ARG(0), MEM32(ARG(1))); MEM32(ARG(1)) = 7; return 1; }
 
 WINAPI_EXPORT(K32, MulDiv, 3)

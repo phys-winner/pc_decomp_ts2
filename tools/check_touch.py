@@ -9,8 +9,11 @@ STUBS = {'android/content/Context.java': 'package android.content; public class 
                                  'android.content.res.Resources getResources(){return new '
                                  'android.content.res.Resources();}}',
  'android/content/res/Resources.java': 'package android.content.res; public class Resources { public '
+                                       'Configuration getConfiguration(){return new Configuration();} public '
                                        'android.util.DisplayMetrics getDisplayMetrics() { return new '
                                        'android.util.DisplayMetrics(); } }',
+ 'android/content/res/Configuration.java': 'package android.content.res; public class Configuration {public java.util.List<java.util.Locale> getLocales(){return java.util.Collections.singletonList(java.util.Locale.US);}}',
+ 'android/util/Log.java': 'package android.util; public class Log {public static int i(String tag,String message){return 0;}}',
  'android/util/DisplayMetrics.java': 'package android.util; public class DisplayMetrics { public float '
                                      'density=1; }',
  'android/os/Looper.java': 'package android.os; public class Looper { public static Looper '
@@ -156,6 +159,7 @@ STUBS.update({
 STUBS['android/view/View.java']=STUBS['android/view/View.java'].replace('protected void onDraw(', 'public void announceForAccessibility(CharSequence text){} protected void onDraw(')
 STUBS['android/view/View.java']=STUBS['android/view/View.java'].replace('protected void onDraw(', 'public static final int IMPORTANT_FOR_ACCESSIBILITY_NO=2;public void setImportantForAccessibility(int mode){} protected void onDraw(')
 STUBS['org/sims2/port/GamePreferences.java']=STUBS['org/sims2/port/GamePreferences.java'].replace('static boolean swipes=', '''static boolean tools,floorHint;
+static boolean heightButtons=true;static boolean objectHeightButtons(){return heightButtons;}static void objectHeightButtons(boolean value){heightButtons=value;}
 static boolean showGameTools(){return tools;}static void showGameTools(boolean value){tools=value;}
 static boolean floorHintShown(){return floorHint;}static void markFloorHintShown(){floorHint=true;}
 static boolean swipes=''')
@@ -197,9 +201,25 @@ public class GameActivity extends ActivityBase {
  static WorldTarget[] worldTargets,shownTargets;
  static java.util.function.Consumer<WorldTarget> chooseTarget;
  static boolean confirmTarget=true;
- static int pickedRadius;
+ static int pickedRadius,targetQueries,csClicks,csWheel,csCancels;
+ static float csX,csY;
+ static boolean nativeCsPoint(float x,float y,int detents,long epoch){
+  assert epoch==layoutEpoch;
+  csX=x;csY=y;if(detents==0)csClicks++;else csWheel+=detents;return true;
+ }
+ static void nativeCsCancelPoint(){csCancels++;}
+ static int csDragId,csDragKey,csPan,csOrbit,csEnd,csAbort,csMoves,csYaw,csPitch;
+ static int nativeCsDragBegin(int key,float x,float y,long epoch){
+  assert epoch==layoutEpoch&&csDragKey==0;
+  csDragKey=key;if(key==2)csPan++;else if(key==4)csOrbit++;else throw new AssertionError();return ++csDragId;
+ }
+ static void nativeCsDragSample(int id,int phase,float x,float y,float dx,float dy){
+  assert id==csDragId&&csDragKey!=0;
+  if(phase==3){csMoves++;if(dx!=0)csYaw++;if(dy!=0)csPitch++;}
+  else {if(phase==5)csEnd++;else{assert phase==6;csAbort++;}csDragKey=0;}
+ }
  static WorldTarget[] nativeTouchTargets(float x,float y,int radius){
-  pickedRadius=radius;
+  targetQueries++;pickedRadius=radius;
   if((nativeTouchHitKind(x,y)&3)!=2)return null;
   int px=Math.round(x*2400),py=Math.round(y*1080);
   return worldTargets!=null?worldTargets:new WorldTarget[]{new WorldTarget(px,py,px,py,0,new byte[0])};
@@ -217,6 +237,12 @@ public class GameActivity extends ActivityBase {
   rotateCalls++;rotateToken=tok;rotateContext=mode;rotateSize=size;rotateEpoch=epoch;rotateX=xx;rotateY=yy;
   if(!selectedObject||tok!=nativeTouchToolToken()||mode!=context||size!=gameSize||epoch!=layoutEpoch||kind!=2)return 4;
   if((rotateReply&255)==2)rotationEffects++;return rotateReply;
+ }
+ static boolean heightCapable=true;static int heightCalls,heightDirection;static long heightReply=2;
+ static boolean nativeTouchObjectHeightCapable(long token){return heightCapable&&selectedObject&&token==nativeTouchToolToken();}
+ static long nativeTouchHeightObject(float x,float y,long token,int mode,long size,long epoch,int direction){
+  assert nativeTouchObjectHeightCapable(token);assert size==gameSize&&epoch==layoutEpoch&&mode==context;
+  heightCalls++;heightDirection=direction;return heightReply;
  }
  static long nativeTouchRotateObjectStatus(int serial){rotatePolls++;rotatePollSerial=serial;return rotateStatus;}
  static int fillKind,fillCalls,fillPolls,fillPollSerial,fillEffects;static float fillX,fillY;
@@ -262,8 +288,9 @@ public class GameActivity extends ActivityBase {
  static Object currentSurface;static int surfaceCalls,pauseCalls;static boolean paused;
  static void nativeSurface(Object s){currentSurface=s;surfaceCalls++;layoutEpoch++;}static void nativePause(boolean b){contactEvents.add("pause:"+b+":"+cameraContact);paused=b;pauseCalls++;if(b)layoutEpoch++;}
  static GameActivity active;boolean started=true,firstFrame;float preferredRefreshRate=120;
- GamepadLayer gamepad;TouchLayer touch=new TouchLayer(this);android.os.Handler controlHandler=new android.os.Handler(android.os.Looper.getMainLooper());Runnable updateControls=()->{};
+ GamepadLayer gamepad;TouchLayer touch=new TouchLayer(this,false);android.os.Handler controlHandler=new android.os.Handler(android.os.Looper.getMainLooper());Runnable updateControls=()->{};
  AlertDialog settingsDialog,textDialog,languageDialog,cheatDialog;EditText textEditor;TextView scaleStatus;int textSerial,desiredScale,lastSubmittedScale,cheatSerial;boolean scaleRequested;String textDraft="";
+ LinearLayout heightControls;Button raiseButton,lowerButton;Runnable heightRepeat;
  LinearLayout objectControls,targetRadiusTextPanel;TextView objectCost,targetRadiusHint;Button rotateButton,placeButton,cancelButton,helpButton,toolsButton;FrameLayout root=new FrameLayout(this),toolMenu,targetRadiusPanel;int toolMenuContext;long toolMenuSize,toolMenuEpoch;
  CheckBox testingCheats;
  LinearLayout photoControls;View fpsOverlay;
@@ -280,10 +307,54 @@ public class TouchCheck {
  static MotionEvent one(int a,float x,float y){return event(a,0,new int[]{7},new float[]{x},new float[]{y});}
  static MotionEvent two(int a,int i,float x,float y,float xx,float yy){return event(a,i,new int[]{7,19},new float[]{x,xx},new float[]{y,yy});}
  static MotionEvent three(int a,int i){return event(a,i,new int[]{7,19,31},new float[]{400,700,1000},new float[]{400,400,400});}
- static TouchLayer layer(int mode,int kind,int tool){GameActivity.context=mode;GameActivity.kind=kind;GameActivity.tool=tool;GameActivity.generation++;GameActivity.hitAt=null;GameActivity.onPick=null;GameActivity.fillKind=0;TouchLayer t=new TouchLayer(new android.content.Context());t.syncContext(mode);return t;}
+ static TouchLayer layer(int mode,int kind,int tool){GameActivity.context=mode;GameActivity.kind=kind;GameActivity.tool=tool;GameActivity.generation++;GameActivity.hitAt=null;GameActivity.onPick=null;GameActivity.fillKind=0;TouchLayer t=new TouchLayer(new android.content.Context(),false);t.syncContext(mode);return t;}
  static void tap(TouchLayer t,float x,float y){t.onTouchEvent(one(0,x,y));t.onTouchEvent(one(1,x,y));}
  static void clean(){Handler.advance(1000);assert !GameActivity.mouse&&!GameActivity.rightMouse;for(boolean b:GameActivity.keys)assert !b;}
  static void noExtra(TouchLayer t){t.releaseAll();clean();}
+ static void castawayPoints(){
+  GameActivity.context=TouchLayer.BUY;GameActivity.kind=2;GameActivity.tool=0;
+  TouchLayer t=new TouchLayer(new android.content.Context(),true);t.syncContext(TouchLayer.BUY);
+  int legacyTargets=GameActivity.targetQueries,legacyCamera=GameActivity.cameraCommands,mouse=GameActivity.clicks;
+  tap(t,1000,500);Handler.advance(50);
+  assert GameActivity.csClicks==1&&GameActivity.csX==1000f/2400&&GameActivity.csY==500f/1080;
+  // Castaway drag offers never call Legacy camera or send ordinary host RMB.
+  int contacts=GameActivity.contactEvents.size(),moves=GameActivity.moves;
+  for(int end:new int[]{1,3}){
+   t.onTouchEvent(one(0,1000,500));t.onTouchEvent(one(2,1020,500));t.onTouchEvent(one(end,1020,500));Handler.advance(50);
+   assert GameActivity.csClicks==1&&!GameActivity.rightMouse;
+  }
+  t.onTouchEvent(one(0,1000,500));t.onTouchEvent(two(5,1,1000,500,1200,500));
+  assert GameActivity.csPan==2&&GameActivity.csEnd==1&&GameActivity.csAbort==1&&GameActivity.csMoves==2;
+  // Constant-span pitch and twist share a native MMB gesture, not wheel
+  // detents. The remaining finger starts a new pan after its own slop.
+  t.onTouchEvent(two(2,0,1000,550,1200,550));
+  t.onTouchEvent(two(2,0,1100,450,1100,650));
+  t.onTouchEvent(two(2,0,1000,500,1200,500));assert GameActivity.csWheel==0;
+  t.onTouchEvent(two(6,1,1000,500,1200,500));
+  t.onTouchEvent(one(2,1030,510));t.onTouchEvent(one(1,1030,510));Handler.advance(50);
+  assert GameActivity.csOrbit==1&&GameActivity.csPan==3&&GameActivity.csEnd==3;
+  assert GameActivity.csYaw>0&&GameActivity.csPitch>0&&GameActivity.csDragKey==0;
+  t.onTouchEvent(one(0,1000,500));t.onTouchEvent(two(5,1,1000,500,1200,500));
+  t.onTouchEvent(two(2,0,990,500,1210,500));assert GameActivity.csWheel==0;
+  t.onTouchEvent(two(2,0,980,500,1220,500));assert GameActivity.csWheel==1;
+  assert GameActivity.csX==1100f/2400&&GameActivity.csY==500f/1080;
+  int cancels=GameActivity.csCancels;t.onTouchEvent(one(3,980,500));assert GameActivity.csCancels==cancels+1;
+  for(String e:GameActivity.contactEvents.subList(contacts,GameActivity.contactEvents.size()))assert !e.startsWith("button:"):e;
+  assert GameActivity.moves==moves&&GameActivity.targetQueries==legacyTargets&&GameActivity.cameraCommands==legacyCamera&&GameActivity.clicks==mouse;
+  GameActivity.kind=1;tap(t,900,500);Handler.advance(150);
+  assert GameActivity.clicks==mouse+1&&GameActivity.csClicks==1;
+  noExtra(t);
+  // CS text is an ordinary UI click followed by the shared editor request.
+  // Opening its Android overlay balances input without invoking world/camera work.
+  GameActivity.context=1;GameActivity.kind=17;
+  TouchLayer editor=new TouchLayer(new android.content.Context(),true);editor.syncContext(1);
+  int edits=GameActivity.textRequests,points=GameActivity.csClicks;
+  GameActivity.onTextRequest=()->{assert !GameActivity.mouse;editor.setBlocked(true);};
+  tap(editor,600,400);Handler.advance(139);assert GameActivity.textRequests==edits;
+  Handler.advance(1);assert GameActivity.textRequests==edits+1&&GameActivity.clicks==mouse+2;
+  assert GameActivity.csClicks==points&&GameActivity.targetQueries==legacyTargets&&GameActivity.cameraCommands==legacyCamera;
+  noExtra(editor);
+ }
  static void touchUx(){
   TouchLayer t=layer(128,1,0);GameActivity.events.clear();GameActivity.pickX=.5f;GameActivity.pickY=.5f;
   tap(t,1000,500);Handler.advance(50);
@@ -651,7 +722,7 @@ public class TouchCheck {
   // STARTED rotation disables Place and retains its original serial through an Activity handoff.
   t=layer(256,2,2);tap(t,600,500);GameActivity.rotateReply=(42L<<32)|1;GameActivity.rotateStatus=(42L<<32)|1;
   t.rotateObjectPreview();clicks=GameActivity.clicks;rotations=GameActivity.rotateCalls;t.placeObjectPreview();assert !t.canUseObjectPreview()&&GameActivity.clicks==clicks;
-  TouchLayer replacement=new TouchLayer(new android.content.Context());replacement.takePendingCommand(t);t.releaseAll();t.releaseLocal();
+  TouchLayer replacement=new TouchLayer(new android.content.Context(),false);replacement.takePendingCommand(t);t.releaseAll();t.releaseLocal();
   GameActivity.rotateStatus=(42L<<32)|2;replacement.pollCommands();assert GameActivity.rotateCalls==rotations&&!replacement.canUseObjectPreview();noExtra(replacement);GameActivity.rotateReply=2;
   // Known no-effect receipts leave a valid preview available for an explicit retry.
   for(int status:new int[]{4,5,6}){
@@ -1201,7 +1272,7 @@ public class TouchCheck {
   b.showTextEditor(.25f,.4f);calls=GameActivity.cancels;a.cancelTextSession();a.onWindowFocusChanged(false);assert GameActivity.cancels==calls;b.textDialog.cancel();
   android.view.Surface sa=new android.view.Surface(),sb=new android.view.Surface();a.surfaceCreated(()->sa);b.surfaceCreated(()->sb);assert GameActivity.currentSurface==sb;a.surfaceDestroyed(()->sa);assert GameActivity.currentSurface==sb;b.surfaceDestroyed(()->sb);assert GameActivity.currentSurface==null;
   b.onDestroy();GameActivity.active=null;
-  GameActivity failed=new GameActivity();failed.started=false;failed.touch=new TouchLayer(failed);GameActivity.active=failed;
+  GameActivity failed=new GameActivity();failed.started=false;failed.touch=new TouchLayer(failed,false);GameActivity.active=failed;
   int nativeCancels=GameActivity.cancels,nativeSurfaces=GameActivity.surfaceCalls,nativePauses=GameActivity.pauseCalls;
   failed.onWindowFocusChanged(false);failed.cancelTextSession();failed.surfaceCreated(()->sa);failed.surfaceDestroyed(()->sa);failed.onPause();failed.onDestroy();
   assert GameActivity.cancels==nativeCancels&&GameActivity.surfaceCalls==nativeSurfaces&&GameActivity.pauseCalls==nativePauses;
@@ -1209,6 +1280,7 @@ public class TouchCheck {
  static void platform(){
   GameActivity a=new GameActivity();a.createObjectControls(new FrameLayout(a));
   android.view.WindowInsets safe=new android.view.WindowInsets(80,0,5,12);a.applySafeInsets(safe);
+  FrameLayout.LayoutParams height=(FrameLayout.LayoutParams)a.heightControls.getLayoutParams();assert height.rightMargin==13&&height.topMargin==8;
   FrameLayout.LayoutParams p=(FrameLayout.LayoutParams)a.objectControls.getLayoutParams();assert p.leftMargin==80&&p.rightMargin==13&&p.bottomMargin==12;
   FrameLayout.LayoutParams help=(FrameLayout.LayoutParams)a.helpButton.getLayoutParams();assert help.width==52&&help.height==48&&help.gravity==(android.view.Gravity.RIGHT|android.view.Gravity.TOP);
   assert help.leftMargin==80&&help.rightMargin==13&&help.topMargin==8&&help.bottomMargin==12;
@@ -1228,7 +1300,62 @@ public class TouchCheck {
   android.view.Display display=new android.view.Display(m,m,new android.view.Display.Mode(2400,1080,59.94f),new android.view.Display.Mode(2400,1080,120),new android.view.Display.Mode(2400,1080,40),new android.view.Display.Mode(1920,1080,144),new android.view.Display.Mode(2400,1080,25));
   assert GameActivity.displayRates(display).equals("40,60,120");
  }
- public static void main(String[] args)throws Exception {touchUx();world();targetMenu();navigationMouseMoves();cameraContacts();pieDismiss();directTools();ui();multi();contextHold();widgetSwipes();cancelTap();settingsChord();floorGestures();gestureSafety();actualActivity();radialMenu();controller();objectPreview();objectRotation();catalogDrag();areaFill();commandHandoff();platform();System.out.println("Native-first touch PASS: guarded objectpreview/buttons/commit-once, kind6click-only, camera/tap2 distinction, mixed HUD/world pinches, pie off-item dismissal and slow item taps, held original buttons, remaining finger/rejoined pinch, UI hold right click and balanced cancellation, natural yaw, Escape order, pinned UI, Town0, CAS model/pan/3xzoom, batched motion, chooser swipes, three-finger floors, no gesture clicks, full text/scale, held-object twist/fill serial, Activity ownership, safe insets/rotation, QA profile validation and display rates");}
+ static void heightPickup(){
+  for(int change=0;change<7;change++){
+   TouchLayer t=layer(256,2,1);tap(t,600,500);Handler.advance(140);
+   if(change==0)GameActivity.context=512;
+   if(change==1)GameActivity.layoutEpoch++;
+   if(change==2)GameActivity.gameSize++;
+   if(change==3)android.view.View.width--;
+   if(change==4)android.view.View.height--;
+   if(change==5){t.setBlocked(true);t.setBlocked(false);}
+   if(change==6)t.releaseAll();
+   GameActivity.tool=2;GameActivity.generation++;
+   t.syncToolToken(GameActivity.nativeTouchToolToken());
+   assert !t.canUseObjectPreview():"Cancelled or stale Hand anchor must not be adopted";
+   t.releaseAll();clean();android.view.View.width=2400;android.view.View.height=1080;
+   GameActivity.gameSize=(1080L<<32)|2400;
+  }
+  for(int early=0;early<2;early++){
+   TouchLayer t=layer(256,2,1);tap(t,600,500);Handler.advance(50);
+   assert GameActivity.mouse;
+   if(early==0)Handler.advance(90);
+   GameActivity.tool=2;GameActivity.generation++;
+   t.syncToolToken(GameActivity.nativeTouchToolToken());
+   if(early==1){assert GameActivity.mouse;Handler.advance(90);}
+   assert t.canUseObjectPreview():"Hand pickup must provide the original world anchor";
+   int calls=GameActivity.heightCalls;t.heightObjectPreview(1);
+   assert GameActivity.heightCalls==calls+1&&GameActivity.heightDirection==1;
+   assert Math.round(GameActivity.x*2400)==600&&Math.round(GameActivity.y*1080)==500;
+   t.releaseAll();assert !t.canUseObjectPreview();clean();
+  }
+ }
+ static void heightButtons(){
+  GameActivity a=new GameActivity();GameActivity.active=a;GameActivity.context=256;GameActivity.tool=2;GameActivity.kind=2;
+  a.touch.syncContext(256);a.touch.syncToolToken(GameActivity.nativeTouchToolToken());
+  a.createObjectControls(a.root);tap(a.touch,600,500);a.refreshObjectControls();
+  assert a.heightControls.visibility==0&&a.raiseButton.enabled;
+  int calls=GameActivity.heightCalls;a.raiseButton.performClick();assert GameActivity.heightCalls==calls+1&&GameActivity.heightDirection==1;
+  a.lowerButton.performClick();assert GameActivity.heightCalls==calls+2&&GameActivity.heightDirection==-1;
+  GamePreferences.objectHeightButtons(false);a.refreshObjectControls();assert a.heightControls.visibility==8;
+  a.raiseButton.performClick();assert GameActivity.heightCalls==calls+2;GamePreferences.objectHeightButtons(true);
+  GameActivity.heightCapable=false;a.refreshObjectControls();assert a.heightControls.visibility==8;
+  a.touch.heightObjectPreview(1);assert GameActivity.heightCalls==calls+2;GameActivity.heightCapable=true;
+  a.refreshObjectControls();calls=GameActivity.heightCalls;
+  GameActivity.heightReply=(42L<<32)|1;a.raiseButton.performClick();assert GameActivity.heightCalls==calls+1;
+  a.touch.heightObjectPreview(1);assert GameActivity.heightCalls==calls+1;
+  GameActivity.rotateStatus=(42L<<32)|2;a.touch.pollCommands();assert a.touch.canUseObjectPreview();
+  GameActivity.heightReply=2;calls=GameActivity.heightCalls;
+  a.raiseButton.touchListener.touch(a.raiseButton,one(0,10,10));assert GameActivity.heightCalls==calls+1;
+  Handler.advance(399);assert GameActivity.heightCalls==calls+1;
+  Handler.advance(1);assert GameActivity.heightCalls==calls+2;
+  Handler.advance(150);assert GameActivity.heightCalls==calls+3;
+  a.raiseButton.touchListener.touch(a.raiseButton,one(1,10,10));Handler.advance(600);assert GameActivity.heightCalls==calls+3;
+  a.lowerButton.touchListener.touch(a.lowerButton,one(0,10,10));calls=GameActivity.heightCalls;
+  GameActivity.generation++;Handler.advance(400);assert GameActivity.heightCalls==calls&&a.heightRepeat==null;
+  GameActivity.context=128;a.refreshObjectControls();assert a.heightControls.visibility==8;
+ }
+ public static void main(String[] args)throws Exception {heightPickup();heightButtons();castawayPoints();touchUx();world();targetMenu();navigationMouseMoves();cameraContacts();pieDismiss();directTools();ui();multi();contextHold();widgetSwipes();cancelTap();settingsChord();floorGestures();gestureSafety();actualActivity();radialMenu();controller();objectPreview();objectRotation();catalogDrag();areaFill();commandHandoff();platform();System.out.println("Native-first touch PASS: guarded objectpreview/buttons/commit-once, kind6click-only, camera/tap2 distinction, mixed HUD/world pinches, pie off-item dismissal and slow item taps, held original buttons, remaining finger/rejoined pinch, UI hold right click and balanced cancellation, natural yaw, Escape order, pinned UI, Town0, CAS model/pan/3xzoom, batched motion, chooser swipes, three-finger floors, no gesture clicks, full text/scale, held-object twist/fill serial, Activity ownership, safe insets/rotation, QA profile validation and display rates");}
 }
 '''
 
@@ -1247,6 +1374,7 @@ def main():
     native=NATIVE
     for signature in ['static final class WorldTarget','static void touchObjectControlsChanged(','private Button objectButton(',
                       'private void createObjectControls(','private android.graphics.drawable.GradientDrawable objectControlBackground(','private TextView targetRadiusText(','private void positionTargetRadiusControls(','private void refreshObjectControls(',
+                      'private void stopHeightRepeat(','private void bindHeightButton(',
                       'private boolean canUsePhotoControls(','private void photoKey(',
                       'private boolean toolMenuValid(','private void closeToolMenu(','private void showToolMenu(',
                       'private void applySafeInsets(','static String userdataName(','static String displayRates(',
@@ -1274,7 +1402,10 @@ final class WorldTargetMenu extends FrameLayout {
     native+='void claim(){'+activity[start:end]+'}\n}\n'
     STUBS['org/sims2/port/GamepadLayer.java']='package org.sims2.port;class GamepadLayer{void release(){}void setEnabledInput(boolean b){}'+method((ROOT/'android/app/src/org/sims2/port/GamepadLayer.java').read_text(), 'static float normalize(')+'}'
     STUBS['android/hardware/input/InputManager.java']='package android.hardware.input;public class InputManager{public void unregisterInputDeviceListener(Object o){}}'
-    STUBS['org/sims2/port/launcher/PortOptions.java']='package org.sims2.port.launcher;public class PortOptions{public static void append(android.content.Context c,android.widget.LinearLayout l,Object launch){}}'
+    STUBS['org/sims2/port/launcher/PortOptions.java']='package org.sims2.port.launcher;public class PortOptions{public static void append(android.content.Context c,android.widget.LinearLayout l,Object launch,String summary){}}'
+    STUBS['android/view/View.java']=STUBS['android/view/View.java'].replace('public void setEnabled(', 'public int getVisibility(){return visibility;}public boolean pressed;public void setPressed(boolean value){pressed=value;}public interface Touch{boolean touch(View v,android.view.MotionEvent e);}public Touch touchListener;public void setOnTouchListener(Touch listener){touchListener=listener;}public void setEnabled(')
+    STUBS['android/text/format/Formatter.java']='package android.text.format;public class Formatter{public static String formatFileSize(android.content.Context c,long n){return Long.toString(n);}}'
+    native=native.replace(' LinearLayout heightControls;', ' Object neighborhoodSession;static boolean nativeNeighborhoodActive(boolean interaction){return true;}android.content.Context strings=this;static class NeighborhoodBackup{static class Manifest{long bytes,time;}}java.util.List<NeighborhoodBackup.Manifest> neighborhoodGenerations=java.util.Collections.emptyList();boolean isCastaway(){return false;} LinearLayout heightControls;')
     sources={**STUBS,'org/sims2/port/GameActivity.java':native,'org/sims2/port/TouchCheck.java':CHECK}
     style=ET.parse(ROOT/'android/app/res/values/styles.xml').getroot().find("style[@name='PortDialog']")
     assert style is not None and style.attrib['parent']=='android:style/Theme.Material.Light.Dialog.Alert'

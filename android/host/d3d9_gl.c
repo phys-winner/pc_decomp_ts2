@@ -1164,7 +1164,8 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
         if(ui_filters[slot].program!=current_gl_program){
             ui_filters[slot].program=current_gl_program;ui_filters[slot].location=glGetUniformLocation(current_gl_program,"vpUiFilter");ui_filters[slot].value=-99;
         }
-        int value=d->ui_draw?3:-1;
+        /* Nested portrait render-to-texture draws retain ordinary sampling. */
+        int value=d->ui_draw && d->rt[0] == d->backbuffer ? 3 : -1;
         if(ui_filters[slot].location>=0&&ui_filters[slot].value!=value){glUniform1i(ui_filters[slot].location,value);ui_filters[slot].value=value;}
     }
     uint32_t hud = 0;

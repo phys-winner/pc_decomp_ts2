@@ -20,31 +20,49 @@
  * its thread) runs unchanged. DirectSound itself is not provided any more. */
 #include "host.h"
 
+#ifdef S2_CASTAWAY_AUDIO
+#define SND_ADDRESS(legacy, castaway) castaway
+#define sub_A00E9ACB sub_01070E5C
+#define sub_A00E9C68 sub_01071024
+#define sub_A00E98CB sub_01070C5C
+#define sub_A00E9931 sub_01070CC2
+#define sub_A00E9E0D sub_01071217
+#define sub_A00EA0DD sub_010714E7
+#define sub_A00E9ACB_lifted sub_01070E5C_lifted
+#define sub_A00E9C68_lifted sub_01071024_lifted
+#define sub_A00E98CB_lifted sub_01070C5C_lifted
+#define sub_A00E9931_lifted sub_01070CC2_lifted
+#define sub_A00E9E0D_lifted sub_01071217_lifted
+#define sub_A00EA0DD_lifted sub_010714E7_lifted
+#else
+#define SND_ADDRESS(legacy, castaway) legacy
+#endif
+
 /* SND state. The configuration (156 bytes at 0xA10FE9BC) is restored from a
  * snapshot taken when it was last applied (0xA10FEA6C) whenever it is applied
  * again while SND is open: the output's rate and channels go into both. */
-#define SND_CONFIG        0xA10FE9BCu
-#define SND_SNAPSHOT      0xA10FEA6Cu
+#define SND_CONFIG        SND_ADDRESS(0xA10FE9BCu, 0x01471114u)
+#define SND_SNAPSHOT      SND_ADDRESS(0xA10FEA6Cu, 0x014711C4u)
 #define SNAPSHOT(field)   (SND_SNAPSHOT + ((field) - SND_CONFIG))
-#define SND_RATE_MIN      0xA10FE9A0u   /* u16, 11025 */
-#define SND_RATE_MAX      0xA10FE9A2u   /* u16, 48000 */
-#define SND_RATE          0xA10FE9C6u   /* u16, 44100 by default */
-#define SND_VOICES        0xA10FE9CAu   /* u8 */
-#define SND_CHANNELS      0xA10FE9DFu   /* u8: main channels */
-#define SND_LFE           0xA10FE9E0u   /* u8: a low-frequency channel */
-#define SND_THREAD_RUN    0xA10FE995u   /* u8: the service thread keeps running */
-#define SND_THREAD_ALIVE  0xA10FE994u   /* u8: cleared as it exits (its stop spins on it) */
-#define SND_SERVICE_PRE   0xA10FEBC0u   /* optional hooks around a service; nothing sets them */
-#define SND_SERVICE_POST  0xA10FEBC4u
-#define SND_DS_PRIMARY    0xA10FEC3Cu   /* the driver's DirectSound buffers: stay NULL */
-#define SND_DS_BUFFER     0xA10FEC40u
-#define SND_LOCK          0xA10FEBD4u   /* the HANDLE of SND's lock, a Win32 mutex */
+#define SND_RATE_MIN      SND_ADDRESS(0xA10FE9A0u, 0x014710F8u)   /* u16, 11025 */
+#define SND_RATE_MAX      SND_ADDRESS(0xA10FE9A2u, 0x014710FAu)   /* u16, 48000 */
+#define SND_RATE          SND_ADDRESS(0xA10FE9C6u, 0x0147111Eu)   /* u16, 44100 by default */
+#define SND_VOICES        SND_ADDRESS(0xA10FE9CAu, 0x01471122u)   /* u8 */
+#define SND_CHANNELS      SND_ADDRESS(0xA10FE9DFu, 0x01471137u)   /* u8: main channels */
+#define SND_LFE           SND_ADDRESS(0xA10FE9E0u, 0x01471138u)   /* u8: a low-frequency channel */
+#define SND_THREAD_RUN    SND_ADDRESS(0xA10FE995u, 0x0147133Du)   /* u8: the service thread keeps running */
+#define SND_THREAD_ALIVE  SND_ADDRESS(0xA10FE994u, 0x0147133Cu)   /* u8: cleared as it exits (its stop spins on it) */
+#define SND_SERVICE_PRE   SND_ADDRESS(0xA10FEBC0u, 0x01471318u)   /* optional hooks around a service */
+#define SND_SERVICE_POST  SND_ADDRESS(0xA10FEBC4u, 0x0147131Cu)
+#define SND_DS_PRIMARY    SND_ADDRESS(0xA10FEC3Cu, 0x0147138Cu)   /* the driver's DirectSound buffers: stay NULL */
+#define SND_DS_BUFFER     SND_ADDRESS(0xA10FEC40u, 0x01471390u)
+#define SND_LOCK          SND_ADDRESS(0xA10FEBD4u, 0x014713F0u)   /* HANDLE of SND's Win32 mutex */
 
-#define SND_MIXER_INIT    0xA00EC268u   /* cdecl (params *): rate, voice callback, voices, channels */
-#define SND_MIXER_FREE    0xA00EBEB1u
-#define SND_VOICE_DONE    0xA00EB551u   /* the voice callback the PC driver hands the mixer */
-#define SND_RENDER        0xA00E99A4u   /* cdecl (int16 **out, frames): whole 16-frame blocks */
-#define SND_SERVICE       0xA00EA0CCu   /* SND's lock, the fill (0xA00E9E0D), the unlock */
+#define SND_MIXER_INIT    SND_ADDRESS(0xA00EC268u, 0x01073DD6u)   /* cdecl (params *) */
+#define SND_MIXER_FREE    SND_ADDRESS(0xA00EBEB1u, 0x010738CCu)
+#define SND_VOICE_DONE    SND_ADDRESS(0xA00EB551u, 0x01072DD2u)   /* callback handed to the mixer */
+#define SND_RENDER        SND_ADDRESS(0xA00E99A4u, 0x01070D35u)   /* cdecl (int16 **out, frames) */
+#define SND_SERVICE       SND_ADDRESS(0xA00EA0CCu, 0x010714D6u)   /* SND's lock/fill/unlock */
 
 /* probe(u8 *max_channels, u8 formats[4]) -> 0: mono and stereo. */
 void sub_A00E9ACB_lifted(void);
@@ -174,9 +192,11 @@ void sub_A00EA0DD(void)
 }
 
 /* dsound.dll #1. Its only caller was SND's PC driver, native above. */
+#ifndef S2_CASTAWAY_AUDIO
 WINAPI_ORDINAL("dsound.dll", DirectSoundCreate, 1, 3)
 {
     void_log("[snd] DirectSoundCreate from %08X: DirectSound is not provided", g_cur_func);
     if (ARG(1) && void_vm_writable(ARG(1), 4)) MEM32(ARG(1)) = 0;
     return 0x88780078u;                 /* DSERR_NODRIVER */
 }
+#endif

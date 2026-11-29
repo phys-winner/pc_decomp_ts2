@@ -40,6 +40,8 @@ static uint64_t token=0x100000002ull;
 static unsigned cases,turns,stops,allocs,frees,destructs,mode,held_key,tracker_refs;
 static _Atomic unsigned cas_pan_epoch;
 static unsigned constructed,destroyed,handler_calls;
+static uint32_t height_trace_object,height_reposition_tool;static double height_trace_value;
+static _Atomic uint32_t preview_object;
 static int delta,expected_turn=-2;
 static const char *touch_type(uint32_t object);
 uint32_t g_icall_trace[ICALL_TRACE_SIZE],g_icall_from[ICALL_TRACE_SIZE];
@@ -70,10 +72,15 @@ static void model_turn(void){
  if(mode==9){MEM32(tool_handler+0x20)=0x14000;token+=0x100000000ull;MEM32(0x13008)=1;}
  g_eax=1;g_esp+=8;
 }
-static void model_point(void){g_eax=1;g_esp+=8;}
+static void model_point(void){if(height_reposition_tool&&MEM32(0x15054)==3&&memcmp(GPTR(ARG(0)),GPTR(0x15060),12))bad=113;g_eax=1;g_esp+=8;}
 static void model_valid(void){g_eax=1;g_esp+=8;}
 static void model_snap(void){memcpy(GPTR(ARG(0)),GPTR(ARG(1)),12);g_eax=ARG(0);g_esp+=12;}
 static void model_destroy(void){if(g_ecx!=0x13000||ARG(0)!=1||MEM32(0x13008))bad=96;++destructs;g_esp+=8;}
+static unsigned height_flags,height_sets;
+static float held_height;
+static void height_field(void){if(g_ecx!=0x18000||ARG(0)!=0x52)bad=110;g_eax=height_flags;g_esp+=8;}
+static void height_get(void){if(g_ecx!=0x18000)bad=111;fp_push((double)held_height);g_esp+=4;}
+static void height_set(void){if(g_ecx!=0x18000||height_reposition_tool!=0x13000)bad=112;uint32_t bits=ARG(0);memcpy(&held_height,&bits,4);++height_sets;g_eax=1;g_esp+=8;}
 static void geometry(void){g_eax=0;g_esp+=4;} /* cdecl2; caller removes8 */
 int _setjmp(jmp_buf env){(void)env;return 0;} /* normal returns only; no throw claim */
 void void_lift_trap(uint32_t a,const char *s){(void)a;(void)s;bad=97;}
@@ -88,6 +95,7 @@ static void reset(unsigned m){
  MEM32(win_manager+0x44)=0x12000;MEM32(0x12000)=0x17000;MEM32(0x170BC)=0x704;
  MEM32(tool_handler+0x20)=0x13000;MEM32(0x13000)=0xA0DE83FC;MEM32(0x13008)=1;MEM32(0x13064)=0x15000;
  MEM32(0x130A0)=2;MEM32(0x15054)=1;MEM32(0x1505C)=0x18000;
+ MEM8(0x1507D)=1;MEM32(0x15060)=0x42340000;MEM32(0x15064)=0x41800000;MEM32(0x15068)=4;
  MEM32(0x17400)=0x17600;MEM32(0x17604)=0x705;MEM32(0x17628)=0x706;
  MEM32(0x14000)=0xA0DE83FC;MEM32(0x14008)=1;MEM32(0x140A0)=3;
  g_eax=0xAA;g_ecx=0xBB;g_edx=0xCC;g_ebx=0xDD;g_esp=0x28000;g_ebp=0x29000;g_esi=0xEE;g_edi=0xFF;
@@ -98,7 +106,7 @@ static void reset(unsigned m){
 static int checked_direction(uint64_t expected,int direction){
  void_regs before={0},after={0};void_regs_save(&before);
  int r=touch_rotate_object_apply(expected,700,500,context,((uint64_t)native_height<<32)|native_width,atomic_load(&cas_pan_epoch),direction);void_regs_save(&after);
- if(memcmp(&before,&after,sizeof before)||MEM32(0x25000)!=0xCAFEBABE)bad=98;
+ if(memcmp(&before,&after,sizeof before)||MEM32(0x25000)!=0xCAFEBABE||height_reposition_tool)bad=98;
  return r;
 }
 static int checked(uint64_t expected){return checked_direction(expected,-1);}
@@ -136,6 +144,19 @@ int selftest(void){
  reset(0);REQUIRE(!touch_rotate_object_apply(token,700,500,S2_TOUCH_BUILD,((uint64_t)540<<32)|1212,0,-1)&&!turns&&!allocs);++cases;
  reset(0);REQUIRE(!touch_rotate_object_apply(token,700,500,S2_TOUCH_BUY,((uint64_t)600<<32)|1212,0,-1)&&!turns&&!allocs);++cases;
  reset(0);REQUIRE(!touch_rotate_object_apply(token,700,500,S2_TOUCH_BUY,((uint64_t)540<<32)|1212,1,-1)&&!turns&&!allocs);++cases;
+ /* Original raise/lower dispatcher, using explicit height/property model endpoints. */
+ for(unsigned active=0;active<2;++active)for(unsigned state=1;state<=3;state+=2){
+  reset(0);MEM8(0x130FC)=active;MEM32(0x13068)=0x15000;MEM32(0x15054)=state;
+  MEM32(0x15000)=0xA0DEBB54;MEM32(0x18000)=0x19000;
+  MEM32(0x19034)=0x707;MEM32(0x190B4)=0x708;MEM32(0x192B0)=0x709;
+  held_height=0;height_sets=0;height_flags=0x200;
+  REQUIRE(touch_height_target(0x13000)==0x18000);
+  for(unsigned press=0;press<3;++press)REQUIRE(checked_direction(token,2)&&!bad);
+  REQUIRE(checked_direction(token,-2)&&!bad&&height_sets==4&&held_height>0.19999f&&held_height<0.20001f);
+  REQUIRE(!turns&&!MEM8(0x1313E)&&MEM32(0x13008)==1&&allocs==4&&frees==4&&!tracker_refs);++cases;
+  height_flags=0;REQUIRE(!touch_height_target(0x13000));
+  REQUIRE(!checked_direction(token,2)&&!bad&&height_sets==4&&allocs==frees&&MEM32(0x13008)==1);++cases;
+ }
  return 0;
 }
 '''
@@ -245,12 +266,18 @@ def build_source():
     lifted=''.join(f'#define {n} g_{n}\n' for n in names)+'#define _xmm g_xmm\n#define _st g_stp\n'+lifted+''.join(f'\n#undef {n}' for n in names)+'\n#undef _xmm\n#undef _st\n'
     dispatch='recomp_func_t recomp_lookup(uint32_t va){switch(va){\n'
     dispatch+=''.join(f'case 0x{n}u:return sub_{n};\n' for n in ACTUAL)
+    dispatch+='case 0x707:return height_field;case 0x708:return height_get;case 0x709:return height_set;case 0xA06815D7u:return model_point;\n'
     dispatch+='case 0x704:return picker;case 0x705:return track_add;case 0x706:return track_release;\n'
     dispatch+=''.join(f'case 0x{va:X}u:return model_{name};\n' for name,va in MODEL.items())
     dispatch+='default:return impossible;}}\nrecomp_func_t void_resolve(uint32_t va){return recomp_lookup(va);}\n'
     layout = __import__('re').search(r'unsigned s2_touch_layout_epoch\(void\) \{[^}]+\}',touch).group()
     layout += function(touch,'static int touch_layout_matches(')
-    helper = function(touch,'static int touch_rotate_object_apply(')
+    helper = function(touch,'static int touch_object_kind(')
+    helper += function(touch,'static int touch_object_preview_frozen(')
+    helper += 'static uint32_t height_sample_flags;\n'
+    helper += function(touch,'static uint32_t touch_height_target(')
+    helper += function(touch,'static double touch_height_read(')
+    helper += function(touch,'static int touch_rotate_object_apply(')
     return pre+extra+forward+actual+lifted+fallback+dispatch+layout+helper+CHECK
 
 def main():

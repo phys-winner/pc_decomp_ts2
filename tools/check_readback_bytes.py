@@ -2,6 +2,7 @@
 
     python tools/check_readback_bytes.py
 
+Also checks the native format-20 upload/readback roundtrip.
 Only the GLES/guest-memory adapters are mocked. The real read/resolve,
 swizzle and format encoder execute on a Windows host, with GL call/state
 traces and requested-allocation accounting. Artifacts go under build/test;
@@ -11,6 +12,7 @@ import ctypes
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 
@@ -19,7 +21,7 @@ from elftools.elf.elffile import ELFFile
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
 from unicorn import arm64_const as A
 
-OUT = B.ROOT / 'build/test/readback-bytes'
+OUT = B.ROOT / os.environ.get('S2_READBACK_OUT', 'build/test/readback-bytes')
 REFERENCE = B.ROOT / 'tools/fixtures/readback_reference.c'
 
 
@@ -60,7 +62,7 @@ void *malloc(size_t);
 void free(void *);
 void *memcpy(void *, const void *, size_t);
 void *memset(void *, int, size_t);
-typedef struct { uint32_t d3d; int depth, is_float; GLenum internal; GLint swizzle[4]; } d3d_format;
+typedef struct { uint32_t d3d; int depth, is_float; GLenum internal; GLint swizzle[4]; GLenum format, type; int conv; } d3d_format;
 typedef struct { uint32_t usage; float scale; } d3d_texture;
 typedef struct {
     uint32_t width, height, format, usage; const d3d_format *fmt;
@@ -321,6 +323,53 @@ class ArmFixture:
         return (ok,out,metrics,trace),instructions
 
 
+def check_format20(definitions, common, library):
+    core = (B.ROOT/'android/render/s2r_core.c').read_text(encoding='utf-8')
+    start = core.index('static const void *widen_rgb(')
+    widen = core[start:core.index('\n}\n', start)+3]
+    adapter = r'''
+#define S2R_GPU_RGBA8 1
+#define CONV_BGRA_TO_RGBA 1
+typedef struct { int gpu, render_target; } s2r_image;
+static s2r_image image = {S2R_GPU_RGBA8, 0};
+static uint8_t *stored;
+static int read_gpu(d3d_surface *s,const uint32_t *r,uint8_t **out,s2r_image **img) {
+    size_t n=(size_t)(r[2]-r[0])*(r[3]-r[1])*4;
+    *out=malloc(n); if(!*out)return 0;
+    memcpy(*out,stored,n); *img=&image; return 1;
+}
+'''
+    wrapper = r'''
+EXPORT uint32_t run(const uint32_t *unused,uint8_t *out) {
+    (void)unused;(void)out;
+    d3d_format fmt={20,0,0,GL_RGBA8,{GL_BLUE,GL_GREEN,GL_RED,GL_ONE},GL_RGB,GL_UNSIGNED_BYTE,0};
+    uint8_t rgb[7*5*3]; float rgba[7*5*4]; uint32_t rect[4]={0,0,7,5};
+    for(uint32_t y=0;y<5;++y)for(uint32_t x=0;x<7;++x) {
+        uint32_t i=y*7+x;
+        rgb[3*i]=(uint8_t)(11+x*23+y*7);
+        rgb[3*i+1]=(uint8_t)(31+x*5+y*41);
+        rgb[3*i+2]=(uint8_t)(197-x*17-y*13);
+    }
+    void *owned=NULL; size_t size=0;
+    stored=(uint8_t *)widen_rgb(&fmt,rgb,7,5,&owned,&size);
+    if(!stored||size!=sizeof rgba/4)return 1;
+    d3d_surface s={7,5,20,0,&fmt,1,NULL};
+    if(!s2r_read_rgba(&s,rect,rgba))return 2;
+    for(uint32_t i=0;i<35;++i) {
+        if(rgba[4*i]!=rgb[3*i+2]/255.0f || rgba[4*i+1]!=rgb[3*i+1]/255.0f ||
+           rgba[4*i+2]!=rgb[3*i]/255.0f || rgba[4*i+3]!=1.0f)return 3+i;
+    }
+    free(owned);return live?100:0;
+}
+EXPORT uint64_t metric(uint32_t n) {return 0;}
+EXPORT uint32_t get_trace(uint32_t *out) {return 0;}
+'''
+    dll=compile_fixture('format20',definitions+PRELUDE+common+adapter+widen+
+                        function(core,'s2r_read_rgba')+wrapper,library)
+    assert dll.run(None,None)==0,'format20 widened upload/readback pixel or swizzle mismatch'
+    print('PASS: format20 actual-C widened upload/readback, 7x5 distinct BGR pixels and opaque alpha')
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     gl=(B.ROOT/'android/host/d3d9_gl.c').read_text()
@@ -346,6 +395,7 @@ def main():
                     '-d',str(definition),'-l',str(library)],check=True)
     before=compile_fixture('baseline',definitions+PRELUDE+common+ref+WRAPPER,library)
     after=compile_fixture('candidate',definitions+PRELUDE+common+candidate+WRAPPER,library)
+    check_format20(definitions, common, library)
     cases=[]
     # All 256 values of every stored channel, both alpha contracts, all ownerships.
     for fmt in (21,22):
@@ -426,6 +476,7 @@ def main():
     (OUT/'compile.txt').write_text(compiled.stdout+compiled.stderr)
     assert compiled.returncode==0,compiled.stderr
     result={'status':'PASS','actual_c_differential_cases':compared,
+        'native_format20_roundtrip':'PASS (7x5 distinct BGR pixels, opaque alpha)',
         'candidate_allocation_failure_cases':oom_cases,
         'actual_arm64_differential_cases':len(arm_cases),
         'arm64_fixture_instructions':instruction_counts,

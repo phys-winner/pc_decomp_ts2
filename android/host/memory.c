@@ -65,6 +65,9 @@ static uint32_t host_page = GUEST_PAGE;
 static const struct { uint32_t base, size; } image_holds[] = {
     { 0xA0000000u, 0x0120F000u }, /* Sims2EP9.exe SizeOfImage */
     { 0x60000000u, 0x00058000u }, /* ijl15.dll SizeOfImage */
+#ifdef VOID_HAS_CASTAWAY
+    { 0x00400000u, 0x01F9C000u }, /* SimsCS.exe, rounded to guest pages */
+#endif
 };
 
 static int image_hold(unsigned long start, unsigned long end)

@@ -47,7 +47,7 @@ extern "C" {
 #define S2R_LOG(...) void_log("[s2r] " __VA_ARGS__)
 
 enum { S2R_BACKEND_NONE = 0, S2R_BACKEND_GLES = 1, S2R_BACKEND_VULKAN = 2 };
-/* The launcher's choice (GameActivity.nativeRenderer, s2r_core.c); NONE: the old GLES layer. */
+/* The launcher's choice (GameActivity.nativeRenderer, s2r_core.c); retired NONE maps to native GLES. */
 int s2r_selected_backend(void);
 const char *s2r_backend_name(int backend);
 /* A native backend runs this session (decided on the render thread at the first device). */

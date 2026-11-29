@@ -84,40 +84,130 @@ final class HyperOs {
         switch (vendor) {
         case XIAOMI: return "Game Turbo";
         case SAMSUNG: return "Gaming Hub";
-        case OPLUS: return pick(column, "Game Assistant", "Мастер игр", "Spielassistent", "Asystent gier");
+        case OPLUS: return pick(column, "Game Assistant", "Мастер игр", "Spielassistent", "Asystent gier",
+            "Assistant de jeu", "Assistente giochi", "Asistente de juegos",
+            "Spelassistent", "Peliavustaja", "Game-assistent",
+            "Spilassistent", "Assistente de jogos", "Herní asistent",
+            "ゲームアシスタント", "게임 어시스턴트", "游戏助手",
+            "遊戲助理", "ผู้ช่วยเกม", "Spillassistent",
+            "Assistente de jogos", "Játékasszisztens");
         default: return null;
         }
     }
 
-    /** What the player does, in the launcher's language (a column of Texts.LANGUAGES: en, ru, de,
-     *  pl; another column reads English). Product names are the ones the device shows. */
+    /** What the player does, in the launcher's language. Product names are the ones the device shows. */
     static String advice(int vendor, int column) {
         switch (vendor) {
         case XIAOMI: return pick(column,
             "add it to Game Turbo (Security app → Game Turbo → add game) and restart the game.",
             "добавьте её в Game Turbo (приложение «Безопасность» → Game Turbo → добавить игру) и перезапустите игру.",
             "fügen Sie es zu Game Turbo hinzu (App „Sicherheit“ → Game Turbo → Spiel hinzufügen) und starten Sie das Spiel neu.",
-            "dodaj ją do Game Turbo (aplikacja „Bezpieczeństwo” → Game Turbo → dodaj grę) i uruchom grę ponownie.");
+            "dodaj ją do Game Turbo (aplikacja „Bezpieczeństwo” → Game Turbo → dodaj grę) i uruchom grę ponownie.",
+            "ajoutez le jeu à Game Turbo (application Sécurité → Game Turbo → Ajouter un jeu), puis relancez-le.",
+            "aggiungi il gioco a Game Turbo (app Sicurezza → Game Turbo → Aggiungi gioco), quindi riavvialo.",
+            "añade el juego a Game Turbo (app Seguridad → Game Turbo → Añadir juego) y reinícialo.",
+            "lägg till spelet i Game Turbo (appen Säkerhet → Game Turbo → Lägg till spel) och starta om spelet.",
+            "lisää peli Game Turboon (Suojaus-sovellus → Game Turbo → Lisää peli) ja käynnistä peli uudelleen.",
+            "voeg de game toe aan Game Turbo (app Beveiliging → Game Turbo → Game toevoegen) en start de game opnieuw.",
+            "føj spillet til Game Turbo (appen Sikkerhed → Game Turbo → Tilføj spil), og genstart spillet.",
+            "adicione o jogo ao Game Turbo (app Segurança → Game Turbo → Adicionar jogo) e reinicie o jogo.",
+            "přidejte hru do Game Turbo (aplikace Zabezpečení → Game Turbo → Přidat hru) a spusťte ji znovu.",
+            "Game Turboにゲームを追加し（セキュリティアプリ → Game Turbo → ゲームを追加）、ゲームを再起動してください。",
+            "Game Turbo에 게임을 추가한 뒤(보안 앱 → Game Turbo → 게임 추가) 게임을 다시 시작하세요.",
+            "将游戏添加到 Game Turbo（手机管家 → Game Turbo → 添加游戏），然后重启游戏。",
+            "將遊戲加入 Game Turbo（安全中心 → Game Turbo → 新增遊戲），然後重新啟動遊戲。",
+            "เพิ่มเกมใน Game Turbo (แอปความปลอดภัย → Game Turbo → เพิ่มเกม) แล้วเริ่มเกมใหม่",
+            "legg til spillet i Game Turbo (appen Sikkerhet → Game Turbo → Legg til spill) og start spillet på nytt.",
+            "adicione o jogo ao Game Turbo (aplicação Segurança → Game Turbo → Adicionar jogo) e reinicie o jogo.",
+            "add hozzá a játékot a Game Turbo szolgáltatáshoz (Biztonság alkalmazás → Game Turbo → Játék hozzáadása), majd indítsd újra a játékot.");
         case SAMSUNG: return pick(column,
             "add it to Gaming Hub (Gaming Hub → ⋮ → add games), select the performance profile in Game Booster and restart the game.",
             "добавьте её в Gaming Hub (Gaming Hub → ⋮ → добавить игры), выберите в Game Booster профиль производительности и перезапустите игру.",
             "fügen Sie es zu Gaming Hub hinzu (Gaming Hub → ⋮ → Spiele hinzufügen), wählen Sie in Game Booster das Leistungsprofil und starten Sie das Spiel neu.",
-            "dodaj ją do Gaming Hub (Gaming Hub → ⋮ → dodaj gry), wybierz w Game Booster profil wydajności i uruchom grę ponownie.");
+            "dodaj ją do Gaming Hub (Gaming Hub → ⋮ → dodaj gry), wybierz w Game Booster profil wydajności i uruchom grę ponownie.",
+            "ajoutez le jeu à Gaming Hub (Gaming Hub → ⋮ → Ajouter des jeux), sélectionnez le profil de performances dans Game Booster, puis relancez le jeu.",
+            "aggiungi il gioco a Gaming Hub (Gaming Hub → ⋮ → Aggiungi giochi), seleziona il profilo prestazioni in Game Booster e riavvia il gioco.",
+            "añade el juego a Gaming Hub (Gaming Hub → ⋮ → Añadir juegos), selecciona el perfil de rendimiento en Game Booster y reinicia el juego.",
+            "lägg till spelet i Gaming Hub (Gaming Hub → ⋮ → Lägg till spel), välj prestandaprofilen i Game Booster och starta om spelet.",
+            "lisää peli Gaming Hubiin (Gaming Hub → ⋮ → Lisää pelejä), valitse suorituskykyprofiili Game Boosterissa ja käynnistä peli uudelleen.",
+            "voeg de game toe aan Gaming Hub (Gaming Hub → ⋮ → Games toevoegen), kies het prestatieprofiel in Game Booster en start de game opnieuw.",
+            "føj spillet til Gaming Hub (Gaming Hub → ⋮ → Tilføj spil), vælg ydelsesprofilen i Game Booster, og genstart spillet.",
+            "adicione o jogo ao Gaming Hub (Gaming Hub → ⋮ → Adicionar jogos), selecione o perfil de desempenho no Game Booster e reinicie o jogo.",
+            "přidejte hru do Gaming Hubu (Gaming Hub → ⋮ → Přidat hry), v Game Boosteru vyberte profil výkonu a spusťte hru znovu.",
+            "Gaming Hubにゲームを追加し（Gaming Hub → ⋮ → ゲームを追加）、Game Boosterでパフォーマンスプロファイルを選んでゲームを再起動してください。",
+            "Gaming Hub에 게임을 추가하고(Gaming Hub → ⋮ → 게임 추가), Game Booster에서 성능 프로필을 선택한 뒤 게임을 다시 시작하세요.",
+            "将游戏添加到 Gaming Hub（Gaming Hub → ⋮ → 添加游戏），在 Game Booster 中选择性能配置，然后重启游戏。",
+            "將遊戲加入 Gaming Hub（Gaming Hub → ⋮ → 新增遊戲），在 Game Booster 中選取效能設定，再重新啟動遊戲。",
+            "เพิ่มเกมใน Gaming Hub (Gaming Hub → ⋮ → เพิ่มเกม) เลือกโปรไฟล์ประสิทธิภาพใน Game Booster แล้วเริ่มเกมใหม่",
+            "legg til spillet i Gaming Hub (Gaming Hub → ⋮ → Legg til spill), velg ytelsesprofilen i Game Booster og start spillet på nytt.",
+            "adicione o jogo ao Gaming Hub (Gaming Hub → ⋮ → Adicionar jogos), selecione o perfil de desempenho no Game Booster e reinicie o jogo.",
+            "add hozzá a játékot a Gaming Hubhoz (Gaming Hub → ⋮ → Játékok hozzáadása), válaszd ki a teljesítményprofilt a Game Boosterben, majd indítsd újra a játékot.");
         case OPLUS: return pick(column,
             "add it to Game Assistant (Game Assistant → Add games), turn on GT mode or Pro Gamer mode there and restart the game.",
             "добавьте её в «Мастер игр» («Мастер игр» → «Добавить игры»), включите там «Режим GT» или «игровой режим Pro» и перезапустите игру.",
             "fügen Sie es zum Spielassistenten hinzu (Spielassistent → „Spiele hinzufügen“), schalten Sie dort den GT-Modus oder den Pro Gamer-Modus ein und starten Sie das Spiel neu.",
-            "dodaj ją do Asystenta gier (Asystent gier → „Dodaj gry”), włącz tam Tryb GT lub Tryb Pro Gamer i uruchom grę ponownie.");
+            "dodaj ją do Asystenta gier (Asystent gier → „Dodaj gry”), włącz tam Tryb GT lub Tryb Pro Gamer i uruchom grę ponownie.",
+            "ajoutez le jeu à l’Assistant de jeu (Assistant de jeu → Ajouter des jeux), activez le mode GT ou Pro Gamer, puis relancez le jeu.",
+            "aggiungi il gioco all’Assistente giochi (Assistente giochi → Aggiungi giochi), attiva la modalità GT o Pro Gamer e riavvia il gioco.",
+            "añade el juego al Asistente de juegos (Asistente de juegos → Añadir juegos), activa el modo GT o Pro Gamer y reinicia el juego.",
+            "lägg till spelet i Spelassistent (Spelassistent → Lägg till spel), aktivera GT-läget eller Pro Gamer-läget och starta om spelet.",
+            "lisää peli Peliavustajaan (Peliavustaja → Lisää pelejä), ota GT-tila tai Pro Gamer -tila käyttöön ja käynnistä peli uudelleen.",
+            "voeg de game toe aan de Game-assistent (Game-assistent → Games toevoegen), schakel de GT-modus of Pro Gamer-modus in en start de game opnieuw.",
+            "føj spillet til Spilassistent (Spilassistent → Tilføj spil), slå GT-tilstand eller Pro Gamer-tilstand til, og genstart spillet.",
+            "adicione o jogo ao Assistente de jogos (Assistente de jogos → Adicionar jogos), ative o modo GT ou Pro Gamer e reinicie o jogo.",
+            "přidejte hru do Herního asistenta (Herní asistent → Přidat hry), zapněte režim GT nebo Pro Gamer a spusťte hru znovu.",
+            "ゲームアシスタントにゲームを追加し（ゲームアシスタント → ゲームを追加）、GTモードまたはPro Gamerモードを有効にしてゲームを再起動してください。",
+            "게임 어시스턴트에 게임을 추가하고(게임 어시스턴트 → 게임 추가), GT 모드 또는 Pro Gamer 모드를 켠 뒤 게임을 다시 시작하세요.",
+            "将游戏添加到游戏助手（游戏助手 → 添加游戏），开启 GT 模式或 Pro Gamer 模式，然后重启游戏。",
+            "將遊戲加入遊戲助理（遊戲助理 → 新增遊戲），開啟 GT 模式或 Pro Gamer 模式，再重新啟動遊戲。",
+            "เพิ่มเกมในผู้ช่วยเกม (ผู้ช่วยเกม → เพิ่มเกม) เปิดโหมด GT หรือโหมด Pro Gamer แล้วเริ่มเกมใหม่",
+            "legg til spillet i Spillassistent (Spillassistent → Legg til spill), slå på GT-modus eller Pro Gamer-modus og start spillet på nytt.",
+            "adicione o jogo ao Assistente de jogos (Assistente de jogos → Adicionar jogos), ative o modo GT ou Pro Gamer e reinicie o jogo.",
+            "add hozzá a játékot a Játékasszisztenshez (Játékasszisztens → Játékok hozzáadása), kapcsold be a GT vagy a Pro Gamer módot, majd indítsd újra a játékot.");
         case VIVO: return pick(column,
             "add it to Ultra Game Mode (Settings → Ultra Game Mode → add game) and restart the game.",
             "добавьте её в Ultra Game Mode (Настройки → Ultra Game Mode → добавить игру) и перезапустите игру.",
             "fügen Sie es zum Ultra Game Mode hinzu (Einstellungen → Ultra Game Mode → Spiel hinzufügen) und starten Sie das Spiel neu.",
-            "dodaj ją do Ultra Game Mode (Ustawienia → Ultra Game Mode → dodaj grę) i uruchom grę ponownie.");
+            "dodaj ją do Ultra Game Mode (Ustawienia → Ultra Game Mode → dodaj grę) i uruchom grę ponownie.",
+            "ajoutez le jeu à Ultra Game Mode (Paramètres → Ultra Game Mode → Ajouter un jeu), puis relancez-le.",
+            "aggiungi il gioco a Ultra Game Mode (Impostazioni → Ultra Game Mode → Aggiungi gioco), quindi riavvialo.",
+            "añade el juego a Ultra Game Mode (Ajustes → Ultra Game Mode → Añadir juego) y reinícialo.",
+            "lägg till spelet i Ultra Game Mode (Inställningar → Ultra Game Mode → Lägg till spel) och starta om spelet.",
+            "lisää peli Ultra Game Modeen (Asetukset → Ultra Game Mode → Lisää peli) ja käynnistä peli uudelleen.",
+            "voeg de game toe aan Ultra Game Mode (Instellingen → Ultra Game Mode → Game toevoegen) en start de game opnieuw.",
+            "føj spillet til Ultra Game Mode (Indstillinger → Ultra Game Mode → Tilføj spil), og genstart spillet.",
+            "adicione o jogo ao Ultra Game Mode (Configurações → Ultra Game Mode → Adicionar jogo) e reinicie o jogo.",
+            "přidejte hru do Ultra Game Mode (Nastavení → Ultra Game Mode → Přidat hru) a spusťte ji znovu.",
+            "Ultra Game Modeにゲームを追加し（設定 → Ultra Game Mode → ゲームを追加）、ゲームを再起動してください。",
+            "Ultra Game Mode에 게임을 추가한 뒤(설정 → Ultra Game Mode → 게임 추가) 게임을 다시 시작하세요.",
+            "将游戏添加到 Ultra Game Mode（设置 → Ultra Game Mode → 添加游戏），然后重启游戏。",
+            "將遊戲加入 Ultra Game Mode（設定 → Ultra Game Mode → 新增遊戲），然後重新啟動遊戲。",
+            "เพิ่มเกมใน Ultra Game Mode (การตั้งค่า → Ultra Game Mode → เพิ่มเกม) แล้วเริ่มเกมใหม่",
+            "legg til spillet i Ultra Game Mode (Innstillinger → Ultra Game Mode → Legg til spill) og start spillet på nytt.",
+            "adicione o jogo ao Ultra Game Mode (Definições → Ultra Game Mode → Adicionar jogo) e reinicie o jogo.",
+            "add hozzá a játékot az Ultra Game Mode-hoz (Beállítások → Ultra Game Mode → Játék hozzáadása), majd indítsd újra a játékot.");
         case HONOR: return pick(column,
             "add it to Game Manager (Settings → Apps → Game Manager → Add games) and restart the game.",
             "добавьте её в Game Manager (Настройки → Приложения → Game Manager → добавить игры) и перезапустите игру.",
             "fügen Sie es zum Game Manager hinzu (Einstellungen → Apps → Game Manager → Spiele hinzufügen) und starten Sie das Spiel neu.",
-            "dodaj ją do Game Manager (Ustawienia → Aplikacje → Game Manager → dodaj gry) i uruchom grę ponownie.");
+            "dodaj ją do Game Manager (Ustawienia → Aplikacje → Game Manager → dodaj gry) i uruchom grę ponownie.",
+            "ajoutez le jeu à Game Manager (Paramètres → Applications → Game Manager → Ajouter des jeux), puis relancez-le.",
+            "aggiungi il gioco a Game Manager (Impostazioni → App → Game Manager → Aggiungi giochi), quindi riavvialo.",
+            "añade el juego a Game Manager (Ajustes → Aplicaciones → Game Manager → Añadir juegos) y reinícialo.",
+            "lägg till spelet i Game Manager (Inställningar → Appar → Game Manager → Lägg till spel) och starta om spelet.",
+            "lisää peli Game Manageriin (Asetukset → Sovellukset → Game Manager → Lisää pelejä) ja käynnistä peli uudelleen.",
+            "voeg de game toe aan Game Manager (Instellingen → Apps → Game Manager → Games toevoegen) en start de game opnieuw.",
+            "føj spillet til Game Manager (Indstillinger → Apps → Game Manager → Tilføj spil), og genstart spillet.",
+            "adicione o jogo ao Game Manager (Configurações → Apps → Game Manager → Adicionar jogos) e reinicie o jogo.",
+            "přidejte hru do Game Manageru (Nastavení → Aplikace → Game Manager → Přidat hry) a spusťte ji znovu.",
+            "Game Managerにゲームを追加し（設定 → アプリ → Game Manager → ゲームを追加）、ゲームを再起動してください。",
+            "Game Manager에 게임을 추가한 뒤(설정 → 앱 → Game Manager → 게임 추가) 게임을 다시 시작하세요.",
+            "将游戏添加到 Game Manager（设置 → 应用 → Game Manager → 添加游戏），然后重启游戏。",
+            "將遊戲加入 Game Manager（設定 → 應用程式 → Game Manager → 新增遊戲），然後重新啟動遊戲。",
+            "เพิ่มเกมใน Game Manager (การตั้งค่า → แอป → Game Manager → เพิ่มเกม) แล้วเริ่มเกมใหม่",
+            "legg til spillet i Game Manager (Innstillinger → Apper → Game Manager → Legg til spill) og start spillet på nytt.",
+            "adicione o jogo ao Game Manager (Definições → Aplicações → Game Manager → Adicionar jogos) e reinicie o jogo.",
+            "add hozzá a játékot a Game Managerhez (Beállítások → Alkalmazások → Game Manager → Játékok hozzáadása), majd indítsd újra a játékot.");
         default: return "";
         }
     }

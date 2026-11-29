@@ -8,6 +8,7 @@ overrides run against a guest stack and a fake output.
 """
 import re
 import unittest
+from unittest.mock import patch
 from audio_probe import ROOT, compile_probe, CLANG
 
 FLAGS = ("/clang:--target=x86_64-pc-windows-msvc", "/clang:-Wno-unused-function")
@@ -34,6 +35,7 @@ AUDIO_ENV = r'''
 typedef enum { memory_order_relaxed = __ATOMIC_RELAXED, memory_order_acquire = __ATOMIC_ACQUIRE,
                memory_order_release = __ATOMIC_RELEASE, memory_order_acq_rel = __ATOMIC_ACQ_REL,
                memory_order_seq_cst = __ATOMIC_SEQ_CST } memory_order;
+typedef _Atomic(int) atomic_int;
 #define atomic_load_explicit __c11_atomic_load
 #define atomic_store_explicit __c11_atomic_store
 #define atomic_exchange_explicit __c11_atomic_exchange
@@ -155,6 +157,13 @@ typedef int32_t aaudio_data_callback_result_t;
 #define AAUDIO_CALLBACK_RESULT_CONTINUE 0
 #define AAUDIO_CALLBACK_RESULT_STOP 1
 #define CLOCK_MONOTONIC 1
+#define CLOCK_REALTIME 0
+static int clock_gettime(int clock, struct timespec *out) {
+    assert(clock == CLOCK_MONOTONIC || clock == CLOCK_REALTIME);
+    out->tv_sec = (time_t)(now_ns / 1000000000LL);
+    out->tv_nsec = (long)(now_ns % 1000000000LL);
+    return 0;
+}
 typedef struct fake_stream AAudioStream;
 typedef aaudio_data_callback_result_t (*AAudioStream_dataCallback)(AAudioStream *, void *, void *, int32_t);
 typedef void (*AAudioStream_errorCallback)(AAudioStream *, void *, aaudio_result_t);
@@ -268,6 +277,18 @@ static aaudio_result_t AAudioStream_getTimestamp(AAudioStream *s, int32_t clock,
     return AAUDIO_OK;
 }
 static const char *AAudio_convertResultToText(aaudio_result_t r) { (void)r; return "fake"; }
+typedef int32_t aaudio_usage_t, aaudio_content_type_t;
+#define RTLD_DEFAULT ((void *)0)
+static int sem_timedwait(sem_t *sem, const struct timespec *until) {
+    return sem_timedwait_monotonic_np(sem, until);
+}
+static void *dlsym(void *handle, const char *name) {
+    assert(handle == RTLD_DEFAULT);
+    if (!strcmp(name, "AAudioStreamBuilder_setUsage")) return (void *)AAudioStreamBuilder_setUsage;
+    if (!strcmp(name, "AAudioStreamBuilder_setContentType")) return (void *)AAudioStreamBuilder_setContentType;
+    if (!strcmp(name, "sem_timedwait_monotonic_np")) return (void *)sem_timedwait_monotonic_np;
+    assert(0); return NULL;
+}
 /* The device: the running stream's callback every burst up to `deadline`;
  * with `wake`, returns once the producer's semaphore holds a post. Plays the
  * left channel into played[] (the right one must mirror it). */
@@ -353,7 +374,7 @@ static uint32_t check_played(uint32_t from, uint32_t *skips)
 def audio_source():
     source = (ROOT / "android/host/audio.c").read_text(encoding="utf8")
     dropped = ("#define _GNU_SOURCE", '#include "host.h"', "#include <semaphore.h>", "#include <stdatomic.h>",
-               "#include <sys/resource.h>", "#include <unistd.h>", "#include <aaudio/AAudio.h>")
+               "#include <sys/resource.h>", "#include <unistd.h>", "#include <aaudio/AAudio.h>", "#include <dlfcn.h>")
     lines = [line for line in source.split("\n") if line.strip() not in dropped]
     return "\n".join(lines)
 
@@ -449,10 +470,29 @@ static uint32_t void_call_guest(uint32_t va, int nargs, const uint32_t *args, in
 '''
 
 
-def snd_harness(body):
+def snd_harness(body, castaway=False):
     source = (ROOT / "android/host/sims2_audio.c").read_text(encoding="utf8")
     source = "\n".join(line for line in source.split("\n") if line.strip() != '#include "host.h"')
-    return SND_ENV + source + body
+    if not castaway:
+        return SND_ENV + source + body
+    addresses = {int(a, 16): int(b, 16) for a, b in re.findall(r'SND_ADDRESS\((0x[0-9A-F]+)u, (0x[0-9A-F]+)u\)', source)}
+    symbols = dict(re.findall(r'^#define (sub_A[0-9A-F]+) (sub_[0-9A-F]+)$', source, re.M))
+    addresses.update({int(a[4:], 16): int(b[4:], 16) for a, b in symbols.items()})
+
+    def relocate(match):
+        old = int(match[0], 16)
+        if old in addresses:
+            return f'0x{addresses[old]:08X}'
+        for start, end, target in ((0xA10FE9BC, 0xA10FEA58, 0x01471114), (0xA10FEA6C, 0xA10FEB08, 0x014711C4)):
+            if start <= old < end:
+                return f'0x{target + old - start:08X}'
+        return f'0x{old - 0xA0000000:08X}' if 0xA1000000 <= old <= 0xA2000000 else match[0]
+
+    environment, body = (re.sub(r'0x[0-9A-Fa-f]+', relocate, text) for text in (SND_ENV, body))
+    environment = environment.replace('g_cur_func =', 'g_cur_func __attribute__((unused)) =')
+    for old, new in symbols.items():
+        environment, body = (text.replace(old, new) for text in (environment, body))
+    return '#define S2_CASTAWAY_AUDIO\n' + environment + source + body
 
 
 class SoundStreamingTest(unittest.TestCase):
@@ -955,11 +995,13 @@ int main(void)
     enter(0, 1);
     sub_A00E98CB();
     assert(closes == 2 && call_count == 2 && calls[1] == 0xA00EBEB1u && g_eax == 0 && g_esp == 0xA1F00004u);
-    /* DirectSound is gone. */
+    /* DirectSound is provided once by the shared runtime. */
+#ifndef S2_CASTAWAY_AUDIO
     uint32_t out = 0xA1100020u;
     MEM32(out) = 0x12345678u;
     g_esp = 0xA1F00000u; MEM32(g_esp + 8) = out;
     assert(DirectSoundCreate_impl() == 0x88780078u && !MEM32(out));
+#endif
     puts("PASS SND driver: stereo probe, device rate in config and snapshot, mixer block, forced stereo, latency, close, no DirectSound");
     return 0;
 }
@@ -1001,6 +1043,18 @@ int main(void)
     return 0;
 }
 '''), {}, compiler_override=CLANG, extra_flags=FLAGS)
+
+
+class CastawaySoundDriverTest(unittest.TestCase):
+    def test_driver(self):
+        original = snd_harness
+        with patch(__name__ + '.snd_harness', lambda body: original(body, castaway=True)):
+            SoundStreamingTest.test_snd_driver_probe_open_close_and_latency(self)
+
+    def test_service(self):
+        original = snd_harness
+        with patch(__name__ + '.snd_harness', lambda body: original(body, castaway=True)):
+            SoundStreamingTest.test_snd_fill_and_service_thread(self)
 
 
 if __name__ == "__main__":

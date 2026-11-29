@@ -8,15 +8,21 @@ import xml.etree.ElementTree as ET
 
 from check_touch import JDK, ROOT
 
+LAUNCHER = ROOT / 'android/launcher/android/src/port/launcher'
 STUBS = {
     'android/app/Activity.java': 'package android.app; public class Activity extends android.content.Context {}',
+    'android/app/AlertDialog.java': 'package android.app; public class AlertDialog {public static class Builder {}}',
+    'org/sims2/port/NeighborhoodRecovery.java': 'package org.sims2.port; final class NeighborhoodRecovery {static java.util.function.Consumer<android.app.AlertDialog> addAction(android.app.Activity a,android.app.AlertDialog.Builder d){return null;}}',
     'android/content/Intent.java': 'package android.content; public class Intent {}',
     'android/view/View.java': 'package android.view; public class View {}',
     'android/content/Context.java': 'package android.content; public class Context {public static final int MODE_PRIVATE=0;public String getString(int r){return "warning";}final android.content.SharedPreferences p=new android.content.SharedPreferences();public android.content.SharedPreferences getSharedPreferences(String n,int mode){return p;}public java.io.File getFilesDir(){return new java.io.File(System.getProperty("java.io.tmpdir"),"prefs-files");}}',
     'android/os/Build.java': 'package android.os; public class Build { public static String[] SUPPORTED_64_BIT_ABIS = new String[]{"arm64-v8a"}; }',
     'android/content/SharedPreferences.java': 'package android.content; public class SharedPreferences {java.util.Map<String,Object> values=new java.util.HashMap<>();public boolean getBoolean(String k,boolean v){return (Boolean)values.getOrDefault(k,v);}public int getInt(String k,int v){return (Integer)values.getOrDefault(k,v);}public SharedPreferences edit(){return this;}public SharedPreferences putBoolean(String k,boolean v){values.put(k,v);return this;}public SharedPreferences putInt(String k,int v){values.put(k,v);return this;}public void apply(){}}',
     'android/os/Environment.java': 'package android.os; public class Environment {public static java.io.File getExternalStorageDirectory(){return new java.io.File(System.getProperty("java.io.tmpdir"));}}',
-    'org/sims2/port/launcher/PortHooks.java': 'package org.sims2.port.launcher; public interface PortHooks {void migrate(android.content.Context c);default CharSequence optionWarning(android.content.Context c,String k,String v){return null;}default android.view.View optionEditor(android.content.Context c,String k){return null;}default boolean optionResult(android.app.Activity a,int q,int r,android.content.Intent i){return false;}default String[] startOffer(android.content.Context c){return null;}default boolean startOfferAnswer(android.content.Context c,boolean accept){return true;}default boolean offerEtc2(android.content.Context c,boolean probed,boolean etc2,boolean nativeBcUnsupported,boolean alreadyConverted,boolean converterPresent){return false;}default String[] startOfferEtc2(android.content.Context c){return null;}}',
+    'android/widget/LinearLayout.java': 'package android.widget; public class LinearLayout extends android.view.View {}',
+    'android/util/Log.java': 'package android.util; public class Log {public static int e(String tag,String message){return 0;}}',
+    'org/sims2/port/launcher/Spec.java': 'package org.sims2.port.launcher; class Spec {String hooks="";static Spec get(android.content.Context c){return new Spec();}}',
+    'org/sims2/port/launcher/PortHooks.java': (LAUNCHER / 'PortHooks.java').read_text(encoding='utf-8').replace('package port.launcher;', 'package org.sims2.port.launcher;', 1),
     'org/sims2/port/ExtenderSettings.java': 'package org.sims2.port; final class ExtenderSettings {static android.view.View button(android.content.Context c){return new android.view.View();}static boolean importResult(android.app.Activity a,int q,int r,android.content.Intent i){return false;}}',
     'org/sims2/port/launcher/Launch.java': '''package org.sims2.port.launcher;
 public class Launch {public static java.util.Map<String,String> choices=new java.util.HashMap<>();
@@ -26,7 +32,7 @@ public static void adopt(android.content.Context c,java.util.Map<String,String> 
     'org/sims2/port/launcher/PortOptions.java': 'package org.sims2.port.launcher; public class PortOptions {public static int upscaler;public static void migrateUpscaler(android.content.Context c){upscaler++;}}',
     'org/sims2/port/TouchLayer.java': 'package org.sims2.port; class TouchLayer {static String old="";static String readText(java.io.File f){return old;}}',
     'org/sims2/port/PreferencesCheck.java': '''package org.sims2.port;
-import java.util.Locale;import org.sims2.port.launcher.Launch;
+import java.util.Locale;import android.content.Context;import org.sims2.port.launcher.Launch;import org.sims2.port.launcher.PortHooks;
 public class PreferencesCheck {public static void main(String[] args){
  String[] tags={"en","fr","de","it","es","sv","fi","nl","da","pt-BR","cs","ja","ko","ru","zh-CN","zh-TW","pl","th","no","pt-PT","hu"};
  for(int i=0;i<tags.length;i++)assert GamePreferences.systemLanguage(Locale.forLanguageTag(tags[i])).equals(GamePreferences.CODES[i]):tags[i];
@@ -45,6 +51,9 @@ public class PreferencesCheck {public static void main(String[] args){
  GamePreferences prefs=new GamePreferences();android.content.Context c=new android.content.Context();
  assert GamePreferences.uiSwipeControls();GamePreferences.initControls(c);assert GamePreferences.uiSwipeControls();
  GamePreferences.uiSwipeControls(false);assert !GamePreferences.uiSwipeControls();GamePreferences.initControls(c);assert !GamePreferences.uiSwipeControls();GamePreferences.uiSwipeControls(true);assert GamePreferences.uiSwipeControls();
+ assert GamePreferences.objectHeightButtons();
+ GamePreferences.objectHeightButtons(false);GamePreferences.initControls(c);assert !GamePreferences.objectHeightButtons();
+ GamePreferences.objectHeightButtons(true);GamePreferences.initControls(c);assert GamePreferences.objectHeightButtons();
  assert !GamePreferences.showGameTools();
  GamePreferences.showGameTools(true);GamePreferences.initControls(c);assert GamePreferences.showGameTools();
  GamePreferences.showGameTools(false);GamePreferences.initControls(c);
@@ -102,27 +111,45 @@ public class PreferencesCheck {public static void main(String[] args){
  android.os.Build.SUPPORTED_64_BIT_ABIS=new String[0];
  new java.io.File(c.getFilesDir(),"launcher/"+GamePreferences.MINIMAL_GRAPHICS_ASKED).delete();
  new java.io.File(c.getFilesDir(),"launcher/"+GamePreferences.MINIMAL_GRAPHICS_ONCE).delete();
+ PortHooks hooks=prefs;
+ String legacy="legacy";
  Launch.languageCode="ru";
- String[] offer=prefs.startOffer(c);
+ String[] offer=hooks.startOffer(c, legacy);
  assert offer!=null&&offer.length==4&&offer[0].equals("Минимальная графика")&&offer[2].equals("Включить")&&offer[3].equals("Не сейчас");
- String[] etc=prefs.startOfferEtc2(c);
+ String[] etc=hooks.startOfferEtc2(c, legacy);
  assert etc!=null&&etc.length==5&&etc[0].equals("32-битное устройство")&&etc[2].equals("Продолжить")&&etc[3].equals("Минимальная графика")&&etc[4].equals("Конвертировать текстуры в ETC2");
- assert prefs.offerEtc2(c, true, true, true, false, true)&&!prefs.offerEtc2(c, true, true, false, false, true);
- Launch.languageCode="de"; offer=prefs.startOffer(c); assert offer[0].equals("Minimale Grafik")&&offer[2].equals("Aktivieren");
- etc=prefs.startOfferEtc2(c); assert etc[0].equals("32-Bit-Gerät")&&etc[2].equals("Weiter")&&etc[4].equals("Texturen nach ETC2 umwandeln");
- Launch.languageCode="pl"; offer=prefs.startOffer(c); assert offer[0].equals("Minimalna grafika")&&offer[2].equals("Włącz");
- etc=prefs.startOfferEtc2(c); assert etc[0].equals("Urządzenie 32-bitowe")&&etc[2].equals("Kontynuuj")&&etc[4].equals("Konwertuj tekstury do ETC2");
- Launch.languageCode="en"; offer=prefs.startOffer(c); assert offer[0].equals("Minimal graphics")&&offer[2].equals("Turn on")&&offer[3].equals("Not now");
- etc=prefs.startOfferEtc2(c); assert etc[0].equals("32-bit device")&&etc[2].equals("Continue")&&etc[4].equals("Convert textures to ETC2")&&etc[1].contains("ETC2");
- assert prefs.startOfferAnswer(c, true);
- assert new java.io.File(c.getFilesDir(),"launcher/"+GamePreferences.MINIMAL_GRAPHICS_ONCE).isFile();
- assert new java.io.File(c.getFilesDir(),"launcher/"+GamePreferences.MINIMAL_GRAPHICS_ASKED).isFile();
- assert prefs.startOffer(c)==null&&prefs.startOfferEtc2(c)==null;
+ assert hooks.offerEtc2(c, legacy, true, true, true, false, true)&&!hooks.offerEtc2(c, legacy, true, true, false, false, true);
+ Launch.languageCode="de"; offer=hooks.startOffer(c, legacy); assert offer[0].equals("Minimale Grafik")&&offer[2].equals("Aktivieren");
+ etc=hooks.startOfferEtc2(c, legacy); assert etc[0].equals("32-Bit-Gerät")&&etc[2].equals("Weiter")&&etc[4].equals("Texturen nach ETC2 umwandeln");
+ Launch.languageCode="pl"; offer=hooks.startOffer(c, legacy); assert offer[0].equals("Minimalna grafika")&&offer[2].equals("Włącz");
+ etc=hooks.startOfferEtc2(c, legacy); assert etc[0].equals("Urządzenie 32-bitowe")&&etc[2].equals("Kontynuuj")&&etc[4].equals("Konwertuj tekstury do ETC2");
+ Launch.languageCode="en"; offer=hooks.startOffer(c, legacy); assert offer[0].equals("Minimal graphics")&&offer[2].equals("Turn on")&&offer[3].equals("Not now");
+ etc=hooks.startOfferEtc2(c, legacy); assert etc[0].equals("32-bit device")&&etc[2].equals("Continue")&&etc[4].equals("Convert textures to ETC2")&&etc[1].contains("ETC2");
+ assert hooks.startOfferAnswer(c, legacy, true);
+ assert GamePreferences.launcherFlag(c, GamePreferences.MINIMAL_GRAPHICS_ONCE).isFile();
+ java.io.File launcherAsked=GamePreferences.launcherFlag(c, GamePreferences.MINIMAL_GRAPHICS_ASKED);
+ assert launcherAsked.isFile();
+ assert hooks.startOffer(c, legacy)==null&&hooks.startOfferEtc2(c, legacy)==null;
+ assert !hooks.offerEtc2(c, legacy, true, true, true, false, true);
+ assert launcherAsked.delete();
  android.os.Build.SUPPORTED_64_BIT_ABIS=new String[]{"arm64-v8a"};
- assert prefs.startOffer(c)==null&&prefs.startOfferEtc2(c)==null;
- assert !prefs.offerEtc2(c, true, true, true, false, true);
- Launch.languageCode="en";
+ assert hooks.startOffer(c, legacy)==null&&hooks.startOfferEtc2(c, legacy)==null;
+ assert !hooks.offerEtc2(c, legacy, true, true, true, false, true);
+ PortHooks oldHooks=new PortHooks(){
+  @Override public String[] startOffer(Context context){assert context==c;return new String[]{"old offer"};}
+  @Override public boolean startOfferAnswer(Context context,boolean accept){assert context==c;return accept;}
+  @Override public boolean offerEtc2(Context context,boolean probed,boolean etc2,boolean bcMissing,boolean converted,boolean converter){
+   assert context==c;return probed&&etc2&&bcMissing&&!converted&&converter;
+  }
+  @Override public String[] startOfferEtc2(Context context){assert context==c;return new String[]{"old ETC2 offer"};}
+ };
+ assert oldHooks.startOffer(c, "any-edition")[0].equals("old offer");
+ assert oldHooks.startOfferAnswer(c, "any-edition", true)&&!oldHooks.startOfferAnswer(c, "any-edition", false);
+ assert oldHooks.offerEtc2(c, "any-edition", true, true, true, false, true);
+ assert !oldHooks.offerEtc2(c, "any-edition", true, true, true, true, true);
+ assert oldHooks.startOfferEtc2(c, "any-edition")[0].equals("old ETC2 offer");
  System.out.println("PASS system locales and migration of language and FPS preferences without overwriting launcher choices");
+ System.out.println("PASS Legacy 32-bit graphics/ETC2 offer, eligibility and localization; backward-compatible launcher hook delegation");
 }}''',
 }
 
@@ -140,11 +167,13 @@ def main():
     assert 'three_finger_settings' not in options
     activity=(ROOT/'android/app/src/org/sims2/port/GameActivity.java').read_text(encoding='utf-8')
     assert 'GamePreferences.gameLocale(selectedLanguage,java.util.Locale.getDefault())' in activity
-    assert 'GamePreferences.armMinimalGraphics' in activity and 'PORT_OPTION_MINIMAL_GRAPHICS' in activity
-    assert 'userdata' in activity[activity.index('armMinimalGraphics')-400:activity.index('armMinimalGraphics')]
-    launcher = (ROOT / 'android/launcher/android/src/port/launcher/LauncherActivity.java').read_text(encoding='utf-8')
-    assert 'offerBeforeStart' in launcher and 'startOfferAnswer' in launcher
-    assert 'playAfterTextures' in launcher and 'offerEtc2' in launcher and 'startOfferEtc2' in launcher
+    assert re.search(r'if\(!castaway&&!qa\)\{\s*File once=GamePreferences\.launcherFlag[^}]+GamePreferences\.armMinimalGraphics[^}]+PORT_OPTION_MINIMAL_GRAPHICS', activity)
+    launcher = (LAUNCHER / 'LauncherActivity.java').read_text(encoding='utf-8')
+    assert 'offerBeforeStart(d)' in launcher and 'playAfterTextures' in launcher
+    for call in ('startOffer(this, d.id)', 'startOfferAnswer(this, d.id, accept)',
+                 'offerEtc2(this, d.id, true, etc2, nativeBcUnsupported, already, converter)',
+                 'startOfferEtc2(this, d.id)'):
+        assert 'hooks.' + call in launcher, call
     shared = (ROOT.parent / 'launcher/android/src/port/launcher/LauncherActivity.java').read_text(encoding='utf-8')
     assert 'offerBeforeStart' in shared and 'playAfterTextures' in shared and 'rememberTextureOffer' in shared
     shared_hooks = (ROOT.parent / 'launcher/android/src/port/launcher/PortHooks.java').read_text(encoding='utf-8')
@@ -185,7 +214,7 @@ def main():
             sources.append(str(path))
         sources.append(str(ROOT / 'android/app/src/org/sims2/port/GamePreferences.java'))
         subprocess.run([str(JDK / 'bin/javac.exe'), '--release', '8', '-encoding', 'UTF-8', '-d', str(out), *sources], check=True)
-        subprocess.run([str(JDK / 'bin/java.exe'), '-ea', '-cp', str(out), 'org.sims2.port.PreferencesCheck'], check=True)
+        subprocess.run([str(JDK / 'bin/java.exe'), '-ea', f'-Djava.io.tmpdir={out}', '-cp', str(out), 'org.sims2.port.PreferencesCheck'], check=True)
 
 
 if __name__ == '__main__':

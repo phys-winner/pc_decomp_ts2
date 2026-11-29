@@ -172,7 +172,10 @@ int s2r_image_describe(s2r_image *img, int kind, uint32_t w, uint32_t h, uint32_
 /* The backends report what they sample natively when they start. */
 void s2r_set_native_support(int dxt, int etc2, int astc)
 {
-    native_dxt = dxt & S2R_DXT_ALL;
+    /* Launch.attach sets this per session, after rejecting QA extras in release APKs.
+       Both GLES and Vulkan enter here; keep ETC2/ASTC available for the converted cache. */
+    const char *qa_no_bc = getenv("S2_QA_NO_BC");
+    native_dxt = qa_no_bc && !strcmp(qa_no_bc, "1") ? 0 : dxt & S2R_DXT_ALL;
     native_etc2 = etc2;
     native_astc = astc;
 }

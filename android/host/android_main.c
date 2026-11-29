@@ -3,10 +3,12 @@
  * state for the audio output (audio.c). */
 #ifdef VOID_ANDROID_APP
 #define _GNU_SOURCE
-#include "readcache.h"
 #include "host.h"
 #include "hud.h"
 #include "input.h"
+#ifdef VOID_HAS_CASTAWAY
+#include "sims2_cs_drag.h"
+#endif
 #include "sims2_settings.h"
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -116,6 +118,14 @@ JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeFpsLimit(JNIEnv *e
 {
     (void)env; (void)cls;
     return s2_fps_limit();
+}
+JNIEXPORT jstring JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodFailure(JNIEnv *env, jclass cls)
+{
+    (void)cls;
+    char text[1024];
+    snprintf(text, sizeof text, "%s", s2_neighborhood_failure_info());
+    for (char *c = text; *c; ++c) if ((unsigned char)*c >= 0x80) *c = '?';
+    return (*env)->NewStringUTF(env, text);
 }
 extern void __llvm_profile_set_filename(const char *) __attribute__((weak));
 
@@ -249,8 +259,7 @@ JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeStart(JNIEnv *
     jstring data, jstring images, jstring args, jboolean verbose)
 {
     if (game_started) return JNI_TRUE;
-    static const char prefix[] = "\"C:\\Games\\The Sims 2 Legacy\\EP9\\TSBin\\Sims2EP9.exe\" ";
-    size_t first_arg = sizeof prefix - 1;
+    size_t first_arg = (size_t)snprintf(command_line, sizeof command_line, "\"%s\" ", s2_game_image_path());
     if (!copy_start_string(env, game, game_dir, sizeof game_dir) ||
         !copy_start_string(env, data, data_dir, sizeof data_dir) ||
         !copy_start_string(env, images, images_dir, sizeof images_dir) ||
@@ -261,7 +270,8 @@ JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeStart(JNIEnv *
     void_verbose = verbose ? 1 : 0;
     const char *default_command = void_command_line;
     if (command_line[first_arg]) {
-        memcpy(command_line, prefix, first_arg);
+        void_command_line = command_line;
+    } else if (s2_is_castaway()) {
         void_command_line = command_line;
     }
     pthread_attr_t attr;
@@ -285,11 +295,19 @@ JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeStart(JNIEnv *
 JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeSurface(JNIEnv *env, jobject self, jobject surface)
 {
     (void)self;
+#ifdef VOID_HAS_CASTAWAY
+    int castaway = s2_is_castaway();
+    if (!castaway) s2_touch_reset_cas_pan();
+#else
     s2_touch_reset_cas_pan();
+#endif
     pthread_mutex_lock(&window_lock);
     ANativeWindow *old = window;
     window = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
     uint32_t serial = ++window_serial;
+#ifdef VOID_HAS_CASTAWAY
+    if (castaway) s2_touch_cs_invalidate();
+#endif
     pthread_cond_broadcast(&window_cond);
     if (!surface && old) {
         /* Android wants the EGL surface gone before surfaceDestroyed returns;
@@ -303,6 +321,43 @@ JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeSurface(JNIEnv *en
     }
     pthread_mutex_unlock(&window_lock);
     if (old) ANativeWindow_release(old);
+}
+
+/* One worker and one pending pass even if pause/resume cycles overlap a sync. */
+static pthread_mutex_t pause_flush_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pause_flush_cond = PTHREAD_COND_INITIALIZER;
+static int pause_flush_started, pause_flush_pending;
+
+static void *pause_flush_main(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&pause_flush_lock);
+    for (;;) {
+        while (!pause_flush_pending) pthread_cond_wait(&pause_flush_cond, &pause_flush_lock);
+        pause_flush_pending = 0;
+        pthread_mutex_unlock(&pause_flush_lock);
+        void_files_flush_for_pause();
+        pthread_mutex_lock(&pause_flush_lock);
+    }
+    return NULL;
+}
+
+static void request_pause_flush(void)
+{
+    int error = 0;
+    pthread_mutex_lock(&pause_flush_lock);
+    if (!pause_flush_started) {
+        pthread_t worker;
+        error = pthread_create(&worker, NULL, pause_flush_main, NULL);
+        if (!error) {
+            pthread_detach(worker);
+            pause_flush_started = 1;
+        }
+    }
+    pause_flush_pending = 1;
+    pthread_cond_signal(&pause_flush_cond);
+    pthread_mutex_unlock(&pause_flush_lock);
+    if (error) void_log("[files] cannot start pause flush worker: %s", strerror(error));
 }
 
 /* onPause/onResume: the game itself waits in its present while it has no
@@ -320,8 +375,12 @@ JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativePause(JNIEnv *env,
     } while (!__atomic_compare_exchange_n(&audio_pause_state, &state, next, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     void_audio_wake();
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) s2_touch_cs_invalidate();
+    else
+#endif
     if (paused) s2_touch_reset_cas_pan();
-    if (paused) void_readcache_flush_all();        /* Android may end a paused app */
+    if (paused) request_pause_flush();            /* Android may end a paused app */
     if (paused) void_registry_flush();
 }
 
@@ -362,7 +421,11 @@ JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeMouseButton(JNIEnv
 JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeTouchContext(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls;
-    return (jint)s2_touch_context();
+    unsigned context = s2_touch_context();
+#ifdef VOID_HAS_CASTAWAY
+    if (!context && s2_is_castaway()) context = s2_touch_cs_world_context();
+#endif
+    return (jint)context;
 }
 
 JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeUiLayoutSet(JNIEnv *env, jclass cls)
@@ -454,6 +517,12 @@ static int view_to_game(float x, float y, int *gx, int *gy)
     void_input_screen_size(&w, &h);
     if (w <= 0 || h <= 0) return 0;
     pthread_mutex_lock(&window_lock);
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway() && (!window || (void_audio_pause_state() & 1u))) {
+        pthread_mutex_unlock(&window_lock);
+        return 0;
+    }
+#endif
     float sw = window ? (float)ANativeWindow_getWidth(window) : (float)w;
     float sh = window ? (float)ANativeWindow_getHeight(window) : (float)h;
     pthread_mutex_unlock(&window_lock);
@@ -467,9 +536,74 @@ static int view_to_game(float x, float y, int *gx, int *gy)
     return inside;
 }
 
+JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeCsPoint(JNIEnv *env, jclass cls,
+    jfloat x, jfloat y, jint detents, jlong epoch)
+{
+    (void)env; (void)cls;
+#ifdef VOID_HAS_CASTAWAY
+    int gx, gy;
+    if (s2_is_castaway() && epoch == s2_touch_layout_epoch() && view_to_game(x, y, &gx, &gy) &&
+        s2_touch_cs_packet(gx, gy, detents, (unsigned)epoch)) return JNI_TRUE;
+#else
+    (void)x; (void)y; (void)detents; (void)epoch;
+#endif
+    return JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeCsCancelPoint(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) s2_touch_cs_cancel_packet();
+#endif
+}
+
+JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeCsDragBegin(JNIEnv *env, jclass cls,
+    jint key, jfloat x, jfloat y, jlong epoch)
+{
+    (void)env; (void)cls;
+#ifdef VOID_HAS_CASTAWAY
+    int gx, gy;
+    if (s2_is_castaway() && epoch == s2_touch_layout_epoch() && view_to_game(x, y, &gx, &gy))
+        return (jint)s2_cs_drag_begin(key, gx, gy, (unsigned)epoch);
+#else
+    (void)key; (void)x; (void)y; (void)epoch;
+#endif
+    return 0;
+}
+
+JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeCsDragSample(JNIEnv *env, jclass cls,
+    jint id, jint phase, jfloat x, jfloat y, jfloat dx, jfloat dy)
+{
+    (void)env; (void)cls;
+#ifdef VOID_HAS_CASTAWAY
+    if (!s2_is_castaway() || !id) return;
+    int gx, gy, ax, ay;
+    if (phase == CS_DRAG_MOVE && isfinite(x) && isfinite(y) && isfinite(dx) && isfinite(dy)) {
+        view_to_game(x, y, &ax, &ay);
+        view_to_game(x + dx, y + dy, &gx, &gy);
+        if (gx < 0 || gy < 0 || ax < 0 || ay < 0) phase = CS_DRAG_CANCEL;
+        s2_cs_drag_sample((unsigned)id, phase, gx, gy, gx - ax, gy - ay);
+    } else if (phase == CS_DRAG_UP || phase == CS_DRAG_CANCEL) {
+        s2_cs_drag_sample((unsigned)id, phase, 0, 0, 0, 0);
+    }
+#else
+    (void)id; (void)phase; (void)x; (void)y; (void)dx; (void)dy;
+#endif
+}
+
 JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeTouchHitKind(JNIEnv *env, jclass cls, jfloat x, jfloat y)
 {
     (void)env; (void)cls;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+        int gx, gy;
+        unsigned epoch = s2_touch_layout_epoch();
+        if (!view_to_game(x, y, &gx, &gy)) return 0;
+        int kind = s2_touch_pick(gx, gy);
+        return epoch == s2_touch_layout_epoch() ? kind : 0;
+    }
+#endif
     if (!isfinite(x) || !isfinite(y)) return 1;
     if (s2_touch_context() & S2_TOUCH_LOADING) return 1;
     int gx, gy;
@@ -521,6 +655,14 @@ JNIEXPORT jfloatArray JNICALL Java_org_sims2_port_GameActivity_nativeTouchUiPick
     (void)cls;
     int gx, gy, edge_x, edge_y, kind = (s2_touch_context() & S2_TOUCH_LOADING) ? 1 : 0;
     float values[3] = {0, x, y};
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+        /* Keep the original view point; no Legacy target expansion/round trip. */
+        unsigned epoch = s2_touch_layout_epoch();
+        kind = view_to_game(x, y, &gx, &gy) ? s2_touch_pick(gx, gy) : 0;
+        if (epoch != s2_touch_layout_epoch()) kind = 0;
+    } else
+#endif
     if (!kind && isfinite(diameter) && diameter > 0 && diameter <= .25f && view_to_game(x, y, &gx, &gy)) {
         view_to_game(x < .5f ? x + diameter : x - diameter, y, &edge_x, &edge_y);
         uint64_t point = (uint64_t)(uint32_t)gy << 32 | (uint32_t)gx;
@@ -667,6 +809,21 @@ JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeTouchRotateObject
     int gx, gy;
     if ((uint64_t)epoch > UINT32_MAX || !view_to_game(x, y, &gx, &gy)) return S2_SLIDER_REJECTED;
     return (jlong)s2_touch_rotate_object(gx, gy, (uint64_t)tool, (unsigned)context, (uint64_t)size, (unsigned)epoch, direction);
+}
+
+JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeTouchObjectHeightCapable(JNIEnv *env, jclass cls, jlong token)
+{
+    (void)env; (void)cls;
+    return s2_touch_object_height_capable((uint64_t)token) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeTouchHeightObject(JNIEnv *env, jclass cls,
+    jfloat x, jfloat y, jlong tool, jint context, jlong size, jlong epoch, jint direction)
+{
+    (void)env; (void)cls;
+    int gx, gy;
+    if ((uint64_t)epoch > UINT32_MAX || !view_to_game(x, y, &gx, &gy)) return S2_SLIDER_REJECTED;
+    return (jlong)s2_touch_height_object(gx, gy, (uint64_t)tool, (unsigned)context, (uint64_t)size, (unsigned)epoch, direction);
 }
 
 JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeTouchRotateObjectStatus(JNIEnv *env, jclass cls, jint serial)

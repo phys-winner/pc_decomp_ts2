@@ -147,4 +147,24 @@ int main(int argc, char **argv)
     std::vector<uint8_t> after(original.size());
     assert(read_exact(fd.fd, after.data(), after.size(), base) && after == original);
     puts("PASS: cancellation/failure preserve old cache; undo leaves ZIP data unchanged");
+
+    std::string flat = join(root, "castaway"), flat_plain = join(flat, "plain"), flat_side = join(flat, "side");
+    Fd flat_fd(::open(join(flat, "archive.bin").c_str(), O_RDONLY));
+    std::string flat_index = join(flat, "archive.zmi");
+    assert(flat_fd.fd >= 0);
+    cancelled = false;
+    {
+        Source folder(flat_plain.c_str(), nullptr, -1), zip(flat_side.c_str(), flat_index.c_str(), flat_fd.fd);
+        assert(game_packages(folder).size() == 2 && game_packages(zip).size() == 2);
+        assert(!strcmp(texture_probe(folder), "TSData/Res/3D/Objects06.package"));
+        assert(!strcmp(texture_probe(zip), texture_probe(folder)));
+    }
+    assert(!s2texconv_scan(flat_plain.c_str(), &status) && status.textures == 2);
+    assert(!s2texconv_scan_zip(flat_side.c_str(), &status, flat_index.c_str(), flat_fd.fd) && status.textures == 2);
+    assert(!s2texconv_convert(flat_plain.c_str(), S2TC_FORMAT_ETC2, 2));
+    assert(!s2texconv_convert_zip(flat_side.c_str(), S2TC_FORMAT_ETC2, 2, flat_index.c_str(), flat_fd.fd));
+    assert(!s2texconv_scan(flat_plain.c_str(), &status) && status.converted_textures == 3);
+    assert(!s2texconv_scan_zip(flat_side.c_str(), &status, flat_index.c_str(), flat_fd.fd)
+           && status.converted_textures == 3);
+    puts("PASS: Castaway flat TSData layout, folder/ZIP discovery, texture probe and ETC2 conversion");
 }

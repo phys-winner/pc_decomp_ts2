@@ -248,7 +248,7 @@ static uint32_t version_block(const char *path, uint32_t *size)
     uint32_t module = 0;
     const char *file = path;
     for (const char *p = path; p && *p; ++p) if (*p == '\\' || *p == '/') file = p + 1;
-    if (!file || !*file || !strcasecmp(file, "Sims2EP9.exe")) module = void_module_exe_base();
+    if (!file || !*file || !strcasecmp(file, s2_game_exe())) module = void_module_exe_base();
     else module = void_module_handle(file);
     if (!module) return 0;
     return void_resource_find(module, 16u, 1u, size);
@@ -559,12 +559,6 @@ WINAPI_EXPORT(K32, EnumResourceNamesA, 4)
 WINAPI_EXPORT(K32, SetThreadExecutionState, 1) { return 0x80000000u; }
 WINAPI_EXPORT(K32, SetPriorityClass, 2) { return 1; }
 WINAPI_EXPORT(K32, GetPriorityClass, 1) { return 0x20u; }   /* NORMAL_PRIORITY_CLASS */
-WINAPI_EXPORT(K32, SuspendThread, 1)
-{
-    void_log("[void] SuspendThread(%08X) from %08X: not supported, reported as done", ARG(0), g_cur_func);
-    return 0;
-}
-
 /* ULONGLONG VerSetConditionMask(ULONGLONG mask, DWORD type, BYTE condition): 3 bits per type bit. */
 WINAPI_EXPORT(K32, VerSetConditionMask, 4)
 {

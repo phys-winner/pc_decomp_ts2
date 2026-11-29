@@ -1,6 +1,7 @@
 /* Standalone actual-C check: tools/check_game_resolution.py builds a 16 KiB
  * aligned Android probe; only its isolated device exit status confirms PASS. */
 #include <assert.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,8 +9,8 @@
 #include <unistd.h>
 #include <time.h>
 #define VOID_HOST_H
-static uint32_t guest[64], g_eax, g_ecx, g_esp;
-#define GPTR(a) ((uint8_t *)guest + ((a) & 255u))
+static uint32_t guest[128], g_eax, g_ecx, g_esp;
+#define GPTR(a) ((uint8_t *)guest + ((a) & 511u))
 #define MEM32(a) (*(uint32_t *)GPTR(a))
 #define MEM8(a) (*(uint8_t *)GPTR(a))
 void void_log(const char *, ...);
@@ -48,6 +49,9 @@ static int lot_resize_callbacks, lot_refresh_reenter;
 static int property_calls;
 static uint32_t loaded_property_value;
 static uint32_t load_step_result = 1;
+static unsigned town_step_calls;
+static unsigned town_exit_calls;
+static jmp_buf town_load_exit;
 static uint32_t loading_screen_result = 1;
 static double fp_value;
 void sub_A0619442_lifted(void) { g_eax = g_ecx; g_esp += 4; }
@@ -114,7 +118,12 @@ void sub_A05BE74D_lifted(void) {
     g_esp += 12;
 }
 void sub_A0C47EFC_lifted(void) { assert(ui_fit_depth && ui_fit_height_depth && (s2_touch_context() & S2_TOUCH_LOADING));g_eax=0xABCDEF01;g_esp+=20; }
-void sub_A0C471DA_lifted(void) { g_eax=load_step_result;g_esp+=4; }
+void sub_A0C471DA_lifted(void) { ++town_step_calls;g_eax=load_step_result;g_esp+=4; }
+void void_process_exit(uint32_t code, int run_detach) {
+    assert(code == 68 && run_detach == 0);
+    ++town_exit_calls;
+    longjmp(town_load_exit, 1);
+}
 void sub_A0C46C58_lifted(void) { g_eax=0x10203040;g_esp+=4; }
 void sub_A0C44B8C_lifted(void) { assert(ui_fit_depth && ui_fit_height_depth && (s2_touch_context() & S2_TOUCH_LOADING));g_eax=0xABCDEF01;g_esp+=24; }
 void sub_A0C42D84_lifted(void) { g_eax=load_step_result;g_esp+=4; }
@@ -453,6 +462,45 @@ int main(void)
     MEM32(144) = 0xA2BF8AD5u; loading_screen_result = 0;
     g_ecx = 88; g_esp = 128; sub_A05BE74D();
     assert(!ui_fit_loading_screen && !ui_fit_depth && g_eax == 0 && g_esp == 140);
+    for (unsigned step = 5; step <= 7; ++step) {
+        for (unsigned success = 0; success <= 1; ++success) {
+            for (unsigned neighborhood = 0; neighborhood <= 1; ++neighborhood) {
+                unsigned calls = town_step_calls, exits = town_exit_calls;
+                int failed = step == 6 && (!success || !neighborhood);
+                g_ecx = 64; g_esp = 128; sub_A0C47EFC();
+                MEM32(64 + 0x10) = step;
+                MEM8(64 + 0x28) = success;
+                MEM32(64 + 0x30) = neighborhood ? 192 : 0;
+                g_ecx = 64; g_esp = 128; g_eax = 0xABCDEF01;
+                load_step_result = 0x12345601;
+                int exited = setjmp(town_load_exit);
+                if (!exited) sub_A0C471DA();
+                assert(exited == failed && town_exit_calls == exits + failed);
+                assert(g_esp == (failed ? 128 : 132) && g_ecx == 64);
+                assert(town_step_calls == calls + !failed);
+                assert(g_eax == (failed ? 0xABCDEF01 : load_step_result));
+                assert(MEM32(64 + 0x10) == step);
+                assert(MEM8(64 + 0x28) == success);
+                assert(MEM32(64 + 0x30) == (neighborhood ? 192 : 0));
+                assert(ui_fit_depth == 1 && ui_fit_town_loading == 64);
+                g_ecx = 64; g_esp = 128; sub_A0C46C58();
+            }
+        }
+    }
+    memset(guest, 0, sizeof guest);
+    MEM32(64 + 0x1C) = 256; MEM32(256) = 0xA0DCBD50u;
+    MEM32(344) = MEM32(376) = 0xA0D9B470u;
+    memcpy(GPTR(348), "N001", 5); MEM32(364) = 4; MEM32(368) = 15;
+    const char *path = "Neighborhoods/N001/N001_Neighborhood.package";
+    memcpy(GPTR(4), path, strlen(path) + 1);
+    MEM32(380) = 4; MEM32(396) = strlen(path); MEM32(400) = strlen(path);
+    neighborhood_failure_record(64);
+    assert(!strncmp(s2_neighborhood_failure_info(), "N001\n", 5));
+    assert(!strcmp(s2_neighborhood_failure_info() + 5, path));
+    MEM32(400) = 0; neighborhood_failure_record(64);
+    assert(!strcmp(s2_neighborhood_failure_info(), "N001"));
+    MEM8(349) = '\n'; neighborhood_failure_record(64); assert(!*s2_neighborhood_failure_info());
+    MEM32(256) = 0; neighborhood_failure_record(64); assert(!*s2_neighborhood_failure_info());
     puts("game resolution PASS (fixed canvas across UI/render choices, nested ownership/ABI, atomic persistence)");
     return 0;
 }

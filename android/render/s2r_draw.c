@@ -374,7 +374,8 @@ void s2r_draw_primitive(s2r_device *d, uint32_t type, uint32_t start, uint32_t v
     draw.base_vertex = base_vertex;
     draw.min_index = min_index;
     draw.num_vertices = 0;
-    draw.ui = d->dev->ui_draw;
+    /* UI callbacks also render portraits into textures; only filter the screen UI. */
+    draw.ui = d->dev->ui_draw && d->dev->rt[0] == d->dev->backbuffer;
     if (indexed && !up_indices && !st->indices) return;
     if (st->stream_freq[0] & 0x40000000u) {
         draw.instances = st->stream_freq[0] & 0x3FFFFFFFu;

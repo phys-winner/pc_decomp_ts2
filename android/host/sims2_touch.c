@@ -4,12 +4,16 @@
 #include "sims2_settings.h"
 #include "sims2_extender.h"
 #include "sims2_cheats.h"
+#ifdef VOID_HAS_CASTAWAY
+#include "sims2_cs_drag.h"
+#endif
 #include <time.h>
 #include <stdatomic.h>
 #include <math.h>
 
 enum { TOUCH_DRAG_FILTER = 1 << 17, TOUCH_DRAG_STEP_SHIFT = 18 };
 
+/* Legacy-only: callers of s2_touch_owner_manager() use Legacy offsets. */
 static uint32_t win_manager;
 static uint32_t win_manager_thread;
 static uint32_t scene_owner, scene_window;
@@ -21,6 +25,80 @@ static uint64_t pick_point;
 static uint64_t pick_world_key;
 static s2_world_targets pick_world;
 static unsigned pick_serial, pick_done;
+
+#ifdef VOID_HAS_CASTAWAY
+/* CS state is separate from all Legacy object/command state. pick_lock
+ * protects publication and the shared query slot. Guest memory is only read
+ * with the machine claimed, never on the JNI producer. */
+struct cs_modal_scope {
+    const struct cs_modal_scope *previous;
+    uint32_t window;
+    unsigned depth;
+};
+static struct {
+    uint32_t manager, thread, root;
+    unsigned lifetime;
+    const struct cs_modal_scope *modal;
+    int waiting, running, width, height;
+} cs_touch;
+static _Atomic int cs_modal_active;
+static _Atomic unsigned cs_packet_context;
+static struct cs_packet_world cs_packet_world;
+static struct {
+    struct cs_packet_world world;
+    unsigned serial, epoch;
+    uint64_t physical, expires;
+    int x, y, width, height, detents, queued;
+} cs_packet;
+static unsigned cs_packet_serial;
+static struct {
+    unsigned marker, kind, request;
+    struct timespec expiry;
+} cs_text_command;
+static int cs_text_running;
+static _Atomic unsigned cs_text_native_epoch;
+static struct {
+    s2_cs_text_scope scope;
+    uint32_t field, primary;
+    unsigned serial, stage, native_epoch;
+    int x, y;
+    uint64_t expires;
+} cs_text_offer;
+
+/* Lifted post-assignment site: no guest calls or modification of register state. */
+void s2_cs_text_native_changed(void) { atomic_fetch_add(&cs_text_native_epoch, 1); }
+unsigned s2_cs_text_native_epoch(void) { return atomic_load(&cs_text_native_epoch); }
+
+static int cs_text_command_expire(void)
+{
+    struct timespec now;
+    if (cs_text_command.marker && (clock_gettime(CLOCK_MONOTONIC, &now) ||
+        now.tv_sec > cs_text_command.expiry.tv_sec || (now.tv_sec == cs_text_command.expiry.tv_sec &&
+        now.tv_nsec >= cs_text_command.expiry.tv_nsec))) cs_text_command.marker = 0;
+    return cs_text_command.marker != 0;
+}
+
+unsigned s2_touch_cs_world_context(void) { return atomic_load(&cs_packet_context); }
+#ifdef S2_CS_CAMERA_REVIEW
+static void cs_camera_cancel(void); /* pick_lock held */
+static void cs_camera_forget_scope(void);
+static int cs_camera_queue(float dx, float dy, float yaw, float zoom, float pitch, const float *pose);
+#endif
+
+int s2_touch_cs_modal_active(void) { return atomic_load(&cs_modal_active); }
+
+/* Caller holds pick_lock. Complete the matching waiter only. A transition
+ * may replace an unconsumed success with a miss. */
+static void cs_finish_pick(unsigned serial, int result)
+{
+    if (!cs_touch.waiting || serial != pick_serial) return;
+    pick_pending = 0;
+    pick_done = serial;
+    pick_result = result;
+    pick_point = (uint64_t)(uint32_t)pick_y << 32 | (uint32_t)pick_x;
+    pthread_cond_broadcast(&pick_ready);
+}
+#endif
 static unsigned query_zero_logs, slider_reject_logs, pick_owner_context;
 static unsigned target_logs;
 static unsigned ui_target_logs, fling_logs;
@@ -38,6 +116,7 @@ static unsigned last_world_context;
 static uint32_t town_camera, lot_camera, last_clamp_camera, last_clamp_vtable;
 static uint32_t camera_view, camera_view_owner;
 static _Atomic uint64_t shown_tool;
+static _Atomic uint64_t shown_height_tool;
 static _Atomic unsigned shown_fill_kind;
 static _Atomic int shown_cost = -1;
 static _Atomic uint32_t shown_object, preview_object;
@@ -48,6 +127,40 @@ static _Atomic uint64_t camera_hover_queries;
 static uint32_t ui_command_value, cas_editor_window;
 static struct timespec ui_command_expiry;
 static _Atomic unsigned cas_pan_epoch;
+
+#ifdef VOID_HAS_CASTAWAY
+static void cs_touch_transition(void)
+{
+    s2_touch_cancel_text(); /* atomic only; text producers take text_lock before pick_lock */
+    atomic_fetch_add(&cas_pan_epoch, 1);
+    atomic_store(&cs_packet_context, 0);
+    cs_packet_world = (struct cs_packet_world){0};
+    cs_packet.serial = 0;
+#ifdef S2_CS_CAMERA_REVIEW
+    cs_camera_cancel();
+#endif
+    cs_finish_pick(pick_serial, 0);
+}
+
+/* Surface/pause/size changes can occur on host threads. No guest reads. */
+void s2_touch_cs_invalidate(void)
+{
+    pthread_mutex_lock(&pick_lock);
+    cs_touch_transition();
+    pthread_mutex_unlock(&pick_lock);
+}
+
+void s2_touch_cs_drop_marker(unsigned serial)
+{
+    pthread_mutex_lock(&pick_lock);
+    if (pick_pending) cs_finish_pick(serial, 0);
+    if (cs_text_command.marker == serial) cs_text_command.marker = 0;
+#ifdef S2_CS_CAMERA_REVIEW
+    if (serial == pick_serial) cs_camera_cancel();
+#endif
+    pthread_mutex_unlock(&pick_lock);
+}
+#endif
 static _Atomic uint64_t shown_swipe;
 static _Atomic unsigned shown_swipe_context, shown_swipe_epoch;
 static _Atomic unsigned swipe_version;
@@ -74,6 +187,9 @@ static void ui_command_expire(void)
 
 void s2_touch_reset_cas_pan(void)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) { s2_touch_cs_invalidate(); return; }
+#endif
     s2_touch_cancel_text();
     atomic_fetch_add(&cas_pan_epoch, 1);
     pthread_mutex_lock(&pick_lock);
@@ -111,6 +227,9 @@ void s2_touch_camera_hover_enable(int enabled)
 
 int s2_touch_camera_hover_active(void)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return 0;
+#endif
     if (!atomic_load(&camera_hover_enabled)) return 0;
     int active = atomic_load(&camera_contact) || atomic_load(&ui_command_kind) == S2_UI_CAMERA ||
         atomic_load(&ui_command_started) == S2_UI_CAMERA || atomic_load(&camera_navigation_intent);
@@ -190,12 +309,35 @@ void sub_A05E01E5(void)
 
 int s2_touch_ui_command(unsigned kind, uint32_t value)
 {
+#ifdef VOID_HAS_CASTAWAY
+    int cs = s2_is_castaway();
+    if (cs && kind != S2_UI_TEXT_READ && kind != S2_UI_TEXT_WRITE) return 0;
+#endif
     struct timespec expiry;
     if (clock_gettime(CLOCK_MONOTONIC, &expiry)) return 0;
     /* Settings and cancellation tolerate a long game frame; their owner snapshots reject stale UI. */
     if (kind == S2_UI_SCALE || kind == S2_UI_CLEAR_CATALOG) expiry.tv_sec += 2;
     else expiry.tv_nsec += 500000000;
     if (expiry.tv_nsec >= 1000000000) { ++expiry.tv_sec; expiry.tv_nsec -= 1000000000; }
+#ifdef VOID_HAS_CASTAWAY
+    if (cs) {
+        int accepted = 0;
+        pthread_mutex_lock(&pick_lock);
+        if (cs_touch.root && !cs_touch.waiting && !cs_touch.running && !cs_text_running &&
+            !cs_text_command_expire() && !cs_packet.serial && !s2_cs_drag_busy() &&
+            !(void_audio_pause_state() & 1u) && !(s2_touch_context() & ~S2_TOUCH_MODAL)) {
+            unsigned serial = pick_serial + 1;
+            if (!serial) ++serial;
+            if ((accepted = void_input_touch_barrier(serial))) {
+                pick_serial = serial;
+                cs_text_command.marker = serial; cs_text_command.request = value;
+                cs_text_command.kind = kind; cs_text_command.expiry = expiry;
+            }
+        }
+        pthread_mutex_unlock(&pick_lock);
+        return accepted;
+    }
+#endif
     float delta = 0;
     if (kind == S2_UI_SCALE) {
         if (value < 100 || value > 300) return 0;
@@ -241,6 +383,15 @@ int s2_touch_ui_command(unsigned kind, uint32_t value)
 
 static int touch_camera_queue(float dx, float dy, float radians, float zoom, float pitch)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+#ifdef S2_CS_CAMERA_REVIEW
+        return cs_camera_queue(dx, dy, radians, zoom, pitch, NULL);
+#else
+        return 0;
+#endif
+    }
+#endif
     unsigned context = s2_touch_context();
     if (!isfinite(dx) || !isfinite(dy) || !isfinite(radians) || !isfinite(zoom) || !isfinite(pitch) || __builtin_fabsf(zoom) > 1 ||
         __builtin_fabsf(pitch) > 1.570797f ||
@@ -303,6 +454,15 @@ int s2_touch_pan(float from_x, float from_y, float to_x, float to_y)
  * queue and owner checks as a touch gesture. */
 int s2_touch_camera_pose(const float pose[6])
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+#ifdef S2_CS_CAMERA_REVIEW
+        return cs_camera_queue(0, 0, 0, 0, 0, pose);
+#else
+        return 0;
+#endif
+    }
+#endif
     unsigned context = s2_touch_context();
     for (int i = 0; i < 6; ++i) if (!isfinite(pose[i])) return 0;
     if (pose[4] <= 0 || pose[4] > 10000 || (context != S2_TOUCH_TOWN && context != S2_TOUCH_LIVE &&
@@ -338,6 +498,9 @@ int s2_touch_camera_pose(const float pose[6])
 
 static int touch_catalog_queue(int x, int y, int amount, unsigned context, uint64_t size, unsigned epoch, int info, uint64_t owner)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return 0;
+#endif
     if (info < 0 || info > 3 || amount < -8 || amount > (info == 2 ? 9 : 8) || !touch_layout_matches(context, size, epoch) ||
         (info == 3 && (!owner || !context || (context & S2_TOUCH_LOADING))) ||
         (info != 3 && context != S2_TOUCH_CAS && !(context == (S2_TOUCH_CAS | S2_TOUCH_FOCUSED_TEXT) && !info) &&
@@ -471,6 +634,7 @@ static void touch_tool_clear(void)
 {
     shown_pointer = shown_vtable = 0;
     atomic_store(&shown_tool, 0);
+    atomic_store(&shown_height_tool, 0);
     atomic_store(&shown_fill_kind, 0);
     atomic_store(&shown_cost, -1);
     atomic_store(&shown_object, 0);atomic_store(&preview_object, 0);
@@ -514,6 +678,9 @@ static float touch_float(uint32_t address)
 
 int s2_touch_camera_projection(float projection[3])
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return 0;
+#endif
     unsigned context=s2_touch_context();uint32_t camera=context==S2_TOUCH_TOWN?town_camera:lot_camera;
     if ((context!=S2_TOUCH_TOWN&&context!=S2_TOUCH_LIVE&&context!=S2_TOUCH_BUY&&context!=S2_TOUCH_BUILD) ||
         !camera||!void_vm_readable(camera,0x458))return 0;
@@ -542,11 +709,10 @@ static int touch_camera_basis(uint32_t camera, float distance, float eye[3], flo
     return 1;
 }
 
-static int touch_camera_translation(uint32_t camera, float distance, float dx, float dy, uint64_t size, float movement[2])
+static int touch_camera_ground_delta(const float matrix[9], float fov, float distance,
+                                     float dx, float dy, uint64_t size, float movement[2])
 {
-    float eye[3], matrix[9];
-    if (!touch_camera_basis(camera, distance, eye, matrix)) return 0;
-    float span = 2 * distance * tanf(touch_float(camera + 0x134) * .5f);
+    float span = 2 * distance * tanf(fov * .5f);
     float aspect = (float)(uint32_t)size / (float)(uint32_t)(size >> 32);
     /* Use the ground-plane derivative at the center of the view. A ray through the finger changes scale with position and terrain. */
     float down = matrix[7] < -.20f ? matrix[7] : -.20f;
@@ -558,6 +724,13 @@ static int touch_camera_translation(uint32_t camera, float distance, float dx, f
         if (!isfinite(movement[k])) return 0;
     }
     return 1;
+}
+
+static int touch_camera_translation(uint32_t camera, float distance, float dx, float dy, uint64_t size, float movement[2])
+{
+    float eye[3], matrix[9];
+    return touch_camera_basis(camera, distance, eye, matrix) &&
+        touch_camera_ground_delta(matrix, touch_float(camera + 0x134), distance, dx, dy, size, movement);
 }
 
 static int touch_camera_apply(float dx, float dy, float radians, float zoom, float pitch, unsigned epoch, uint64_t size)
@@ -1852,8 +2025,198 @@ void sub_A0973E55(void)
     sub_A0973E55_lifted();
 }
 
+#ifdef VOID_HAS_CASTAWAY
+/* SimsCS.exe (00400000 image). No Legacy pick, RTTI, scaling or widget calls. */
+enum {
+    CS_MANAGER_VT = 0x011D2300, CS_MANAGER_INIT_VT = 0x011D22CC,
+    CS_ROOT_VT = 0x011CA0D0, CS_CONCRETE_ROOT_VT = 0x011CC088,
+    CS_BUTTON_VT = 0x011CA9E8, CS_MENU_BUTTON_VT = 0x011CB600, CS_PIE_VT = 0x011B4A10,
+    CS_SCENE_VT = 0x011B6290, CS_MOUSE_PICK = 0x006CB8D4
+};
+
+static uint32_t cs_manager_root(uint32_t manager)
+{
+    if (!manager || !void_vm_readable(manager, 0x180) || MEM32(manager) != CS_MANAGER_VT ||
+        MEM32(manager + 4) != CS_MANAGER_INIT_VT || !MEM8(manager + 0x2C)) return 0;
+    uint32_t root = MEM32(manager + 0x40);
+    /* 006D6A21 calls base 006CA32C, then installs 011CC088 at 006D6A3E.
+     * Both tables retain the same base +C0 picker and window layout. */
+    if (!root || !void_vm_readable(root, 0xE8) ||
+        (MEM32(root) != CS_ROOT_VT && MEM32(root) != CS_CONCRETE_ROOT_VT) ||
+        MEM32(root + 4) != manager || MEM32(root + 0x58)) return 0;
+    /* +C0's first dereferences are the child list and its sentinel. */
+    uint32_t list = MEM32(root + 0x54);
+    if (!list || !void_vm_readable(list, 8)) return 0;
+    uint32_t head = MEM32(list);
+    return head && void_vm_readable(head, 12) ? root : 0;
+}
+
+static int cs_owned_window(uint32_t window, uint32_t manager)
+{
+    if (!window || !void_vm_readable(window, 0xDC) || MEM32(window + 4) != manager) return 0;
+    uint32_t vt = MEM32(window);
+    /* Read +58 only on a Castaway window with the proven base parent getter.
+     * Exclude the mapped viewport, even when it has child windows. */
+    return vt >= 0x01195000u && vt <= 0x0137A000u - 0x2C - 4 && vt != CS_SCENE_VT &&
+        void_vm_readable(vt + 0x2C, 4) && MEM32(vt + 0x2C) == 0x005B335Cu;
+}
+
+static int cs_button_hit(uint32_t hit, uint32_t manager, uint32_t root, uint32_t modal)
+{
+    /* Original window interfaces: 006CE2C4 stores 011CA9E8 at 006CE2E7;
+     * 006D3918 calls base 006CA32C, then stores 011CB600 at 006D393B.
+     * 005873C4 calls that base, then installs pie VT 011B4A10 at 00587403. */
+    if (!hit || hit == root || !void_vm_readable(hit, 0xDC)) return 0;
+    int clickable = MEM32(hit) == CS_BUTTON_VT || MEM32(hit) == CS_MENU_BUTTON_VT;
+    for (unsigned depth = 0; hit != root && depth < 32; ++depth) {
+        if (!cs_owned_window(hit, manager) || (MEM32(hit + 0xD8) & 0x200003u) != 3) return 0;
+        /* Pie rows/labels retain the native menu's original mouse handling. */
+        if (MEM32(hit) == CS_PIE_VT && MEM32(hit + 0x58) == root) clickable = 1;
+        if (hit == modal) modal = 0;
+        hit = MEM32(hit + 0x58);
+    }
+    return hit == root && !modal && clickable;
+}
+
+static void cs_set_manager(uint32_t manager, uint32_t thread)
+{
+#ifdef S2_CS_CAMERA_REVIEW
+    cs_camera_forget_scope();
+#endif
+    cs_touch.manager = manager;
+    cs_touch.thread = thread;
+    cs_touch.root = 0;
+    cs_touch.modal = NULL;
+    ++cs_touch.lifetime;
+    atomic_store(&cs_modal_active, 0);
+    cs_touch_transition();
+}
+
+void sub_00708A93_lifted(void);
+void sub_00708A93(void)
+{
+    uint32_t manager = g_ecx > 4 ? g_ecx - 4 : 0;
+    if (!s2_is_castaway() || !manager || !void_vm_readable(manager, 8) ||
+        MEM32(manager) != CS_MANAGER_VT || MEM32(manager + 4) != CS_MANAGER_INIT_VT) {
+        sub_00708A93_lifted();
+        return;
+    }
+    uint32_t thread = void_thread_id();
+    pthread_mutex_lock(&pick_lock);
+    cs_set_manager(manager, thread);
+    unsigned lifetime = cs_touch.lifetime;
+    pthread_mutex_unlock(&pick_lock);
+
+    /* ECX is the +4 interface, AL is success, and original pops its return. */
+    sub_00708A93_lifted();
+
+    pthread_mutex_lock(&pick_lock);
+    if (cs_touch.lifetime == lifetime && cs_touch.manager == manager &&
+        cs_touch.thread == void_thread_id()) {
+        cs_touch.root = (g_eax & 0xFF) ? cs_manager_root(manager) : 0;
+        if (!cs_touch.root) cs_set_manager(0, 0);
+    }
+    pthread_mutex_unlock(&pick_lock);
+}
+
+void sub_00708B5B_lifted(void);
+void sub_00708B5B(void)
+{
+    if (s2_is_castaway() && g_ecx > 4) {
+        s2_cs_drag_interrupt(g_ecx - 4);
+        pthread_mutex_lock(&pick_lock);
+        int teardown = cs_touch.manager == g_ecx - 4;
+        if (teardown) cs_set_manager(0, 0);
+        pthread_mutex_unlock(&pick_lock);
+        if (teardown) s2_touch_text_pump(0);
+    }
+    sub_00708B5B_lifted();
+}
+
+void sub_00709813_lifted(void);
+void sub_00709813(void)
+{
+    if (!s2_is_castaway()) { sub_00709813_lifted(); return; }
+    uint32_t manager = g_ecx, root;
+    s2_cs_drag_interrupt(manager);
+    struct cs_modal_scope scope = {0};
+    pthread_mutex_lock(&pick_lock);
+    root = cs_touch.root;
+    if (manager && manager == cs_touch.manager && cs_touch.thread == void_thread_id() &&
+        root && cs_manager_root(manager) == root) {
+        uint32_t window = void_vm_readable(g_esp, 8) ? MEM32(g_esp + 4) : 0;
+        /* RunModal can attach a parentless window. Check ancestry in the
+         * barrier after native attachment; an unknown window blocks picks. */
+        scope.window = window != root && cs_owned_window(window, manager) ? window : 0;
+        scope.previous = cs_touch.modal;
+        scope.depth = scope.previous ? scope.previous->depth + 1 : 1;
+        cs_touch.modal = &scope;
+        atomic_store(&cs_modal_active, 1);
+        cs_touch_transition();
+    }
+    pthread_mutex_unlock(&pick_lock);
+
+    /* Preserve ECX/stack on entry, EAX/stack on exit. The guest alone does
+     * ret 4. Even an untracked original modal gets normal message deferral. */
+    unsigned previous_depth = void_begin_modal_messages();
+    sub_00709813_lifted();
+    void_end_modal_messages(previous_depth);
+
+    pthread_mutex_lock(&pick_lock);
+    if (cs_touch.modal == &scope) {
+        if (cs_touch.manager != manager || cs_touch.thread != void_thread_id() || cs_manager_root(manager) != root)
+            cs_set_manager(0, 0);
+        else {
+            cs_touch.modal = scope.previous;
+            atomic_store(&cs_modal_active, cs_touch.modal != NULL);
+            cs_touch_transition();
+        }
+    }
+    pthread_mutex_unlock(&pick_lock);
+}
+
+static int cs_touch_query(int x, int y, uint64_t *point)
+{
+    struct timespec until;
+    if (clock_gettime(CLOCK_REALTIME, &until)) return 0;
+    until.tv_nsec += 500000000;
+    if (until.tv_nsec >= 1000000000) { ++until.tv_sec; until.tv_nsec -= 1000000000; }
+    pthread_mutex_lock(&pick_lock);
+    /* No guest reads by the producer. Keep one waiter through result delivery. */
+    if (!cs_touch.root || cs_touch.waiting || cs_touch.running || cs_text_running || cs_text_command_expire() ||
+        (s2_touch_context() & ~S2_TOUCH_MODAL)) {
+        pthread_mutex_unlock(&pick_lock);
+        return 0;
+    }
+    void_input_screen_size(&cs_touch.width, &cs_touch.height);
+    if (x < 0 || y < 0 || x >= cs_touch.width || y >= cs_touch.height) {
+        pthread_mutex_unlock(&pick_lock);
+        return 0;
+    }
+#ifdef S2_CS_CAMERA_REVIEW
+    cs_camera_cancel();
+#endif
+    unsigned serial = ++pick_serial;
+    if (!serial) serial = ++pick_serial;
+    pick_x = x; pick_y = y;
+    cs_touch.waiting = pick_pending = 1;
+    pick_done = 0;
+    if (void_input_touch_barrier(serial))
+        while (pick_done != serial)
+            if (pthread_cond_timedwait(&pick_ready, &pick_lock, &until)) break;
+    int result = pick_done == serial ? pick_result : 0;
+    if (point && pick_done == serial) *point = pick_point;
+    cs_touch.waiting = pick_pending = 0;
+    pthread_mutex_unlock(&pick_lock);
+    return result;
+}
+#endif
+
 void s2_touch_request_pick(int x, int y)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return;
+#endif
     pthread_mutex_lock(&pick_lock);
     ui_command_expire();
     if (slider_state == SLIDER_QUEUED || slider_state == SLIDER_STARTED || ui_command_kind || ui_command_started) { pthread_mutex_unlock(&pick_lock); return; }
@@ -1865,6 +2228,9 @@ void s2_touch_request_pick(int x, int y)
 
 static int touch_query(int x, int y, int radius, uint64_t *point, uint64_t key, s2_world_targets *targets)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return radius <= 0 && !key ? cs_touch_query(x, y, point) : 0;
+#endif
     struct timespec until, started = {0};
     int timed = clock_gettime(CLOCK_MONOTONIC, &started) == 0;
     if (clock_gettime(CLOCK_REALTIME, &until)) return 0;
@@ -2245,6 +2611,9 @@ uint64_t s2_touch_slider_status(unsigned serial)
 
 static uint64_t touch_begin_command(int x, int y, int delta, uint64_t tool, unsigned context, uint64_t size, unsigned epoch)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return S2_SLIDER_REJECTED;
+#endif
     struct timespec until, expiry;
     if (clock_gettime(CLOCK_REALTIME, &until) || clock_gettime(CLOCK_MONOTONIC, &expiry)) return S2_SLIDER_REJECTED;
     until.tv_nsec += 80000000;
@@ -2286,6 +2655,25 @@ uint64_t s2_touch_rotate_object(int x, int y, uint64_t tool, unsigned context, u
     if ((direction != -1 && direction != 1) || (context != S2_TOUCH_BUY && context != S2_TOUCH_BUILD) || !tool || (uint32_t)tool != 2 ||
         !touch_layout_matches(context, size, epoch)) return S2_SLIDER_REJECTED;
     return touch_begin_command(x, y, direction > 0 ? 3 : 0, tool, context, size, epoch);
+}
+
+uint64_t s2_touch_height_object(int x, int y, uint64_t tool, unsigned context, uint64_t size, unsigned epoch, int direction)
+{
+    if ((direction != -1 && direction != 1) || (context != S2_TOUCH_BUY && context != S2_TOUCH_BUILD) ||
+        !tool || tool != atomic_load(&shown_height_tool) || !touch_layout_matches(context, size, epoch)) {
+        void_log("[touch-height] direction=%d result=rejected scope/capability", direction);
+        return S2_SLIDER_REJECTED;
+    }
+    uint64_t receipt = touch_begin_command(x, y, direction > 0 ? 4 : 5, tool, context, size, epoch);
+    void_log("[touch-height] direction=%d receipt=%llu", direction, (unsigned long long)receipt);
+    return receipt;
+}
+
+int s2_touch_object_height_capable(uint64_t token)
+{
+    unsigned mode = s2_touch_context();
+    return (mode == S2_TOUCH_BUY || mode == S2_TOUCH_BUILD) && token &&
+        token == s2_touch_tool_token() && token == atomic_load(&shown_height_tool);
 }
 
 uint64_t s2_touch_fill_room(int x, int y, uint64_t tool, unsigned context, uint64_t size, unsigned epoch)
@@ -2461,6 +2849,42 @@ static int touch_object_kind(uint32_t tool)
     return (state == 1 || state == 3) && object ? 2 : 0;
 }
 
+/* Field 0x52 is a Sim object field ID, NOT a byte offset. Match A067C414. */
+static uint32_t height_sample_flags; /* game thread only, diagnostic field 0x52 */
+static uint32_t height_trace_object; /* diagnostic only; never dereferenced after release */
+static double height_trace_value;
+static uint32_t height_reposition_tool; /* game-thread scope: update geometry at the frozen anchor */
+static uint32_t touch_height_target(uint32_t tool)
+{
+    height_sample_flags = 0;
+    if (touch_object_kind(tool) != 2) return 0;
+    void_regs saved;
+    void_regs_save(&saved);
+    uint32_t object = 0;
+    if (void_call_guest_this(0xA067BE89u, tool, 0, NULL) & 255) {
+        uint32_t selected = void_call_guest_this(0xA067B182u, tool, 0, NULL);
+        if (selected && void_vm_readable(selected, 0x60))
+            object = void_call_guest_this(0xA0229B60u, selected, 0, NULL);
+        if (object && void_vm_readable(object, 4) && void_vm_readable(MEM32(object), 0x2B4)) {
+            uint32_t field = 0x52;
+            height_sample_flags = void_call_guest_this(MEM32(MEM32(object) + 0x34), object, 1, &field);
+            if (!(height_sample_flags & 0x200)) object = 0;
+        } else object = 0;
+    }
+    void_regs_load(&saved);
+    return object;
+}
+
+static double touch_height_read(uint32_t object)
+{
+    void_regs saved;
+    void_regs_save(&saved);
+    void_call_guest_this(MEM32(MEM32(object) + 0xB4), object, 0, NULL);
+    double height = g_st[0];
+    void_regs_load(&saved);
+    return height;
+}
+
 int s2_touch_object_preview(uint64_t token)
 {
     unsigned context=s2_touch_context();
@@ -2482,7 +2906,7 @@ void sub_A06815D7_lifted(void);
 void sub_A06815D7(void)
 {
     /* Picking must not snap an owned object to the finger's ray. */
-    if (touch_object_preview_frozen(g_ecx)) { g_eax=(g_eax&~255u)|1u;g_esp+=8;return; }
+    if (touch_object_preview_frozen(g_ecx) && height_reposition_tool != g_ecx) { g_eax=(g_eax&~255u)|1u;g_esp+=8;return; }
     sub_A06815D7_lifted();
 }
 
@@ -2533,7 +2957,10 @@ static int touch_town_navigation(void)
 
 void s2_touch_pump(void)
 {
-    if (!win_manager) { atomic_store(&shown_cost, -1); atomic_store(&shown_tool, 0); atomic_store(&shown_fill_kind, 0); s2_touch_input_context(0); return; }
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return;
+#endif
+    if (!win_manager) { atomic_store(&shown_height_tool, 0); atomic_store(&shown_cost, -1); atomic_store(&shown_tool, 0); atomic_store(&shown_fill_kind, 0); s2_touch_input_context(0); return; }
     if (win_manager_thread != void_thread_id()) return;
     s2_touch_text_pump(win_manager);
     uint32_t focus = win_manager && void_vm_readable(win_manager, 0x3C) ? MEM32(win_manager + 0x38) : 0;
@@ -2562,8 +2989,26 @@ void s2_touch_pump(void)
     int kind = !strcmp(type, ".?AVcTSUserToolObject@@") ? touch_object_kind(tool) : touch_tool_kind(type);
     uint32_t object=0;
     if (kind==2) { uint32_t selected=MEM32(tool+(MEM8(tool+0xFC)?0x68:0x64));if(selected&&void_vm_readable(selected,0x60))object=MEM32(selected+0x5C); }
-    if (atomic_load(&shown_object)!=object) { atomic_store(&preview_object,0);atomic_store(&shown_object,object); }
+    int object_changed = atomic_load(&shown_object)!=object;
+    if (object_changed) {
+        atomic_store(&preview_object,0);atomic_store(&shown_object,object);
+        /* A queued/repeated command must never transfer to a different held object. */
+        if (!++tool_generation) ++tool_generation;
+    }
     atomic_store(&shown_tool, (uint64_t)tool_generation << 32 | (unsigned)kind);
+    uint32_t height_target = kind == 2 ? touch_height_target(tool) : 0;
+    atomic_store(&shown_height_tool, height_target ? atomic_load(&shown_tool) : 0);
+    if (object_changed && height_trace_object) {
+        uint32_t selected = vtable == 0xA0DE83FCu ? MEM32(tool + (MEM8(tool + 0xFC) ? 0x68 : 0x64)) : 0;
+        unsigned state = selected && void_vm_readable(selected, 0x60) ? MEM32(selected + 0x54) : ~0u;
+        void_log("[touch-height] selection-change previous=%08x last-height=%.4f kind=%d state=%u held=%08x",
+            height_trace_object, height_trace_value, kind, state, object);
+        height_trace_object = 0;
+    }
+    if (object_changed && kind == 2) {
+        void_log("[touch-height] capability object=%08x field52=%04x capable=%d", object, height_sample_flags, height_target != 0);
+        if (height_target) void_log("[touch-height] pickup object=%08x height=%.4f", height_target, touch_height_read(height_target));
+    }
     atomic_store(&shown_fill_kind, touch_fill_type(tool));
     int cost = -1;
     if (kind == 2 && vtable == 0xA0DE83FCu) {
@@ -2757,11 +3202,43 @@ static int touch_rotate_object_apply(uint64_t expected, int x, int y, unsigned e
     if (!message) goto done;
     void_call_guest_this(0xA01C033Du, message, 0, NULL);
     constructed = 1;
-    uint32_t id = 0xACB3A629u, turn = (uint32_t)direction;
+    int height_action = direction == 2 || direction == -2;
+    uint32_t height_object = height_action ? touch_height_target(tool) : 0;
+    if (height_action && !height_object) goto done;
+    double height_before = height_object ? touch_height_read(height_object) : 0;
+    if (height_action && touch_object_preview_frozen(tool)) {
+        if (!void_vm_readable(selected, 0x80) || !MEM8(selected + 0x7D) ||
+            MEM32(selected + 0x70) || !void_vm_writable(tool + 0x74, 12)) goto done;
+        /* Height dispatch calls +11C directly, before the ordinary +160 move hook. */
+        memcpy(GPTR(tool + 0x74), GPTR(selected + 0x60), 12);
+    }
+    uint32_t id = height_action ? (direction > 0 ? 0x751487E9u : 0x751487F5u) : 0xACB3A629u;
+    uint32_t turn = (uint32_t)direction;
     void_call_guest_this(0xA01C0915u, message, 1, &id);
     void_call_guest_this(0xA01C0874u, message, 1, &turn);
     uint32_t args[2] = { message, 0 };
+    /* Refresh the wall mesh at the anchor supplied above; other frozen-preview
+     * updates continue to suppress cursor-ray movement. */
+    uint32_t previous_reposition_tool = height_reposition_tool;
+    if (height_action) {
+        height_reposition_tool = tool;
+        if (void_vm_readable(selected, 0x80))
+            void_log("[touch-height] anchor state=%u original-valid=%u attachment=%08x",
+                MEM32(selected + 0x54), MEM8(selected + 0x7D), MEM32(selected + 0x70));
+    }
     result = (void_call_guest_this(0xA067C356u, tool, 2, args) & 255) != 0;
+    height_reposition_tool = previous_reposition_tool;
+    if (height_action) {
+        uint32_t after_object = touch_height_target(tool);
+        if (after_object == height_object) {
+            height_trace_object = height_object;
+            height_trace_value = touch_height_read(height_object);
+            void_log("[touch-height] direction=%d result=%d object=%08x before=%.4f height=%.4f state=%u",
+                direction > 0 ? 1 : -1, result, height_object, height_before, height_trace_value, MEM32(selected + 0x54));
+        }
+        else void_log("[touch-height] direction=%d result=%d height=unavailable", direction > 0 ? 1 : -1, result);
+        goto done;
+    }
     /* A067C56C is an interior branch, never a callable entry. START latches
      * tool+13E. Finish on the retained ORIGINAL target, never a replacement. */
     id = 0x2FE3C0CEu;
@@ -2782,8 +3259,841 @@ uint32_t s2_touch_owner_manager(void)
     return win_manager_thread == void_thread_id() ? win_manager : 0;
 }
 
+#ifdef VOID_HAS_CASTAWAY
+/* Caller holds pick_lock and the machine. Check again after the guest pick:
+ * it can yield or run callbacks. Native depth/window must agree with the
+ * wrapper; don't pick during RunModal's setup/unwind or an untracked modal. */
+static int cs_pick_ready(uint32_t manager, uint32_t root)
+{
+    if (!manager || cs_touch.manager != manager || cs_touch.thread != void_thread_id() ||
+        !root || root != cs_manager_root(manager) || (s2_touch_context() & ~S2_TOUCH_MODAL) ||
+        MEM32(manager + 0x30)) return 0; /* Castaway mouse capture */
+    const struct cs_modal_scope *modal = cs_touch.modal;
+    if (MEM32(manager + 0x17C) != (modal ? modal->depth : 0) ||
+        (modal && (!modal->window || MEM32(manager + 0x38) != modal->window))) return 0;
+    int w, h;
+    void_input_screen_size(&w, &h);
+    return w == cs_touch.width && h == cs_touch.height &&
+        void_vm_readable(CS_ROOT_VT + 0xC0, 4) && MEM32(CS_ROOT_VT + 0xC0) == CS_MOUSE_PICK &&
+        void_dispatch_find(CS_MOUSE_PICK) != NULL;
+}
+
+void s2_touch_cs_ui_layout(int width, int height)
+{
+    if (width < 800 || height < 600) return;
+    pthread_mutex_lock(&pick_lock);
+    uint32_t manager = cs_touch.manager, root = cs_touch.root;
+    /* Layout also runs before the first touch query publishes these dimensions. */
+    if (cs_touch.thread == void_thread_id())
+        void_input_screen_size(&cs_touch.width, &cs_touch.height);
+    if (cs_touch.waiting || cs_touch.running || cs_touch.modal || !cs_pick_ready(manager, root) ||
+        ((int)MEM32(root + 0x2C) == width && (int)MEM32(root + 0x30) == height)) {
+        pthread_mutex_unlock(&pick_lock);
+        return;
+    }
+    uint32_t method = MEM32(MEM32(root) + 0x100);
+    if (method != 0x006D53FEu && method != 0x006CA9FBu) {
+        pthread_mutex_unlock(&pick_lock);
+        return;
+    }
+    cs_touch.running = 1;
+    cs_touch_transition();
+    pthread_mutex_unlock(&pick_lock);
+    void_regs saved;
+    void_regs_save(&saved);
+    uint32_t bounds[4] = {0, 0, (uint32_t)width, (uint32_t)height};
+    void_call_guest_this(method, root, 4, bounds);
+    void_regs_load(&saved);
+    pthread_mutex_lock(&pick_lock);
+    cs_touch.running = 0;
+    pthread_mutex_unlock(&pick_lock);
+    void_log("[ui-layout] Castaway root %ux%u, scale %.4f", (unsigned)width, (unsigned)height, s2_ui_factor());
+}
+
+/* Text uses the same pinned CS root pick, but not the world/camera authorization.
+ * Caller holds pick_lock and the guest machine. No guest calls here. */
+static int cs_text_scope_locked(uint32_t manager, s2_cs_text_scope *out, int idle)
+{
+    uint32_t root = cs_touch.root;
+    if (!manager || manager != cs_touch.manager || cs_touch.thread != void_thread_id() ||
+        !root || cs_manager_root(manager) != root || (s2_touch_context() & ~S2_TOUCH_MODAL) ||
+        (void_audio_pause_state() & 1u) || s2_cs_drag_busy() || cs_packet.serial) return 0;
+    const struct cs_modal_scope *modal = cs_touch.modal;
+    unsigned depth = modal ? modal->depth : 0;
+    uint32_t window = modal ? modal->window : 0, userdata;
+    if ((modal && !window) || MEM32(manager + 0x17C) != depth || MEM32(manager + 0x38) != window) return 0;
+    uint32_t hwnd = void_cs_text_window(&userdata, idle);
+    int w, h;
+    void_input_screen_size(&w, &h);
+    if (!hwnd || w <= 0 || h <= 0 || (idle && (!cs_pick_ready(manager, root) ||
+        (void_input_key_state(1) & 0x8000) || (void_input_key_state(2) & 0x8000) ||
+        (void_input_key_state(4) & 0x8000)))) return 0;
+    *out = (s2_cs_text_scope){root, window, depth, hwnd, userdata, cs_touch.lifetime,
+        s2_touch_layout_epoch(), (uint32_t)w, (uint32_t)h, {{0}}};
+    return 1;
+}
+
+static int cs_text_lineage(uint32_t hit, uint32_t manager, s2_cs_text_scope *scope)
+{
+    if (hit == scope->root || !s2_touch_cs_text_editable(hit)) return 0;
+    uint32_t modal = scope->modal;
+    for (unsigned n = 0; n < 32; ++n) {
+        if (!cs_owned_window(hit, manager) || (MEM32(hit + 0xD8) & 0x200003u) != 3) return 0;
+        /* 006C886B uses the origin; 006C884A/006CAC39 use the bounds. */
+        scope->path[n].window = hit;
+        memcpy(scope->path[n].origin, GPTR(hit + 0x24), sizeof scope->path[n].origin);
+        memcpy(scope->path[n].rect, GPTR(hit + 0xB8), sizeof scope->path[n].rect);
+        if (hit == modal) modal = 0;
+        if (hit == scope->root) return !modal;
+        hit = MEM32(hit + 0x58);
+    }
+    return 0;
+}
+
+/* Only an ordinary button dispatch can complete a text offer. The release
+ * must not replace its field (including a native focus-away/back). Actual
+ * post-up pick, editability and lifetime are checked on the owner fence. */
+unsigned s2_touch_cs_text_click(uint32_t hwnd, uint32_t msg, uint32_t point)
+{
+    unsigned token = 0;
+    pthread_mutex_lock(&pick_lock);
+    if (cs_text_offer.stage) {
+        s2_cs_text_scope scope;
+        uint32_t manager = cs_touch.manager;
+        if (void_monotonic_ns() >= cs_text_offer.expires ||
+            hwnd != cs_text_offer.scope.hwnd || (int16_t)point != cs_text_offer.x ||
+            (int16_t)(point >> 16) != cs_text_offer.y || !cs_text_scope_locked(manager, &scope, 0) ||
+            !cs_text_lineage(cs_text_offer.field, manager, &scope) ||
+            memcmp(&scope, &cs_text_offer.scope, sizeof scope) ||
+            MEM32(cs_text_offer.field) != cs_text_offer.primary) cs_text_offer.stage = 0;
+        else if ((msg == 0x0201u || msg == 0x0203u) && cs_text_offer.stage == 1) cs_text_offer.stage = 2;
+        else if (msg == 0x0202u && cs_text_offer.stage == 2 && MEM32(manager + 0x34) == cs_text_offer.field) {
+            cs_text_offer.stage = 3;
+            cs_text_offer.native_epoch = atomic_load(&cs_text_native_epoch);
+            token = cs_text_offer.serial;
+        } else cs_text_offer.stage = 0;
+    }
+    pthread_mutex_unlock(&pick_lock);
+    return token;
+}
+
+void s2_touch_cs_text_clicked(unsigned click)
+{
+    pthread_mutex_lock(&pick_lock);
+    if (cs_text_offer.serial == click && cs_text_offer.stage == 3) cs_text_offer.stage = 4;
+    pthread_mutex_unlock(&pick_lock);
+}
+
+uint32_t s2_touch_cs_text_field(uint32_t manager, int x, int y, s2_cs_text_scope *out, int read)
+{
+    s2_cs_text_scope before, after;
+    pthread_mutex_lock(&pick_lock);
+    unsigned focus = atomic_load(&cs_text_native_epoch);
+    int ok = cs_text_scope_locked(manager, &before, 1) && x >= 0 && (uint32_t)x < before.width &&
+        y >= 0 && (uint32_t)y < before.height;
+    uint32_t expected = ok ? MEM32(manager + 0x34) : 0;
+    ok = ok && cs_text_lineage(expected, manager, &before);
+    if (read) {
+        ok = ok && cs_text_offer.stage == 4 && cs_text_offer.x == x && cs_text_offer.y == y &&
+            void_monotonic_ns() < cs_text_offer.expires && focus == cs_text_offer.native_epoch &&
+            expected == cs_text_offer.field && !memcmp(&before, &cs_text_offer.scope, sizeof before) &&
+            MEM32(expected) == cs_text_offer.primary;
+        cs_text_offer.stage = 0;
+    }
+    pthread_mutex_unlock(&pick_lock);
+    if (!ok || !expected) return 0;
+    double factor = s2_ui_factor();
+    uint32_t args[] = {(uint32_t)(int)(x / factor), (uint32_t)(int)(y / factor)};
+    uint32_t hit = void_call_guest_this(CS_MOUSE_PICK, before.root, 2, args);
+    pthread_mutex_lock(&pick_lock);
+    ok = hit == expected && cs_text_scope_locked(manager, &after, 1) &&
+        focus == atomic_load(&cs_text_native_epoch) && MEM32(manager + 0x34) == hit &&
+        cs_text_lineage(hit, manager, &after) && !memcmp(&before, &after, sizeof before);
+    if (ok) *out = after;
+    pthread_mutex_unlock(&pick_lock);
+    return ok ? hit : 0;
+}
+
+/* Original packet preflight. None of these checks grants action ownership:
+ * raw listeners, modal/root routing and the native tools still see the packet. */
+static int cs_packet_identify_at(uint32_t scene, struct cs_packet_world *out, uint32_t capture, unsigned drag)
+{
+    uint32_t manager = cs_touch.manager, root = cs_touch.root;
+    if (cs_touch.thread != void_thread_id() || !root || root != cs_manager_root(manager) ||
+        cs_touch.modal || s2_touch_context() || (void_audio_pause_state() & 1u) ||
+        MEM32(manager + 0x30) != capture || MEM32(manager + 0x38) || MEM32(manager + 0x17C) ||
+        !scene || !void_vm_readable(scene, 0x105) || MEM32(scene) != CS_SCENE_VT ||
+        !MEM8(scene + 0x104) || !void_vm_readable(0x014440ECu, 4)) return 0;
+    uint32_t window = scene;
+    for (unsigned depth = 0; window != root && depth < 32; ++depth) {
+        if ((window != scene && !cs_owned_window(window, manager)) || MEM32(window + 4) != manager ||
+            (MEM32(window + 0xD8) & 0x200003u) != 3) return 0;
+        window = MEM32(window + 0x58);
+    }
+    if (window != root) return 0;
+    uint32_t owner = MEM32(0x014440ECu);
+    if (!owner || !void_vm_readable(owner, 0x74) || MEM32(owner) != 0x011ACC80u ||
+        MEM32(owner + 0x6C) != scene + 0xE8) return 0;
+    uint32_t mode = MEM32(owner + 0x3C), object = MEM32(owner + 0x58), vt, context;
+    switch (mode) {
+    case 2: vt = 0x011ACBD8u; context = S2_TOUCH_LIVE; break;
+    case 3: vt = 0x011ACBF4u; context = S2_TOUCH_BUY; break;
+    case 4: vt = 0x011ACBE0u; context = S2_TOUCH_BUILD; break;
+    case 8: case 9: vt = 0x011ACA14u; context = S2_TOUCH_TOWN; break;
+    case 11: vt = 0x011ACBF8u; context = S2_TOUCH_BUY; break;
+    default: return 0;
+    }
+    if (!object || MEM32(owner + 0x40) != mode || !void_vm_readable(object, 4) || MEM32(object) != vt) return 0;
+    uint32_t router = MEM32(owner + 0x70), service = MEM32(scene + 0xF4);
+    if ((router && (!void_vm_readable(router, 0x20) || MEM32(router) != 0x011BF478u ||
+        MEM32(router + 0x1C) != scene)) || !service || !void_vm_readable(service, 4)) return 0;
+    uint32_t hwnd = drag ? void_cs_drag_window(drag) : void_cs_input_window();
+    if (!hwnd) return 0;
+    *out = (struct cs_packet_world){.manager = manager, .root = root, .scene = scene,
+        .owner = owner, .mode = mode, .mode_object = object, .router = router,
+        .service = service, .context = context, .hwnd = hwnd};
+    return 1;
+}
+
+static int cs_packet_identify(uint32_t scene, struct cs_packet_world *out)
+{
+    return cs_packet_identify_at(scene, out, 0, 0);
+}
+
+static int cs_packet_selection(struct cs_packet_world *w, uint32_t view)
+{
+    if (!view || !void_vm_readable(view, 0x24) || MEM32(view) != 0x0129D040u) return 0;
+    uint32_t backend = MEM32(view + 0x20), index = MEM32(view + 0x1C);
+    if (!backend || !void_vm_readable(backend, 4) || MEM32(backend) != 0x0119589Cu) return 0;
+    uint32_t begin = MEM32(view + 0x10), end = MEM32(view + 0x14);
+    if (!begin || end <= begin || ((end | begin) & 3u) || index >= (end - begin) / 4u ||
+        !void_vm_readable(begin + index * 4, 4)) return 0;
+    uint32_t entry = MEM32(begin + index * 4);
+    if (!entry || !void_vm_readable(entry, 4)) return 0;
+    uint32_t vt = MEM32(entry);
+    if (w->context == S2_TOUCH_TOWN ? vt != 0x011F6EF8u : (vt != 0x011F7390u && vt != 0x011F70E8u)) return 0;
+    w->view = view; w->backend = backend; w->index = index; w->entry = entry;
+    return 1;
+}
+
+static int cs_packet_same(const struct cs_packet_world *old)
+{
+    struct cs_packet_world current;
+    return cs_packet_identify(old->scene, &current) && cs_packet_selection(&current, old->view) &&
+        !memcmp(&current, old, sizeof current);
+}
+
+/* Owner and saved guest registers; no guest calls while holding pick_lock. */
+static int cs_packet_resolve(uint32_t scene, struct cs_packet_world *w)
+{
+    pthread_mutex_lock(&pick_lock);
+    int valid = cs_packet_identify(scene, w);
+    pthread_mutex_unlock(&pick_lock);
+    if (!valid || !void_dispatch_find(0x0042CE9Fu) ||
+        void_call_guest(0x0042CE9Fu, 0, NULL, 0) != w->service || !void_vm_readable(w->service, 4)) return 0;
+    uint32_t vt = MEM32(w->service);
+    if (!vt || vt > UINT32_MAX - 0xD8 || !void_vm_readable(vt + 0xD4, 4)) return 0;
+    uint32_t getter = MEM32(vt + 0xD4);
+    if (!getter || !void_dispatch_find(getter)) return 0;
+    uint32_t view = void_call_guest_this(getter, w->service, 0, NULL);
+    pthread_mutex_lock(&pick_lock);
+    valid = cs_packet_selection(w, view) && cs_packet_same(w);
+    pthread_mutex_unlock(&pick_lock);
+    return valid;
+}
+
+int s2_cs_drag_world(struct cs_packet_world *out, unsigned epoch)
+{
+    pthread_mutex_lock(&pick_lock);
+    int ok = epoch == s2_touch_layout_epoch() && cs_packet_world.scene && !cs_packet.serial &&
+        !s2_touch_context() && !(void_audio_pause_state() & 1u);
+    if (ok) *out = cs_packet_world;
+    pthread_mutex_unlock(&pick_lock);
+    return ok;
+}
+
+int s2_cs_drag_same(const struct cs_packet_world *world, unsigned epoch, uint32_t capture, unsigned id)
+{
+    struct cs_packet_world current;
+    pthread_mutex_lock(&pick_lock);
+    int ok = epoch == s2_touch_layout_epoch() && cs_packet_identify_at(world->scene, &current, capture, id) &&
+        void_vm_readable(world->scene + 0x129, 1) && !MEM8(world->scene + 0x129) &&
+        cs_packet_selection(&current, world->view) && !memcmp(world, &current, sizeof current);
+    pthread_mutex_unlock(&pick_lock);
+    return ok;
+}
+
+int s2_cs_drag_view_same(const struct cs_packet_world *world)
+{
+    struct cs_packet_world current = *world;
+    return cs_packet_selection(&current, world->view) && !memcmp(world, &current, sizeof current);
+}
+
+int s2_cs_drag_hit(const struct cs_packet_world *world, int x, int y)
+{
+    void_regs saved;
+    void_regs_save(&saved);
+    double factor = s2_ui_factor();
+    uint32_t xy[] = {(uint32_t)(int)(x / factor), (uint32_t)(int)(y / factor)};
+    struct cs_packet_world current;
+    int ok = void_dispatch_find(CS_MOUSE_PICK) &&
+        void_call_guest_this(CS_MOUSE_PICK, world->root, 2, xy) == world->scene &&
+        cs_packet_resolve(world->scene, &current) && !memcmp(world, &current, sizeof current);
+    void_regs_load(&saved);
+    return ok;
+}
+
+static void cs_packet_observe_locked(void)
+{
+    if (!cs_touch.manager || cs_touch.thread != void_thread_id()) return;
+    uint32_t root = cs_manager_root(cs_touch.manager);
+    if (root != cs_touch.root) {
+        cs_touch_transition();
+        cs_touch.root = root;
+    }
+    if (cs_packet_world.scene && !s2_cs_drag_busy() && !cs_packet_same(&cs_packet_world)) cs_touch_transition();
+    if (cs_packet.serial && (void_monotonic_ns() >= cs_packet.expires ||
+        void_input_cs_idle_generation() != cs_packet.physical)) cs_packet.serial = 0;
+}
+
+void s2_touch_cs_observe(void)
+{
+    pthread_mutex_lock(&pick_lock);
+    cs_packet_observe_locked();
+    pthread_mutex_unlock(&pick_lock);
+    s2_touch_text_pump(0); /* stale refs are released only by their original owner */
+}
+
+int s2_touch_cs_packet(int x, int y, int detents, unsigned epoch)
+{
+    if (!s2_is_castaway() || detents < -8 || detents > 8) return 0;
+    pthread_mutex_lock(&pick_lock);
+    int width, height;
+    void_input_screen_size(&width, &height);
+    uint64_t now = void_monotonic_ns(), physical = void_input_cs_idle_generation();
+    int ok = 0;
+    if (!s2_cs_drag_busy() && (!cs_packet.serial || now >= cs_packet.expires) && physical && cs_packet_world.scene &&
+        epoch == s2_touch_layout_epoch() && !s2_touch_context() && !(void_audio_pause_state() & 1u) &&
+        x >= 0 && y >= 0 && x < width && y < height) {
+        if (!++cs_packet_serial) ++cs_packet_serial;
+        if ((ok = void_input_cs_point_barrier(cs_packet_serial))) {
+            cs_packet.world = cs_packet_world;
+            cs_packet.serial = cs_packet_serial;
+            cs_packet.epoch = epoch;
+            cs_packet.physical = physical;
+            cs_packet.expires = now + 250000000u;
+            cs_packet.x = x; cs_packet.y = y; cs_packet.width = width; cs_packet.height = height;
+            cs_packet.detents = detents; cs_packet.queued = 0;
+        }
+    }
+    pthread_mutex_unlock(&pick_lock);
+    return ok;
+}
+
+void s2_touch_cs_cancel_packet(void)
+{
+    pthread_mutex_lock(&pick_lock);
+    cs_packet.serial = 0;
+    pthread_mutex_unlock(&pick_lock);
+}
+
+static int cs_packet_ready(unsigned serial)
+{
+    return serial && cs_packet.serial == serial && cs_packet.epoch == s2_touch_layout_epoch() &&
+        void_monotonic_ns() < cs_packet.expires && void_input_cs_idle_generation() == cs_packet.physical &&
+        cs_packet_same(&cs_packet.world);
+}
+
+void s2_touch_cs_point_barrier(unsigned serial)
+{
+    pthread_mutex_lock(&pick_lock);
+    if (!cs_packet_ready(serial) || cs_packet.queued || cs_touch.running || !void_dispatch_find(CS_MOUSE_PICK)) {
+        if (serial == cs_packet.serial && !cs_packet.queued) cs_packet.serial = 0;
+        pthread_mutex_unlock(&pick_lock);
+        return;
+    }
+    uint32_t root = cs_packet.world.root;
+    double factor = s2_ui_factor();
+    uint32_t xy[] = {(uint32_t)(int)(cs_packet.x / factor), (uint32_t)(int)(cs_packet.y / factor)};
+    cs_touch.running = 1;
+    pthread_mutex_unlock(&pick_lock);
+
+    void_regs saved;
+    void_regs_save(&saved);
+    uint32_t hit = void_call_guest_this(CS_MOUSE_PICK, root, 2, xy);
+    struct cs_packet_world world;
+    int valid = cs_packet_resolve(hit, &world);
+    void_regs_load(&saved);
+
+    pthread_mutex_lock(&pick_lock);
+    cs_touch.running = 0;
+    if (serial == cs_packet.serial) {
+        if (hit == cs_packet.world.scene && (!valid || memcmp(&world, &cs_packet.world, sizeof world)))
+            cs_touch_transition();
+        else if (valid && cs_packet_ready(serial) && !memcmp(&world, &cs_packet.world, sizeof world) &&
+            void_cs_queue_point(serial, cs_packet.x, cs_packet.y, cs_packet.detents)) cs_packet.queued = 1;
+        else cs_packet.serial = 0;
+    }
+    pthread_mutex_unlock(&pick_lock);
+}
+
+int s2_touch_cs_packet_start(unsigned serial, int sx, int sy)
+{
+    pthread_mutex_lock(&pick_lock);
+    int ok = cs_packet_ready(serial) && cs_packet.queued &&
+        void_input_cs_position(cs_packet.physical, cs_packet.width, cs_packet.height, sx, sy);
+    if (serial == cs_packet.serial) cs_packet.serial = 0;
+    pthread_mutex_unlock(&pick_lock);
+    return ok;
+}
+
+#ifdef S2_CS_CAMERA_REVIEW
+/* Review-only. No Android build defines this and no lifecycle hooks are
+ * installed. Feed the scope only after original attach/mode commit; revoke it
+ * on scene or owner exit. Selection/view replacement, loader boundaries and
+ * surface changes must invalidate the epoch before they can reuse addresses. */
+struct cs_camera_scope {
+    uint32_t handler, scene, owner, mode_object, mode;
+};
+struct cs_camera_selection {
+    uint32_t service, view, index, entry, camera, setter;
+};
+struct cs_camera_anchor {
+    struct cs_camera_scope scope;
+    struct cs_camera_selection selected;
+    uint32_t manager, root;
+    unsigned epoch, context;
+    uint64_t size;
+    int x, y;
+};
+struct cs_camera_command {
+    struct cs_camera_anchor anchor;
+    unsigned serial;
+    struct timespec expiry;
+    float dx, dy, yaw, zoom, pitch, pose[6];
+    int absolute;
+};
+static struct cs_camera_scope cs_world;
+static struct cs_camera_anchor cs_anchor;
+static struct cs_camera_command cs_command;
+
+static void cs_camera_cancel(void)
+{
+    cs_anchor.context = 0;
+    cs_command.serial = 0;
+}
+
+static void cs_camera_forget_scope(void)
+{
+    cs_world = (struct cs_camera_scope){0};
+}
+
+void s2_cs_camera_review_scope(uint32_t handler, uint32_t scene, uint32_t owner)
+{
+    pthread_mutex_lock(&pick_lock);
+    if (cs_touch.thread && cs_touch.thread == void_thread_id()) {
+        cs_touch_transition();
+        cs_camera_forget_scope();
+        if (handler && scene && owner && void_vm_readable(owner, 0x74) && MEM32(owner) == 0x011ACC80u)
+            cs_world = (struct cs_camera_scope){handler, scene, owner, MEM32(owner + 0x58), MEM32(owner + 0x3C)};
+    }
+    pthread_mutex_unlock(&pick_lock);
+}
+
+static unsigned cs_camera_mode(uint32_t mode)
+{
+    switch (mode) {
+        case 2: return S2_TOUCH_LIVE;
+        case 3: case 11: return S2_TOUCH_BUY;
+        case 4: return S2_TOUCH_BUILD;
+        case 8: case 9: return S2_TOUCH_TOWN;
+        default: return 0;
+    }
+}
+
+static uint64_t cs_camera_size(void)
+{
+    int w, h;
+    void_input_screen_size(&w, &h);
+    return w > 0 && h > 0 ? (uint64_t)(uint32_t)h << 32 | (uint32_t)w : 0;
+}
+
+/* Owner only, with pick_lock. No guest calls from the locked section. */
+static uint32_t cs_camera_service(const struct cs_camera_anchor *a)
+{
+    const struct cs_camera_scope *s = &a->scope;
+    uint32_t w = s->scene, o = s->owner;
+    if (a->epoch != s2_touch_layout_epoch() || !a->size || a->size != cs_camera_size() ||
+        cs_touch.modal || cs_touch.root != a->root || !cs_pick_ready(a->manager, a->root) || s2_touch_context() ||
+        !w || !s->handler || !s->mode_object || !a->context ||
+        !void_vm_readable(s->handler, 0x20) || MEM32(s->handler) != 0x011B5F60u || MEM32(s->handler + 0x1C) != w ||
+        !void_vm_readable(w, 0x12A) || MEM32(w) != CS_SCENE_VT || !MEM8(w + 0x104) ||
+        MEM32(w + 4) != a->manager || MEM32(w + 0x58) != a->root || (MEM32(w + 0xD8) & 0x200003u) != 3 ||
+        !void_vm_readable(0x014440ECu, 4) || MEM32(0x014440ECu) != o ||
+        !o || !void_vm_readable(o, 0x74) || MEM32(o) != 0x011ACC80u ||
+        MEM32(o + 0x6C) != w + 0xE8 || MEM32(o + 0x3C) != s->mode || MEM32(o + 0x58) != s->mode_object)
+        return 0;
+    /* W+129 selects a route; it is not permission. Check the binding for the
+     * ordinary router leg. Owner +30/+54 are deliberately not read. */
+    if (!MEM8(w + 0x129)) {
+        uint32_t router = MEM32(o + 0x70);
+        if (!router || !void_vm_readable(router, 0x20) || MEM32(router) != 0x011BF478u || MEM32(router + 0x1C) != w)
+            return 0;
+    }
+    return MEM32(w + 0xF4);
+}
+
+/* Bounds-checked equivalent of view +94 -> +90. Also used after guest calls
+ * so a stale +94 result cannot authorize a write into a replaced entry. */
+static uint32_t cs_camera_entry(uint32_t view)
+{
+    if (!view || !void_vm_readable(view, 0x24) || MEM32(view) != 0x0129D040u || MEM32(view + 0x0C)) return 0;
+    uint32_t backend = MEM32(view + 0x20);
+    if (!backend || !void_vm_readable(backend, 4) || MEM32(backend) != 0x0119589Cu) return 0;
+    uint32_t begin = MEM32(view + 0x10), end = MEM32(view + 0x14), i = MEM32(view + 0x1C);
+    if (!begin || end <= begin || ((end | begin) & 3) || i >= (end - begin) / 4 ||
+        !void_vm_readable(begin + 4 * i, 4)) return 0;
+    return MEM32(begin + 4 * i);
+}
+
+static uint32_t cs_camera_vcall(uint32_t object, unsigned slot)
+{
+    if (!object || !void_vm_readable(object, 4)) return 0;
+    uint32_t vt = MEM32(object);
+    if (!vt || vt > UINT32_MAX - slot - 4 || !void_vm_readable(vt + slot, 4)) return 0;
+    uint32_t method = MEM32(vt + slot);
+    return method && void_dispatch_find(method) != NULL ? method : 0;
+}
+
+static uint32_t cs_camera_base(uint32_t entry, unsigned context, uint32_t *setter)
+{
+    static const struct { uint32_t entry, base, layout, adjustment, setter; } types[] = {
+        {0x011F7390u, 0x011F7418u, 0x011F7458u, 0x4BC, 0x009DEEA0u},
+        {0x011F70E8u, 0x011F7180u, 0x011F71B0u, 0x468, 0x009DDE60u},
+        {0x011F6EF8u, 0x011F6F90u, 0x011F6FC0u, 0x484, 0x009DD300u},
+    };
+    if (!entry || !void_vm_readable(entry, 4)) return 0;
+    for (unsigned i = 0; i < sizeof types / sizeof types[0]; ++i) {
+        if (MEM32(entry) != types[i].entry || (i == 2) != (context == S2_TOUCH_TOWN)) continue;
+        if (entry <= types[i].adjustment) return 0;
+        uint32_t camera = entry - types[i].adjustment;
+        if (!void_vm_writable(camera, types[i].adjustment) || MEM32(camera) != types[i].base ||
+            MEM32(camera + 4) != types[i].layout || !void_vm_readable(types[i].layout + 8, 4) ||
+            MEM32(types[i].layout + 8) != types[i].adjustment - 4 ||
+            cs_camera_vcall(camera, 0x0C) != types[i].setter) return 0;
+        *setter = types[i].setter;
+        return camera;
+    }
+    return 0;
+}
+
+/* Intentionally no grant, even in a review build. A root hit and the +9C
+ * suppression result don't distinguish a player-owned action from a binding,
+ * nonmodal UI or scripted takeover that leaves this player camera selected.
+ * Nor does the absence of a host LOADING bit establish CS loader readiness. */
+static int cs_camera_route_granted(const struct cs_camera_anchor *a, const struct cs_camera_command *cmd)
+{
+    (void)a;
+    (void)cmd;
+    return 0;
+}
+
+static int cs_camera_resolve(struct cs_camera_anchor *a)
+{
+    pthread_mutex_lock(&pick_lock);
+    uint32_t service = cs_camera_service(a);
+    pthread_mutex_unlock(&pick_lock);
+    if (!service || !void_dispatch_find(0x0042CE9Fu) ||
+        void_call_guest(0x0042CE9Fu, 0, NULL, 0) != service || a->epoch != s2_touch_layout_epoch()) return 0;
+    uint32_t method = cs_camera_vcall(service, 0xD4);
+    if (!method) return 0;
+    uint32_t view = void_call_guest_this(method, service, 0, NULL);
+    if (a->epoch != s2_touch_layout_epoch() || !cs_camera_entry(view) ||
+        cs_camera_vcall(view, 0x9C) != 0x010538B0u || cs_camera_vcall(view, 0x94) != 0x010538A0u ||
+        cs_camera_vcall(view, 0x90) != 0x010540F0u ||
+        (void_call_guest_this(0x010538B0u, view, 0, NULL) & 255) ||
+        a->epoch != s2_touch_layout_epoch() || !cs_camera_entry(view)) return 0;
+    uint32_t entry = void_call_guest_this(0x010538A0u, view, 0, NULL), setter = 0;
+    pthread_mutex_lock(&pick_lock);
+    uint32_t camera = cs_camera_service(a) == service && entry == cs_camera_entry(view) ?
+        cs_camera_base(entry, a->context, &setter) : 0;
+    if (camera) a->selected = (struct cs_camera_selection){service, view, MEM32(view + 0x1C), entry, camera, setter};
+    pthread_mutex_unlock(&pick_lock);
+    return camera != 0;
+}
+
+static int cs_camera_refresh(const struct cs_camera_command *cmd)
+{
+    struct cs_camera_anchor current = cmd->anchor;
+    return cs_camera_resolve(&current) && !memcmp(&current.selected, &cmd->anchor.selected, sizeof current.selected) &&
+        cs_camera_route_granted(&current, cmd);
+}
+
+/* Caller holds pick_lock. The original queries were already performed; check
+ * once more here so a producer size/epoch change cannot race the final stores. */
+static int cs_camera_snapshot_live(const struct cs_camera_anchor *a)
+{
+    return cs_camera_service(a) == a->selected.service && cs_camera_entry(a->selected.view) == a->selected.entry &&
+        MEM32(a->selected.view + 0x1C) == a->selected.index;
+}
+
+static int cs_camera_basis(uint32_t camera, float distance, float matrix[9])
+{
+    /* 009DF96A calls base+2C(out eye, out quat, float, bool), then
+     * 00E45CC0(vec, quat) on {0,1,0}. Rotate all three unit vectors; the
+     * row/column convention is the same as Legacy A01A77F0. */
+    uint32_t sp = g_esp, scratch = sp - 32, bits;
+    if (sp < 32 || !void_vm_writable(scratch, 32) || cs_camera_vcall(camera, 0x2C) != 0x00CD80D0u ||
+        !void_dispatch_find(0x00E45CC0u)) return 0;
+    memcpy(&bits, &distance, 4);
+    uint32_t args[] = {scratch, scratch + 16, bits, 1};
+    g_esp = scratch;
+    void_call_guest_this(0x00CD80D0u, camera, 4, args);
+    for (unsigned col = 0; col < 3; ++col) {
+        const float axis[3] = {col == 0, col == 1, col == 2};
+        memcpy(GPTR(scratch), axis, sizeof axis);
+        void_call_guest(0x00E45CC0u, 2, args, 0);
+        for (unsigned row = 0; row < 3; ++row) matrix[row * 3 + col] = touch_float(scratch + 4 * row);
+    }
+    g_esp = sp;
+    for (unsigned i = 0; i < 9; ++i) if (!isfinite(matrix[i])) return 0;
+    return 1;
+}
+
+static void cs_camera_pair(uint32_t field, float value)
+{
+    memcpy(GPTR(field), &value, 4);
+    memcpy(GPTR(field + 4), &value, 4);
+    MEM8(field + 8) = 1;
+}
+
+static int cs_camera_apply(const struct cs_camera_command *cmd)
+{
+    const struct cs_camera_anchor *a = &cmd->anchor;
+    double factor = s2_ui_factor();
+    uint32_t xy[] = {(uint32_t)(int)(a->x / factor), (uint32_t)(int)(a->y / factor)};
+    if (!cs_camera_refresh(cmd) || void_call_guest_this(CS_MOUSE_PICK, a->root, 2, xy) != a->scope.scene ||
+        !cs_camera_refresh(cmd)) return 0;
+    uint32_t c = a->selected.camera;
+    int zoom = cmd->absolute || cmd->zoom, pitch = cmd->absolute || cmd->pitch;
+    float angle = cmd->absolute ? cmd->pose[3] : touch_float(c + 0xC0) + cmd->yaw;
+    float distance = cmd->absolute ? cmd->pose[4] : touch_float(c + 0xDC);
+    float tilt = cmd->absolute ? cmd->pose[5] : touch_float(c + 0x14C) + cmd->pitch;
+    if (!isfinite(angle) || !isfinite(distance) || distance <= 0 || distance > 10000 || (pitch && !isfinite(tilt))) return 0;
+    if (zoom) {
+        uint32_t levels = MEM32(c + 0x6C), end = MEM32(c + 0x70);
+        if (!levels || end <= levels || end - levels > 256 || (end - levels) % 4 || !void_vm_readable(levels, end - levels)) return 0;
+        float max = touch_float(levels), min = touch_float(end - 4);
+        if (!isfinite(max) || !isfinite(min) || min <= 0 || max < min) return 0;
+        distance = fmaxf(min, fminf(max, distance * expf(-cmd->zoom)));
+    }
+    angle = fmodf(angle, 6.283185307f);
+    if (angle < 0) angle += 6.283185307f;
+    /* CD8D56-CD8D98 stores a normalized pitch parameter, bounded by 0/1. */
+    tilt = fmaxf(0, fminf(1, tilt));
+    if (cmd->absolute || cmd->dx || cmd->dy) {
+        float position[3];
+        if (cmd->absolute) memcpy(position, cmd->pose, sizeof position);
+        else {
+            float matrix[9], move[2], fov = touch_float(c + 0x130);
+            memcpy(position, GPTR(c + 0x168), sizeof position);
+            if (!isfinite(fov) || fov <= 0 || fov >= 3.141593f || !cs_camera_basis(c, distance, matrix) ||
+                !touch_camera_ground_delta(matrix, fov, distance, cmd->dx, cmd->dy, a->size, move)) return 0;
+            position[0] += move[0]; position[1] += move[1];
+        }
+        for (unsigned i = 0; i < 3; ++i) if (!isfinite(position[i])) return 0;
+        uint32_t sp = g_esp, scratch = sp - 16;
+        if (sp < 16 || !void_vm_writable(scratch, 12) || !cs_camera_refresh(cmd)) return 0;
+        pthread_mutex_lock(&pick_lock);
+        if (!cs_camera_snapshot_live(a)) { pthread_mutex_unlock(&pick_lock); return 0; }
+        memcpy(GPTR(scratch), position, 12);
+        MEM8(c + 0x180) = 0; /* CD4BD0 adopts this position immediately. */
+        pthread_mutex_unlock(&pick_lock);
+        g_esp = scratch;
+        void_call_guest_this(a->selected.setter, c, 1, &scratch);
+        g_esp = sp;
+        if (!cs_camera_refresh(cmd)) return 0;
+    }
+    pthread_mutex_lock(&pick_lock);
+    int live = cs_camera_snapshot_live(a);
+    if (live) {
+        cs_camera_pair(c + 0xC0, angle);
+        if (cmd->absolute || cmd->yaw) MEM8(c + 0x1F1) = 1; /* CD8D2E */
+        if (pitch) cs_camera_pair(c + 0x14C, tilt);
+        memset(GPTR(c + 0x1A4), 0, 12); /* XY drag velocity, CD87EA–CD8804 */
+        if (zoom) {
+            MEM8(c + 0x1F0) = 1; /* continuous zoom, CD88F1/CD899E */
+            memcpy(GPTR(c + 0x68), &distance, 4); /* +6C is vector begin */
+            cs_camera_pair(c + 0xDC, distance);
+        }
+    }
+    pthread_mutex_unlock(&pick_lock);
+    return live;
+}
+
+static int cs_camera_queue(float dx, float dy, float yaw, float zoom, float pitch, const float *pose)
+{
+    if (pose) {
+        for (unsigned i = 0; i < 6; ++i) if (!isfinite(pose[i])) return 0;
+        if (pose[4] <= 0 || pose[4] > 10000) return 0;
+    } else if (!(fabsf(dx) <= 1 && fabsf(dy) <= 1 && fabsf(yaw) <= 3.141593f &&
+                 fabsf(zoom) <= 1 && fabsf(pitch) <= 1.570797f) || (!dx && !dy && !yaw && !zoom && !pitch)) return 0;
+    struct timespec expiry;
+    if (clock_gettime(CLOCK_MONOTONIC, &expiry)) return 0;
+    expiry.tv_nsec += 500000000;
+    if (expiry.tv_nsec >= 1000000000) { ++expiry.tv_sec; expiry.tv_nsec -= 1000000000; }
+    int accepted = 0;
+    pthread_mutex_lock(&pick_lock);
+    if (cs_anchor.context && cs_anchor.epoch == s2_touch_layout_epoch() && cs_anchor.size == cs_camera_size() &&
+        !s2_touch_context() && !cs_touch.waiting && !cs_touch.running && !cs_command.serial) {
+        unsigned serial = pick_serial + 1;
+        if (!serial) ++serial;
+        if ((accepted = void_input_touch_barrier(serial))) {
+            pick_serial = serial;
+            cs_command = (struct cs_camera_command){.anchor = cs_anchor, .serial = serial, .expiry = expiry,
+                .dx = dx, .dy = dy, .yaw = yaw, .zoom = zoom, .pitch = pitch, .absolute = pose != NULL};
+            if (pose) memcpy(cs_command.pose, pose, sizeof cs_command.pose);
+        }
+    }
+    pthread_mutex_unlock(&pick_lock);
+    return accepted;
+}
+
+static int cs_camera_barrier(unsigned serial)
+{
+    pthread_mutex_lock(&pick_lock);
+    if (!serial || cs_command.serial != serial) { pthread_mutex_unlock(&pick_lock); return 0; }
+    struct cs_camera_command cmd = cs_command;
+    cs_command.serial = 0;
+    struct timespec now;
+    if (cs_touch.thread != void_thread_id() || cs_touch.running || clock_gettime(CLOCK_MONOTONIC, &now) ||
+        now.tv_sec > cmd.expiry.tv_sec || (now.tv_sec == cmd.expiry.tv_sec && now.tv_nsec >= cmd.expiry.tv_nsec)) {
+        cs_camera_cancel();
+        pthread_mutex_unlock(&pick_lock);
+        return 1;
+    }
+    cs_touch.running = 1;
+    pthread_mutex_unlock(&pick_lock);
+    void_regs saved;
+    void_regs_save(&saved);
+    int applied = cs_camera_apply(&cmd);
+    void_regs_load(&saved);
+    pthread_mutex_lock(&pick_lock);
+    cs_touch.running = 0;
+    /* Require a fresh owner hit for another command after any rejected delta. */
+    if (!applied && cmd.anchor.epoch == s2_touch_layout_epoch()) cs_touch_transition();
+    pthread_mutex_unlock(&pick_lock);
+    return 1;
+}
+#endif
+
+static int cs_text_barrier(unsigned serial)
+{
+    pthread_mutex_lock(&pick_lock);
+    if (!serial || cs_text_command.marker != serial) { pthread_mutex_unlock(&pick_lock); return 0; }
+    unsigned kind = cs_text_command.kind, request = cs_text_command.request;
+    uint32_t manager = cs_touch.manager;
+    int run = cs_touch.thread == void_thread_id() && !cs_text_running && !cs_touch.running && !cs_touch.waiting;
+    cs_text_command.marker = 0;
+    if (run) cs_text_running = 1;
+    pthread_mutex_unlock(&pick_lock);
+    if (run) {
+        void_regs saved;
+        void_regs_save(&saved);
+        s2_touch_text_owner(kind, request, manager);
+        void_regs_load(&saved);
+        pthread_mutex_lock(&pick_lock);
+        cs_text_running = 0;
+        pthread_mutex_unlock(&pick_lock);
+    }
+    return 1;
+}
+
+static void cs_touch_barrier(unsigned serial)
+{
+    if (cs_text_barrier(serial)) return;
+#ifdef S2_CS_CAMERA_REVIEW
+    if (cs_camera_barrier(serial)) return;
+#endif
+    pthread_mutex_lock(&pick_lock);
+    if (!cs_touch.waiting || !pick_pending || pick_serial != serial) {
+        pthread_mutex_unlock(&pick_lock);
+        return;
+    }
+    uint32_t manager = cs_touch.manager, root = cs_touch.root;
+    if (!cs_pick_ready(manager, root)) {
+        cs_finish_pick(serial, 0);
+        pthread_mutex_unlock(&pick_lock);
+        return;
+    }
+    uint32_t modal = cs_touch.modal ? cs_touch.modal->window : 0;
+    unsigned epoch = s2_touch_layout_epoch();
+    s2_cs_text_scope text_before;
+    unsigned native_epoch = atomic_load(&cs_text_native_epoch);
+    int text_ready = cs_text_scope_locked(manager, &text_before, 1);
+    cs_text_offer.stage = 0;
+    double factor = s2_ui_factor();
+    uint32_t args[] = { (uint32_t)(int)(pick_x / factor), (uint32_t)(int)(pick_y / factor) };
+    uint32_t method = MEM32(CS_ROOT_VT + 0xC0);
+    pick_pending = 0;
+    cs_touch.running = 1;
+#ifdef S2_CS_CAMERA_REVIEW
+    struct cs_camera_anchor candidate = {.scope = cs_world, .manager = manager, .root = root,
+        .epoch = epoch, .context = cs_camera_mode(cs_world.mode), .size = cs_camera_size(), .x = pick_x, .y = pick_y};
+#endif
+    pthread_mutex_unlock(&pick_lock);
+
+    void_regs saved;
+    void_regs_save(&saved);
+    uint32_t hit = void_call_guest_this(method, root, 2, args); /* thiscall, ret 8 */
+#ifdef S2_CS_CAMERA_REVIEW
+    int world = hit && hit == candidate.scope.scene && cs_camera_resolve(&candidate) && cs_camera_route_granted(&candidate, NULL);
+#endif
+    struct cs_packet_world original;
+    int playable = !modal && cs_packet_resolve(hit, &original);
+    void_regs_load(&saved);
+
+    pthread_mutex_lock(&pick_lock);
+    cs_touch.running = 0;
+    if (cs_touch.waiting && pick_serial == serial && pick_done != serial) {
+        int result = epoch == s2_touch_layout_epoch() && cs_pick_ready(manager, root) &&
+            cs_button_hit(hit, manager, root, modal);
+        s2_cs_text_scope text_after;
+        if (text_ready && native_epoch == atomic_load(&cs_text_native_epoch) &&
+            cs_text_scope_locked(manager, &text_after, 1) && !memcmp(&text_before, &text_after, sizeof text_after) &&
+            cs_text_lineage(hit, manager, &text_after)) {
+            cs_text_offer.scope = text_after;
+            cs_text_offer.field = hit; cs_text_offer.primary = MEM32(hit);
+            cs_text_offer.serial = serial; cs_text_offer.stage = 1;
+            cs_text_offer.x = pick_x; cs_text_offer.y = pick_y;
+            cs_text_offer.expires = void_monotonic_ns() + UINT64_C(2000000000);
+            result = 1 | 16;
+        }
+#ifdef S2_CS_CAMERA_REVIEW
+        if (world && cs_camera_snapshot_live(&candidate)) {
+            cs_anchor = candidate;
+            result = 2;
+        }
+#endif
+        if (playable && epoch == s2_touch_layout_epoch() && cs_pick_ready(manager, root) && cs_packet_same(&original)) {
+            if (cs_packet_world.scene && memcmp(&original, &cs_packet_world, sizeof original)) cs_touch_transition();
+            else {
+                cs_packet_world = original;
+                atomic_store(&cs_packet_context, original.context);
+                result = 2;
+            }
+        }
+        cs_finish_pick(serial, result);
+    }
+    pthread_mutex_unlock(&pick_lock);
+}
+#endif
+
 void s2_touch_barrier(unsigned serial)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) { cs_touch_barrier(serial); return; }
+#endif
     if (!win_manager || win_manager_thread != void_thread_id()) return;
     s2_touch_pump();
     uint32_t tool = tool_handler && void_vm_readable(tool_handler, 0x24) ? MEM32(tool_handler + 0x20) : 0;
@@ -2832,9 +4142,10 @@ void s2_touch_barrier(unsigned serial)
     if (pending) pick_pending = 0;
     pthread_mutex_unlock(&pick_lock);
     if (!pending) return;
-    if (step && (delta == 0 || delta == 2 || delta == 3)) {
+    if (step && (delta == 0 || delta == 2 || delta == 3 || delta == 4 || delta == 5)) {
         int result = delta == 2 ? touch_fill_room_apply(rotate_tool, x, y, rotate_context, rotate_size, rotate_epoch) :
-            touch_rotate_object_apply(rotate_tool, x, y, rotate_context, rotate_size, rotate_epoch, delta == 3 ? 1 : -1) ? S2_SLIDER_CHANGED : S2_SLIDER_REJECTED;
+            touch_rotate_object_apply(rotate_tool, x, y, rotate_context, rotate_size, rotate_epoch, delta == 4 ? 2 : delta == 5 ? -2 : delta == 3 ? 1 : -1) ? S2_SLIDER_CHANGED : S2_SLIDER_REJECTED;
+        if (delta == 4 || delta == 5) void_log("[touch-height] applied direction=%d result=%d serial=%u", delta == 4 ? 1 : -1, result, serial);
         pthread_mutex_lock(&pick_lock);
         if (slider_serial == serial && slider_state == SLIDER_STARTED) {
             slider_result = result; slider_state = SLIDER_DONE;

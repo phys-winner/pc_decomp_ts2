@@ -29,6 +29,100 @@ The APK requires the data packages from your game installation.
 Port resource overlays are generated from the user's original files during the build
 and embedded in the APK.
 
+### Castaway Stories (work in progress)
+
+The `0.4-dev` release APK contains Legacy Collection only. Build it with both
+ABIs and the bundled launcher; `--no-castaway` excludes the optional native
+module, launcher entry, activity and runtime assets even in a Castaway checkout:
+
+```powershell
+$env:PORT_LAUNCHER = 'android/launcher'
+python tools/build_game_apk.py --abi both --no-castaway
+```
+
+The optional Castaway Stories module is under development. Earlier device builds
+loaded the main menu, N001 on ARM64, N002 on both ABIs, and Buy mode. An N001
+purchase survived saving and a cold reload; N002 household funds saved on ARMv7
+survived loading on ARM64. The current service-lifetime fixes have passed native
+Linux N002 save and normal game-menu exit; Android confirmation, full campaign
+and advanced touch controls still require acceptance. The published Legacy APK
+is separate from this work; see `STATE.md` for exact tested builds and remaining
+issues.
+
+The supported analysis input is `TSBin/SimsCS.exe`, SHA-256
+`cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081`.
+Keep an unchanged copy at `original/SimsCS.exe` when generating the optional
+module. Its original x86 resolver is compiled to static C from a retained,
+byte-verified observation graph; uncovered control-flow targets stop with a
+diagnostic. The graph has bounded coverage and requires further device testing.
+
+Castaway uses a flat `TSData` directory under `/sdcard/Sims2/castaway`, and a
+separate profile under `/sdcard/Sims2/castaway-userdata`. Its texture converter
+supports this layout in both folders and ZIPs. Legacy Collection data archives
+do not contain the Castaway installation. Source builds use `S2_GAME_DATA` for
+the Legacy overlay inputs and `S2_CASTAWAY_DATA` for the Castaway installation
+(default `C:\Games\The Sims 2\Castaway Stories`). Both live-game and CAS
+configuration overlays enable native EVENT queries and disable camera drift
+and edge scrolling. Test/release APKs must still be built with `--abi both`.
+
+The Android launcher shares neighborhood backup and restore with Legacy,
+using each edition's separate Documents path. Two backup generations and the
+clean-session guard keep a failed session from replacing the preceding backup.
+
+Native builds can use separate output directories. Rebuild both engines before
+packaging their explicit paths; the APK builder checks the ELF architecture:
+
+```powershell
+python tools/build_android.py --abi arm64 --shared --output build/castaway/native-arm64 --jobs 6
+python tools/build_android.py --abi arm32 --shared --output build/castaway/native-arm32 --jobs 4
+$env:PORT_LAUNCHER = 'android/launcher'
+python tools/build_game_apk.py --abi both --skip-native --library-arm64 build/castaway/native-arm64/libsims2.so --library-arm32 build/castaway/native-arm32/libsims2.so
+```
+
+### Running the development engine without a phone
+
+Linux x86-64 (including WSL) can run the same statically recompiled functions
+and compatibility runtime with native OpenGL ES in a Mesa pbuffer. This is a
+diagnostic build with a silent audio sink. It needs the generated game sources,
+the original installed game data and a current APK's `assets/runtime.zip`.
+On Ubuntu, install `clang`, `libegl1-mesa-dev`, `libgles2-mesa-dev`,
+`glslang-dev`, `zlib1g-dev`, `python3-capstone` and `python3-pefile`, then run:
+
+```sh
+python3 tools/build_desktop.py --jobs 4
+python3 tools/run_desktop.py --game '/mnt/c/Games/The Sims 2/Castaway Stories' --runtime path/to/runtime.zip --screen 2340x1080 --language russian --capture
+```
+
+The runner creates a separate `build/desktop/userdata-qa-desktop-castaway`
+profile. To reproduce a save, copy its `Documents` directory into that profile
+before starting. The engine prints the logical game resolution and a new live
+command file for each run. Append `click x y 0` at logical game coordinates,
+`key 1B` to press Escape (key codes are hexadecimal), or `quit` to exit.
+With `--capture`, creating `frame.request` in the QA profile captures the next
+presented frame as `frame.ppm`. `tools/check_desktop_capture.py` checks the
+capture helper against a real EGL context. No ADB connection is required.
+
+After a normal build, `tools/build_desktop.py --host-only` can reuse generated
+objects only when the source, common-function, compiler and object hashes still
+match. An uncovered guest target produces the same diagnostic used on Android;
+this mode does not add coverage or certify other chapters by itself.
+
+The scheduler, real suspend counts, render waits and Castaway service lifetimes
+can also be checked without a device. These probes compile the production C
+implementations with controlled guest/GL boundaries and run real pthreads:
+
+```sh
+python3 tools/check_machine_yield.py --host
+python3 tools/check_thread_suspend.py
+python3 tools/check_render_sync_yield.py --host
+python3 tools/check_render_wait.py --host
+python3 tools/check_castaway_lifetime.py --host
+```
+
+The render-queue probe includes spurious wakeups, ring wrap, inline execution
+and negative controls that deliberately lose a wakeup. An old PGO host snapshot
+is optional and only provides a historical comparison binary.
+
 ## Requirements
 
 - Android **10 / API 29 or later** on ARM64 or an experimental ARMv7 device with Thumb-2, NEON and 4 KiB pages.
@@ -159,16 +253,19 @@ QA runs unless the test specifies `--es qa_ts2_extender 0` or
 
 | Mode | Requirements and behavior |
 | --- | --- |
-| OpenGL ES | The port's native OpenGL ES 3.2 renderer; the default. |
-| Vulkan | The port's native Vulkan 1.1 renderer, offered when the launcher's probe finds a Vulkan 1.1 driver. |
+| OpenGL ES | The port's native OpenGL ES renderer; the default. |
+| Vulkan | The port's native Vulkan renderer with the system driver, offered when the launcher's probe succeeds. |
+| Vulkan (Turnip / PanVK) | The same native Vulkan renderer with a compatible app-local Mesa driver; availability is checked by the launcher. |
 
 Both renderers (`android/render`) draw the game's Direct3D 9 calls directly: the
 fixed-function pipeline runs as two port shaders driven by constants. The game's
 shaders come from a shader library built with the APK (`tools/build_shaderlib.py`,
 from shader bytecode captured on a device); a shader the library lacks, such as a
 mod's, is translated on the device when first used (Vulkan keeps the compiled
-SPIR-V in the app's cache, OpenGL ES the linked program binaries). DXVK and its
-Vulkan drivers (Turnip, PanVK) are no longer part of the port.
+SPIR-V in the app's cache, OpenGL ES the linked program binaries). DXVK is not
+used. Turnip and PanVK are optional drivers for the port's native Vulkan backend.
+The original game's Direct3D 9 interface remains the compatibility boundary;
+GPU operations run through the selected native OpenGL ES or Vulkan backend.
 
 The launcher's render options apply to both renderers: game resolution (the
 render scale), render upscaling (bilinear or FSR 1), FXAA, scene MSAA (2x or 4x)
@@ -183,9 +280,11 @@ go to the GPU as they are, 4-8 times smaller. On a Redmi Note 8 Pro lot the
 textures took 121 MB (ETC2) or 127 MB (ASTC) instead of 201 MB, and the process
 85-88 MB (OpenGL ES) or 126-167 MB (Vulkan) less memory. ASTC keeps more detail;
 ETC2 converts faster and takes less storage. Where the GPU samples DXT (BC), the
-textures stay DXT and the card offers no conversion. The earlier Direct3D 9 -> OpenGL ES layer
-remains in the code as the `legacy` renderer for comparison (the QA intent extra
-`renderer legacy`); the launcher does not offer it.
+textures stay DXT and the card offers no conversion. Both Legacy and Castaway
+use the native renderer selection. The retired `legacy` selection now means
+native OpenGL ES, and `debug.s2.renderer=legacy` leaves the selected native
+backend in place. A native renderer initialization failure stops the session
+and lets the launcher offer another choice.
 
 ## Audio
 
@@ -246,7 +345,7 @@ stall. This is a development release; the APK has debugging disabled
 The current build scripts target **Windows with PowerShell** and require:
 
 - Python 3.13 or later, Git, and the packages in `requirements.txt`.
-- Android SDK build-tools **36.1.0**, platform **android-37.0**, platform-tools,
+- Android SDK build-tools **37.0.0**, platform **android-37.2**, platform-tools,
   and Android NDK **27.2.12479018**.
 - JDK 24; set `JAVA_HOME` to its installation directory.
 - The compatible original game installed at `C:/Games/The Sims 2 Legacy`.

@@ -18,9 +18,16 @@ import subprocess
 import sys
 import time
 import ts2_extender_patches
+import castaway_drag_sites
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("sims2", "ijl15")
+# Castaway (SimsCS) joins when its lifter report exists.
+_CASTAWAY_REPORT = ROOT / "generated/castaway-x86/report.json"
+if _CASTAWAY_REPORT.is_file() and "--no-castaway" not in sys.argv:
+    MODULES = ("sims2", "ijl15", "castaway")
+CASTAWAY_NATIVE_CPS = frozenset(int(pc, 0) for pc in json.loads(
+    (ROOT / "config/Castaway.json").read_bytes()).get("resolver_native_entries", []))
 NDK = Path(os.environ.get("ANDROID_NDK", r"C:\Users\Xilonen\AppData\Local\Android\Sdk\ndk\27.2.12479018"))
 TOOLCHAIN = NDK / "toolchains/llvm/prebuilt/windows-x86_64"
 CLANG = TOOLCHAIN / "bin/clang.exe"
@@ -266,6 +273,13 @@ NATIVE_OVERRIDES = (
     "sub_A00E9E0D",   # SND fill: render to the FIFO's high-water mark
     "sub_A00EA0DD",   # SND service thread: mixes on the output's demand
 )
+if "castaway" in MODULES:
+    NATIVE_OVERRIDES += ("sub_01070E5C", "sub_01071024", "sub_01070C5C", "sub_01070CC2",
+                         "sub_01071217", "sub_010714E7")
+    NATIVE_OVERRIDES += ("sub_00708A93", "sub_00708B5B", "sub_00709813")  # CS manager lifetime / modal messages
+    NATIVE_OVERRIDES += ("sub_0092C320", "sub_00708CC1")  # CS canvas and inverse mouse transform
+    NATIVE_OVERRIDES += ("sub_004C7274", "sub_004C6B63", "sub_004C6518", "sub_004C62B4")  # CS drag / attachment
+    NATIVE_OVERRIDES += ("sub_00E53162", "sub_0040FB70", "sub_00E4AFF0")  # CS service lifetimes through CRT teardown
 
 
 # With RECOMP_LOCAL_REGS a lifted body works on local copies of the
@@ -326,6 +340,40 @@ def body_registers(body):
     return gprs, xmm, bool(X87_NAME.search(code))
 
 
+def safe_quit_sites(text, name):
+    sites = {
+        "sims2_A0C38000.c": (
+            b"void s2_lot_quit_dialog(void);",
+            b"RECOMP_CALL(sub_A0C2F1E8); /* 0xA0C3BED9:",
+            b"RECOMP_CALL(s2_lot_quit_dialog); /* 0xA0C3BED9:", 1),
+        "sims2_A0C40000.c": (
+            b"void s2_lot_write_path_finished(unsigned);",
+            b"MEM32(esi + 0x10) = eax; /* 0xA0C4694C:",
+            b"s2_lot_write_path_finished(esi);\n    MEM32(esi + 0x10) = eax; /* 0xA0C4694C:", 2),
+        "sims2_A0C30000.c": (
+            b"void s2_normal_save_finished(void);",
+            b"ecx = MEM32(ebp + 0xC); /* 0xA0C360DB:",
+            b"RECOMP_CALL(s2_normal_save_finished);\n    ecx = MEM32(ebp + 0xC); /* 0xA0C360DB:", 2),
+    }
+    if name not in sites:
+        return text
+    declaration, old, new, count = sites[name]
+    if text.count(old) != count:
+        raise ValueError(f"{name}: save/quit site changed")
+    return declaration + b"\n" + text.replace(old, new)
+
+
+def pie_menu_null_sites(text, name):
+    if name != "sims2_A05C0000.c":
+        return text
+    newline = b"\r\n" if b"\r\n" in text else b"\n"
+    load = b"    eax = MEM32(eax + 0xC); /* 0xA05C7F39: mov eax, dword ptr [eax + 0xc] */" + newline
+    if text.count(load) != 2:
+        raise ValueError(f"{name}: expected two pie-menu map value loads")
+    # Both overlapping entries write the key to the out pointer on this path.
+    return text.replace(load, load + b"    if (eax == 0) goto L_A05C8033;" + newline)
+
+
 def localize_registers(text):
     parts, pos = [], 0
     for match in FUNCTION_START.finditer(text):
@@ -333,6 +381,10 @@ def localize_registers(text):
         if not end or match.start() < pos:
             continue
         body = text[match.end():end.end()]
+        if re.fullmatch(rb'\s*void_castaway_enter_static\(0x[0-9A-F]+u\);\s*\}\s*', body):
+            parts += [text[pos:match.start()], match.group(0), body]
+            pos = end.end()
+            continue
         entries = FUNCTION_ENTER.findall(COMMENT.sub(b" ", body))
         if len(entries) != 1:
             raise ValueError(f"expected one literal RECOMP_ENTER in {match.group(0)!r}, got {len(entries)}")
@@ -584,7 +636,8 @@ def inline_dot(text, callee=None):
 JUMP_TABLE = re.compile(rb"\{ _itail_tgt = \(uint32_t\)\(MEM32\((e[a-d]x|e[sd]i|ebp|esp) \* 4 \+ "
                         rb"(?:0x([0-9A-F]{8})|\(-0x([0-9A-F]{1,8})\))\)\); goto _ljump; \}")
 LABEL = re.compile(rb"^L_([0-9A-F]{8}):", re.M)
-MODULE_IMAGES = {"sims2": "generated/input/Sims2EP9.exe", "ijl15": "generated/input/ijl15.dll"}
+MODULE_IMAGES = {"sims2": "generated/input/Sims2EP9.exe", "ijl15": "generated/input/ijl15.dll",
+                 "castaway": "generated/input/SimsCS.exe"}
 
 
 class Image:
@@ -760,6 +813,72 @@ def msvc_jumps(text):
     return b'#include "guest_jmp.h"\n' + text if changed else text
 
 
+def castaway_protection_entries(text):
+    """Keep direct compiled references on the verified CPS route too.
+
+    These are the fixed .text bounds of the hash-pinned SimsCS image. The
+    Selected .text continuations also use CPS: their push/RET loops otherwise
+    grow the C stack once per guest iteration. The configuration is checked
+    against the source-backed graph by lift_castaway_resolver.py. The
+    normal generated catalog contains speculative functions in its protected
+    sections; their symbols remain available, but their bodies cannot bypass
+    the verified graph or turn a guest API return into a native C tail return.
+    """
+    changed = False
+
+    def wrapper(match):
+        nonlocal changed
+        va = int(match[1], 16)
+        if 0x00401000 <= va < 0x01195000 and va not in CASTAWAY_NATIVE_CPS:
+            return match[0]
+        changed = True
+        return (b'\nvoid sub_' + match[1] + b'(void) {\n'
+                b'    void_castaway_enter_static(0x' + match[1] + b'u);\n}')
+
+    result = re.sub(rb'\nvoid sub_([0-9A-F]{8})\(void\) \{.*?\n\}', wrapper, text, flags=re.S)
+    return b'void void_castaway_enter_static(unsigned int);\n' + result if changed else text
+
+
+# The lifter walked 007735E0 (xor al,al -> FK_TEST) before the real entry, so
+# the entry je was emitted as TEST_Z. The predecessor is the cmp in 0048B13E:
+# IID 856C8CF7 compares equal with ZF=1 while (a & b) != 0, and TEST_Z rejects
+# it. One owner, one branch. A miss raises; nothing else is rewritten.
+_INCOMING_OWNER = re.compile(rb"^void sub_00784049\(void\) \{\r?$", re.M)
+_INCOMING_BRANCH = (
+    b"    if (TEST_Z(_flag_a, _flag_b)) goto L_00784057; "
+    b"/* 0x00784049: je 0x784057 */")
+_INCOMING_FIXED = (
+    b"    if (recomp_cond_cf(_flag_k, _flag_a, _flag_b, CC_E, _cf)) goto L_00784057; "
+    b"/* 0x00784049: je 0x784057 */")
+
+
+def castaway_incoming_flag_sites(text, filename=None):
+    """Use the incoming lazy flags at sub_00784049's entry je.
+
+    `filename` is accepted and ignored for every other translation unit, so a
+    whole-module pass can call this the same way as the other Castaway hooks.
+    """
+    if filename is not None and filename != "castaway_00780000.c":
+        return text
+    starts = list(_INCOMING_OWNER.finditer(text))
+    if len(starts) != 1:
+        if filename == "castaway_00780000.c" or starts:
+            raise ValueError(f"sub_00784049 definitions: {len(starts)}")
+        return text
+    end = re.compile(rb"\n\}\r?\n").search(text, starts[0].end())
+    if end is None:
+        raise ValueError("sub_00784049 has no closing brace")
+    body = text[starts[0].start():end.end()]
+    found = body.count(_INCOMING_BRANCH)
+    if found != 1 or body.count(b"0x00784049: je") != 1:
+        raise ValueError(f"incoming-flag entry 00784049 je 00784057: found {found}")
+    label = b"\nL_00784049:\r\n" if b"\nL_00784049:\r\n" in body else b"\nL_00784049:\n"
+    if body.count(b"\nL_00784049:") != 1 or not body[body.find(label) + len(label):].startswith(_INCOMING_BRANCH):
+        raise ValueError("L_00784049 is not the TEST_Z entry je")
+    body = body.replace(_INCOMING_BRANCH, _INCOMING_FIXED, 1)
+    return text[:starts[0].start()] + body + text[end.end():]
+
+
 def override_source(source, local_xmm):
     """The file to compile for a generated source and its extra flags: a
     patched copy under build/ when it defines one of NATIVE_OVERRIDES or (with
@@ -780,13 +899,23 @@ def override_source(source, local_xmm):
         text = text.replace(b"\nvoid %s(void) {" % name.encode(), b"\nvoid %s_lifted(void) {" % name.encode(), 1)
     if source.name != "recomp_dispatch.c":
         module = source.parent.name[:-len("-x86")]
+        if module == "castaway":
+            text = castaway_protection_entries(text)
         if b"goto _ljump; }" in text:
             text = direct_jump_tables(text, module_image(module))
+        if module == "castaway":
+            patched = castaway_drag_sites.apply(text, source.name)
+            if patched is not text:
+                text = patched
+                flags.append("-Iandroid/host")
         if module == "sims2":
             if RELEASE is None:
                 text = ts2_extender_patches.apply(text, source.name)
                 if text.startswith(b'#include "sims2_extender.h"'):
                     flags.append("-Iandroid/host")
+            if RELEASE is None:
+                text = safe_quit_sites(text, source.name)
+            text = pie_menu_null_sites(text, source.name)
             text = ui_sampling_return_sites(text)
             text = prefetch_particles(text)
             text = skip_startup_intro(text)
@@ -803,6 +932,14 @@ def override_source(source, local_xmm):
                     text = b"void " + wrapper + b"(void);\n" + text.replace(
                         call, b"RECOMP_CALL(" + wrapper + b"); /*" + call.split(b"/*", 1)[1], 1)
             if RELEASE is None:
+                if source.name == "sims2_A0640000.c":
+                    # cTSWinProcLivePanel (sub_A0640C90) dereferences the button container it looked up
+                    # into [this+0x250] without a check; a failed lookup crashed 0.3.1-dev-test-3 with
+                    # SIGSEGV at guest NULL. Leave before the push and keep [this+0x26C] pending.
+                    push = b"    PUSH32(esp, edx); /* 0xA0640D2F: push edx */"
+                    if text.count(push) != 1:
+                        raise ValueError("live panel button container site changed")
+                    text = text.replace(push, b"    if (!ecx) goto L_A0640D5F;\n" + push, 1)
                 text = touch_camera_hover_guard(text)
                 text = native_normal_map_rows(text)
                 if source.name == "sims2_A0670000.c":
@@ -819,6 +956,8 @@ def override_source(source, local_xmm):
             if b'#include "guest_jmp.h"' in text:
                 if "-Iandroid/host" not in flags:
                     flags.append("-Iandroid/host")
+        if module == "castaway":
+            text = castaway_incoming_flag_sites(text, source.name)
         if local_xmm:
             text = localize_registers(text)
     if text == original:
@@ -854,13 +993,42 @@ def generated_sources():
         sources += [GENERATED / f"{name}-x86" / f for f in files]
     dispatch = GENERATED / "dispatch/recomp_dispatch.c"
     if dispatch.is_file():   # absent while a release is still being lifted (--compile-only)
+        if "castaway" not in modules and _CASTAWAY_REPORT.is_file() and RELEASE is None:
+            from liftlib import emit_dispatch
+            dispatch = OUT / "dispatch/recomp_dispatch.c"
+            dispatch.parent.mkdir(parents=True, exist_ok=True)
+            entries, headers = [], []
+            for name in modules:
+                directory = GENERATED / f"{name}-x86"
+                entries += json.loads((directory / "functions.json").read_text())
+                headers.append((directory / f"{name}_funcs.h").as_posix())
+            emit_dispatch(dispatch, entries, headers)
         sources.append(dispatch)
     return sources
 
 
 def host_sources():
-    return sorted(p for p in (ROOT / "android/host").glob("*.c")
-                  if RELEASE is None or p.name != "sims2_resource.c") + [ROOT / "android/launcher/native/zipmount.c"]
+    excludes = {"sims2_resource.c", "sims2_safe_quit.c"} if RELEASE is not None else set()
+    if "castaway" not in available_modules():
+        excludes.add("castaway_resolver.c")  # its generated .inc files are optional too
+    return sorted(p for p in (ROOT / "android/host").glob("*.c") if p.name not in excludes) + [
+        ROOT / "android/launcher/native/zipmount.c"]
+
+
+def castaway_resolver_source(source):
+    """Each build reads its own includes while another ABI compiles its snapshot."""
+    if source.name != 'castaway_resolver.c':
+        return source
+    text = source.read_text(encoding='utf-8')
+    prefix = '../../generated/castaway-resolver/'
+    if text.count(prefix) != 5:
+        raise ValueError('Castaway resolver include layout changed')
+    text = text.replace(prefix, (OUT / 'castaway-resolver').as_posix() + '/')
+    target = OUT / 'native-generated/castaway_resolver.c'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.is_file() or target.read_text(encoding='utf-8') != text:
+        target.write_text(text, encoding='utf-8', newline='\n')
+    return target
 
 
 def header_digest(paths):
@@ -872,10 +1040,10 @@ def header_digest(paths):
 
 
 def included_fragments(source, seen=None):
-    """Hash local .inc dependencies without invalidating unrelated host objects."""
+    """Hash local included C/INC bodies without invalidating unrelated host objects."""
     seen = set() if seen is None else seen
     found = set()
-    for name in re.findall(r'^\s*#\s*include\s*"([^"\n]+\.inc)"', source.read_text(encoding="utf-8"), re.M):
+    for name in re.findall(r'^\s*#\s*include\s*"([^"\n]+\.(?:inc|c))"', source.read_text(encoding="utf-8"), re.M):
         path = (source.parent / name).resolve()
         if path in seen:
             continue
@@ -911,8 +1079,11 @@ def main():
     global GENERATED, RELEASE, MODULES, MODULE_IMAGES, NATIVE_OVERRIDES
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--abi", choices=("arm64", "arm32"), default="arm64")
+    parser.add_argument("--no-castaway", action="store_true", help="Exclude the Castaway engine even when lifted sources exist")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 4))
     parser.add_argument("--host-only", action="store_true", help="Recompile host sources and relink only")
+    parser.add_argument("--castaway-opt", type=int, choices=(0, 1, 2), default=2,
+                        help="Protected Castaway code optimization; 0/1 shorten development builds (default: 2)")
     parser.add_argument("--shared", action="store_true", help="Link libvoid.so for the APK instead of the executable")
     parser.add_argument("--global-regs", action="store_true",
                         help="Keep the integer registers in globals (upstream model) instead of RECOMP_LOCAL_REGS")
@@ -935,7 +1106,16 @@ def main():
     parser.add_argument("--release", metavar="NAME",
                         help="Build another release of the game lifted by tools/lift_release.py "
                              "(generated/NAME, build/arm64-NAME, libvoid_NAME.so); never with the 2009 profile")
+    parser.add_argument("--output", type=Path, metavar="DIR",
+                        help="Isolated output directory; must be a strict subdirectory of build/")
     args = parser.parse_args()
+    explicit_out = None
+    if args.output is not None:
+        build_root = (ROOT / "build").resolve()
+        candidate = args.output if args.output.is_absolute() else ROOT / args.output
+        explicit_out = candidate.resolve()
+        if explicit_out == build_root or not explicit_out.is_relative_to(build_root):
+            parser.error("--output must be a strict descendant of build/")
     if args.abi == "arm32":
         TARGET = f"armv7a-linux-androideabi{API}"
         OUT = ROOT / "build/arm32"
@@ -1005,6 +1185,9 @@ def main():
         upstream.insert(0, args.release)
     if upstream:
         OUT = ROOT / (("build/arm32-" if args.abi == "arm32" else "build/arm64-") + "-".join(upstream))
+    if explicit_out is not None:
+        OUT = explicit_out
+        RENDER_GEN = OUT / "gen"
     if args.lto:
         GENERATED_FLAGS = GENERATED_FLAGS + ["-flto=thin"]
         HOST_FLAGS = HOST_FLAGS + ["-flto=thin"]
@@ -1016,6 +1199,15 @@ def main():
         GENERATED_FLAGS = GENERATED_FLAGS + ["-fprofile-instr-use=" + profile.as_posix(),
                                              "-DVOID_PGO_PROFILE_" + sha_file(profile)[:16]]
     os.chdir(ROOT)
+    has_castaway = "castaway" in available_modules()
+    if has_castaway and not args.compile_only:
+        resolver = [sys.executable, str(ROOT / "tools/lift_castaway_resolver.py"),
+                    "--output", str(OUT / "castaway-resolver")]
+        # A native rebuild can use the byte-identical input retained by the lifter.
+        image = ROOT / MODULE_IMAGES["castaway"]
+        if image.is_file():
+            resolver += ["--image", str(image)]
+        subprocess.run(resolver, check=True, cwd=ROOT)
     OUT.mkdir(parents=True, exist_ok=True)
     cache_path = OUT / "objects.json"
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
@@ -1035,18 +1227,69 @@ def main():
                                 sorted((ROOT / "android/texconv").glob("*.h")) +
                                 [ROOT / "reference/dlmalloc/doc/dlalloc-2.8.6/malloc.c", ROOT / "android/launcher/native/zipmount.h"] + release_headers)
     jobs = []
-    if not args.host_only:
+    import common_functions
+    fold_reason = common_functions.disabled_reason(
+        release=bool(args.release), pgo_generate=bool(args.pgo_generate),
+        lto=bool(args.lto), global_regs=bool(args.global_regs))
+    fold_context = common_functions.generation_context(
+        ROOT, compiler_sha, MODULE_IMAGES, NATIVE_OVERRIDES,
+        runtime_headers + sorted((ROOT / "android/host").glob("*.h")))
+    fold_receipt = None
+    generated_jobs = []
+    common_object = None
+    if args.host_only:
+        # Generated objects stay as the last normal build left them. Refuse a
+        # mix of old chunks and a stale helper instead of relinking it.
+        common_object = common_functions.require_host_only(
+            OUT, flags=GENERATED_FLAGS, runtime_headers=runtime_headers, profile=args.pgo_use,
+            generated_paths=generated_sources(), root=ROOT, context=fold_context, cache=cache,
+            profdata_exe=TOOLCHAIN / "bin/llvm-profdata.exe")
+        print("[common] host-only uses the existing normal-build receipt", flush=True)
+    else:
+        # override_source restores full bodies (and writes them). Outlining is a
+        # second pass over those outputs, before any compile job is recorded.
+        staged = []
         for source in generated_sources():
             module = source.parent.name
             obj = OUT / "obj" / module / (source.stem + ".o")
             digest = gen_digest if source.name == "recomp_dispatch.c" else module_digest[module[:-len("-x86")]]
+            origin = source
             source, extra = override_source(source, local_xmm=not args.global_regs)
             if "-Iandroid/host" in extra:
                 digest += sha_file(ROOT / "android/host/sims2_extender.h")
                 digest += sha_file(ROOT / "android/host/guest_jmp.h")
+                if module == "castaway-x86":
+                    digest += sha_file(ROOT / "android/host/sims2_cs_drag.h")
             flags = GENERATED_FLAGS + extra
-            fp = hashlib.sha256(json.dumps([sha_file(source), digest, compiler_sha, flags]).encode()).hexdigest()
-            jobs.append((source, obj, flags, fp))
+            staged.append({
+                "origin": origin,
+                "generated": origin,
+                "source": source,
+                "obj": obj,
+                "flags": flags,
+                "digest": digest,
+                "module": "dispatch" if origin.name == "recomp_dispatch.c" else module[:-len("-x86")],
+            })
+        outlined = common_functions.outline_staged(
+            staged, out_dir=OUT, generated_flags=list(GENERATED_FLAGS), runtime_headers=runtime_headers,
+            native_overrides=NATIVE_OVERRIDES, profile=args.pgo_use,
+            profdata_exe=TOOLCHAIN / "bin/llvm-profdata.exe",
+            root=ROOT, disabled_reason=fold_reason, context=fold_context)
+        common_object = outlined.common_object
+        for record in outlined.records:
+            fp = hashlib.sha256(json.dumps([
+                sha_file(record["source"]), record["digest"], compiler_sha, record["flags"]]).encode()).hexdigest()
+            generated_jobs.append((record["source"], record["obj"], record["flags"], fp))
+        if outlined.common_source is not None:
+            fp = hashlib.sha256(json.dumps([
+                sha_file(outlined.common_source), header_digest(runtime_headers), compiler_sha,
+                GENERATED_FLAGS]).encode()).hexdigest()
+            generated_jobs.append((outlined.common_source, common_object, list(GENERATED_FLAGS), fp))
+        if len(generated_jobs) != len({str(job[1]) for job in generated_jobs}):
+            raise SystemExit("duplicate generated compile job")
+        jobs.extend(generated_jobs)
+        fold_receipt = outlined.receipt
+        print(outlined.log, flush=True)
     # This host specialization's clone is also required by --host-only links.
     native_enum = resource_enumeration_source(local_xmm=not args.global_regs)
     if native_enum is not None:
@@ -1060,12 +1303,21 @@ def main():
                                         compiler_sha, MOJO_FLAGS]).encode()).hexdigest()
         jobs.append((source, obj, MOJO_FLAGS, fp))
     host_flags = HOST_FLAGS + EMULATED_TLS + (["-DVOID_ANDROID_APP"] if args.shared else [])
+    if has_castaway:
+        host_flags = host_flags + ["-DVOID_HAS_CASTAWAY"]
     if args.release:
         host_flags = host_flags + ["-DVOID_RELEASE", "-I" + GENERATED.relative_to(ROOT).as_posix()]
     host_dir = "obj/host-app" if args.shared else "obj/host"
     for source in [] if args.compile_only else host_sources():
+        source = castaway_resolver_source(source)
         obj = OUT / host_dir / (source.stem + ".o")
         flags = host_flags + (["-DVOID_RT_CHECK"] if args.rt_check and source.stem.startswith("d3d9_") else [])
+        if source.name == "castaway_resolver.c" and args.castaway_opt != 2:
+            flags = [flag for flag in flags if flag != "-O2"] + [f"-O{args.castaway_opt}"]
+            print(f"[host] Castaway protected code: -O{args.castaway_opt}")
+        if args.abi == "arm32" and source.name == "castaway_resolver.c":
+            # This host TU contains lifted x87 memory operands too.
+            flags += ["-fmax-type-align=1"]
         fragments = included_fragments(source)
         inputs = [sha_file(source), host_digest, compiler_sha, flags]
         if fragments:
@@ -1117,15 +1369,19 @@ def main():
     print(f"compiled {compiled}, reused {reused}, failed {len(failures)} in {time.time() - start:.0f}s", flush=True)
     if failures:
         sys.exit(1)
+    if fold_receipt is not None:
+        common_functions.commit_objects(fold_receipt, generated_jobs, cache, ROOT)
+        common_functions.write_receipt(OUT / common_functions.RECEIPT_NAME, fold_receipt)
     if args.compile_only:
         return
     if args.host_only:
         # The generated objects as they stand (objects of sources a later lift
-        # or a removed host file left behind are not linked).
-        objects = [str(OUT / "obj" / s.parent.name / (s.stem + ".o")) for s in generated_sources()]
-        objects += [str(o) for _, o, _, _ in jobs]
+        # or a removed host file left behind are not linked). The common body
+        # is added only when the receipt still matches those objects.
+        generated_objects = [OUT / "obj" / s.parent.name / (s.stem + ".o") for s in generated_sources()]
+        objects = common_functions.build_link_objects(jobs, generated_objects, True, common_object)
     else:
-        objects = [str(o) for _, o, _, _ in jobs]
+        objects = common_functions.build_link_objects(jobs, [], False, common_object)
     response = OUT / "link.rsp"
     response.write_text("\n".join(o.replace("\\", "/") for o in objects))
     library = "libsims2.so"

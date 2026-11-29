@@ -54,6 +54,20 @@
   <string name="port_settings_restart">The controls above and the FPS counter update immediately. Language and rendering choices take effect when the game restarts. FSR, FXAA and MSAA require OpenGL ES. The game disables MSAA if the device does not support it.</string>
   <string name="settings_save_failed">Could not save the setting. Try again.</string>
   <string name="engine_start_failed">Could not start the game engine. See sims2.log for details.</string>
+  <string name="neighborhood_load_failed">Could not read the neighborhood data: the file is damaged or unavailable.</string>
+  <string name="neighborhood_recovery_title">The game crashed</string>
+  <string name="neighborhood_recovery_cause">Could not read neighborhood %1$s: its data file is damaged or unavailable.</string>
+  <string name="neighborhood_recovery_file">Remove the problem file</string>
+  <string name="neighborhood_recovery_town">Remove the whole neighborhood</string>
+  <string name="neighborhood_recovery_confirm">Remove data from the game?</string>
+  <string name="neighborhood_recovery_file_warning">The file will be moved to a backup folder. The neighborhood may become unavailable.</string>
+  <string name="neighborhood_recovery_town_warning">The neighborhood, including its Sims and lots, will be moved to a backup folder.</string>
+  <string name="neighborhood_recovery_paths">From: %1$s\n\nBackup: %2$s</string>
+  <string name="neighborhood_recovery_remove">Remove</string>
+  <string name="neighborhood_recovery_working">Moving data…</string>
+  <string name="neighborhood_recovery_done">Done</string>
+  <string name="neighborhood_recovery_error">Could not move data</string>
+  <string name="neighborhood_recovery_saved">Data saved in the backup folder.\n\n%1$s</string>
   <string name="enable">Enable</string>
   <string name="swipe_paused">Paused</string>
   <string name="swipe_speed1">Normal speed</string>
@@ -108,4 +122,13 @@
   <string name="mods_ui_title">Interface mods</string>
   <string name="mods_ui_hint">Mods that change the game interface may have no effect: at this interface scale the game uses its compact 800×600 layouts, while most interface mods change only the regular layouts (1024×768 and larger). Enable “Regular UI layouts for mods” in the port settings, then restart the game.</string>
   <string name="unpacking_engine">Unpacking the game code…</string>
+  <string name="neighborhood_backup_count">Backups: %1$d</string>
+  <string name="neighborhood_backup_generation">%1$s · %2$s</string>
+  <string name="neighborhood_backup_unavailable">No complete neighborhood backup</string>
+  <string name="neighborhood_backup_progress">Backing up neighborhoods… %1$d%%</string>
+    <string name="object_height_buttons">Object height buttons</string>
+    <string name="object_height_buttons_summary">Show raise and lower buttons for held objects that support height adjustment.</string>
+    <string name="raise_object">Raise object</string>
+    <string name="lower_object">Lower object</string>
+    <string name="object_height_unconfirmed">Height change is unconfirmed. Check the object before trying again.</string>
 </resources>

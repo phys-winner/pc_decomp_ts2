@@ -90,7 +90,7 @@ static uint32_t write_units(const char *text, uint32_t dst, uint32_t cap, int w)
 }
 
 /* PathCanonicalize-style "." / ".." removal, keeping the drive or root. */
-static void canonicalize(char *path)
+static void canonicalize_path(char *path)
 {
     char out[1024];
     size_t n = 0;
@@ -127,7 +127,7 @@ static uint32_t path_combine(int w)
     else
         snprintf(combined, sizeof combined, "%s%s%s", dir, dir[strlen(dir) - 1] == '\\' ? "" : "\\", file);
     for (char *c = combined; *c; ++c) if (*c == '/') *c = '\\';
-    canonicalize(combined);
+    canonicalize_path(combined);
     free(dir); free(file);
     if (strlen(combined) >= 260) { unit_put(dst, 0, 0, w); return 0; }
     write_units(combined, dst, 260, w);

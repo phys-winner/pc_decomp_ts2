@@ -61,6 +61,7 @@ static _Atomic uint32_t touch_photo_owner;
 static int phys_w = 2780, phys_h = 1264;
 /* Minimal Graphics: the state applied, and the panel's choice waiting for the next pump (-1: none). */
 static int minimal_graphics, minimal_requested = -1, minimal_resume, minimal_startup;
+static int minimal_applying;
 /* The Graphics/Performance panel's controller (its second interface, as its refresh gets it) and that
  * interface's table: the pointer is used only while Options are open and the table still matches. */
 static uint32_t graphics_panel, graphics_panel_table;
@@ -101,7 +102,13 @@ int s2_ui_fsr(void) { return ui_fsr; }
 int s2_render_aa(void) { return render_aa; }
 int s2_render_msaa(void) { return render_msaa; }
 int s2_render_upscaler(void) { return render_upscaler; }
-unsigned s2_touch_context(void) { return atomic_load(&touch_context); }
+unsigned s2_touch_context(void)
+{
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_touch_cs_modal_active()) return atomic_load(&touch_context) | S2_TOUCH_MODAL;
+#endif
+    return atomic_load(&touch_context);
+}
 uint32_t s2_touch_modal_window(void) { return touch_modal_window; }
 int s2_touch_rewards(void) { return atomic_load(&touch_rewards); }
 int s2_touch_photo(void) { return atomic_load(&touch_photo_owner) != 0; }
@@ -200,18 +207,23 @@ uint32_t s2_ui_mouse_pick(uint32_t root, int x, int y)
     return void_call_guest_this(MEM32(MEM32(root) + 0xC0), root, 2, point);
 }
 
+static double ui_bounded_factor(int width, int height, int floor_width, int floor_height)
+{
+    double factor = ui_scale / 100.0;
+    if (factor * floor_width > width) factor = (double)width / floor_width;
+    if (factor * floor_height > height) factor = (double)height / floor_height;
+    return factor < 1.0 ? 1.0 : factor;
+}
+
 static double ui_desired_factor(void)
 {
     int width, height;
     s2_game_resolution(&width, &height);
-    double factor = ui_scale / 100.0;
     int full = !adaptive_ui || ui_startup_fit || ui_fit_height_depth || ui_fit_linger == 2 || ui_fit_lot_until_scene;
     int floor_width = adaptive_ui && ui_modal_floor_right > 800 ? ui_modal_floor_right : 800;
     int floor_height = full ? 600 : 360;
     if (adaptive_ui && ui_modal_floor_bottom > floor_height) floor_height = ui_modal_floor_bottom;
-    if (factor * floor_width > width) factor = (double)width / floor_width;
-    if (factor * floor_height > height) factor = (double)height / floor_height;
-    return factor < 1.0 ? 1.0 : factor;
+    return ui_bounded_factor(width, height, floor_width, floor_height);
 }
 
 static void ui_reposition_card(uint32_t manager, uint32_t root)
@@ -269,6 +281,19 @@ void s2_game_resolution(int *w, int *h)
         *h = (min_height + 1) & ~1;
         *w = (phys_w * *h / phys_h + 1) & ~1;
     }
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway() && adaptive_ui) {
+        /* CS rasterizes its UI into its desktop bitmap. Use a fitted logical
+         * desktop; d3d_render_factor retains physical 3D storage and viewport
+         * density, and the shared input path maps touches into this desktop. */
+        double factor = ui_bounded_factor(*w, *h, 800, 600);
+        *w = (int)ceil(*w / factor) & ~1;
+        *h = (int)ceil(*h / factor) & ~1;
+        if (*w < 800) *w = 800;
+        if (*h < 600) *h = 600;
+    }
+#endif
+
 }
 
 static void ui_fit(int enter, int full_height)
@@ -298,15 +323,32 @@ static int apply_minimal_graphics(int on, int resume);
 
 void s2_fit_tick(void)
 {
-    if (minimal_requested >= 0) {
-        int on = minimal_requested;
-        minimal_requested = -1;
-        apply_minimal_graphics(on, 0);
-    } else if (minimal_startup) {
-        if (apply_minimal_graphics(1, 0)) minimal_startup = 0;
-    } else if (minimal_resume && (ui_fit_chooser || ui_fit_town_loading)) {
-        minimal_resume = 0;
-        if (!apply_minimal_graphics(1, 1)) minimal_resume = 1;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+        int width, height;
+        s2_game_resolution(&width, &height);
+        s2_touch_cs_ui_layout((int)(width / ui_applied_factor), (int)(height / ui_applied_factor));
+        return;
+    }
+#endif
+    /* Loading userProps.xml also queues changes; GetOption cannot run before the game's configuration is ready. */
+    if (!minimal_applying && (ui_fit_chooser || ui_fit_town_loading || ui_fit_option)) {
+        minimal_applying = 1;
+        if (minimal_requested >= 0) {
+            int on = minimal_requested, resume = on && minimal_resume;
+            minimal_requested = -1;
+            if (resume) minimal_resume = 0;
+            if (!apply_minimal_graphics(on, resume)) {
+                minimal_requested = on;
+                if (resume) minimal_resume = 1;
+            }
+        } else if (minimal_startup) {
+            if (apply_minimal_graphics(1, 0)) minimal_startup = 0;
+        } else if (minimal_resume) {
+            minimal_resume = 0;
+            if (!apply_minimal_graphics(1, 1)) minimal_resume = 1;
+        }
+        minimal_applying = 0;
     }
     ui_sync_chooser();
     if (ui_fit_linger && void_monotonic_ns() >= ui_fit_linger_until) {
@@ -386,8 +428,17 @@ void sub_A08B8390(void)
         MEM32(rect + 8) == (uint32_t)width && MEM32(rect + 12) == (uint32_t)height)
         factor = ui_applied_factor;
     void_x87_push(factor);
-    g_esp += 8; /* return address and rect argument (retn 4) */
+    g_esp += 8;
 }
+
+#ifdef VOID_HAS_CASTAWAY
+/* Retained native entry adapters; CS density is applied by the shared
+ * virtual canvas/presentation path, not inside either canvas implementation. */
+void sub_0092C320_lifted(void);
+void sub_0092C320(void) { sub_0092C320_lifted(); }
+void sub_00708CC1_lifted(void);
+void sub_00708CC1(void) { sub_00708CC1_lifted(); }
+#endif
 
 void sub_A09713BE(void)
 {
@@ -711,11 +762,47 @@ void sub_A0C47EFC(void)
     s2_fit_tick();
     sub_A0C47EFC_lifted();
 }
+static char neighborhood_failure_info[1024];
+
+const char *s2_neighborhood_failure_info(void) { return neighborhood_failure_info; }
+
+static void neighborhood_failure_record(uint32_t self)
+{
+    neighborhood_failure_info[0] = 0;
+    uint32_t info = MEM32(self + 0x1C);
+    /* cTSNeighborhoodInfo's original getters return its two cGZString8 fields (A0238EC0/A04A6CF0). */
+    if (!void_vm_readable(info, 0x94) || MEM32(info) != 0xA0DCBD50u) return;
+    size_t used = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t text = info + (i ? 120 : 88);
+        uint32_t length = MEM32(text + 0x14), capacity = MEM32(text + 0x18);
+        uint32_t data = capacity > 15 ? MEM32(text + 4) : text + 4;
+        if (MEM32(text) != 0xA0D9B470u || !length || length > capacity ||
+            length > 500 || !void_vm_readable(data, length)) continue;
+        int valid = 1;
+        for (uint32_t j = 0; j < length; ++j) if (MEM8(data + j) < 32) valid = 0;
+        if (!valid) continue;
+        if (used) neighborhood_failure_info[used++] = '\n';
+        memcpy(neighborhood_failure_info + used, GPTR(data), length);
+        used += length;
+        neighborhood_failure_info[used] = 0;
+    }
+}
+
 void sub_A0C471DA_lifted(void);
+void void_process_exit(uint32_t code, int run_detach);
 void sub_A0C471DA(void)
 {
     uint32_t self = g_ecx;
-    sub_A0C471DA_lifted();
+    /* A rejected NGBH still reaches step 6; the original failure callback leaves the loading screen open. */
+    if (void_vm_readable(self, 0x34) && MEM32(self + 0x10) == 6 &&
+        (!MEM8(self + 0x28) || !MEM32(self + 0x30))) {
+        void_log("[loading] neighborhood initialization failed (result %u, neighborhood %08X)",
+                 (unsigned)MEM8(self + 0x28), MEM32(self + 0x30));
+        neighborhood_failure_record(self);
+        void_log("[loading] neighborhood data: %s", neighborhood_failure_info);
+        void_process_exit(68, 0);
+    } else sub_A0C471DA_lifted();
     if (!(g_eax & 0xFF)) ui_owner_fit(&ui_fit_town_loading, self, 0);
 }
 void sub_A0C46C58_lifted(void);
@@ -798,6 +885,9 @@ void sub_A07B2A6F(void)
  * card's native refresh after that resize so it centers in the fitted area. */
 void s2_ui_resized(void)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return;
+#endif
     if (ui_fit_lot_info && !ui_lot_info_refresh_depth)
         void_call_guest_this(0xA07B6F59u, ui_fit_lot_info + 0xC, 0, NULL);
 }
@@ -917,7 +1007,8 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
         phys_w = screen_w > screen_h ? screen_w : screen_h;    /* the game runs in landscape */
         phys_h = screen_w > screen_h ? screen_h : screen_w;
     }
-    snprintf(props_path, sizeof props_path, "%s/Documents/EA Games/The Sims 2 Legacy/Config/userProps.xml", data_dir);
+    snprintf(props_path, sizeof props_path, "%s/Documents/%s/%s/Config/userProps.xml", data_dir,
+             s2_is_castaway() ? "Electronic Arts" : "EA Games", s2_profile_game_name());
     size_t size = 0;
     char *text = read_text(props_path, &size);
     const char *disabled_content = xml_property_value(text, "disableCustomObjects");
@@ -980,7 +1071,7 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
     ui_scale_choice = ui_scale;
     /* Start with the fitted UI; later owner-thread ticks only update its transform. */
     ui_startup_fit = 1;
-    ui_applied_factor = ui_desired_factor();
+    ui_applied_factor = s2_is_castaway() ? 1.0 : ui_desired_factor();
     ui_layout_pending = 1;
     int gw, gh;
     s2_game_resolution(&gw, &gh);

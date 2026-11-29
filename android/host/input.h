@@ -20,6 +20,26 @@ void void_input_pump(void);
 #define VOID_TOUCH_QUERY_COOKIE 0x53325451u
 int void_input_touch_barrier(uint32_t serial);
 
+#ifdef VOID_HAS_CASTAWAY
+/* Castaway originals: point click or a signed number of wheel detents. */
+#define VOID_CS_POINT_COOKIE 0x43535054u
+int void_input_cs_point_barrier(unsigned serial);
+void s2_touch_cs_point_barrier(unsigned serial);
+unsigned s2_touch_cs_world_context(void);
+void s2_touch_cs_observe(void);
+void s2_touch_cs_ui_layout(int width, int height);
+int s2_touch_cs_packet(int x, int y, int detents, unsigned epoch);
+void s2_touch_cs_cancel_packet(void);
+int s2_touch_cs_packet_start(unsigned serial, int sx, int sy);
+int void_cs_queue_point(unsigned serial, int x, int y, int detents);
+uint32_t void_cs_input_window(void);
+uint64_t void_input_cs_idle_generation(void);
+int void_input_cs_position(uint64_t generation, int width, int height, int x, int y);
+void void_input_cs_recenter(uint32_t hwnd, int x, int y);
+void void_cs_post_recenter(uint32_t hwnd, uint32_t wp, uint32_t point);
+void void_cs_post_input(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+#endif
+
 /* Host side (any thread): record events from Android. */
 void void_input_key(uint32_t vk, int down);
 int void_input_text(const uint16_t *text, uint32_t length);

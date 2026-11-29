@@ -1,15 +1,25 @@
-"""Build actual render-queue POSIX stress fixtures; run printed binaries on Android.
+"""Build actual render-queue POSIX stress fixtures, or run them with --host on Linux/WSL.
 
-No adb/build/install is performed. Original queue comes from the preserved PGO
-host snapshot; GL and guest-machine ownership are controlled boundaries.
+No adb/install is performed. An optional original queue comes from a preserved
+PGO host snapshot; GL and guest-machine ownership are controlled boundaries.
 """
+import argparse
 import hashlib
 import json
+import platform
+import shutil
+import signal
 import subprocess
 
 import build_android as B
 
-OUT = B.ROOT / 'build/test/render-wait'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--host', action='store_true', help='compile and run the actual queue and negative controls on Linux/WSL')
+args = parser.parse_args()
+if args.host and platform.system() != 'Linux':
+    parser.error('--host requires Linux/WSL')
+compiler = [shutil.which('clang') or shutil.which('clang-18') or 'clang', '-pthread'] if args.host else [str(B.CLANG), *B.COMMON]
+OUT = B.ROOT / ('build/test/render-wait-host' if args.host else 'build/test/render-wait')
 OUT.mkdir(parents=True, exist_ok=True)
 PRELUDE = r'''
 #define _GNU_SOURCE
@@ -133,10 +143,11 @@ int main(int argc,char **argv) {
 }
 '''
 manifest = {}
-for name, path in (
-    ('before', B.ROOT / 'build/arm64-pgogen/host-snapshot/android/host/d3d9_thread.c'),
-    ('after', B.ROOT / 'android/host/d3d9_thread.c'),
-):
+sources = [('after', B.ROOT / 'android/host/d3d9_thread.c')]
+baseline = B.ROOT / 'build/arm64-pgogen/host-snapshot/android/host/d3d9_thread.c'
+if baseline.is_file():
+    sources.insert(0, ('before', baseline))
+for name, path in sources:
     original = path.read_text()
     queue = original[:original.index('/* ------------------------------------------------------------- the mirror')]
     queue = queue.replace('#include "d3d9_rt_cores.inc"', (B.ROOT / 'android/host/d3d9_rt_cores.inc').read_text())
@@ -147,7 +158,7 @@ for name, path in (
     queue = queue.replace('atomic_store(&render_sleeping, 1);', 'fixture_before_render_arm(); atomic_store(&render_sleeping, 1);')
     cfile, binary = OUT / f'{name}.c', OUT / f'{name}.elf'
     cfile.write_text(PRELUDE + queue + CHECKS)
-    subprocess.run([str(B.CLANG), *B.COMMON, '-O2', '-std=gnu11', '-Wall', '-Wextra',
+    subprocess.run([*compiler, '-O2', '-std=gnu11', '-Wall', '-Wextra',
                     '-Wno-unused-function', '-Wno-unused-variable', str(cfile), '-o', str(binary)], check=True)
     manifest[name] = {'source': str(path), 'source_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
                       'queue_sha256': hashlib.sha256(queue.encode()).hexdigest(), 'binary': str(binary)}
@@ -160,13 +171,29 @@ for name, path in (
                 good = 'for (;;) {\n        fixture_before_game_arm(); atomic_store(&game_sleeping, 1);\n        if (game_waiting_done(until, frames)) break;'
                 broken = 'while (!game_waiting_done(until, frames)) {\n        fixture_before_game_arm(); atomic_store(&game_sleeping, 1);'
             else:
-                good = 'for (;;) {\n                    fixture_before_render_arm(); atomic_store(&render_sleeping, 1);\n                    if (atomic_load_explicit(&head, memory_order_acquire) != at) break;'
-                broken = 'while (atomic_load_explicit(&head, memory_order_acquire) == at) {\n                    fixture_before_render_arm(); atomic_store(&render_sleeping, 1);'
+                good = 'for (;;) {\n                    fixture_before_render_arm(); atomic_store(&render_sleeping, 1);\n                    if (atomic_load_explicit(&head, memory_order_seq_cst) != at) break;'
+                broken = 'while (atomic_load_explicit(&head, memory_order_seq_cst) == at) {\n                    fixture_before_render_arm(); atomic_store(&render_sleeping, 1);'
             assert queue.count(good) == 1, probe
             path = OUT / f'negative-{probe}.c'
             path.write_text(PRELUDE + queue.replace(good, broken) + CHECKS.replace('alarm(30);', 'alarm(2);'))
-            subprocess.run([str(B.CLANG), *B.COMMON, '-O2', '-std=gnu11', str(path),
+            subprocess.run([*compiler, '-O2', '-std=gnu11', str(path),
                             '-o', str(path.with_suffix('.elf'))], check=True)
 (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=2))
-print('Run before.elf and after.elf, each with arguments 0, 1; also S2_RENDER_THREAD=0 after.elf 0.')
+print('Run after.elf with arguments 0, 1; also S2_RENDER_THREAD=0 after.elf 0. Optional before.elf is the historical comparison.')
 print('negative-game.elf 0 and negative-render.elf 0 must be killed by SIGALRM (exit142).')
+if args.host:
+    import os
+    # The preserved baseline is for manual comparison: it can itself lose a
+    # wakeup. Acceptance covers the current production queue and controls.
+    for name, noisy, inline in (('after', 0, False), ('after', 1, False), ('after', 0, True),
+                               ('negative-game', 0, False), ('negative-render', 0, False)):
+        env = dict(os.environ)
+        if inline:
+            env['S2_RENDER_THREAD'] = '0'
+        else:
+            env.pop('S2_RENDER_THREAD', None)
+        result = subprocess.run([str(OUT / f'{name}.elf'), str(noisy)], env=env, timeout=35)
+        expected = -signal.SIGALRM if name.startswith('negative-') else 0
+        if result.returncode != expected:
+            raise SystemExit(f'{name} noisy={noisy} inline={inline}: exit {result.returncode}, expected {expected}')
+    print('PASS production render queue: threaded, spurious wakeups, inline and both lost-wakeup negative controls')

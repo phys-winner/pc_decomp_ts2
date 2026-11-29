@@ -22,6 +22,7 @@ The first start of a build unpacks it into the app's files with libs2xz.so
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -29,10 +30,11 @@ import subprocess
 import sys
 import zipfile
 
+
 ROOT = Path(__file__).resolve().parents[1]
 SDK = Path(os.environ.get("ANDROID_SDK", str(Path(os.environ["LOCALAPPDATA"]) / "Android/Sdk")))
-TOOLS = SDK / "build-tools/36.1.0"
-ANDROID_JAR = SDK / "platforms/android-37.0/android.jar"
+TOOLS = SDK / "build-tools/37.0.0"
+ANDROID_JAR = SDK / "platforms/android-37.2/android.jar"
 JAVA_HOME = Path(os.environ.get("JAVA_HOME", r"C:\Portable\jdk-24.0.1"))
 OUT = ROOT / "build/android-game"
 ADB = SDK / "platform-tools/adb.exe"
@@ -199,6 +201,7 @@ def vulkan_drivers():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--abi", choices=("both", "arm64", "arm32"))
+    parser.add_argument("--no-castaway", action="store_true", help="Package Legacy only, without Castaway code or data")
     parser.add_argument("--install", action="store_true")
     parser.add_argument("--serial", default=os.environ.get("S2_SERIAL"))
     parser.add_argument("--skip-native", action="store_true")
@@ -207,28 +210,56 @@ def main():
                         help="copy the built library into the installed app's files (development)")
     parser.add_argument("--library", type=Path,
                         help="package/push this existing library instead of building the default one")
+    parser.add_argument("--library-arm64", type=Path,
+                        help="existing ARM64 engine; provide a path for every requested ABI")
+    parser.add_argument("--library-arm32", type=Path,
+                        help="existing ARM32 engine; provide a path for every requested ABI")
     args = parser.parse_args()
+    build_root, output_root = (ROOT / "build").resolve(), OUT.resolve()
+    if output_root == build_root or not output_root.is_relative_to(build_root):
+        parser.error("APK output must be a strict subdirectory of build/")
     abi = args.abi or ("arm64" if args.library or args.push_lib else "both")
     if abi == "both" and (args.library or args.push_lib):
         parser.error("--library and --push-lib require a single ABI")
     abis = ("arm64", "arm32") if abi == "both" else (abi,)
+    explicit_libraries = {target: path for target, path in
+                          (("arm64", args.library_arm64), ("arm32", args.library_arm32)) if path is not None}
+    if explicit_libraries and (args.library or set(explicit_libraries) != set(abis)):
+        parser.error("ABI-specific libraries require one path for every requested ABI and cannot be mixed with --library")
     if (args.install or args.push_lib) and not args.serial:
         parser.error("--install/--push-lib requires --serial or S2_SERIAL")
-    keystore = ROOT / "build/android/debug.keystore"
+    keystore = (ROOT / "build/android/debug.keystore").resolve()
     if not keystore.is_file():
         parser.error("Signing key missing: restore build/android/debug.keystore; a replacement cannot update installed APKs")
-    if args.java_only or args.library:
+    if args.java_only or args.library or explicit_libraries:
         args.skip_native = True
-    libraries = {target: args.library.resolve() if args.library else ROOT / "build" / target / "libsims2.so"
+    libraries = {target: explicit_libraries[target].resolve() if explicit_libraries else
+                 args.library.resolve() if args.library else ROOT / "build" / target / "libsims2.so"
                  for target in abis}
+    inputs = [keystore]
+    if not args.java_only or args.push_lib:
+        inputs.extend(libraries.values())
+    for source in inputs:
+        if source.resolve().is_relative_to(output_root):
+            parser.error(f"APK output would remove input: {source}")
     if not args.skip_native:
         for target in abis:
             subprocess.run([sys.executable, str(ROOT / "tools/build_android.py"), "--shared", "--jobs", "12",
-                            "--abi", target], check=True)
+                            "--abi", target, *(["--no-castaway"] if args.no_castaway else [])], check=True)
     if not args.java_only or args.push_lib:
-        for library in libraries.values():
+        for target, library in libraries.items():
             if not library.is_file():
                 parser.error(f"library does not exist: {library}")
+            try:
+                with library.open("rb") as engine:
+                    header = engine.read(20)
+            except OSError as error:
+                parser.error(f"cannot read {target} engine {library}: {error}")
+            elf_class, machine = (1, 40) if target == "arm32" else (2, 183)
+            if (len(header) != 20 or header[:4] != b"\x7fELF" or header[4] != elf_class or
+                    header[5] != 1 or int.from_bytes(header[16:18], "little") != 3 or
+                    int.from_bytes(header[18:20], "little") != machine):
+                parser.error(f"{library}: expected a little-endian {target} ELF shared library")
     if OUT.exists():
         shutil.rmtree(OUT)
     (OUT / "classes").mkdir(parents=True)
@@ -236,10 +267,37 @@ def main():
     (OUT / "generated").mkdir()
     sys.path.insert(0, str(launcher_root() / "tools"))
     import launcher as port_launcher
-    prepared = port_launcher.prepare(ROOT / "android/port.json", ROOT / "android/app/AndroidManifest.xml", OUT / "launcher")
+    spec_path = ROOT / "android/port.json"
+    castaway_report = ROOT / "generated/castaway-x86/report.json"
+    with_castaway = castaway_report.is_file() and not args.no_castaway
+    manifest = ROOT / "android/app/AndroidManifest.xml"
+    if not with_castaway:
+        # A Legacy-only source checkout can still build its supported edition.
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        spec["distributions"] = [d for d in spec["distributions"] if d["id"] != "castaway"]
+        spec["options"] = [o for o in spec["options"] if o.get("only") != ["castaway"]]
+        for option in spec["options"]:
+            if "only" in option:
+                option["only"] = [edition for edition in option["only"] if edition != "castaway"]
+        spec["folders"] = [f for f in spec.get("folders", []) if "castaway-userdata" not in f.get("path", "")]
+        spec["hints"]["gameFiles"] = {
+            "en": "Choose the installed Legacy Collection folder with Base, EP1...EP9 and SP folders, or its ZIP archive. Stored ZIPs can be played without unpacking.",
+            "ru": "Выберите папку установленной Legacy Collection с Base, EP1...EP9 и SP либо ZIP-архив этой папки. ZIP без сжатия можно открыть без распаковки.",
+        }
+        spec_path = OUT / "launcher-spec.json"
+        spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+        import re
+        manifest_text = re.sub(r'    <activity android:name="\.CastawayActivity"[\s\S]*?/>\s*', '', manifest.read_text(encoding="utf-8"))
+        manifest = OUT / "AndroidManifest.xml"
+        manifest.write_text(manifest_text, encoding="utf-8")
+    prepared = port_launcher.prepare(spec_path, manifest, OUT / "launcher")
     assets = OUT / "assets"
     shutil.copytree(prepared["assets"], assets)
-    subprocess.run([sys.executable, str(ROOT / "tools/build_overlay.py")], check=True)
+    overlay_args = [sys.executable, str(ROOT / "tools/build_overlay.py")]
+    castaway_overlay = OUT / "overlay-castaway"
+    if with_castaway:
+        overlay_args.extend(("--castaway", "--castaway-out", str(castaway_overlay)))
+    subprocess.run(overlay_args, check=True)
     # The native renderers' shader library (tools/build_shaderlib.py; none without captured shaders:
     # the renderers then translate every shader on the device, as they do for mods).
     subprocess.run([sys.executable, str(ROOT / "tools/build_shaderlib.py"), "build"], check=True)
@@ -251,6 +309,15 @@ def main():
                 archive.write(path, "overlay/" + path.relative_to(ROOT / "build/overlay").as_posix())
         if shader_library.is_file():
             archive.write(shader_library, "shaders/s2r_shaderlib.bin")
+        if with_castaway:
+            castaway = json.loads((ROOT / "config/Castaway.json").read_text(encoding="utf-8"))
+            image = ROOT / "generated/input/SimsCS.exe"
+            if hashlib.sha256(image.read_bytes()).hexdigest() != castaway["sha256"]:
+                raise SystemExit("Castaway image does not match config/Castaway.json")
+            archive.write(image, "castaway/TSBin/SimsCS.exe")
+            for path in sorted(castaway_overlay.rglob("*")):
+                if path.is_file():
+                    archive.write(path, "castaway/" + path.relative_to(castaway_overlay).as_posix())
     (assets / "runtime.version").write_text(hashlib.sha256(runtime.read_bytes()).hexdigest(), encoding="ascii")
     (assets / "licenses").mkdir(exist_ok=True)
     shutil.copyfile(ROOT / "reference/pcrecomp/LICENSE", assets / "licenses/pcrecomp.txt")
@@ -278,6 +345,8 @@ def main():
     run(TOOLS / "aapt2.exe", "link", "-I", ANDROID_JAR, "--manifest", prepared["manifest"],
         "--java", OUT / "generated", "-A", assets, "-o", OUT / "base.apk", OUT / "resources.zip")
     sources = sorted((ROOT / "android/app/src").rglob("*.java")) + [Path(p) for p in prepared["sources"]]
+    if not with_castaway:
+        sources = [p for p in sources if p.name != "CastawayActivity.java"]
     sources += sorted((OUT / "generated").rglob("*.java"))
     run(JAVA_HOME / "bin/javac.exe", "--release", "8", "-cp", ANDROID_JAR, "-d", OUT / "classes", *sources)
     classes = sorted((OUT / "classes").rglob("*.class"))
@@ -289,6 +358,7 @@ def main():
     shutil.copy(OUT / "base.apk", unsigned)
     with zipfile.ZipFile(unsigned, "a", zipfile.ZIP_DEFLATED) as apk:
         apk.write(OUT / "dex/classes.dex", "classes.dex")
+        # Windows aapt2 emits backslashes inside nested asset names.
         for path, name in drivers:
             apk.write(path, "lib/arm64-v8a/" + name)
         for target, library in libraries.items():

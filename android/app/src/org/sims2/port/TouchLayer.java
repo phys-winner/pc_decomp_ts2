@@ -20,12 +20,16 @@ final class TouchLayer extends View {
     static final int TOWN=64,LIVE=128,BUY=256,BUILD=512,TEXT_FOCUS=1024;
     private static final int BLOCKERS=MODAL|OPTIONS|CHOOSER|LOADING|LOT_INFO;
     private static final int ESC=0x1B;
-    private static final int ROTATE=1,FILL=2;
+    private static final int ROTATE=1,FILL=2,HEIGHT=3;
     private static final int TOWN_LOT_TOOL=7;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private final Map<Integer,Integer> keys=new HashMap<>();
     private final Map<Integer,float[]> chordPoints=new HashMap<>();
     private final float threshold,density;
+    private final boolean castaway;
+    private int csDrag, csPairMode;
+    private float csPairX, csPairY, csPairSpan, csTurn;
+    private static final int CS_MOVE=3, CS_UP=5, CS_CANCEL=6;
     private final OverScroller fling;
     private final int minFling,maxFling;
     private VelocityTracker velocity;
@@ -66,7 +70,7 @@ final class TouchLayer extends View {
     private int commandSerial;
     private float downX,downY,lastX,lastY,camX,camY,camDistance,camAngle,zoomRest,turnRest,scrollRest;
     Runnable cancelStylus;
-    private Click pending;
+    private Click pending,pickupAnchor;
     private Preview preview;
     private final Paint timePaint=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint targetAreaPaint=new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -99,8 +103,8 @@ final class TouchLayer extends View {
         }
         performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
     };
-    TouchLayer(Context c){
-        super(c);density=c.getResources().getDisplayMetrics().density;threshold=8*density;fling=new OverScroller(c);
+    TouchLayer(Context c,boolean castaway){
+        super(c);this.castaway=castaway;density=c.getResources().getDisplayMetrics().density;threshold=8*density;fling=new OverScroller(c);
         ViewConfiguration config=ViewConfiguration.get(c);minFling=config.getScaledMinimumFlingVelocity();
         maxFling=Math.min(config.getScaledMaximumFlingVelocity(),(int)(4000*density));
     }
@@ -122,9 +126,25 @@ final class TouchLayer extends View {
         context=value;
     }
     void syncToolToken(long value){
+        // A Hand pickup already has a world anchor. Adopt it without moving the mouse:
+        // native keeps an owned object's exact wall/floor location frozen until a new world preview.
+        boolean pickup=token!=value&&(int)token==1&&(int)value==2&&originToken==token
+                &&(originKind&3)==2&&(originContext==BUY||originContext==BUILD)
+                &&pickupAnchor!=null&&pickupAnchor.expected==token
+                &&!stream&&!camera&&!singleCamera&&stableOriginForPickup();
         if(preview!=null&&preview.expected!=value)preview=null;
-        if(token!=value&&(fillArmed||(held&&(originKind&3)==2)||(pending!=null&&(pending.kind&3)==2&&(!pending.down||pending.capturesWorld()))||(cameraContact&&pointer>=0)))releaseAll();
+        if(pickup){
+            originToken=value;
+            preview=new Preview(downX,downY);
+        }
+        if(token!=value&&(fillArmed||(held&&(originKind&3)==2)||(pending!=null&&(pending.kind&3)==2&&(!pending.down||pending.capturesWorld())&&!pickup)||(cameraContact&&pointer>=0)))releaseAll();
+        if(token!=value)pickupAnchor=null;
         token=value;tool=(int)value;
+    }
+    private boolean stableOriginForPickup(){
+        return !retired&&!blocked&&getWidth()==originWidth&&getHeight()==originHeight
+                &&GameActivity.nativeTouchContext()==originContext&&GameActivity.nativeTouchGameSize()==originSize
+                &&GameActivity.nativeTouchLayoutEpoch()==originEpoch;
     }
     boolean optionsInLot(int mode){
         int world=mode&(TOWN|LIVE|BUY|BUILD);
@@ -140,6 +160,7 @@ final class TouchLayer extends View {
     /** StylusInput: whether a drag from a point of this hit kind moves the camera, as a finger's does
      *  (navigation() on the world or the HUD's background, not CAS), for the current context and tool. */
     boolean stylusPans(int kind){
+        if(castaway)return false; // Its native drag protocol differs; the pen stays a plain mouse.
         int c=GameActivity.nativeTouchContext(),t=(int)GameActivity.nativeTouchToolToken();
         boolean navigation=(c&(TOWN|CAS))!=0&&!(c==TOWN&&t==TOWN_LOT_TOOL)||t==1||(c&LIVE)!=0&&t==0;
         return navigation&&(c&(BLOCKERS|TEXT_FOCUS|CAS))==0&&((kind&3)==2||(kind&PAN_BACKGROUND)!=0);
@@ -166,7 +187,7 @@ final class TouchLayer extends View {
     }
     private boolean stableOrigin(){
         return !retired&&!blocked&&getWidth()==originWidth&&getHeight()==originHeight
-                &&GameActivity.nativeTouchContext()==originContext&&GameActivity.nativeTouchToolToken()==originToken
+                &&GameActivity.nativeTouchContext()==originContext&&(castaway||GameActivity.nativeTouchToolToken()==originToken)
                 &&GameActivity.nativeTouchGameSize()==originSize&&GameActivity.nativeTouchLayoutEpoch()==originEpoch;
     }
     private void commandReceipt(long receipt,int kind){
@@ -174,8 +195,9 @@ final class TouchLayer extends View {
         if(commandSerial!=0&&serial!=commandSerial)return;
         if(status==1){commandSerial=serial;commandKind=kind;return;}
         commandSerial=0;
-        if(kind==ROTATE&&(status==0||status==3||status==7))preview=null;
+        if((kind==ROTATE||kind==HEIGHT)&&(status==0||status==3||status==7))preview=null;
         if(status==2||retired||blocked)return;
+        if(kind==HEIGHT){GameActivity.touchNotice(GameActivity.text(R.string.object_height_unconfirmed));return;}
         if(kind==FILL){
             GameActivity.touchNotice(status==4?GameActivity.text(R.string.fill_rejected):
                     status==5?GameActivity.text(R.string.fill_cancelled):status==6?GameActivity.text(R.string.fill_busy):
@@ -197,6 +219,7 @@ final class TouchLayer extends View {
     /** Pen takeover clears finger state while retaining a hover-origin right press. */
     void releaseFingerInput(){clear(!retired,heldWorld||(pending!=null&&pending.down&&pending.capturesWorld()));}
     private void clear(boolean send,boolean escape){
+        if(castaway){endCsDrag(CS_CANCEL);if(send)GameActivity.nativeCsCancelPoint();}
         stopFling();releaseVelocity();
         handler.removeCallbacksAndMessages(null);
         if(swipeNotice!=null){
@@ -211,13 +234,14 @@ final class TouchLayer extends View {
             for(int vk:keys.keySet())GameActivity.nativeKey(vk,false);
             if(escape)GameActivity.nativeKey(ESC,false);
         }
-        keys.clear();pending=null;preview=null;held=heldWorld=heldButton=dragging=camera=uiPan=false;
+        keys.clear();pending=pickupAnchor=null;preview=null;held=heldWorld=heldButton=dragging=camera=uiPan=false;
         timeVisible=false;invalidate();
         pointer=second=-1;consumed=multi=longPressed=false;
         chordPossible=stream=fillArmed=cancelTap=objectTwist=catalogDrag=singleCamera=widgetSwipe=chooserPaged=floorSwipe=floorDone=false;chordPoints.clear();scrollRest=0;
     }
     void back(){
         if(retired||blocked)return;
+        if(castaway){releaseAll();controllerKey(ESC);return;}
         stopFling();
         cameraContact(false);
         if(commandSerial!=0){releaseAll();GameActivity.touchNotice(GameActivity.text(R.string.wait_command));return;}
@@ -268,7 +292,7 @@ final class TouchLayer extends View {
     private void warp(float x,float y){GameActivity.nativeMouseWarp(x/getWidth(),y/getHeight());}
     private void cameraContact(boolean active){
         if(cameraContact==active)return;
-        cameraContact=active;GameActivity.nativeTouchCameraContact(active);
+        cameraContact=active;if(!castaway)GameActivity.nativeTouchCameraContact(active);
     }
     private int hit(float x,float y){return GameActivity.nativeTouchHitKind(x/getWidth(),y/getHeight());}
     private boolean validate(float x,float y,long expected,int mode){
@@ -277,7 +301,10 @@ final class TouchLayer extends View {
                 &&(c&BLOCKERS)==0&&t==expected&&((c&TEXT_FOCUS)==0||(c&CAS)!=0);
     }
     private boolean townLotGesture(){return originContext==TOWN&&(int)originToken==TOWN_LOT_TOOL;}
-    private boolean navigation(){return (originContext&(TOWN|CAS))!=0&&!townLotGesture()||tool==1||((originContext&LIVE)!=0&&tool==0);}
+    private boolean navigation(){
+        if(castaway)return (originContext&(TOWN|LIVE|BUY|BUILD))!=0;
+        return (originContext&(TOWN|CAS))!=0&&!townLotGesture()||tool==1||((originContext&LIVE)!=0&&tool==0);
+    }
     private boolean cameraAllowed(){return navigation()||townLotGesture()||((originContext&(BUY|BUILD))!=0&&tool>=2&&originToken!=0);}
     boolean townLotControlsVisible(){
         return !retired&&!blocked&&GameActivity.nativeTouchContext()==TOWN&&(int)GameActivity.nativeTouchToolToken()==TOWN_LOT_TOOL;
@@ -330,6 +357,14 @@ final class TouchLayer extends View {
         commandReceipt(GameActivity.nativeTouchRotateObject(chosen.x/chosen.width,chosen.y/chosen.height,
                 chosen.expected,chosen.mode,chosen.size,chosen.epoch,direction),ROTATE);
     }
+    boolean heightObjectPreview(int direction){
+        if(!GamePreferences.objectHeightButtons()||!canUseObjectPreview())return false;
+        Preview chosen=preview;
+        if(!GameActivity.nativeTouchObjectHeightCapable(chosen.expected)||!chosen.matches())return false;
+        commandReceipt(GameActivity.nativeTouchHeightObject(chosen.x/chosen.width,chosen.y/chosen.height,
+                chosen.expected,chosen.mode,chosen.size,chosen.epoch,direction),HEIGHT);
+        return true;
+    }
     void cancelObjectPreview(){
         if(!canCancelObject())return;
         releaseAll();controllerKey(ESC);GameActivity.nativeTouchClearCatalog();
@@ -346,7 +381,7 @@ final class TouchLayer extends View {
         boolean capturesWorld(){return(kind&3)==2&&(mode&(BUY|BUILD))!=0&&(int)expected>=2;}
         boolean worldMatches(){
             return !retired&&getWidth()==width&&getHeight()==height&&GameActivity.nativeTouchContext()==mode
-                    &&GameActivity.nativeTouchToolToken()==expected&&GameActivity.nativeTouchGameSize()==size
+                    &&(castaway||GameActivity.nativeTouchToolToken()==expected)&&GameActivity.nativeTouchGameSize()==size
                     &&GameActivity.nativeTouchLayoutEpoch()==epoch;
         }
         float worldScale(){return Math.min(width/(float)(int)size,height/(float)(int)(size>>>32));}
@@ -358,6 +393,7 @@ final class TouchLayer extends View {
         void mouseDown(boolean worldTap){
             shifted=worldTap&&testingCheats&&GameActivity.nativeTestingCheats();
             if(shifted)key(0xA0,true);
+            if(button==0&&(kind&3)==2&&(int)expected==1&&(mode==BUY||mode==BUILD))pickupAnchor=this;
             GameActivity.nativeMouseButton(button,true);down=true;handler.postDelayed(release,90);
         }
         Click(float x,float y,int kind,int mode,long expected){
@@ -380,6 +416,10 @@ final class TouchLayer extends View {
                 if(getWidth()!=width||getHeight()!=height||GameActivity.nativeTouchGameSize()!=size
                         ||GameActivity.nativeTouchLayoutEpoch()!=epoch){pending=null;return;}
                 cameraContact(false);
+                if(castaway&&(kind&3)==2){
+                    if(worldMatches())GameActivity.nativeCsPoint(x/width,y/height,0,epoch);
+                    pending=null;return;
+                }
                 boolean worldTap=(kind&3)==2&&mode==LIVE&&((int)expected==0||(int)expected==1);
                 if((kind&3)==2){
                     if((placement!=null&&!placement.matches())||(!worldTap&&!validate(x,y,expected,mode))
@@ -441,13 +481,27 @@ final class TouchLayer extends View {
         heldWorld=(originKind&3)==2&&(originContext&CAS)==0;
     }
     private void cancelWorldCapture(){
+        if(castaway)endCsDrag(CS_CANCEL);
         cameraContact(false);
         handler.removeCallbacks(longPress);
         if(heldWorld){key(ESC,true);GameActivity.nativeMouseButton(0,false);held=heldWorld=false;handler.postDelayed(()->key(ESC,false),90);}
         consumed=multi=true;camera=uiPan=false;
     }
+    private void endCsDrag(int phase){
+        if(csDrag!=0)GameActivity.nativeCsDragSample(csDrag,phase,0,0,0,0);
+        csDrag=csPairMode=0;
+    }
     private void pan(float dx,float dy){
         if((GameActivity.nativeTouchContext()&(BLOCKERS|TEXT_FOCUS|CAS))!=0||(dx==0&&dy==0))return;
+        if(castaway){
+            if(!stableOrigin()||!navigation())return;
+            float x=lastX+dx,y=lastY+dy;
+            // The retained finger after a pair has its own fresh slop/anchor.
+            if(csDrag==0&&Math.hypot(x-gestureX,y-gestureY)>threshold)
+                csDrag=GameActivity.nativeCsDragBegin(2,gestureX/getWidth(),gestureY/getHeight(),originEpoch);
+            if(csDrag!=0)GameActivity.nativeCsDragSample(csDrag,CS_MOVE,x/getWidth(),y/getHeight(),0,0);
+            return;
+        }
         GameActivity.nativeTouchPan(lastX/getWidth(),lastY/getHeight(),(lastX+dx)/getWidth(),(lastY+dy)/getHeight());
     }
     private float[] pair(MotionEvent e){
@@ -480,7 +534,32 @@ final class TouchLayer extends View {
             }
             float turn=p[3]-camAngle;if(turn>Math.PI)turn-=2*Math.PI;if(turn<-Math.PI)turn+=2*Math.PI;
             if(p[2]<threshold*2||camDistance<threshold*2){turn=zoom=0;}
-            if((c&(CAS|TEXT_FOCUS))==0){
+            if(castaway){
+                if(!stableOrigin()){releaseAll();return;}
+                // Classify before offering a button. Once classified, pinch
+                // keeps its fractional detents; orbit emits only MMB motion.
+                float dy=p[1]-camY, yaw=turn*p[2]*.5f;
+                float step=(float)Math.log(1.15);
+                if(csPairMode==0){
+                    csTurn+=yaw;
+                    float span=Math.abs(p[2]-csPairSpan), vertical=p[1]-csPairY;
+                    float orbit=Math.max(Math.abs(vertical),Math.abs(csTurn));
+                    if(span>threshold&&span>=orbit)csPairMode=1;
+                    else if(orbit>threshold&&p[2]>=threshold*2){csPairMode=2;yaw=csTurn;dy=vertical;zoomRest=0;}
+                }
+                if(csPairMode==2){
+                    float ax=csPairX/getWidth(),ay=csPairY/getHeight();
+                    if(csDrag==0)csDrag=GameActivity.nativeCsDragBegin(4,ax,ay,originEpoch);
+                    if(csDrag!=0&&(yaw!=0||dy!=0))
+                        GameActivity.nativeCsDragSample(csDrag,CS_MOVE,ax,ay,yaw/getWidth(),dy/getHeight());
+                }else{
+                    zoomRest=Math.max(-8*step,Math.min(8*step,zoomRest+zoom));
+                    int detents=(int)(zoomRest/step);
+                    if(detents!=0&&GameActivity.nativeCsPoint(p[0]/getWidth(),p[1]/getHeight(),detents,originEpoch)){
+                        csPairMode=1;zoomRest-=detents*step;
+                    }
+                }
+            }else if((c&(CAS|TEXT_FOCUS))==0){
                 float dy=p[1]-camY,spread=(p[2]*(float)Math.sin(p[3])-camDistance*(float)Math.sin(camAngle))*.5f;
                 float pitch=(dy-spread)*(dy+spread)>0&&Math.abs(dy)>Math.abs(p[0]-camX)
                         ?Math.max(-(float)Math.PI/2,Math.min((float)Math.PI/2,dy/getHeight()*(float)Math.PI)):0;
@@ -581,19 +660,22 @@ final class TouchLayer extends View {
             if(retired||blocked)return true;
             if(pointer>=0)releaseAll();
             boolean stopOnly=flinging;stopFling();releaseVelocity();velocity=VelocityTracker.obtain();velocity.addMovement(e);
-            preview=null;
+            preview=null;pickupAnchor=null;
             // Snapshots must follow the owner-thread FIFO fence.
             cameraContact((GameActivity.nativeTouchContext()&(BLOCKERS|CAS|TEXT_FOCUS))==0);
             float[] picked=GameActivity.nativeTouchUiPick(e.getX()/getWidth(),e.getY()/getHeight(),48*density/getWidth());
-            originKind=picked==null?0:(int)picked[0];context=GameActivity.nativeTouchContext();syncToolToken(GameActivity.nativeTouchToolToken());
+            originKind=picked==null?0:(int)picked[0];context=GameActivity.nativeTouchContext();
+            if(!castaway)syncToolToken(GameActivity.nativeTouchToolToken());
             if(retired||blocked){cameraContact(false);return true;}
             originContext=context;originToken=token;pointer=id;second=-1;
             originSize=GameActivity.nativeTouchGameSize();originEpoch=GameActivity.nativeTouchLayoutEpoch();
-            originWidth=getWidth();originHeight=getHeight();originFillKind=GameActivity.nativeTouchFillKind();
+            originWidth=getWidth();originHeight=getHeight();originFillKind=castaway?0:GameActivity.nativeTouchFillKind();
             gestureX=lastX=e.getX();gestureY=lastY=e.getY();
             downX=picked==null?gestureX:picked[1]*getWidth();downY=picked==null?gestureY:picked[2]*getHeight();
-            scrollOwner=GameActivity.nativeTouchScrollOwner();
-            seenSwipe=GameActivity.nativeTouchSwipeFeedback();swipeBaseline=true;
+            if(!castaway){
+                scrollOwner=GameActivity.nativeTouchScrollOwner();
+                seenSwipe=GameActivity.nativeTouchSwipeFeedback();swipeBaseline=true;
+            }
             tapMoved=chooserPaged=floorSwipe=floorDone=false;dragging=consumed=multi=longPressed=camera=uiPan=fillArmed=cancelTap=objectTwist=catalogDrag=singleCamera=false;scrollRest=0;
             stream=true;trackChord(e);
             cameraContact((originKind&3)==2&&navigation()&&(originContext&(BLOCKERS|CAS|TEXT_FOCUS))==0);
@@ -609,17 +691,18 @@ final class TouchLayer extends View {
             boolean hudBackground=(originKind&PAN_BACKGROUND)!=0&&navigation()&&(originContext&CAS)==0;
             if(((originKind&3)!=2||!navigation()||(originContext&CAS)!=0)&&!hudBackground)warp(downX,downY);
             if((originKind&3)==2&&tool==2&&(originContext==BUY||originContext==BUILD))previewObject(downX,downY);
-            if((originKind&PIE_ITEM)==0)handler.postDelayed(longPress,450);
+            if((originKind&PIE_ITEM)==0&&(!castaway||(originKind&3)!=2))handler.postDelayed(longPress,450);
             GameActivity.touchObjectControlsChanged();return true;
         }
         if(a==MotionEvent.ACTION_POINTER_DOWN){
             timeVisible=false;invalidate();
             handler.removeCallbacks(longPress);multi=true;
+            if(castaway)endCsDrag(CS_CANCEL);
             singleCamera=false;
             if(floorSwipe){floorSwipe=false;consumed=true;return true;}
             if(fillArmed){fillArmed=false;consumed=true;GameActivity.touchNotice(GameActivity.text(R.string.fill_disarmed));return true;}
             if(pointer<0||e.findPointerIndex(pointer)<0){consumed=true;return true;}
-            if(e.getPointerCount()==3&&chordPossible&&e.getEventTime()-chordTime<=250&&!held&&pending==null
+            if(!castaway&&e.getPointerCount()==3&&chordPossible&&e.getEventTime()-chordTime<=250&&!held&&pending==null
                     &&(originKind&3)==2&&(originContext==LIVE||originContext==BUY||originContext==BUILD)&&stableOrigin()){
                 boolean world=true;
                 for(int n=0;n<3;n++)if((hit(e.getX(n),e.getY(n))&3)!=2)world=false;
@@ -629,7 +712,7 @@ final class TouchLayer extends View {
                     return true;
                 }
             }
-            if(e.getPointerCount()!=2){cancelWorldCapture();return true;}
+            if(e.getPointerCount()!=2){if(castaway)GameActivity.nativeCsCancelPoint();cancelWorldCapture();return true;}
             if(preview!=null&&(originKind&3)==2&&tool==2&&(longPressed||dragging)&&stableOrigin()){
                 second=id;objectTwist=true;cancelTap=false;consumed=true;
                 float[] p=pair(e);if(p!=null){camAngle=p[3];turnRest=0;}return true;
@@ -658,14 +741,18 @@ final class TouchLayer extends View {
                 camera=true;
                 // The first finger hovered a HUD element; leave it as a mouse would, or its tooltip stays.
                 // A held catalog object would follow the cursor, so only navigation tools move it.
-                if(uiFirst){if(navigation()&&(h&3)==2)point(e.getX(idx),e.getY(idx));}
-                else if(!navigation()||(originContext&CAS)!=0)warp(downX,downY);
+                if(!castaway){
+                    if(uiFirst){if(navigation()&&(h&3)==2)point(e.getX(idx),e.getY(idx));}
+                    else if(!navigation()||(originContext&CAS)!=0)warp(downX,downY);
+                }
             }
             else if((c&CAS)!=0&&(originKind&3)==1&&(h&3)==1)uiPan=true;
             else{cameraContact(false);consumed=true;if(!cancelTap)return true;}
             cameraContact(camera&&(c&CAS)==0);
             float[] p=pair(e);if(p==null){cameraContact(false);consumed=true;camera=uiPan=false;return true;}
-            camX=p[0];camY=p[1];camDistance=p[2];camAngle=p[3];zoomRest=turnRest=0;return true;
+            camX=p[0];camY=p[1];camDistance=p[2];camAngle=p[3];zoomRest=turnRest=0;
+            if(castaway){csPairX=camX;csPairY=camY;csPairSpan=camDistance;csTurn=0;csPairMode=0;}
+            return true;
         }
         if(a==MotionEvent.ACTION_MOVE){
             if(floorSwipe){
@@ -750,6 +837,7 @@ final class TouchLayer extends View {
                 boolean valid=stableOrigin();releaseAll();if(valid)back();return true;
             }
             if(a==MotionEvent.ACTION_POINTER_UP&&camera&&!cancelTap&&e.getPointerCount()==2&&(originContext&CAS)==0){
+                if(castaway)endCsDrag(CS_UP);
                 int remaining=idx==0?1:0;pointer=e.getPointerId(remaining);second=-1;
                 gestureX=downX=lastX=e.getX(remaining);gestureY=downY=lastY=e.getY(remaining);
                 camera=multi=consumed=dragging=longPressed=cancelTap=chordPossible=false;singleCamera=true;
@@ -761,6 +849,7 @@ final class TouchLayer extends View {
                     &&stableOrigin())pan(e.getX(idx)-lastX,e.getY(idx)-lastY);
             if(a==MotionEvent.ACTION_UP&&id==pointer&&dragging&&!consumed&&!multi&&(originKind&3)==2&&townLotGesture()&&stableOrigin())
                 point(e.getX(idx),e.getY(idx));
+            if(castaway&&a==MotionEvent.ACTION_UP)endCsDrag(stableOrigin()?CS_UP:CS_CANCEL);
             if(singleCamera){singleCamera=false;consumed=true;}
             if(objectTwist){objectTwist=false;consumed=true;}
             if(camera||uiPan){camera=uiPan=false;consumed=true;}

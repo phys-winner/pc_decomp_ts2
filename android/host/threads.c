@@ -35,7 +35,7 @@ struct void_thread {
     void_object *object;
     uint32_t start, param;
     uint32_t exit_code;
-    int suspended;
+    unsigned suspended;             /* Win32 suspend count, 0..127 */
     int guest_owned;                 /* created by CreateThread */
     jmp_buf exit_jb;
     int exit_armed;
@@ -51,6 +51,7 @@ static struct void_thread *all_threads;
 static pthread_mutex_t threads_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static __thread void_thread *t_self;
+static void resume_guest_regs(const void_regs *regs);
 static pthread_mutex_t mlock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mcond = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t ticket_next __attribute__((aligned(128)));
@@ -181,8 +182,14 @@ static void hold_sample_handler(int signo, siginfo_t *info, void *context)
     atomic_store(&hold_sample_x8, (uintptr_t)uc->uc_mcontext.arm_r7);
     uintptr_t fp = (uintptr_t)uc->uc_mcontext.arm_fp;
     unsigned fp_align = 3;
+#elif defined(VOID_DESKTOP_TEST) && defined(__x86_64__) && defined(__linux__)
+    atomic_store(&hold_sample_pc, (uintptr_t)uc->uc_mcontext.gregs[REG_RIP]);
+    atomic_store(&hold_sample_lr, 0);
+    atomic_store(&hold_sample_x8, 0);
+    uintptr_t fp = (uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
+    unsigned fp_align = 7;
 #else
-#error "hold sample needs an ARM signal context"
+#error "hold sample needs a supported signal context"
 #endif
     uintptr_t lo = atomic_load(&holder_stack_lo), hi = atomic_load(&holder_stack_hi);
     for (int i = 0; i < HOLD_FRAMES; ++i) {
@@ -523,7 +530,7 @@ int void_machine_lend_urgent(void)
     atomic_store_explicit(&holder_tid, t->id, memory_order_relaxed);
     atomic_store_explicit(&holder_host_tid, gettid(), memory_order_relaxed);
     holder_stack_publish();
-    void_regs_load(&t->regs);
+    resume_guest_regs(&t->regs);
     return 1;
 }
 
@@ -573,8 +580,8 @@ static uint32_t make_peb(void)
     MEM32(entry + 0x18) = void_module_exe_base();  /* DllBase */
     MEM32(entry + 0x1C) = void_module_exe_base() + MEM32(void_module_exe_base() + MEM32(void_module_exe_base() + 0x3C) + 0x28);
     MEM32(entry + 0x20) = MEM32(void_module_exe_base() + MEM32(void_module_exe_base() + 0x3C) + 0x50);
-    unicode_string(entry + 0x24, "C:\\Games\\The Sims 2 Legacy\\EP9\\TSBin\\Sims2EP9.exe");
-    unicode_string(entry + 0x2C, "Sims2EP9.exe");
+    unicode_string(entry + 0x24, s2_game_image_path());
+    unicode_string(entry + 0x2C, s2_game_exe());
     MEM16(entry + 0x38) = 0xFFFF;                  /* LoadCount */
     MEM32(peb_va + 0x0C) = ldr;
     /* ProcessParameters: the image path and the command line. */
@@ -584,8 +591,10 @@ static uint32_t make_peb(void)
     MEM32(params + 4) = 0x290;                     /* Length */
     MEM32(params + 8) = 1;                         /* Flags: normalized */
     extern const char *void_command_line;
-    unicode_string(params + 0x24, "C:\\Games\\The Sims 2 Legacy\\EP9\\TSBin\\");   /* CurrentDirectory.DosPath */
-    unicode_string(params + 0x38, "C:\\Games\\The Sims 2 Legacy\\EP9\\TSBin\\Sims2EP9.exe");
+    char current_dir[300];
+    snprintf(current_dir, sizeof current_dir, "%s\\", s2_game_bin());
+    unicode_string(params + 0x24, current_dir);   /* CurrentDirectory.DosPath */
+    unicode_string(params + 0x38, s2_game_image_path());
     unicode_string(params + 0x40, void_command_line);
     MEM32(peb_va + 0x10) = params;
     return peb_va;
@@ -705,7 +714,7 @@ void void_machine_enter(void)
     void_thread *t = void_thread_self();
     if (t->depth++ == 0) {
         machine_acquire();
-        void_regs_load(&t->regs);
+        resume_guest_regs(&t->regs);
     }
 }
 
@@ -731,7 +740,7 @@ void void_blocking_end(void)
 {
     void_thread *t = t_self;
     machine_acquire();
-    void_regs_load(&t->regs);
+    resume_guest_regs(&t->regs);
 }
 
 /* A lifted loop's periodic offer of the machine. The game's other threads
@@ -756,7 +765,7 @@ static void yield_hook(void)
     machine_release();
     machine_wait(ticket);
     if (urgent) atomic_fetch_sub(&machine_urgent, 1);
-    void_regs_load(&t->regs);
+    resume_guest_regs(&t->regs);
 }
 
 uint32_t void_thread_id(void) { return void_thread_self()->id; }
@@ -802,6 +811,24 @@ static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t wait_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wait_cond = PTHREAD_COND_INITIALIZER;
 static uint32_t handle_hint;
+
+/* Every return to lifted code owns the machine. A different guest thread can
+ * therefore suspend us only while we wait for it, including an urgent loan.
+ * Park before restoring registers, releasing our ticket so a resumer can run.
+ * The saved registers remain private while other threads use the machine. */
+static void resume_guest_regs(const void_regs *regs)
+{
+    void_thread *t = t_self;
+    while (__atomic_load_n(&t->suspended, __ATOMIC_ACQUIRE)) {
+        machine_release();
+        pthread_mutex_lock(&wait_lock);
+        while (__atomic_load_n(&t->suspended, __ATOMIC_ACQUIRE))
+            pthread_cond_wait(&wait_cond, &wait_lock);
+        pthread_mutex_unlock(&wait_lock);
+        machine_acquire();
+    }
+    void_regs_load(regs);
+}
 
 void_object *void_object_new(int kind, size_t extra)
 {
@@ -1680,11 +1707,6 @@ static void *thread_main(void *arg)
     void_thread *t = (void_thread *)arg;
     t_self = t;
     pin_guest_thread();
-    if (t->suspended) {
-        pthread_mutex_lock(&wait_lock);
-        while (t->suspended) pthread_cond_wait(&wait_cond, &wait_lock);
-        pthread_mutex_unlock(&wait_lock);
-    }
     void_machine_enter();
     if (!setjmp(t->exit_jb)) {
         t->exit_armed = 1;
@@ -1735,15 +1757,38 @@ WINAPI_EXPORT(K32, CreateThread, 6)
     return handle;
 }
 
+WINAPI_EXPORT(K32, SuspendThread, 1)
+{
+    void_thread *t = thread_of_handle(ARG(0));
+    if (!t) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0xFFFFFFFFu; }
+    pthread_mutex_lock(&wait_lock);
+    uint32_t previous = __atomic_load_n(&t->suspended, __ATOMIC_RELAXED);
+    if (previous == 127) {            /* MAXIMUM_SUSPEND_COUNT */
+        pthread_mutex_unlock(&wait_lock);
+        void_set_last_error(156u);    /* ERROR_SIGNAL_REFUSED */
+        return 0xFFFFFFFFu;
+    }
+    __atomic_store_n(&t->suspended, previous + 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&wait_lock);
+    if (t == t_self) {
+        void_blocking_begin();
+        pthread_mutex_lock(&wait_lock);
+        while (__atomic_load_n(&t->suspended, __ATOMIC_ACQUIRE))
+            pthread_cond_wait(&wait_cond, &wait_lock);
+        pthread_mutex_unlock(&wait_lock);
+        void_blocking_end();
+    }
+    return previous;
+}
+
 WINAPI_EXPORT(K32, ResumeThread, 1)
 {
-    void_object *o = void_handle_get(ARG(0), VOID_OBJ_THREAD);
-    if (!o || !o->data) return 0xFFFFFFFFu;
-    void_thread *t = (void_thread *)o->data;
+    void_thread *t = thread_of_handle(ARG(0));
+    if (!t) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0xFFFFFFFFu; }
     pthread_mutex_lock(&wait_lock);
-    uint32_t previous = (uint32_t)t->suspended;
-    t->suspended = 0;
-    pthread_cond_broadcast(&wait_cond);
+    uint32_t previous = __atomic_load_n(&t->suspended, __ATOMIC_RELAXED);
+    if (previous) __atomic_store_n(&t->suspended, previous - 1, __ATOMIC_RELEASE);
+    if (previous == 1) pthread_cond_broadcast(&wait_cond);
     pthread_mutex_unlock(&wait_lock);
     return previous;
 }

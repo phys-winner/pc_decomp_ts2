@@ -5,6 +5,9 @@
 #include "host.h"
 #include <wctype.h>
 #include "input.h"
+#ifdef VOID_HAS_CASTAWAY
+#include "sims2_cs_drag.h"
+#endif
 #include "sims2_settings.h"
 #include <strings.h>
 #include <time.h>
@@ -65,7 +68,7 @@ typedef struct {
 } window_t;
 static window_t windows[32];
 static int window_count;
-static uint32_t main_window, focus_window;
+static uint32_t main_window, focus_window, capture_window;
 static pthread_mutex_t user_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static wclass_t *find_class(const char *name, uint32_t atom)
@@ -150,16 +153,29 @@ WINAPI_EXPORT(U32, UnregisterClassA, 2) { return unregister_class(ARG(0), 0); }
 WINAPI_EXPORT(U32, UnregisterClassW, 2) { return unregister_class(ARG(0), 1); }
 
 /* ------------------------------------------------------------ messages */
-typedef struct { uint32_t hwnd, msg, wparam, lparam, time, x, y; } qmsg_t;
+typedef struct {
+    uint32_t hwnd, msg, wparam, lparam, time, x, y;
+#ifdef VOID_HAS_CASTAWAY
+    unsigned host_mouse, point_serial, drag_serial, drag_phase;
+#endif
+} qmsg_t;
 typedef struct queue {
     uint32_t thread;
     qmsg_t items[1024];
     int head, count;
     int quit;
     uint32_t quit_code;
+#ifdef VOID_HAS_CASTAWAY
+    uint32_t mouse_keys;
+    unsigned left_owed, drag_owed;
+#endif
 } queue_t;
 static queue_t queues[32];
 static int queue_count;
+#ifdef VOID_HAS_CASTAWAY
+static unsigned drag_capture;
+static __thread struct { qmsg_t msg; uint32_t address, pump; int pending; } drag_receipt;
+#endif
 static uint32_t ui_scale_resize_size;
 static __thread int ui_scale_resize_active;
 static __thread int ui_scale_material_resize;
@@ -172,6 +188,7 @@ int s2_ui_take_material_resize(void)
     return pending;
 }
 
+static __thread unsigned message_depth, touch_barrier_deferred, modal_message_depth;
 static void timers_post_due(void);
 static void timer_delivered(uint32_t hwnd, uint32_t id);
 
@@ -183,20 +200,40 @@ static queue_t *queue_for(uint32_t thread)
     return &queues[queue_count++];
 }
 
-static void queue_push(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam)
+static void queue_post(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp, unsigned input, int warp)
 {
     pthread_mutex_lock(&user_lock);
     queue_t *q = queue_for(thread);
-    if (q && q->count < 1024) {
+    int limit = 1024;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway() && !warp) --limit; /* reserve one native warp feedback */
+#endif
+    if (q && q->count < limit) {
         qmsg_t *m = &q->items[(q->head + q->count++) % 1024];
-        m->hwnd = hwnd; m->msg = msg; m->wparam = wparam; m->lparam = lparam;
-        m->time = void_tick_ms();
-        void_input_cursor(&m->x, &m->y);
+        *m = (qmsg_t){.hwnd = hwnd, .msg = msg, .wparam = wp, .lparam = lp, .time = void_tick_ms()};
+#ifdef VOID_HAS_CASTAWAY
+        m->host_mouse = input && msg >= 0x0200u && msg <= 0x020Au;
+#endif
+        if (input && msg >= 0x0200u && msg <= 0x020Au) {
+            int x = (int16_t)lp, y = (int16_t)(lp >> 16);
+            m->x = x; m->y = y;
+#ifdef VOID_HAS_CASTAWAY
+            if (warp) {
+                window_t *w = find_window(hwnd);
+                if (w) m->lparam = (uint32_t)(uint16_t)(y - w->y) << 16 | (uint16_t)(x - w->x);
+            }
+#endif
+        } else void_input_cursor(&m->x, &m->y);
     } else if (q) {
         void_log("[void] message queue of thread %u is full; dropped %04X", thread, msg);
     }
     pthread_mutex_unlock(&user_lock);
     void_wait_broadcast();
+}
+
+static void queue_push(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
+{
+    queue_post(thread, hwnd, msg, wp, lp, 0, 0);
 }
 
 /* A second press of the same button within the double-click time (500 ms)
@@ -228,8 +265,120 @@ void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lp
     window_t *w = find_window(hwnd ? hwnd : main_window);
     if (!w) return;
     msg = dblclk_translate(w, msg, lparam);
-    queue_push(w->thread, w->hwnd, msg, wparam, lparam);
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+        queue_push(w->thread, w->hwnd, msg, wparam, lparam);
+        return;
+    }
+#endif
+    /* MSG.pt of a mouse message is where the button went down, not where the
+     * cursor is when the backlog is posted (a later tap moved it already). */
+    queue_post(w->thread, w->hwnd, msg, wparam, lparam, 1, 0);
 }
+
+#ifdef VOID_HAS_CASTAWAY
+void void_cs_post_input(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
+{
+    window_t *w = find_window(hwnd);
+    if (w) queue_post(w->thread, hwnd, dblclk_translate(w, msg, lp), wp, lp, 1, 0);
+}
+
+void void_cs_post_recenter(uint32_t hwnd, uint32_t wp, uint32_t point)
+{
+    window_t *w = find_window(hwnd);
+    if (w && hwnd == main_window && capture_window == hwnd && focus_window == hwnd)
+        queue_post(w->thread, hwnd, 0x0200u, wp, point, 1, 1);
+}
+
+uint32_t void_cs_drag_window(unsigned id)
+{
+    window_t *w = find_window(main_window);
+    return w && w->visible && w->wndproc == 0x0066FD40u && w->userdata && w->thread == void_thread_id() &&
+        focus_window == w->hwnd && (!capture_window || (id && drag_capture == id && capture_window == w->hwnd)) ? w->hwnd : 0;
+}
+
+uint32_t void_cs_input_window(void) { return void_cs_drag_window(0); }
+
+uint32_t void_cs_text_window(uint32_t *userdata, int idle)
+{
+    window_t *w = find_window(main_window);
+    /* Android owns focus while its EditText is open. Only the guest manager
+     * supplies key focus for this operation; don't consult the HWND focus. */
+    if (!w || !w->visible || w->wndproc != 0x0066FD40u || !w->userdata ||
+        w->thread != void_thread_id() || !void_dispatch_find(w->wndproc) ||
+        (capture_window && (idle || capture_window != w->hwnd))) return 0;
+    *userdata = w->userdata;
+    return w->hwnd;
+}
+
+int void_cs_drag_capture(unsigned id, uint32_t hwnd) { return drag_capture == id && capture_window == hwnd; }
+
+int void_cs_drag_queue(unsigned id, uint32_t hwnd, int key, int phase, int x, int y)
+{
+    if (!id || hwnd != void_cs_drag_window(id)) return 0;
+    window_t *w = find_window(hwnd);
+    if (x < 0 || y < 0 || x >= w->w || y >= w->h || x > INT16_MAX || y > INT16_MAX) return 0;
+    unsigned mk = key == 2 ? 2u : 0x10u;
+    qmsg_t m = {.hwnd = hwnd, .msg = phase == CS_DRAG_MOVE ? 0x200 :
+        (key == 2 ? 0x204u : 0x207u) + (phase == CS_DRAG_UP),
+        .wparam = phase == CS_DRAG_UP ? 0 : mk, .lparam = (uint32_t)y << 16 | (uint32_t)x,
+        .time = void_tick_ms(), .x = x + w->x, .y = y + w->y,
+        .drag_serial = id, .drag_phase = (unsigned)phase};
+    pthread_mutex_lock(&user_lock);
+    queue_t *q = queue_for(w->thread);
+    int ok = q && !q->count && !q->quit && !q->left_owed &&
+        (phase == CS_DRAG_DOWN ? !q->mouse_keys && !q->drag_owed : q->drag_owed == id && q->mouse_keys == mk);
+    if (ok) { q->items[q->head] = m; q->count = 1; }
+    pthread_mutex_unlock(&user_lock);
+    return ok;
+}
+
+void void_cs_drag_clear(unsigned id, unsigned mk)
+{
+    pthread_mutex_lock(&user_lock);
+    queue_t *q = queue_for(void_thread_id());
+    if (q && q->drag_owed == id) { q->drag_owed = 0; q->mouse_keys &= ~mk; }
+    for (int i = 0; q && i < q->count; ++i) {
+        if (q->items[(q->head + i) % 1024].drag_serial != id) continue;
+        for (int k = i; k > 0; --k) q->items[(q->head + k) % 1024] = q->items[(q->head + k - 1) % 1024];
+        q->head = (q->head + 1) % 1024;
+        --q->count;
+        break;
+    }
+    if (drag_capture == id) { capture_window = 0; drag_capture = 0; }
+    pthread_mutex_unlock(&user_lock);
+}
+
+int void_cs_queue_point(unsigned serial, int x, int y, int detents)
+{
+    if (!void_cs_input_window()) return 0;
+    window_t *w = find_window(main_window);
+    int sx = x + w->x, sy = y + w->y;
+    int px = detents ? sx : x, py = detents ? sy : y;
+    if (x < 0 || y < 0 || x >= w->w || y >= w->h || px != (int16_t)px || py != (int16_t)py) return 0;
+    qmsg_t first = {.hwnd = w->hwnd, .msg = detents ? 0x020Au : 0x0201u,
+        .wparam = detents ? (uint32_t)(uint16_t)(120 * detents) << 16 : 1u,
+        .lparam = (uint32_t)(uint16_t)py << 16 | (uint16_t)px,
+        .time = void_tick_ms(), .x = sx, .y = sy, .point_serial = serial};
+    qmsg_t up = first;
+    up.msg = 0x0202u;
+    up.wparam = 0;
+    pthread_mutex_lock(&user_lock);
+    queue_t *q = queue_for(w->thread);
+    int count = detents ? 1 : 2;
+    int ok = q && !q->mouse_keys && q->count <= 1023 - count;
+    if (ok) {
+        /* Expand the just-dispatched FIFO marker, not the tail of a later
+         * producer batch. Reserve both click packets before exposing down. */
+        q->head = (q->head + 1024 - count) % 1024;
+        q->items[q->head] = first;
+        if (!detents) q->items[(q->head + 1) % 1024] = up;
+        q->count += count;
+    }
+    pthread_mutex_unlock(&user_lock);
+    return ok;
+}
+#endif
 
 void s2_ui_scale_requested(int scale)
 {
@@ -279,6 +428,16 @@ static int queue_take(queue_t *q, uint32_t hwnd, uint32_t lo, uint32_t hi, int r
         *out = *m;
         /* A filtered read must not acknowledge input that it skipped. */
         if (i && m->msg == VOID_TOUCH_QUERY_MESSAGE && m->wparam == VOID_TOUCH_QUERY_COOKIE) out->lparam = 0;
+#ifdef VOID_HAS_CASTAWAY
+        /* A filtered/peek-only read cannot deliver half a point action. */
+        if (m->point_serial && (i || !remove)) continue;
+        if (m->drag_serial && (i || !remove || hwnd || lo || hi || !s2_cs_drag_pump())) continue;
+        if (!m->drag_serial && s2_cs_drag_defer() && (m->host_mouse || m->point_serial ||
+            (m->msg >= 0x100 && m->msg <= 0x109))) continue;
+        if (m->msg == VOID_TOUCH_QUERY_MESSAGE && m->wparam == VOID_CS_POINT_COOKIE && (i || !remove))
+            out->lparam = 0;
+        if (remove && m->host_mouse) q->mouse_keys = m->wparam & 0x13u;
+#endif
         if (remove) {
             for (int k = i; k > 0; --k) q->items[(q->head + k) % 1024] = q->items[(q->head + k - 1) % 1024];
             q->head = (q->head + 1) % 1024;
@@ -287,18 +446,63 @@ static int queue_take(queue_t *q, uint32_t hwnd, uint32_t lo, uint32_t hi, int r
         return 1;
     }
     if (q->quit && (!lo || (WM_QUIT >= lo && WM_QUIT <= hi))) {
-        out->hwnd = 0; out->msg = WM_QUIT; out->wparam = q->quit_code; out->lparam = 0;
-        out->time = void_tick_ms(); out->x = out->y = 0;
+        *out = (qmsg_t){.msg = WM_QUIT, .wparam = q->quit_code, .time = void_tick_ms()};
         if (remove) q->quit = 0;
         return 1;
     }
     return 0;
 }
 
+/* Validate tagged input before exposing it to the guest's pre-dispatch
+ * filters. After down has been handed to that pump, its reserved up is
+ * ordinary input for the same non-recycled HWND, even across a modal. */
+static int queue_read(queue_t *q, uint32_t hwnd, uint32_t lo, uint32_t hi, int remove, qmsg_t *out)
+{
+    for (;;) {
+        pthread_mutex_lock(&user_lock);
+        int got = q && queue_take(q, hwnd, lo, hi, remove, out);
+        pthread_mutex_unlock(&user_lock);
+#ifdef VOID_HAS_CASTAWAY
+        if (got && out->drag_serial) {
+            if (!s2_cs_drag_take(out->drag_serial, out->drag_phase, (int)out->x, (int)out->y)) {
+                s2_cs_drag_dispatched(out->drag_serial);
+                continue;
+            }
+            pthread_mutex_lock(&user_lock);
+            q->drag_owed = out->drag_serial;
+            q->mouse_keys = out->wparam;
+            pthread_mutex_unlock(&user_lock);
+        }
+        if (got && out->point_serial) {
+            int up = out->msg == 0x0202u;
+            int alive = find_window(out->hwnd) != NULL;
+            int ok = up ? q->left_owed == out->point_serial :
+                alive && message_depth == modal_message_depth && s2_touch_cs_packet_start(out->point_serial, out->x, out->y);
+            if (ok && (up || out->msg == 0x0201u)) {
+                pthread_mutex_lock(&user_lock);
+                if (up && ok) { q->left_owed = 0; q->mouse_keys &= ~1u; }
+                else if (!up) { q->left_owed = out->point_serial; q->mouse_keys |= 1u; }
+                pthread_mutex_unlock(&user_lock);
+            }
+            if (!ok || !alive) continue;
+        }
+#endif
+        return got;
+    }
+}
+
 static void store_msg(uint32_t va, const qmsg_t *m)
 {
     MEM32(va + 0) = m->hwnd; MEM32(va + 4) = m->msg; MEM32(va + 8) = m->wparam;
     MEM32(va + 12) = m->lparam; MEM32(va + 16) = m->time; MEM32(va + 20) = m->x; MEM32(va + 24) = m->y;
+#ifdef VOID_HAS_CASTAWAY
+    if (m->drag_serial) {
+        drag_receipt.msg = *m; drag_receipt.address = va; drag_receipt.pump = g_cur_func;
+        drag_receipt.pending = 1;
+    } else if (drag_receipt.address == va) {
+        drag_receipt.pending = 0; drag_receipt.address = 0;
+    }
+#endif
 }
 
 /* The Android layer's input reaches the queue through this pump; the main
@@ -307,7 +511,26 @@ int void_is_main_guest_thread(void);
 void s2_preview_tick(void);
 static void pump_host_input(void)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+        if (drag_receipt.pending && g_cur_func == drag_receipt.pump) {
+            /* This pump reached its next message API without dispatching the
+             * prior removed MSG (for example 00E719B1 consumed it). */
+            drag_receipt.pending = 0;
+            s2_cs_drag_dispatched(drag_receipt.msg.drag_serial);
+        }
+        s2_cs_drag_tick(0);
+    }
+#endif
     void_input_pump();
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+        s2_touch_cs_observe();
+        /* The CS window manager can belong to a different guest thread.
+         * Its layout adapter verifies that owner before entering the game. */
+        s2_fit_tick();
+    }
+#endif
     if (void_is_main_guest_thread()) {
         s2_fit_tick();
         s2_preview_tick();
@@ -319,11 +542,14 @@ WINAPI_EXPORT(U32, PeekMessageA, 5)
     pump_host_input();
     uint32_t out = ARG(0), hwnd = ARG(1), lo = ARG(2), hi = ARG(3), flags = ARG(4);
     qmsg_t m;
+#ifdef VOID_HAS_CASTAWAY
+    if ((flags & 1u) && !hwnd && !lo && !hi && s2_cs_drag_pump()) s2_cs_drag_tick(1);
+#endif
     pthread_mutex_lock(&user_lock);
     timers_post_due();
     queue_t *q = queue_for(void_thread_id());
-    int got = q && queue_take(q, hwnd, lo, hi, (flags & 1u) != 0, &m);
     pthread_mutex_unlock(&user_lock);
+    int got = queue_read(q, hwnd, lo, hi, (flags & 1u) != 0, &m);
     if (got) store_msg(out, &m);
     return (uint32_t)got;
 }
@@ -335,8 +561,8 @@ WINAPI_EXPORT(U32, PeekMessageW, 5)
     pthread_mutex_lock(&user_lock);
     timers_post_due();
     queue_t *q = queue_for(void_thread_id());
-    int got = q && queue_take(q, hwnd, lo, hi, (flags & 1u) != 0, &m);
     pthread_mutex_unlock(&user_lock);
+    int got = queue_read(q, hwnd, lo, hi, (flags & 1u) != 0, &m);
     if (got) store_msg(out, &m);
     return (uint32_t)got;
 }
@@ -356,9 +582,8 @@ WINAPI_EXPORT(U32, GetMessageA, 4)
         pthread_mutex_lock(&user_lock);
         timers_post_due();
         queue_t *q = queue_for(void_thread_id());
-        int got = q && queue_take(q, hwnd, lo, hi, 1, &m);
         pthread_mutex_unlock(&user_lock);
-        if (got) { store_msg(out, &m); return m.msg != WM_QUIT; }
+        if (queue_read(q, hwnd, lo, hi, 1, &m)) { store_msg(out, &m); return m.msg != WM_QUIT; }
         void_wait_extra_cond(0, NULL, 50, queue_nonempty, q);
     }
 }
@@ -416,8 +641,6 @@ WINAPI_EXPORT(U32, PostQuitMessage, 1)
 }
 
 /* Nested loading loops can dispatch a marker before the catalog callback returns. */
-static __thread unsigned message_depth, touch_barrier_deferred, modal_message_depth;
-
 unsigned void_begin_modal_messages(void)
 {
     unsigned previous = modal_message_depth;
@@ -440,7 +663,7 @@ static void message_returned(void)
     }
 }
 
-static uint32_t send_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam)
+static uint32_t send_message_owned(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam, unsigned drag, int observe_text)
 {
     window_t *w = find_window(hwnd);
     if (!w || !w->wndproc) return 0;
@@ -457,7 +680,22 @@ static uint32_t send_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint3
     if (ui_scale_resize_active) ui_scale_resize_size = 0;
     ++message_depth;
     uint64_t resize_start = hwnd == main_window && msg == WM_SIZE ? void_monotonic_ns() : 0;
+#ifdef VOID_HAS_CASTAWAY
+    unsigned click = 0;
+    if (hwnd == main_window && s2_is_castaway()) {
+        if (msg == WM_SIZE || msg == WM_DESTROY || msg == WM_SHOWWINDOW) s2_cs_text_native_changed();
+        if (observe_text && msg >= 0x0201u && msg <= 0x0203u)
+            click = s2_touch_cs_text_click(hwnd, msg, lparam);
+    }
+    unsigned previous_drag = s2_cs_drag_wnd(drag);
+#else
+    (void)drag; (void)observe_text;
+#endif
     uint32_t result = void_call_guest(w->wndproc, 4, args, 1);
+#ifdef VOID_HAS_CASTAWAY
+    s2_cs_drag_wnd(previous_drag);
+    if (click) s2_touch_cs_text_clicked(click);
+#endif
     ui_scale_resize_active = previous_resize;
     if (hwnd == main_window && msg == WM_SIZE) {
         void_log("[resize] %ux%u handled in %.0f ms", lparam & 0xFFFFu, lparam >> 16,
@@ -466,6 +704,11 @@ static uint32_t send_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint3
     }
     message_returned();
     return result;
+}
+
+static uint32_t send_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam)
+{
+    return send_message_owned(hwnd, msg, wparam, lparam, 0, 0);
 }
 
 uint32_t void_send_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam)
@@ -478,6 +721,28 @@ WINAPI_EXPORT(U32, SendMessageW, 4) { return send_message(ARG(0), ARG(1), ARG(2)
 
 static uint32_t dispatch_message(uint32_t m)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+        if (drag_receipt.address == m) {
+            /* Tombstone until User32 fills this same MSG again. Never
+             * reinterpret a rejected/repeated owned MSG as a physical one. */
+            if (!drag_receipt.pending) return 0;
+            qmsg_t p = drag_receipt.msg;
+            drag_receipt.pending = 0;
+            uint32_t result = 0;
+            if (drag_receipt.pump == g_cur_func && MEM32(m) == p.hwnd && MEM32(m + 4) == p.msg &&
+                MEM32(m + 8) == p.wparam && MEM32(m + 12) == p.lparam && MEM32(m + 16) == p.time &&
+                MEM32(m + 20) == p.x && MEM32(m + 24) == p.y && s2_cs_drag_dispatch_ok(p.drag_serial))
+                result = send_message_owned(p.hwnd, p.msg, p.wparam, p.lparam, p.drag_serial, 0);
+            s2_cs_drag_dispatched(p.drag_serial);
+            return result;
+        }
+        if (MEM32(m + 4) == VOID_TOUCH_QUERY_MESSAGE && MEM32(m + 8) == VOID_CS_POINT_COOKIE) {
+            if (message_depth == modal_message_depth) s2_touch_cs_point_barrier(MEM32(m + 12));
+            return 0;
+        }
+    }
+#endif
     if (MEM32(m + 4) == VOID_TOUCH_QUERY_MESSAGE && MEM32(m + 8) == VOID_TOUCH_QUERY_COOKIE) {
         touch_barrier_deferred = MEM32(m + 12);
         if (message_depth == modal_message_depth) {
@@ -500,6 +765,10 @@ static uint32_t dispatch_message(uint32_t m)
         }
     }
     if (!MEM32(m)) return 0;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway() && message_depth == modal_message_depth)
+        return send_message_owned(MEM32(m), MEM32(m + 4), MEM32(m + 8), MEM32(m + 12), 0, 1);
+#endif
     return send_message(MEM32(m), MEM32(m + 4), MEM32(m + 8), MEM32(m + 12));
 }
 WINAPI_EXPORT(U32, DispatchMessageA, 1) { return dispatch_message(ARG(0)); }
@@ -671,6 +940,9 @@ WINAPI_EXPORT(U32, DestroyWindow, 1)
     send_message(w->hwnd, WM_DESTROY, 0, 0);
     send_message(w->hwnd, WM_NCDESTROY, 0, 0);
     w->alive = 0;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway() && capture_window == w->hwnd) { capture_window = 0; drag_capture = 0; }
+#endif
     if (focus_window == w->hwnd) focus_window = 0;
     if (main_window == w->hwnd) main_window = 0;
     return 1;
@@ -808,6 +1080,10 @@ static uint32_t set_window_long(void)
         if (index >= 0 && index + 4 <= 64) { memcpy(&old, w->extra + index, 4); memcpy(w->extra + index, &value, 4); }
         break;
     }
+#ifdef VOID_HAS_CASTAWAY
+    if (old != value && w->hwnd == main_window && (index == -4 || index == -21) && s2_is_castaway())
+        s2_cs_text_native_changed();
+#endif
     return old;
 }
 
@@ -883,7 +1159,25 @@ WINAPI_EXPORT(U32, GetCursorPos, 1)
     return 1;
 }
 
-WINAPI_EXPORT(U32, SetCursorPos, 2) { void_input_set_cursor((int)ARG(0), (int)ARG(1)); return 1; }
+WINAPI_EXPORT(U32, SetCursorPos, 2)
+{
+#ifdef VOID_HAS_CASTAWAY
+    /* The lifted ICALL at 0070743C pushes RECOMP_RETADDR, so identify the
+     * native manager by its preserved caller identity, not a guest return PC.
+     * Only a held physical MMB on the captured main window needs feedback. */
+    if (s2_is_castaway() && g_cur_func == 0x007073D5u && s2_cs_drag_owned_warp((int)ARG(0), (int)ARG(1))) return 1;
+    if (s2_is_castaway() && g_cur_func == 0x007073D5u && capture_window == main_window &&
+        focus_window == main_window && main_window) {
+        window_t *w = find_window(main_window);
+        if (w && w->thread == void_thread_id()) {
+            void_input_cs_recenter(w->hwnd, (int)ARG(0), (int)ARG(1));
+            return 1;
+        }
+    }
+#endif
+    void_input_set_cursor((int)ARG(0), (int)ARG(1));
+    return 1;
+}
 
 static int cursor_count;
 WINAPI_EXPORT(U32, ShowCursor, 1)
@@ -894,7 +1188,21 @@ WINAPI_EXPORT(U32, ShowCursor, 1)
 
 WINAPI_EXPORT(U32, ClipCursor, 1) { return 1; }
 WINAPI_EXPORT(U32, SetCursor, 1) { return 0x00020001u; }
-WINAPI_EXPORT(U32, GetKeyState, 1) { return (uint32_t)(int32_t)void_input_key_state(ARG(0) & 0xFF); }
+WINAPI_EXPORT(U32, GetKeyState, 1)
+{
+    uint32_t vk = ARG(0) & 0xFFu;
+#ifdef VOID_HAS_CASTAWAY
+    uint32_t mk = vk == 1 ? 1u : vk == 2 ? 2u : vk == 4 ? 0x10u : 0;
+    if (mk && s2_is_castaway()) {
+        pthread_mutex_lock(&user_lock);
+        queue_t *q = queue_for(void_thread_id());
+        uint32_t down = q && (q->mouse_keys & mk);
+        pthread_mutex_unlock(&user_lock);
+        return down ? 0xFFFF8000u : 0;
+    }
+#endif
+    return (uint32_t)(int32_t)void_input_key_state(vk);
+}
 WINAPI_EXPORT(U32, GetAsyncKeyState, 1) { return (uint32_t)(int32_t)void_input_key_state(ARG(0) & 0xFF); }
 WINAPI_EXPORT(U32, LoadCursorA, 2) { return 0x00020001u + (ARG(1) & 0xFFu); }
 WINAPI_EXPORT(U32, LoadCursorW, 2) { return 0x00020001u + (ARG(1) & 0xFFu); }
@@ -970,6 +1278,9 @@ static uint32_t message_box(uint32_t text_va, uint32_t caption_va, uint32_t type
     char *text = wide ? void_wstr_utf8(text_va) : void_astr_utf8(text_va);
     char *caption = wide ? void_wstr_utf8(caption_va) : void_astr_utf8(caption_va);
     void_log("[void] MessageBox(\"%s\", \"%s\", %08X) from %08X", caption ? caption : "", text ? text : "", type, g_cur_func);
+    if (s2_is_castaway() && (type & 0xF0u) == 0x10u) {
+        void_dump_state("Castaway error MessageBox");
+    }
     free(text); free(caption);
     /* No interactive dialogs: the affirmative default the guest offers. */
     switch (type & 0xFu) {
@@ -1077,9 +1388,23 @@ WINAPI_EXPORT(U32, WaitMessage, 0)
     }
 }
 
-static uint32_t capture_window;
-WINAPI_EXPORT(U32, SetCapture, 1) { uint32_t old = capture_window; capture_window = ARG(0); return old; }
-WINAPI_EXPORT(U32, ReleaseCapture, 0) { capture_window = 0; return 1; }
+WINAPI_EXPORT(U32, SetCapture, 1)
+{
+    uint32_t old = capture_window;
+    capture_window = ARG(0);
+#ifdef VOID_HAS_CASTAWAY
+    drag_capture = s2_is_castaway() ? s2_cs_drag_os_capture(capture_window) : 0;
+#endif
+    return old;
+}
+WINAPI_EXPORT(U32, ReleaseCapture, 0)
+{
+    capture_window = 0;
+#ifdef VOID_HAS_CASTAWAY
+    drag_capture = 0;
+#endif
+    return 1;
+}
 WINAPI_EXPORT(U32, GetCapture, 0) { return capture_window; }
 WINAPI_EXPORT(U32, SetActiveWindow, 1) { uint32_t old = focus_window ? focus_window : main_window; return old; }
 WINAPI_EXPORT(U32, IsZoomed, 1) { return 0; }

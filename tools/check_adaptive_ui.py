@@ -16,9 +16,13 @@ static int ui_startup_fit,ui_fit_linger,ui_modal_floor_right,ui_modal_floor_bott
 static uint64_t ui_fit_linger_until,now;
 static double ui_applied_factor=1;
 static int minimal_requested=-1,minimal_resume,minimal_startup,minimal_applications;
+static int minimal_applying,minimal_reenter,minimal_success,minimal_last_on,minimal_last_resume;
+void s2_fit_tick(void);
 static int apply_minimal_graphics(int on,int resume) {
- assert(on==1&&resume==1&&!minimal_resume);
- return ++minimal_applications==2;
+ assert(minimal_applying&&(!resume||!minimal_resume));
+ minimal_last_on=on;minimal_last_resume=resume;++minimal_applications;
+ if(minimal_reenter){minimal_reenter=0;s2_fit_tick();}
+ return minimal_success;
 }
 static uint32_t memory[1024],fixture_manager=100;
 static uint32_t g_ecx,g_esp,g_eax,pie_bounds[4];
@@ -27,6 +31,7 @@ typedef struct {int bank;} void_regs;
 static int calls,epochs,moves,bank;
 static uint32_t ui_fit_lot_info;
 static uint32_t ui_fit_chooser;
+static uint32_t ui_fit_option;
 static uint32_t ui_fit_loading,ui_fit_town_loading,ui_fit_lot_loading;
 static uint32_t ui_fit_lot_until_scene;
 static unsigned ui_lot_info_refresh_depth,ui_chooser_attach_depth;
@@ -86,6 +91,7 @@ int main(void){
  MEM32(1600+4)=fixture_manager;MEM32(1600+0x58)=1200;MEM32(1600+0xE8)=1;
  MEM32(1200+4)=fixture_manager;MEM32(1200+0x58)=1000;MEM32(1200+0xE8)=1;
  s2_fit_tick();assert(ui_fit_chooser==2000&&minimal_resume&&minimal_applications==1);
+ minimal_success=1;
  s2_fit_tick();assert(ui_fit_chooser==2000&&!minimal_resume&&minimal_applications==2);
  MEM32(1200+0xE8)=0;ui_chooser_attach_depth=1;s2_fit_tick();assert(ui_fit_chooser==2000);
  ui_chooser_attach_depth=0;s2_fit_tick();assert(!ui_fit_chooser);
@@ -131,7 +137,23 @@ int main(void){
    ui_startup_fit=1;double modal=ui_desired_factor();assert(modal>=1&&modal<=gameplay&&w/modal>=799.999&&h/modal>=599.999);
   }
  }
- puts("PASS production adaptive UI: fixed render canvas, bounded transforms, inverse hit-test, 1000 coalesced refreshes, deferred owner availability, ABI and 400ms restore; no device reset boundary");
+ ui_fit_chooser=ui_fit_town_loading=ui_fit_option=0;minimal_applications=0;
+ minimal_requested=1;minimal_resume=1;minimal_success=0;
+ /* The saved userProps flag used to bypass the saved-preset startup guard. */
+ s2_fit_tick();assert(!minimal_applications&&minimal_requested==1&&minimal_resume);
+ ui_fit_option=2000;s2_fit_tick();assert(minimal_applications==1&&minimal_requested==1&&minimal_resume);
+ assert(minimal_last_on==1&&minimal_last_resume==1);
+ minimal_success=1;s2_fit_tick();assert(minimal_applications==2&&minimal_requested==-1&&!minimal_resume);
+ assert(minimal_last_on==1&&minimal_last_resume==1);
+ minimal_requested=0;minimal_success=0;s2_fit_tick();assert(minimal_requested==0&&minimal_applications==3);
+ assert(!minimal_last_on&&!minimal_last_resume);
+ minimal_success=1;s2_fit_tick();assert(minimal_requested==-1&&minimal_applications==4);
+ ui_fit_option=0;minimal_startup=1;minimal_success=0;s2_fit_tick();assert(minimal_startup&&minimal_applications==4);
+ ui_fit_town_loading=2000;s2_fit_tick();assert(minimal_startup&&minimal_applications==5);
+ assert(minimal_last_on==1&&!minimal_last_resume);
+ minimal_success=1;s2_fit_tick();assert(!minimal_startup&&minimal_applications==6);
+ minimal_startup=1;minimal_reenter=1;s2_fit_tick();assert(!minimal_startup&&!minimal_reenter&&!minimal_applying&&minimal_applications==7);
+ puts("PASS production adaptive UI and minimal graphics: startup waits for configuration, saved preset keeps its snapshot, failed on/off requests retry, bounded transforms and guest ABI");
  return 0;
 }
 '''
@@ -171,7 +193,7 @@ int main(void){
 if __name__ == '__main__':
     source = Path(__file__).resolve().parents[1].joinpath('android/host/sims2_settings.c').read_text(encoding='utf-8')
     actual = '\n'.join(function(source, name) for name in [
-        'void s2_game_resolution(', 'static int ui_measure_modal(', 'uint32_t s2_ui_pick(', 'static double ui_desired_factor(', 'static void ui_reposition_card(',
+        'static double ui_bounded_factor(', 'void s2_game_resolution(', 'static int ui_measure_modal(', 'uint32_t s2_ui_pick(', 'static double ui_desired_factor(', 'static void ui_reposition_card(',
         'static void ui_sync_chooser(', 'void s2_fit_tick(', 'void sub_A05CA399(void)\n{',
         'void sub_A05C0B82(void)\n{', 'void sub_A0C47EFC(void)\n{', 'void sub_A0C44B8C(void)\n{', 'void sub_A0C42D84(void)\n{'])
     actual += '\n' + next(line for line in source.splitlines() if line.startswith('void s2_fit_scene_attached('))

@@ -43,9 +43,9 @@
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
+#include <dlfcn.h>
 #ifdef VOID_ANDROID_APP
 #include <aaudio/AAudio.h>
-#include <dlfcn.h>
 
 /* Android 8.0-8.1 (API 26-27, the APK's minimum) lack three calls this file used directly. */
 static void stream_usage(AAudioStreamBuilder *builder)
@@ -57,6 +57,7 @@ static void stream_usage(AAudioStreamBuilder *builder)
     if (usage) usage(builder, AAUDIO_USAGE_GAME);
     if (content) content(builder, AAUDIO_CONTENT_TYPE_MUSIC);
 }
+#endif
 
 /* sem_timedwait against CLOCK_MONOTONIC (bionic's sem_timedwait_monotonic_np, API 28); before it,
    the remaining time on the wall clock (a clock step there only shortens or lengthens one wait of
@@ -79,7 +80,6 @@ static int sem_wait_monotonic(sem_t *sem, const struct timespec *deadline)
     struct timespec absolute = { (time_t)(until / 1000000000LL), (long)(until % 1000000000LL) };
     return sem_timedwait(sem, &absolute);
 }
-#endif
 
 #define FIFO_FRAMES 16384u                   /* a power of two: 341 ms at 48 kHz */
 #define FIFO_MASK (FIFO_FRAMES - 1u)
