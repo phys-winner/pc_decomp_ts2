@@ -436,3 +436,6 @@ Electronic Arts, Maxis or Valve. The Sims and related game content belong to
 their respective owners. Third-party notices and retained license locations are
 listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Those licenses do
 not grant redistribution rights to the original game or generated game code.
+
+Native S Pen / stylus hover support and stylus camera dragging were contributed
+by jpmorpixels (commits 6248bf6 and 2592ae2).
