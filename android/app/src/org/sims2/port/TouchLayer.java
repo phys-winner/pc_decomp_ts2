@@ -65,6 +65,7 @@ final class TouchLayer extends View {
     private long originSize,originEpoch;
     private int commandSerial;
     private float downX,downY,lastX,lastY,camX,camY,camDistance,camAngle,zoomRest,turnRest,scrollRest;
+    Runnable cancelStylus;
     private Click pending;
     private Preview preview;
     private final Paint timePaint=new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -188,8 +189,13 @@ final class TouchLayer extends View {
         commandSerial=previous.commandSerial;commandKind=previous.commandKind;previous.commandSerial=0;
         optionReturnContext=previous.optionReturnContext;
     }
-    void releaseLocal(){swipeNotice=null;clear(false,false);retired=true;blocked=true;}
-    void releaseAll(){clear(!retired,heldWorld||(pending!=null&&pending.down&&pending.capturesWorld()));}
+    void releaseLocal(){if(cancelStylus!=null)cancelStylus.run();swipeNotice=null;clear(false,false);retired=true;blocked=true;}
+    void releaseAll(){
+        if(cancelStylus!=null)cancelStylus.run();
+        releaseFingerInput();
+    }
+    /** Pen takeover clears finger state while retaining a hover-origin right press. */
+    void releaseFingerInput(){clear(!retired,heldWorld||(pending!=null&&pending.down&&pending.capturesWorld()));}
     private void clear(boolean send,boolean escape){
         stopFling();releaseVelocity();
         handler.removeCallbacksAndMessages(null);

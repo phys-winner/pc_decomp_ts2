@@ -46,7 +46,8 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
     private boolean hoverRight,side;        // a right press held from hover; the side button last seen
     private boolean moved,textField;
     private boolean tapOrPan,panning,lifted;// a contact where a drag moves the camera: undecided, moving it; its tap lifted before the press
-    private int panContext;private long panToken;
+    private boolean cameraTap;
+    private int panContext,panWidth,panHeight;private long panToken,panSize,panEpoch;
     private long pressedAt,anchorAt;
     private float downX,downY,penX,penY,anchorX=-1,anchorY=-1,panX,panY;
 
@@ -59,6 +60,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
     }
     static void attach(TouchLayer touch){
         StylusInput stylus=new StylusInput(touch);
+        touch.cancelStylus=stylus::cancel;
         touch.setOnTouchListener(stylus);touch.setOnHoverListener(stylus);
     }
 
@@ -82,6 +84,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
     @Override public boolean onHover(View v,MotionEvent e){
         if(!stylus(e,0))return false;   // a mouse keeps its default hover handling
         int a=e.getActionMasked();boolean now=sideButton(e);
+        if(!touch.acceptsStylus()){cancel();return true;}
         if(a==MotionEvent.ACTION_HOVER_EXIT){
             if(hoverRight){handler.removeCallbacks(exitRelease);handler.postDelayed(exitRelease,EXIT_GRACE_MS);}
             return true;
@@ -105,7 +108,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         if(a==MotionEvent.ACTION_DOWN){
             owner=false;
             flush();                                       // a quick pen tap's click ends before any new stream
-            if(!stylus(e,index)){anchorX=-1;return false;} // a finger stream: TouchLayer's (it may move the cursor)
+            if(!stylus(e,index)){releaseHover();anchorX=-1;return false;} // a finger stream: TouchLayer's (it may move the cursor)
             if(!touch.acceptsStylus()){releaseHover();return false;}   // TouchLayer discards it as any blocked stream
             owner=true;begin(e,index);return true;
         }
@@ -116,7 +119,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         }
         if(a==MotionEvent.ACTION_CANCEL){cancel();owner=false;return true;}
         // A dialog, a lost focus or a running command took input during the contact.
-        if(pressing()&&!touch.acceptsStylus())cancel();
+        if(!touch.acceptsStylus())cancel();
         if(a==MotionEvent.ACTION_POINTER_DOWN){
             // The pen touching again while a finger of its stream remains.
             if(pen<0&&stylus(e,index)&&touch.acceptsStylus())begin(e,index);
@@ -132,8 +135,8 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
     private void begin(MotionEvent e,int index){
         handler.removeCallbacks(exitRelease);
         flush();
-        touch.releaseAll();                // ends what a finger left: a posted click, a fling, a pinch
-        pen=e.getPointerId(index);moved=false;
+        touch.releaseFingerInput();        // ends finger input without cancelling the hover press carried into this contact
+        pen=e.getPointerId(index);moved=false;cameraTap=tapOrPan=false;
         float x=e.getX(index),y=e.getY(index);downX=penX=x;downY=penY=y;
         int w=touch.getWidth(),h=touch.getHeight();
         int kind=w>0&&h>0?GameActivity.nativeTouchHitKind(unit(x/w),unit(y/h)):0;
@@ -144,8 +147,12 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         releaseHover();
         planned=right?RIGHT:LEFT;
         // Where a finger's drag moves the camera the pen's does too: nothing is pressed until it is a tap.
-        tapOrPan=!right&&touch.stylusPans(kind);
-        if(tapOrPan){panContext=GameActivity.nativeTouchContext();panToken=GameActivity.nativeTouchToolToken();return;}
+        cameraTap=tapOrPan=!right&&touch.stylusPans(kind);
+        if(tapOrPan){
+            panContext=GameActivity.nativeTouchContext();panToken=GameActivity.nativeTouchToolToken();
+            panWidth=w;panHeight=h;panSize=GameActivity.nativeTouchGameSize();panEpoch=GameActivity.nativeTouchLayoutEpoch();
+            return;
+        }
         long wait=SETTLE_MS-(SystemClock.uptimeMillis()-anchorAt);
         if(wait>0)handler.postDelayed(press,wait);else pressPlanned();
     }
@@ -153,7 +160,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         handler.removeCallbacks(press);
         boolean tap=lifted;lifted=false;
         if(planned==NONE)return;
-        if(!touch.acceptsStylus()){planned=NONE;return;}   // blocked while the press waited
+        if(!touch.acceptsStylus()||(cameraTap&&!stablePanOrigin())){cancel();return;}
         // The press goes where the pen touched; a drag started meanwhile follows once it is down.
         held=planned;planned=NONE;pressedAt=SystemClock.uptimeMillis();
         button(held,true);
@@ -175,11 +182,16 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         tapOrPan=false;planned=NONE;panning=true;panX=downX;panY=downY;
         GameActivity.nativeTouchCameraContact(true);
     }
-    /** The camera follows the pen as TouchLayer.pan has it follow a finger, while the game stays as it was at the contact. */
+    /** A deferred tap and camera motion must stay in the context and geometry captured at contact. */
+    private boolean stablePanOrigin(){
+        return touch.acceptsStylus()&&panWidth>0&&panHeight>0&&touch.getWidth()==panWidth&&touch.getHeight()==panHeight
+                &&GameActivity.nativeTouchContext()==panContext&&GameActivity.nativeTouchToolToken()==panToken
+                &&GameActivity.nativeTouchGameSize()==panSize&&GameActivity.nativeTouchLayoutEpoch()==panEpoch;
+    }
+    /** The camera follows the pen as TouchLayer.pan has it follow a finger. */
     private void panTo(float x,float y){
         int w=touch.getWidth(),h=touch.getHeight();
-        if(w<=0||h<=0||!touch.acceptsStylus()||GameActivity.nativeTouchContext()!=panContext
-                ||GameActivity.nativeTouchToolToken()!=panToken){endPan();return;}
+        if(!stablePanOrigin()){cancel();return;}
         if(x!=panX||y!=panY)GameActivity.nativeTouchPan(unit(panX/w),unit(panY/h),unit(x/w),unit(y/h));
         panX=x;panY=y;
     }
@@ -188,6 +200,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         panning=false;GameActivity.nativeTouchCameraContact(false);
     }
     private void finish(float x,float y){
+        if((cameraTap||panning)&&!stablePanOrigin()){cancel();return;}
         drag(x,y);pen=-1;
         if(panning){endPan();return;}
         if(tapOrPan){
@@ -218,8 +231,9 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         handler.removeCallbacks(exitRelease);
         if(hoverRight){hoverRight=false;button(RIGHT,false);}
     }
-    private void cancel(){
-        handler.removeCallbacks(press);planned=NONE;pen=-1;tapOrPan=lifted=false;
+    void cancel(){
+        handler.removeCallbacks(press);planned=NONE;pen=-1;cameraTap=tapOrPan=lifted=false;
         endPan();releaseHeld(false);releaseHover();
+        textField=false;side=false;anchorX=-1;
     }
 }

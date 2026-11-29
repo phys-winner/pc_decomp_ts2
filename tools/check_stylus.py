@@ -48,7 +48,8 @@ public class View {
     public interface OnHoverListener {boolean onHover(View v,MotionEvent e);}
     private final android.content.Context context;public View(android.content.Context c){context=c;}
     public android.content.Context getContext(){return context;}
-    public int getWidth(){return 2000;}public int getHeight(){return 1000;}
+    public int width=2000,height=1000;
+    public int getWidth(){return width;}public int getHeight(){return height;}
     public OnTouchListener touchListener;public OnHoverListener hoverListener;
     public void setOnTouchListener(OnTouchListener l){touchListener=l;}
     public void setOnHoverListener(OnHoverListener l){hoverListener=l;}
@@ -69,17 +70,20 @@ public class MotionEvent {
 }""",
     "org/sims2/port/TouchLayer.java": """package org.sims2.port;
 final class TouchLayer extends android.view.View {
-    boolean accepts=true,fingerCursor,pans;int releases;
+    boolean accepts=true,fingerCursor,pans;int releases;Runnable cancelStylus;
     TouchLayer(android.content.Context c){super(c);}
     boolean acceptsStylus(){return accepts;}
     boolean fingerOwnsCursor(){return fingerCursor;}
     boolean stylusPans(int kind){return pans&&((kind&3)==2||(kind&8192)!=0);}
-    void releaseAll(){releases++;}
+    void releaseAll(){if(cancelStylus!=null)cancelStylus.run();releaseFingerInput();}
+    void releaseFingerInput(){releases++;}
 }""",
     "org/sims2/port/GameActivity.java": """package org.sims2.port;
 import java.util.*;
 final class GameActivity {
-    static final List<String> events=new ArrayList<>();static int hitKind=2,context=128;static long token=0;
+    static final List<String> events=new ArrayList<>();static int hitKind=2,context=128;static long token=0,size=1000,epoch=1;
+    static long nativeTouchGameSize(){return size;}
+    static long nativeTouchLayoutEpoch(){return epoch;}
     static int nativeTouchContext(){return context;}
     static long nativeTouchToolToken(){return token;}
     static boolean nativeTouchPan(float fx,float fy,float tx,float ty){events.add(String.format(Locale.ROOT,"pan %.3f %.3f %.3f %.3f",fx,fy,tx,ty));return true;}
@@ -104,7 +108,7 @@ public class StylusCheck {
     static void fresh(){
         Handler.advance(10000);
         t=new TouchLayer(new android.content.Context());StylusInput.attach(t);
-        GameActivity.events.clear();GameActivity.hitKind=2;GameActivity.context=128;GameActivity.token=0;
+        GameActivity.events.clear();GameActivity.hitKind=2;GameActivity.context=128;GameActivity.token=0;GameActivity.size=1000;GameActivity.epoch=1;
     }
     static void hoverOnlyMoves(){
         fresh();
@@ -291,21 +295,78 @@ public class StylusCheck {
         Handler.advance(100);touch(one(MotionEvent.ACTION_UP,PEN,SIDE,500,400));Handler.advance(500);
         expect(GameActivity.events,"move 0.200 0.400","right down","move 0.250 0.400","move 0.250 0.400","right up");
     }
+
+    static void lifecycleCancellation(){
+        fresh();
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));Handler.advance(100);
+        t.accepts=false;t.releaseAll();Handler.advance(1000);
+        expect(buttons(),"left down","left up");
+        // A stationary camera drag must end without another pen event.
+        fresh();t.pans=true;
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));touch(one(MotionEvent.ACTION_MOVE,PEN,0,500,400));
+        t.accepts=false;t.releaseAll();Handler.advance(1000);
+        expect(buttons(),"camera on","pan 0.200 0.400 0.250 0.400","camera off");
+        // Cancellation removes both an unpressed tap and its future callback, even after unblocking.
+        fresh();touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));
+        t.accepts=false;t.releaseAll();t.accepts=true;Handler.advance(1000);expect(buttons());
+        fresh();t.pans=true;touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));
+        touch(one(MotionEvent.ACTION_UP,PEN,0,400,400));t.releaseAll();Handler.advance(1000);expect(buttons());
+        // Hover blocking must run before owner/pressed/exit early returns.
+        fresh();hover(MotionEvent.ACTION_HOVER_ENTER,0,400,400);hover(MotionEvent.ACTION_HOVER_MOVE,SIDE,400,400);
+        t.accepts=false;hover(MotionEvent.ACTION_HOVER_EXIT,SIDE,400,400);
+        expect(buttons(),"right down","right up");Handler.advance(1000);expect(buttons(),"right down","right up");
+        fresh();touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));Handler.advance(100);
+        t.accepts=false;hover(MotionEvent.ACTION_HOVER_MOVE,SIDE,400,400);Handler.advance(1000);
+        expect(buttons(),"left down","left up");
+    }
+    static void cameraTapInvalidation(){
+        // Each captured part of the environment is checked both at lift and at delayed press.
+        for(int afterLift=0;afterLift<2;afterLift++)for(int change=0;change<6;change++){
+            fresh();t.pans=true;
+            touch(one(MotionEvent.ACTION_DOWN,PEN,0,400,400));
+            if(afterLift==0)Handler.advance(100);
+            else {Handler.advance(10);touch(one(MotionEvent.ACTION_UP,PEN,0,400,400));}
+            if(change==0){GameActivity.context=1|128;GameActivity.token=2;} // review trace
+            if(change==1)GameActivity.token=2;
+            if(change==2)GameActivity.size++;
+            if(change==3)GameActivity.epoch++;
+            if(change==4)t.width++;
+            if(change==5)t.height++;
+            if(afterLift==0)touch(one(MotionEvent.ACTION_UP,PEN,0,400,400));
+            Handler.advance(1000);expect(buttons());
+        }
+    }
+    static void fingerTakesHoverPress(){
+        fresh();hover(MotionEvent.ACTION_HOVER_ENTER,0,400,400);
+        hover(MotionEvent.ACTION_HOVER_MOVE,SIDE,400,400);hover(MotionEvent.ACTION_HOVER_EXIT,SIDE,400,400);
+        assert !touch(one(MotionEvent.ACTION_DOWN,FINGER,0,800,600));
+        expect(buttons(),"right down","right up");
+        assert t.releases==0:"finger dispatch is unchanged";
+        Handler.advance(120);expect(buttons(),"right down","right up");
+    }
     public static void main(String[] args){
+        lifecycleCancellation();cameraTapInvalidation();fingerTakesHoverPress();
         hoverOnlyMoves();steadyHoverTap();tapWithoutHoverSettles();upBeforeSettlePresses();penDrag();fingersStayTouchLayers();
         sideButtonContactIsRight();hoverSideButtonClicks();blockedSendsNothing();penJoinsFingerGesture();textFieldTap();
         penDragMovesCamera();cameraTapClicks();cameraPanEnds();
-        System.out.println("Stylus PASS: hover moves only, steady/settled/quick taps, pen drag, finger streams untouched, side-button right press (contact, hover, carried, exit grace), blocked/cancelled input, pen over finger gesture, text field tap, camera drag (world, HUD background), camera-context taps, camera stop on context change/cancel");
+        System.out.println("Stylus PASS: hover moves only, steady/settled/quick taps, pen drag, finger streams untouched, side-button right press (contact, hover, carried, exit grace), blocked/cancelled input, pen over finger gesture, text field tap, camera drag (world, HUD background), camera-context taps, camera stop on context change/cancel, lifecycle cancellation, camera tap context/tool/size/layout invalidation, immediate finger takeover");
     }
 }
 """
 
 
 def main():
+    # Exercise the production release hook rather than a handwritten copy in the recording layer.
+    layer = (ROOT / "android/app/src/org/sims2/port/TouchLayer.java").read_text(encoding="utf-8")
+    start = layer.index("void releaseAll(){")
+    end = layer.index("\n    }", start) + len("\n    }")
+    sources = dict(STUBS)
+    sources["org/sims2/port/TouchLayer.java"] = sources["org/sims2/port/TouchLayer.java"].replace(
+        "void releaseAll(){if(cancelStylus!=null)cancelStylus.run();releaseFingerInput();}", layer[start:end])
     with tempfile.TemporaryDirectory(prefix="sims2-stylus-") as folder:
         base = Path(folder)
         paths = []
-        for name, source in {**STUBS, "org/sims2/port/StylusCheck.java": CHECK}.items():
+        for name, source in {**sources, "org/sims2/port/StylusCheck.java": CHECK}.items():
             path = base / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source, encoding="utf-8")
