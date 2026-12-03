@@ -10,6 +10,7 @@ import hashlib
 import json
 import subprocess
 import tempfile
+from pathlib import Path
 
 from build_android import CLANG, ROOT
 from check_virtual_query import function

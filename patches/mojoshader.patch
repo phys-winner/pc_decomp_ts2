@@ -1,8 +1,32 @@
 diff --git a/profiles/mojoshader_profile_glsl.c b/profiles/mojoshader_profile_glsl.c
-index 319e3cb..d44e295 100644
+index 319e3cb..33cd365 100644
 --- a/profiles/mojoshader_profile_glsl.c
 +++ b/profiles/mojoshader_profile_glsl.c
-@@ -1801,7 +1801,32 @@ void emit_GLSL_DEFI(Context *ctx)
+@@ -1668,9 +1668,20 @@ void emit_GLSL_ABS(Context *ctx)
+ 
+ void emit_GLSL_NRM(Context *ctx)
+ {
+-    char src0[64]; make_GLSL_srcarg_string_masked(ctx, 0, src0, sizeof (src0));
+-    char code[128];
+-    make_GLSL_destarg_assign(ctx, code, sizeof (code), "normalize(%s)", src0);
++    /* nrm (ps and vs): 1/length(src.xyz) scales every written dest component,
++     * including w. src.w is never part of the length. A zero xyz length uses
++     * FLT_MAX. Writemask, swizzle, source
++     * modifier and saturate stay with the shared src/dest helpers. */
++    char src3[64];
++    char srcm[64];
++    char lenname[32];
++    char code[256];
++    make_GLSL_srcarg_string_vec3(ctx, 0, src3, sizeof (src3));
++    make_GLSL_srcarg_string_masked(ctx, 0, srcm, sizeof (srcm));
++    snprintf(lenname, sizeof (lenname), "nrmlen%u", (unsigned) buffer_size(ctx->output));
++    output_line(ctx, "float %s = dot(%s, %s);", lenname, src3, src3);
++    make_GLSL_destarg_assign(ctx, code, sizeof (code),
++        "(%s * ((%s == 0.0) ? 3.402823466e38 : inversesqrt(%s)))", srcm, lenname, lenname);
+     output_line(ctx, "%s", code);
+ } // emit_GLSL_NRM
+ 
+@@ -1801,7 +1812,32 @@ void emit_GLSL_DEFI(Context *ctx)
      pop_output(ctx);
  } // emit_GLSL_DEFI
  

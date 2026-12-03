@@ -93,6 +93,7 @@ public final class LauncherActivity extends Activity {
     private long textureEpoch;
     private String textureSource;
     private volatile String lastError = "";
+    private volatile String lastErrorTime = "";
     private Object backCallback;
     /** A job waiting for the answer to the notification permission, asked just before it starts. */
     private Work.Job pendingJob;
@@ -101,7 +102,7 @@ public final class LauncherActivity extends Activity {
     private String turnipRepo;
     private android.app.AlertDialog turnipDialog;
     /** The one-time start question is already on screen (a second Play must not stack another). */
-    private boolean startOfferShowing;
+    private boolean startOfferShowing, switchShowing;
     /** Set while an accepted ETC2 offer is converting; the game starts when that job succeeds. */
     private Spec.Distribution playAfterTextures;
     private Work.Job offerTextureJob;
@@ -130,6 +131,7 @@ public final class LauncherActivity extends Activity {
         hooks = PortHooks.of(this);
         String last = State.get(this, State.CHOICES, "last", "");
         lastError = State.get(this, State.CHOICES, "lastError", "");
+        lastErrorTime = State.get(this, State.CHOICES, "lastErrorTime", "");
         String requested = getIntent().getStringExtra(Launch.EXTRA_DISTRIBUTION);
         selected = spec.distribution(requested != null ? requested : last);
         if (selected == null) selected = spec.distributions.get(0);
@@ -148,6 +150,7 @@ public final class LauncherActivity extends Activity {
             promptedFiles = state.getString("promptedFiles");
             texturesExpanded = state.getBoolean("texturesExpanded");
             lastError = state.getString("lastError", lastError);
+            lastErrorTime = state.getString("lastErrorTime", lastErrorTime);
             folderDistribution = state.getString("folderDistribution");
             folderPermissionPending = state.getBoolean("folderPermissionPending");
             gogSetup = state.getString("gogSetup");
@@ -160,12 +163,54 @@ public final class LauncherActivity extends Activity {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, back);
         }
         Work.WorkService.channel(this);
-        initialize(requested == null);
+        initialize(spec.distribution(requested) == null);
         background(() -> Gpu.get(this), found -> {
             gpu = found;
             if (!launchWhenReady()) refresh(Texts.PLAY, Texts.RENDERER, Texts.TEXTURES);
         }, null);
         if (Updates.due(this)) checkUpdates(false);
+    }
+
+    /** Explicit edition, ready last edition, first ready edition, then Legacy. */
+    private Spec.Distribution initialDistribution(String requested) {
+        Spec.Distribution explicit = spec.distribution(requested);
+        if (explicit != null) return explicit;
+        Spec.Distribution last = spec.distribution(State.get(this, State.CHOICES, "last", ""));
+        if (last != null && ready(last)) return last;
+        for (Spec.Distribution d : spec.distributions) if (ready(d)) return d;
+        Spec.Distribution legacy = spec.distribution("legacy");
+        return legacy != null ? legacy : spec.distributions.get(0);
+    }
+
+    /** Missing-key adoption only: profiles, saves and installed data stay in place. */
+    private void migrateMergeChoices() throws IOException {
+        if (!"org.sims2.port".equals(getPackageName()) || !Storage.allFiles(this)
+                || "1".equals(State.get(this, State.CHOICES, "migrated.merge", ""))) return;
+        Map<String, String> adopt = new HashMap<>();
+        for (Spec.Distribution d : spec.distributions) for (Spec.Part p : d.parts) {
+            String key = Install.key(d, p);
+            if (State.read(this, State.CHOICES).containsKey(key)) continue;
+            File root = spec.resolve(this, p.folder);
+            if (!Install.present(p, root) || !hooks.missing(this, d.id, p.id, root).isEmpty()) continue;
+            hooks.verifyInstallation(this, d.id, p.id, root);
+            adopt.put(key, root.getAbsolutePath());
+        }
+        // The adopted keys and completion stamp share State's locked, atomic write.
+        if (!State.update(this, State.CHOICES, values -> {
+            for (Map.Entry<String, String> entry : adopt.entrySet())
+                if (!values.containsKey(entry.getKey()) && !values.containsKey(entry.getKey() + ".mount"))
+                    values.setProperty(entry.getKey(), entry.getValue());
+            values.setProperty("migrated.merge", "1");
+        })) throw new IOException(Texts.t(this, Texts.E_SAVE_OPTION));
+    }
+
+    /** Sims 2's two external profiles belong to their corresponding ready editions. */
+    private boolean readyFolder(Spec.Folder folder, FileStatus status) {
+        if ("org.sims2.port".equals(getPackageName())) {
+            String id = folder.path.startsWith("{storage}/castaway-userdata/") ? "castaway" : "legacy";
+            return status.ready.contains(spec.distribution(id));
+        }
+        return !status.ready.isEmpty();
     }
 
     private void initialize(boolean useMigratedSelection) {
@@ -177,20 +222,28 @@ public final class LauncherActivity extends Activity {
         FileStatus files = new FileStatus();
         background(() -> {
             Launch.migrate(this, hooks);
+            migrateMergeChoices();
             boolean interrupted = !Work.busy() && recover();
+            if (!Work.busy()) for (Spec.Distribution d : spec.distributions) {
+                if (Launch.running(this, d)) continue;
+                for (Spec.Part p : d.parts) interrupted |= new MountTransaction(
+                    new File(State.folder(this), "mount-" + d.id + "-" + p.id),
+                    Install.archiveIndex(this, d, p)).recover();
+            }
             if (!Work.busy()) Install.ensureUserFolders(this, spec);
+            inspectFiles(files);
             for (Spec.Folder f : spec.folders) {
+                if (!readyFolder(f, files)) continue;
                 File folder = spec.resolve(this, f.path);
                 if (!folder.isDirectory() && !folder.mkdirs()) android.util.Log.i("Launcher", "folder not made yet: " + folder);
             }
-            inspectFiles(files);
             return interrupted;
         }, interrupted -> {
             installed = files;
             initializing = false;
-            if (selected == initial && useMigratedSelection && !playRequestedPending) {
-                Spec.Distribution migrated = spec.distribution(State.get(this, State.CHOICES, "last", ""));
-                if (migrated != null) selected = migrated;
+            if (selected == initial && useMigratedSelection) {
+                selected = initialDistribution(getIntent().getStringExtra(Launch.EXTRA_DISTRIBUTION));
+                promptedFiles = selected.id;
             }
             note(Texts.GAME_FILES, interrupted ? Texts.t(this, Texts.INTERRUPTED) : null, false);
             if (hasWindowFocus() && ready(selected)) checkRenderer();
@@ -262,8 +315,8 @@ public final class LauncherActivity extends Activity {
     private void playRequested() {
         if (isFinishing() || isDestroyed() || !playReady()) return;
         if (Launch.running(this, selected)) {
-            Launch.resume(this, selected);
-            finish();
+            if (Launch.resume(this, selected)) finish();
+            else offerGameSwitch(selected);
         } else if (Launch.present(this, selected) && ready(selected)) {
             play(selected);
         }
@@ -290,8 +343,8 @@ public final class LauncherActivity extends Activity {
         if (Launch.running(this, selected)) {
             /* The game runs (in a task of its own): back to it, no new start record, which would
                make its earlier first frame look missing. */
-            Launch.resume(this, selected);
-            finish();
+            if (Launch.resume(this, selected)) finish();
+            else offerGameSwitch(selected);
             return true;
         }
         java.util.Properties launch = State.read(this, State.launch(selected.id));
@@ -438,6 +491,7 @@ public final class LauncherActivity extends Activity {
         state.putString("promptedFiles", promptedFiles);
         state.putBoolean("texturesExpanded", texturesExpanded);
         state.putString("lastError", lastError);
+        state.putString("lastErrorTime", lastErrorTime);
         state.putString("folderDistribution", folderDistribution);
         state.putBoolean("folderPermissionPending", folderPermissionPending);
         state.putString("gogSetup", gogSetup);
@@ -723,10 +777,13 @@ public final class LauncherActivity extends Activity {
         if (unchanged) return;
         while (box.getChildCount() > 1) box.removeViewAt(1);
         if (!error || text == null) return;
-        if (!text.equals(lastError)) {
-            lastError = text;
-            background(() -> State.update(this, State.CHOICES, values -> values.setProperty("lastError", lastError)), saved -> { }, null);
-        }
+        lastError = text;
+        lastErrorTime = java.time.Instant.now().toString();
+        final String savedError = lastError, savedErrorTime = lastErrorTime;
+        background(() -> State.update(this, State.CHOICES, values -> {
+            values.setProperty("lastError", savedError);
+            values.setProperty("lastErrorTime", savedErrorTime);
+        }), saved -> { }, null);
         List<TextView> actions = new ArrayList<>();
         if (section == Texts.GAME_FILES) {
             actions.add(recoveryButton(Texts.FOLDER, () -> pickFolder(selected)));
@@ -914,7 +971,9 @@ public final class LauncherActivity extends Activity {
             }
             if (!chooseFiles) {
                 TextView play = ui.button(Texts.t(this, running ? Texts.RETURN : Texts.PLAY), Ui.PRIMARY, d.theme,
-                    () -> { if (running && !initializing) Launch.resume(this, d); else play(d); });
+                    () -> { if (running && !initializing) {
+                        if (!Launch.resume(this, d)) offerGameSwitch(d);
+                    } else play(d); });
                 card.addView(ui.buttons(play));
                 Ui.enable(play, ((initializing || scanningFiles) && present && access && busy == null && !Work.blocksPlay()) ||
                     (playReady() && (ready || running) && (running || gpu != null || !needsGpu(d))));
@@ -1092,6 +1151,87 @@ public final class LauncherActivity extends Activity {
         play(d);
     }
 
+    /** Find only another edition's live own-UID process, even without a surviving task. */
+    private android.app.ActivityManager.RunningAppProcessInfo otherGameProcess(Spec.Distribution next) {
+        android.app.ActivityManager manager = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        List<android.app.ActivityManager.RunningAppProcessInfo> processes = manager.getRunningAppProcesses();
+        String target = Launch.process(this, next);
+        if (processes != null) for (android.app.ActivityManager.RunningAppProcessInfo process : processes) {
+            if (process.uid != android.os.Process.myUid() || process.pid == android.os.Process.myPid()
+                    || process.processName.equals(target)) continue;
+            for (Spec.Distribution d : spec.distributions)
+                if (process.processName.equals(Launch.process(this, d))) return process;
+        }
+        return null;
+    }
+
+    private boolean offerGameSwitch(Spec.Distribution next) {
+        return showGameSwitch(next, false);
+    }
+
+    private boolean showGameSwitch(Spec.Distribution next, boolean returnUnavailable) {
+        android.app.ActivityManager.RunningAppProcessInfo process = otherGameProcess(next);
+        Spec.Distribution previous = null;
+        if (process != null) {
+            for (Spec.Distribution d : spec.distributions)
+                if (process.processName.equals(Launch.process(this, d))) { previous = d; break; }
+        } else if (Launch.processRunning(this, next)) previous = next;
+        if (previous == null) return false;
+        if (switchShowing) return true;
+        Spec.Distribution old = previous;
+        String a = Texts.of(this, old.title), b = Texts.of(this, next.title);
+        boolean canReturn = !returnUnavailable && Launch.running(this, old);
+        switchShowing = true;
+        android.app.AlertDialog.Builder builder = ui.dialog().setTitle(Texts.fmt(this, Texts.SWITCH_TITLE, a))
+            .setMessage((canReturn ? "" : Texts.t(this, Texts.SWITCH_NO_TASK) + "\n\n")
+                + Texts.t(this, Texts.SWITCH_WARNING))
+            .setNeutralButton(Texts.fmt(this, Texts.SWITCH_START, a, b), (dialog, which) -> {
+                switchShowing = false;
+                setBusy(Texts.PLAY, Texts.t(this, Texts.SWITCH_WAIT));
+                // Recheck identity and UID before killing: the dialog may have been open a long time.
+                android.app.ActivityManager manager = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+                List<android.app.ActivityManager.RunningAppProcessInfo> live = manager.getRunningAppProcesses();
+                String name = Launch.process(this, old);
+                if (live != null) for (android.app.ActivityManager.RunningAppProcessInfo p : live)
+                    if (p.uid == android.os.Process.myUid() && p.pid != android.os.Process.myPid()
+                            && p.processName.equals(name)) android.os.Process.killProcess(p.pid);
+                long deadline = android.os.SystemClock.elapsedRealtime() + 10000;
+                if (old == next) waitForGameExit(next, deadline);
+                else waitForOtherGame(next, deadline);
+            })
+            .setNegativeButton(Texts.t(this, Texts.CANCEL), (dialog, which) -> switchShowing = false)
+            .setOnCancelListener(dialog -> switchShowing = false);
+        if (canReturn) builder.setPositiveButton(Texts.fmt(this, Texts.SWITCH_RETURN, a), (dialog, which) -> {
+            switchShowing = false;
+            // A task can disappear while the dialog is open. Never synthesize a replacement.
+            if (!Launch.resume(this, old)) showGameSwitch(next, true);
+        });
+        ui.show(builder);
+        return true;
+    }
+
+    private void waitForGameExit(Spec.Distribution next, long deadline) {
+        if (isFinishing() || isDestroyed()) return;
+        if (!Launch.processRunning(this, next)) {
+            setBusy(null);
+            startEdition(next);
+        } else if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+            setBusy(null);
+            note(Texts.PLAY, Texts.t(this, Texts.SWITCH_TIMEOUT), true);
+        } else handler.postDelayed(() -> waitForGameExit(next, deadline), 100);
+    }
+
+    private void waitForOtherGame(Spec.Distribution next, long deadline) {
+        if (isFinishing() || isDestroyed()) return;
+        if (otherGameProcess(next) == null) {
+            setBusy(null);
+            startEdition(next);
+        } else if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+            setBusy(null);
+            note(Texts.PLAY, Texts.t(this, Texts.SWITCH_TIMEOUT), true);
+        } else handler.postDelayed(() -> waitForOtherGame(next, deadline), 100);
+    }
+
     private boolean startEdition(Spec.Distribution d) {
         String renderer = effectiveRenderer(d);
         String problem = rendererProblem(d, renderer);
@@ -1099,6 +1239,7 @@ public final class LauncherActivity extends Activity {
             note(Texts.PLAY, problem, true);
             return false;
         }
+        if (offerGameSwitch(d)) return false;
         try {
             Launch.start(this, d, renderer, hooks);
             finishAfterLaunch = true;
@@ -1861,26 +2002,42 @@ public final class LauncherActivity extends Activity {
 
         @Override void work() throws IOException {
             try {
-                StoredArchive.Plan plan = StoredArchive.plan(zip, part.root, part.part.needed);
-                if (sidecar.exists()) Install.delete(sidecar);
-                byte[] buffer = new byte[1 << 20];
-                for (StoredArchive.Item item : plan.items) {
-                    if (item.stored()) continue;
-                    file = item.path;
-                    File out = new File(sidecar, item.path);
-                    if (!out.getParentFile().isDirectory() && !out.getParentFile().mkdirs()) throw new Failure(Failure.READ_ONLY, out.getParent());
-                    java.util.zip.CRC32 crc = new java.util.zip.CRC32();
-                    try (java.io.InputStream in = zip.open(item.entry); java.io.OutputStream o = new java.io.FileOutputStream(out)) {
-                        for (int n; (n = in.read(buffer)) > 0;) {
-                            check();
-                            o.write(buffer, 0, n);
-                            crc.update(buffer, 0, n);
-                            done += n;
+                new MountTransaction(sidecar, index).run((stagedSidecar, stagedIndex) -> {
+                    StoredArchive.Plan plan = StoredArchive.plan(zip, part.root, part.part.needed);
+                    for (StoredArchive.Item item : plan.items) {
+                        if (item.stored()) continue;
+                        file = item.path;
+                        try (java.io.InputStream in = zip.open(item.entry)) {
+                            MountTransaction.copyChecked(in, new File(stagedSidecar, item.path),
+                                item.entry.size, item.entry.crc, n -> { check(); done += n; });
+                        } catch (MountTransaction.Corrupt corrupt) {
+                            throw new Failure(Failure.CORRUPT, item.path);
                         }
                     }
-                    if (crc.getValue() != item.entry.crc) throw new Failure(Failure.CORRUPT, item.path);
-                }
-                StoredArchive.writeIndex(plan, zip.length(), StoredArchive.fingerprint(zip), index);
+                    for (Install.ArchivePart served : part.served()) {
+                        File identity = new File(getCacheDir(), "verify-" + served.distribution.id);
+                        try {
+                            if (!identity.isDirectory() && !identity.mkdirs()) throw new IOException("Cannot create " + identity);
+                            List<String> identityPaths = new ArrayList<>(served.part.required);
+                            if (!identityPaths.contains(served.part.marker)) identityPaths.add(served.part.marker);
+                            for (String required : identityPaths) {
+                                File out = new File(identity, required);
+                                if (required.endsWith("/")) { out.mkdirs(); continue; }
+                                Zip.Entry found = null;
+                                for (int i = 0; i < served.paths.size(); ++i)
+                                    if (required.equalsIgnoreCase(served.paths.get(i))) { found = served.entries.get(i); break; }
+                                if (found == null) throw new IOException(required);
+                                try (java.io.InputStream in = zip.open(found)) {
+                                    MountTransaction.copyChecked(in, out, found.size, found.crc, n -> check());
+                                }
+                            }
+                            hooks.verifyInstallation(LauncherActivity.this, served.distribution.id, served.part.id, identity);
+                        } finally { Install.delete(identity); }
+                    }
+                    check();
+                    StoredArchive.writeIndex(plan, zip.length(), StoredArchive.fingerprint(zip), stagedIndex);
+                    check();
+                });
                 record.run();
             } finally {
                 closeQuietly(zip);
@@ -1907,7 +2064,8 @@ public final class LauncherActivity extends Activity {
         boolean found = false;
         for (String path : importing.split("\n")) if (!path.isEmpty()) found |= Install.recover(new File(path));
         if (Storage.allFiles(this)) for (Spec.Distribution d : spec.distributions)
-            for (Spec.Part p : d.parts) found |= Install.recover(Install.folder(this, spec, d, p));
+            for (Spec.Part p : d.parts) if (Install.mount(this, d, p).isEmpty())
+                found |= Install.recover(Install.folder(this, spec, d, p));
         if (!importing.isEmpty()) State.put(this, State.CHOICES, "importing", null);
         return found;
     }
@@ -1947,7 +2105,7 @@ public final class LauncherActivity extends Activity {
             recover();
             if (!pending.isEmpty()) State.put(this, State.CHOICES, "importing", pending);
         }
-        boolean touchesGame = importing || job instanceof Cleanup.Job
+        boolean touchesGame = importing || job instanceof MountJob || job instanceof Cleanup.Job
             || job.section == Texts.TEXTURES || job.section == Texts.SPACE;
         if (touchesGame) for (Spec.Distribution distribution : spec.distributions) {
             if (Launch.running(this, distribution)) {
@@ -2314,7 +2472,28 @@ public final class LauncherActivity extends Activity {
                 "1".equals(State.get(this, State.CHOICES, key, selected.introDefault ? "1" : "0")),
                 on -> State.put(this, State.CHOICES, key, on ? "1" : "0")));
         }
+        java.util.Set<String> installedFolders = new java.util.HashSet<>();
+        if (list.stream().anyMatch(o -> !o.presentFolder.isEmpty())) {
+            for (Spec.Part p : selected.parts) {
+                File root = Install.folder(this, spec, selected, p);
+                File[] children = root.listFiles();
+                if (children != null) for (File child : children) if (child.isDirectory())
+                    installedFolders.add(child.getName().toLowerCase(java.util.Locale.ROOT));
+                if (!Install.mount(this, selected, p).isEmpty()) try {
+                    installedFolders.addAll(StoredArchive.folders(Install.archiveIndex(this, selected, p)));
+                } catch (IOException e) { Work.warn("cannot read pack folders", e); }
+            }
+        }
+        String previousGroup = "";
         for (Spec.Option o : list) {
+            if (!o.presentFolder.isEmpty() && !installedFolders.contains(o.presentFolder.toLowerCase(java.util.Locale.ROOT))) continue;
+            String group = Texts.of(this, o.groupTitle);
+            if (!group.isEmpty() && !group.equals(previousGroup)) {
+                card.addView(ui.heading(group));
+                String groupHint = Texts.of(this, o.groupHint);
+                if (!groupHint.isEmpty()) card.addView(ui.label(groupHint, 13, ui.muted));
+            }
+            previousGroup = group;
             if (o.arm64Only && !android.os.Process.is64Bit()) continue;
             String key = "option." + o.key, value = Launch.option(this, o);
             if (spec.performanceHud && "fps_counter".equals(o.key)) {
@@ -3121,7 +3300,9 @@ public final class LauncherActivity extends Activity {
         String formats = String.join(", ", originalFormats());
         String report = Diagnostics.report(this, Texts.of(this, selected.title), gpuText,
             mode == null ? "not checked" : mode, textureState() + " " + formats + " · missing: "
-                + (caps == null ? "unknown" : TextureFormats.missing(caps, originalFormats())), lastError);
+                + (caps == null ? "unknown" : TextureFormats.missing(caps, originalFormats())),
+            lastError.isEmpty() ? "" : "Historical error [" + (lastErrorTime.isEmpty() ? "time unknown" : lastErrorTime)
+                + "]: " + lastError);
         if (failure != null) {
             Failure.copied(this, Diagnostics.copy(this, report + "\n\n" + failure.report(this)));
         } else {

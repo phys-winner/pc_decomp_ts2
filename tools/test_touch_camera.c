@@ -7,6 +7,7 @@
 recomp_machine_t g_m;
 x87_window_t g_x87;
 int g_fp_bias, void_verbose;
+void s2_extender_camera_sensitivity(float *yaw,float *pitch) { (void)yaw;(void)pitch; }
 uint64_t g_mm[8];
 static float fixture_matrix[9];
 static unsigned context = S2_TOUCH_TOWN, barrier;
@@ -65,6 +66,8 @@ static int test_clock_gettime(clockid_t which, struct timespec *now)
 {
     (void)which; now->tv_sec = test_now / 1000000000; now->tv_nsec = test_now % 1000000000; return 0;
 }
+uint32_t s2_ui_pick(uint32_t root,int x,int y);
+uint32_t s2_ui_mouse_pick(uint32_t root,int x,int y) { return s2_ui_pick(root,x,y); }
 double s2_ui_factor(void) { return 1; }
 uint32_t s2_ui_pick(uint32_t root, int x, int y)
 {

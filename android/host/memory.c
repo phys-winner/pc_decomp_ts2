@@ -5,8 +5,10 @@
  * own mapping at the guest VA (VOID_GUEST_SEGMENTED). Image bases are held
  * before this library is loaded (android/unpack/unpack.c, [anon:sims2-guest]). */
 #define _GNU_SOURCE
+#define VOID_MEM_DIAG_IMPL 1
 #include "host.h"
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -49,11 +51,26 @@ static uint16_t page_protect[PAGES];   /* Win32 PAGE_* of committed pages */
 static uint16_t page_alloc[PAGES];     /* allocation base (VA >> 16), 0 if free */
 static uint16_t alloc_protect[GRANULES]; /* initial protection by allocation base */
 static uint8_t granule_used[GRANULES];
+/* A file view can lose backing through ftruncate/O_TRUNC without a
+ * page-map change. Snapshot replay must retain only anonymous words. */
+static uint8_t alloc_file_backed[GRANULES];
 #if VOID_GUEST_SEGMENTED
 /* 1 once a host mapping covers the granule. Pre-held image granules are mapped
  * and not used, so find_free leaves them for the exact claim. */
 static uint8_t granule_mapped[GRANULES];
 #endif
+/* All VM mutations are serialized by vm_lock. Invalidate before changing host
+ * mappings as well as metadata, including failed/rolled-back protection calls.
+ * Conservative additions also invalidate; no page-map permission loss escapes. */
+static uint64_t vm_generation = 1;
+uint64_t void_vm_generation(void)
+{
+    return __atomic_load_n(&vm_generation, __ATOMIC_ACQUIRE);
+}
+static void vm_invalidate(void)
+{
+    __atomic_add_fetch(&vm_generation, 1, __ATOMIC_RELEASE);
+}
 static pthread_mutex_t vm_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t host_page = GUEST_PAGE;
 /* Reserved pages expose protection 0; reuse their unused field so fresh
@@ -165,6 +182,12 @@ int void_fault_guest(uintptr_t fault, uint32_t *guest_va)
 #endif
 }
 
+static void ht_init(void);
+#ifdef VOID_MEM_DIAG_IMPL
+static void md_init(void);
+static void md_pages(uint32_t first, uint32_t count, uint8_t state);
+#endif
+
 int void_guest_reserve(void)
 {
     long page = sysconf(_SC_PAGESIZE);
@@ -219,6 +242,10 @@ int void_guest_reserve(void)
     void_log("[void] guest window %p..%p reserved (host page %u, guest page %u)", want,
         (void *)((uintptr_t)want + VOID_GUEST_SPAN), host_page, GUEST_PAGE);
 #endif
+    ht_init();
+#ifdef VOID_MEM_DIAG_IMPL
+    md_init();
+#endif
     return 1;
 }
 
@@ -266,6 +293,10 @@ static uint32_t find_free(uint32_t size, int top_down)
 
 static void set_pages(uint32_t first, uint32_t count, uint8_t state, uint16_t protect, uint32_t base_page)
 {
+    vm_invalidate();
+#ifdef VOID_MEM_DIAG_IMPL
+    md_pages(first, count, state);
+#endif
     uint16_t base_granule = (uint16_t)(base_page >> 4);
     for (uint32_t p = first; p < first + count; ++p) {
         page_state[p] = state;
@@ -290,6 +321,7 @@ static int host_page_protection(uint32_t page, uint32_t first, uint32_t last, ui
 
 static int host_protect_pages(uint32_t first, uint32_t last, uint8_t state, uint16_t protect)
 {
+    vm_invalidate();
     uint32_t step = host_page / GUEST_PAGE;
     uint32_t begin = first & ~(step - 1), end = last & ~(step - 1), run = begin;
     int held = host_page_protection(begin, first, last, state, protect);
@@ -317,6 +349,7 @@ static int host_protect_range(uint32_t first, uint32_t last, uint8_t state, uint
 
 static int commit_range(uint32_t address, uint32_t size, uint32_t protect)
 {
+    vm_invalidate();
     if (host_page > GUEST_PAGE) {
         uint32_t first = address >> 12, last = (address + size - 1) >> 12;
         int dirty = 0;
@@ -358,6 +391,7 @@ static int reserve_exact(uint32_t address, uint32_t size, uint32_t protect)
     uint32_t pages = (size + GUEST_PAGE - 1) / GUEST_PAGE;
     set_pages(address >> 12, pages, ST_RESERVE, 0, address >> 12);
     alloc_protect[address >> 16] = (uint16_t)protect;
+    alloc_file_backed[address >> 16] = 0;
     return 1;
 }
 
@@ -424,6 +458,9 @@ uint32_t void_vm_alloc(uint32_t address, uint32_t size, uint32_t type, uint32_t 
         }
         uint32_t start = first << 12, span = (last - first + 1) << 12;
         if (!commit_range(start, span, protect)) { pthread_mutex_unlock(&vm_lock); return 0; }
+#ifdef VOID_MEM_DIAG_IMPL
+        md_pages(first, last - first + 1, ST_COMMIT);
+#endif
         for (uint32_t p = first; p <= last; ++p) { page_state[p] = ST_COMMIT; page_protect[p] = (uint16_t)protect; }
         result = start;
     }
@@ -455,6 +492,7 @@ int void_vm_free(uint32_t address, uint32_t size, uint32_t type)
         while (p < PAGES && page_state[p] != ST_FREE && page_alloc[p] == (page >> 4)) ++p;
         uint32_t span = (p - page) << 12;
         void *host = GPTR(address);
+        vm_invalidate();
 #if VOID_GUEST_SEGMENTED
         if (munmap(host, span)) {
 #else
@@ -465,6 +503,7 @@ int void_vm_free(uint32_t address, uint32_t size, uint32_t type)
             return 0;
         }
         set_pages(page, p - page, ST_FREE, 0, 0);
+        alloc_file_backed[page >> 4] = 0;
         uint32_t g1 = (uint32_t)(((uint64_t)address + span + GUEST_GRANULARITY - 1) >> 16);
         for (uint32_t g = address >> 16; g < g1; ++g) {
             granule_used[g] = 0;
@@ -497,6 +536,9 @@ int void_vm_free(uint32_t address, uint32_t size, uint32_t type)
                 void_set_last_error(ERROR_INVALID_PARAMETER_);
                 return 0;
             }
+#ifdef VOID_MEM_DIAG_IMPL
+            md_pages(first, last - first + 1, ST_RESERVE);
+#endif
             for (uint32_t p = first; p <= last; ++p) {
                 if (page_state[p] == ST_COMMIT) page_protect[p] = RESERVED_DIRTY;
                 page_state[p] = ST_RESERVE;
@@ -513,8 +555,12 @@ int void_vm_free(uint32_t address, uint32_t size, uint32_t type)
         } else {
             void *host = GPTR(first << 12);
             size_t span = (size_t)(last - first + 1) << 12;
+            vm_invalidate();
             madvise(host, span, MADV_DONTNEED);
             mprotect(host, span, PROT_NONE);
+#ifdef VOID_MEM_DIAG_IMPL
+            md_pages(first, last - first + 1, ST_RESERVE);
+#endif
             for (uint32_t p = first; p <= last; ++p) { page_state[p] = ST_RESERVE; page_protect[p] = 0; }
         }
     } else {
@@ -535,6 +581,7 @@ int void_vm_protect(uint32_t address, uint32_t size, uint32_t protect, uint32_t 
         if (page_state[p] != ST_COMMIT) { pthread_mutex_unlock(&vm_lock); void_set_last_error(ERROR_INVALID_ADDRESS_); return 0; }
     }
     if (old) *old = page_protect[first];
+    vm_invalidate();
     if (host_page > GUEST_PAGE ? !host_protect_range(first, last, ST_COMMIT, (uint16_t)protect) :
         mprotect(GPTR(first << 12), (size_t)(last - first + 1) << 12, host_prot(protect))) {
         pthread_mutex_unlock(&vm_lock);
@@ -628,6 +675,7 @@ uint32_t void_vm_map_file(int fd, uint64_t offset, uint32_t size, int writable, 
         void_set_last_error(ERROR_ACCESS_DENIED_);
         return 0;
     }
+    alloc_file_backed[base >> 16] = 1;
     set_pages(base >> 12, span >> 12, ST_COMMIT, (uint16_t)(writable ? PAGE_READWRITE_ : PAGE_READONLY_), base >> 12);
     if (host_page > GUEST_PAGE) granule_used[base >> 16] = 2;
     pthread_mutex_unlock(&vm_lock);
@@ -650,6 +698,13 @@ static int range_access(uint32_t address, uint32_t size, int write)
         if (!(prot & PROT_READ) || (write && !(prot & PROT_WRITE))) return 0;
     }
     return 1;
+}
+
+/* The caller already checked accessibility of this aligned word. */
+int void_vm_snapshot_safe(uint32_t address)
+{
+    uint32_t page = address >> 12;
+    return page_state[page] == ST_COMMIT && !alloc_file_backed[page_alloc[page]];
 }
 
 int void_vm_readable(uint32_t address, uint32_t size) { return range_access(address, size, 0); }
@@ -700,7 +755,9 @@ static int guest_sys_free(void *p, size_t size);
 static void *guest_sys_alloc(size_t size)
 {
     if (size > 0x7FFF0000u) return (void *)MFAIL;
-    uint32_t va = void_vm_alloc(0, (uint32_t)size, MEM_RESERVE_ | MEM_COMMIT_, PAGE_READWRITE_);
+    uint32_t va = void_mem_diag_enabled
+        ? void_md_vm_alloc(0, (uint32_t)size, MEM_RESERVE_ | MEM_COMMIT_, PAGE_READWRITE_, "dlmalloc", 0, 0)
+        : void_vm_alloc(0, (uint32_t)size, MEM_RESERVE_ | MEM_COMMIT_, PAGE_READWRITE_);
     return va ? GPTR(va) : (void *)MFAIL;
 }
 
@@ -769,11 +826,15 @@ static int guest_sys_free(void *p, size_t size)
  * pointer-valued HANDLE Windows returns. */
 #define MAX_HEAPS 256
 #define BLOCK_MAGIC 0x48454150u      /* 'HEAP' */
-typedef struct { uint32_t handle; mspace space; } heap_t;
+/* Requested payload only; headers, descriptor and allocator slack excluded.
+ * Per-heap totals disappear from the process sum on HeapDestroy. */
+typedef struct { uint32_t handle; mspace space; _Atomic uint64_t live_bytes, live_blocks; } heap_t;
 static heap_t heaps[MAX_HEAPS];
 static int heap_count;
 static uint32_t process_heap;
 static pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#include "heaptrack.inc"
 
 static heap_t *heap_find(uint32_t handle)
 {
@@ -803,6 +864,7 @@ int void_heap_destroy(uint32_t handle)
     pthread_mutex_lock(&heap_lock);
     heap_t *h = heap_find(handle);
     if (!h || handle == process_heap) { pthread_mutex_unlock(&heap_lock); return 0; }
+    if (void_heaptrack_enabled) ht_destroy(handle);
     destroy_mspace(h->space);
     h->space = NULL;
     pthread_mutex_unlock(&heap_lock);
@@ -815,7 +877,7 @@ uint32_t void_process_heap(void)
     return process_heap;
 }
 
-uint32_t void_heap_alloc(uint32_t handle, uint32_t size, int zero)
+static uint32_t heap_alloc_raw(uint32_t handle, uint32_t size, int zero)
 {
     heap_t *h = heap_find(handle);
     if (!h || size > 0x7FF00000u) return 0;
@@ -824,6 +886,8 @@ uint32_t void_heap_alloc(uint32_t handle, uint32_t size, int zero)
     uint32_t block = GVA(p) + 8;
     MEM32(block - 8) = size;
     MEM32(block - 4) = BLOCK_MAGIC ^ handle;
+    atomic_fetch_add_explicit(&h->live_bytes, size, memory_order_relaxed);
+    atomic_fetch_add_explicit(&h->live_blocks, 1, memory_order_relaxed);
     return block;
 }
 
@@ -850,7 +914,7 @@ static void heap_release_pages(uint32_t block, uint32_t size)
     if (hi > lo && !madvise(GPTR((uint32_t)lo), (size_t)(hi - lo), MADV_DONTNEED)) heap_released_bytes += hi - lo;
 }
 
-int void_heap_free(uint32_t handle, uint32_t block)
+static int heap_free_raw(uint32_t handle, uint32_t block)
 {
     if (!block) return 1;
     heap_t *h = heap_find(handle);
@@ -858,9 +922,12 @@ int void_heap_free(uint32_t handle, uint32_t block)
         void_log("[void] HeapFree(%08X, %08X): not a block of this heap (caller %08X)", handle, block, g_cur_func);
         return 0;
     }
-    heap_release_pages(block, MEM32(block - 8));
+    uint32_t size = MEM32(block - 8);
+    heap_release_pages(block, size);
     MEM32(block - 4) = 0;
     mspace_free(h->space, GPTR(block - 8));
+    atomic_fetch_sub_explicit(&h->live_bytes, size, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&h->live_blocks, 1, memory_order_relaxed);
     return 1;
 }
 
@@ -870,7 +937,7 @@ uint32_t void_heap_size(uint32_t handle, uint32_t block)
     return MEM32(block - 8);
 }
 
-uint32_t void_heap_realloc(uint32_t handle, uint32_t block, uint32_t size, int zero, int in_place_only)
+static uint32_t heap_realloc_raw(uint32_t handle, uint32_t block, uint32_t size, int zero, int in_place_only)
 {
     heap_t *h = heap_find(handle);
     if (!h || !block_valid(handle, block) || size > 0x7FF00000u) return 0;
@@ -887,6 +954,43 @@ uint32_t void_heap_realloc(uint32_t handle, uint32_t block, uint32_t size, int z
     MEM32(moved - 8) = size;
     MEM32(moved - 4) = BLOCK_MAGIC ^ handle;
     if (zero && size > old) memset(GPTR(moved + old), 0, size - old);
+    if (size >= old) atomic_fetch_add_explicit(&h->live_bytes, size - old, memory_order_relaxed);
+    else atomic_fetch_sub_explicit(&h->live_bytes, old - size, memory_order_relaxed);
+    return moved;
+}
+
+static uint32_t heap_alloc(uint32_t handle, uint32_t size, int zero, int guest_entry)
+{
+    if (!void_heaptrack_enabled) return heap_alloc_raw(handle, size, zero);
+    pthread_mutex_lock(&heap_lock);
+    uint32_t block = heap_alloc_raw(handle, size, zero);
+    if (block) ht_add(handle, block, size, guest_entry ? ht_caller() : (ht_key){{0}});
+    pthread_mutex_unlock(&heap_lock);
+    return block;
+}
+
+uint32_t void_heap_alloc(uint32_t handle, uint32_t size, int zero)
+{
+    return heap_alloc(handle, size, zero, 1);
+}
+
+int void_heap_free(uint32_t handle, uint32_t block)
+{
+    if (!void_heaptrack_enabled) return heap_free_raw(handle, block);
+    pthread_mutex_lock(&heap_lock);
+    int ok = heap_free_raw(handle, block);
+    if (ok && block) ht_remove(block);
+    pthread_mutex_unlock(&heap_lock);
+    return ok;
+}
+
+uint32_t void_heap_realloc(uint32_t handle, uint32_t block, uint32_t size, int zero, int in_place_only)
+{
+    if (!void_heaptrack_enabled) return heap_realloc_raw(handle, block, size, zero, in_place_only);
+    pthread_mutex_lock(&heap_lock);
+    uint32_t moved = heap_realloc_raw(handle, block, size, zero, in_place_only);
+    if (moved) ht_resize(block, moved, size);
+    pthread_mutex_unlock(&heap_lock);
     return moved;
 }
 
@@ -908,6 +1012,20 @@ void void_heap_stats(uint64_t *footprint, uint64_t *peak, int *count, uint64_t *
     *footprint = now;
     *peak = high;
     *count = live;
+}
+
+/* Requested guest heap payload, approximate across concurrent operations.
+ * Keep the footprint API intact for the standalone heap-release probes. */
+void void_heap_live_stats(uint64_t *live_bytes, uint64_t *live_blocks)
+{
+    *live_bytes = *live_blocks = 0;
+    pthread_mutex_lock(&heap_lock);
+    for (int i = 0; i < heap_count; ++i) {
+        if (!heaps[i].space) continue;
+        *live_bytes += atomic_load_explicit(&heaps[i].live_bytes, memory_order_relaxed);
+        *live_blocks += atomic_load_explicit(&heaps[i].live_blocks, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&heap_lock);
 }
 
 /* The [mem] report (iostat.c): guest pages committed and reserved, and how
@@ -956,8 +1074,13 @@ void void_vm_stats(uint64_t *committed, uint64_t *reserved, uint64_t *resident)
     *resident = in_core * host_page;
 }
 
-uint32_t void_galloc(uint32_t size) { return void_heap_alloc(void_process_heap(), size, 1); }
-void void_gfree(uint32_t va) { if (va) void_heap_free(void_process_heap(), va); }
+uint32_t void_galloc(uint32_t size) { return heap_alloc(void_process_heap(), size, 1, 0); }
+void void_gfree(uint32_t va) {
+    if (va) {
+        if (void_mem_diag_enabled) void_md_heap_free(void_process_heap(), va);
+        else void_heap_free(void_process_heap(), va);
+    }
+}
 
 uint32_t void_gstrdup(const char *s)
 {
@@ -966,3 +1089,5 @@ uint32_t void_gstrdup(const char *s)
     if (va) memcpy(GPTR(va), s, n);
     return va;
 }
+
+#include "memdiag.inc"

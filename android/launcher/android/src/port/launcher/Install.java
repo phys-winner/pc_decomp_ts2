@@ -602,6 +602,11 @@ final class Install {
                 String stagedProblem = context != null ? PortHooks.of(context).installationProblem(context,
                     plan.distribution.id, plan.part.id, staged) : null;
                 if (stagedProblem != null) throw new IOException(stagedProblem);
+                if (context != null) for (ArchivePart served : plan.served()) {
+                    List<String> absent = missing(served.part, staged);
+                    if (!absent.isEmpty()) throw new IOException(String.join(", ", absent));
+                    PortHooks.of(context).verifyInstallation(context, served.distribution.id, served.part.id, staged);
+                }
                 commit(staged, target);
             } catch (IOException | RuntimeException failure) {
                 delete(staged);

@@ -466,6 +466,18 @@ void d3d_texture_upload_rect(d3d_texture *t, uint32_t face, uint32_t level, uint
 int d3d_trace_active(void);
 
 /* d3d9_ff.c */
+/* A missing texture ends the cascade only when an active COLOROP argument reads it. */
+static inline int d3d_ff_stage_enabled(const uint32_t *t, int texture_bound)
+{
+    if (t[1] == 1) return 0;
+    if (texture_bound) return 1;
+    unsigned args = t[1] == 2 || t[1] == 17 ? 2u : t[1] == 3 ? 4u :
+        t[1] == 22 || t[1] == 23 ? 0u : t[1] == 25 || t[1] == 26 ? 7u : 6u;
+    return !(((args & 1u) && (t[26] & 15u) == 2u) ||
+             ((args & 2u) && (t[2] & 15u) == 2u) ||
+             ((args & 4u) && (t[3] & 15u) == 2u));
+}
+
 int d3d_ff_bind(d3d_device *dev, int *attr_count, int *usage, int *index, uint32_t *stage_mask);
 
 #endif

@@ -479,6 +479,16 @@ static int mem_alloc(const VkMemoryRequirements *req, VkMemoryPropertyFlags want
     VkDeviceMemory mem;
     VkResult r = vkAllocateMemory(V.dev, &ai, NULL, &mem);
     if (r != VK_SUCCESS) { LOGVK("vkAllocateMemory %llu bytes type %d failed: %d", (unsigned long long)ai.allocationSize, type, (int)r); return 0; }
+    void *p = NULL;
+    if (host) {
+        r = vkMapMemory(V.dev, mem, 0, VK_WHOLE_SIZE, 0, &p);
+        check(r, "vkMapMemory");
+        if (r != VK_SUCCESS) {
+            /* Do not publish an unmapped block for later CPU writes or pool reuse. */
+            vkFreeMemory(V.dev, mem, NULL);
+            return 0;
+        }
+    }
     V.gpu_bytes += ai.allocationSize;
     int index = -1;
     for (int i = 0; i < V.block_count; ++i) if (!V.blocks[i].live) { index = i; break; }
@@ -493,11 +503,7 @@ static int mem_alloc(const VkMemoryRequirements *req, VkMemoryPropertyFlags want
     memset(b, 0, sizeof *b);
     b->mem = mem; b->size = ai.allocationSize; b->type = (uint32_t)type; b->linear = linear;
     b->dedicated = dedicated; b->live = 1;
-    if (host) {
-        void *p = NULL;
-        check(vkMapMemory(V.dev, mem, 0, VK_WHOLE_SIZE, 0, &p), "vkMapMemory");
-        b->map = (uint8_t *)p;
-    }
+    b->map = (uint8_t *)p;
     if (dedicated) {
         out->mem = mem; out->offset = 0; out->size = req->size; out->block = index; out->map = b->map;
         return 1;
@@ -695,13 +701,27 @@ static void wait_serial(uint32_t serial)
     for (int i = 0; i < FRAMES && serial > V.completed; ++i) if (V.slots[i].submitted) slot_wait(i);
 }
 
+/* The bundled PanVK v6/v7/v9 kbase driver scans host-written indices on the
+ * CPU in vkCmdDrawIndexed, using the GPU VA as a host pointer. Crash reports
+ * reach that memcpy with 0x6000001d8 (SEGV_MAPERR). TRANSFER_DST makes this
+ * driver treat indices as potentially GPU-written, disabling its CPU scan
+ * and retaining its existing GPU path. Apply to ordinary/renamed buffers and
+ * the UP ring. Other drivers and non-index buffers retain their usage flags.
+ * This is a compatibility workaround, not a transfer or a synchronization. */
+static VkBufferUsageFlags buffer_usage(VkBufferUsageFlags usage)
+{
+    if (V.driver == S2R_VK_PANVK && (usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
+        usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    return usage;
+}
+
 /* =============================================================== rings */
 static int ring_create(vk_ring *r, uint32_t size, uint32_t chunk, VkBufferUsageFlags usage, uint32_t slack)
 {
     memset(r, 0, sizeof *r);
     r->size = size; r->chunk = chunk; r->chunks = size / chunk;
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-    bi.size = size + slack; bi.usage = usage; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    bi.size = size + slack; bi.usage = buffer_usage(usage); bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vkCreateBuffer(V.dev, &bi, NULL, &r->buf) != VK_SUCCESS) return 0;
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(V.dev, r->buf, &req);
@@ -1219,7 +1239,7 @@ static void *vk_buffer_create(s2r_device *d, s2r_buffer *hb)
     (void)d;
     vk_buf *b = (vk_buf *)calloc(1, sizeof *b);
     b->size = hb->size;
-    b->usage = hb->index ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    b->usage = buffer_usage(hb->index ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     if (buf_version_new(b) < 0) { free(b); return NULL; }
     return b;
 }
@@ -1232,6 +1252,9 @@ static int buf_free_version(vk_buf *b)
     for (int i = 0; i < b->count; ++i) if (i != b->cur && b->v[i].used <= V.completed) return i;
     int pick = buf_version_new(b);
     if (pick >= 0) return pick;
+    /* With only the current version, allocation failure leaves no other candidate.
+     * Wait for its draws and reuse it, just as when all 16 versions are busy. */
+    if (b->count == 1) { wait_serial(b->v[b->cur].used); return b->cur; }
     uint32_t oldest = UINT32_MAX;
     for (int i = 0; i < b->count; ++i) if (i != b->cur && b->v[i].used < oldest) { oldest = b->v[i].used; pick = i; }
     wait_serial(oldest);

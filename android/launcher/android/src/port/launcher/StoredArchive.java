@@ -128,6 +128,30 @@ final class StoredArchive {
         if (!part.renameTo(out)) throw new IOException("cannot write " + out);
     }
 
+    /** Top-level directories represented in the mounted index (including stored-only packs). */
+    static java.util.Set<String> folders(File index) throws IOException {
+        java.util.Set<String> result = new java.util.HashSet<>();
+        try (java.io.DataInputStream in = new java.io.DataInputStream(
+                new java.io.BufferedInputStream(new java.io.FileInputStream(index), 1 << 16))) {
+            if (in.readInt() != 0x5A4D4931) throw new IOException("Invalid archive index");
+            long count = Integer.toUnsignedLong(Integer.reverseBytes(in.readInt()));
+            long length = index.length();
+            if (length < 48 || count > (length - 48) / 34) throw new IOException("Invalid index count");
+            in.readFully(new byte[40]);
+            byte[] metadata = new byte[32];
+            for (long i = 0; i < count; ++i) {
+                in.readFully(metadata);
+                int size = in.readUnsignedByte() | (in.readUnsignedByte() << 8);
+                byte[] path = new byte[size];
+                in.readFully(path);
+                String name = new String(path, StandardCharsets.UTF_8);
+                int slash = name.indexOf('/');
+                if (slash > 0) result.add(key(name.substring(0, slash)));
+            }
+        }
+        return result;
+    }
+
     private static void u32(DataOutputStream out, long value) throws IOException {
         for (int shift = 0; shift < 32; shift += 8) out.write((int) (value >>> shift) & 0xFF);
     }

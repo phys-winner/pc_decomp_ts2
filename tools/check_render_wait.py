@@ -34,6 +34,7 @@ PRELUDE = r'''
 #include <time.h>
 #include <unistd.h>
 typedef void (*d3d_rt_fn)(void *);
+static int void_mem_diag_enabled;
 static void (*recomp_yield_hook)(void);
 static _Atomic unsigned game_wakes, render_wakes, blocked, blocks, bad;
 static uint64_t void_monotonic_ns(void) { struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000000+t.tv_nsec; }

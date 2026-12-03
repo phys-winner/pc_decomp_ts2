@@ -299,51 +299,6 @@ void sub_A015DC50(void)
     g_esp += 4;
 }
 
-/* The window tree's search by ID (__thiscall, uint32 id, `retn 4`,
- * 0xA0931546): depth first over the child list at [this+0x54] (a ring of
- * {next, prev, child} nodes behind a sentinel, reference-counted at +8 while
- * it is walked), each child's own search (vtable +0x9C), then the window's
- * own ID (vtable +0x138; 83 of the 86 window classes use the plain getter
- * 0xA0149CF0, [this+0x10]). The UI looks windows up by ID many times a frame
- * and every lookup walks the whole tree: lifted, the walk was 13% of a
- * live-mode frame. Here a child that searches the same way is searched in
- * place; anything else is the guest's call. */
-#define FIND_CHILD_VA 0xA0931546u
-#define GET_ID_VA 0xA0149CF0u
-#define LIST_RELEASE_VA 0xA0933FEAu
-
-static uint32_t find_child(uint32_t self, uint32_t id)
-{
-    uint32_t list = MEM32(self + 0x54);
-    MEM32(list + 8) += 1;
-    uint32_t head = MEM32(list), found = 0;
-    for (uint32_t node = MEM32(head); node != head; node = MEM32(node)) {
-        native_backedges(8u);                    /* the lifted walk's loop and calls per child */
-        uint32_t child = MEM32(node + 8);
-        uint32_t search = MEM32(MEM32(child) + 0x9C);
-        if (search == FIND_CHILD_VA && MEM32(child + 0x58) != self) {
-            static int noted;
-            if (noted++ < 4) void_log("[fast] window %08X on %08X's list names parent %08X", child, self, MEM32(child + 0x58));
-        }
-        found = search == FIND_CHILD_VA ? find_child(child, id) : void_call_guest_this(search, child, 1, &id);
-        if (found) break;
-    }
-    /* 0xA0933FEA drops the reference and frees a list the window replaced
-     * during the walk; only that last case needs the guest. */
-    if (MEM32(list + 8) == 1 && MEM32(self + 0x54) != list) {
-        uint32_t arg = list;
-        void_call_guest_this(LIST_RELEASE_VA, self, 1, &arg);
-    } else {
-        MEM32(list + 8) -= 1;
-    }
-    if (!found) {
-        uint32_t get_id = MEM32(MEM32(self) + 0x138);
-        uint32_t mine = get_id == GET_ID_VA ? MEM32(self + 0x10) : void_call_guest_this(get_id, self, 0, NULL);
-        if (mine == id) found = self;
-    }
-    return found;
-}
-
 /* The CRT's case-insensitive comparisons fold ASCII only while no locale was
  * set (__locale_changed, 0xA10DFCAC). With one set (the Russian game sets
  * one) they map every byte through the locale's lower-case table, which the
@@ -493,12 +448,6 @@ void sub_A0229E45(void)
     g_esp += 8;                     /* the return address and the argument (retn 4) */
 }
 
-void sub_A0931546(void)
-{
-    uint32_t id = MEM32(g_esp + 4);
-    g_eax = find_child(g_ecx, id);
-    g_esp += 8;                     /* the return address and the argument (retn 4) */
-}
 
 /* The embedded D3DX X8R8G8B8/A8 row writers. Keep transforms and error
  * diffusion in the lifted bodies. The ordinary finite [0,1] path below
@@ -522,16 +471,19 @@ static float quant_float_rz(double v)
     return r.f;
 }
 
-static int quant_row(int alpha)
+static int quant_row(int alpha, int cs)
 {
+    const uint32_t scale = cs ? 0x011AB654u : 0xA0D9C79Cu;
+    const uint32_t first_table = cs ? 0x01405D98u : 0xA10518B0u;
     uint32_t self = g_ecx, sp = g_esp, in = MEM32(sp + 12);
     uint32_t n = MEM32(self + 0x68), x = MEM32(sp + 4), y = MEM32(sp + 8);
     uint32_t size = alpha ? 1u : 4u, frame = alpha ? 84u : 96u;
+    if (cs && MEM32(sp) != RECOMP_RETADDR) return 0;
     if ((self | sp | in) & 3u || !n || n > 4096u || sp < frame || sp > UINT32_MAX - 16u ||
         self > UINT32_MAX - 128u || MEM32(self + 4) != (alpha ? 28u : 22u) ||
         MEM32(self + 0x54) || MEM32(self + 0x10) || MEM32(self + 0x5C) ||
         (g_fpu_cw & 0x3Fu) != 0x3Fu || (g_fpu_cw & 0x300u) == 0x100u ||
-        MEM32(0xA0D9C79Cu) != 0x437F0000u ||
+        MEM32(scale) != 0x437F0000u ||
         (recomp_yield_hook && (n >= RECOMP_YIELD_EVERY ||
          g_backedges >= RECOMP_YIELD_EVERY - n))) return 0;
     uintptr_t fp = (uintptr_t)g_stp;
@@ -539,13 +491,13 @@ static int quant_row(int alpha)
     int depth = X87_DEPTH(g_stp);
     if (depth < 0 || depth > 6) return 0;
     uint32_t table = MEM32(self + 0x34);
-    if (table != 0xA10518B0u && table != 0xA1051930u) return 0;
+    if (table != first_table && table != first_table + 128u) return 0;
     uint64_t start = (uint64_t)MEM32(self + 0x20) +
         (uint64_t)MEM32(self + 0x60) * x + (uint64_t)MEM32(self + 0x64) * y;
     if (start > UINT32_MAX - n * size || in > UINT32_MAX - n * 16u) return 0;
     uint32_t out = (uint32_t)start, bias = table + 4u * ((y & 3u) + 8u * (x & 3u));
     if (!alpha && (out & 3u)) return 0;
-    uint32_t at[6] = { self, sp - frame, in, out, table, 0xA0D9C79Cu };
+    uint32_t at[6] = { self, sp - frame, in, out, table, scale };
     uint32_t bytes[6] = { 128, frame + 16u, n * 16u, n * size, 128, 4 };
     for (unsigned i = 0; i < 6; ++i)
         for (unsigned j = 0; j < i; ++j)
@@ -564,7 +516,7 @@ static int quant_row(int alpha)
             if (v && (v < 0x33800000u || v > 0x3F800000u)) return 0;
         }
     uint32_t _flag_k, _flag_a, _flag_b, _cf;
-    RECOMP_ENTER(alpha ? 0xA003AA9Fu : 0xA0039752u);
+    RECOMP_ENTER(cs ? (alpha ? 0x00D8AF2Eu : 0x00D89BE1u) : (alpha ? 0xA003AA9Fu : 0xA0039752u));
     (void)_flag_k; (void)_flag_a; (void)_flag_b; (void)_cf;
     uint64_t fpsr = void_host_fpsr();
     uint32_t bp = sp - 4u, saved = g_fpu_cw | (alpha ? y & 0xFFFF0000u : 0u);
@@ -635,28 +587,317 @@ static int quant_row(int alpha)
 
 /* Distinct C names keep old guest profile records off the new host CFG;
  * aliases supply the dispatch symbols without changing fallback bodies. */
-static void __attribute__((no_profile_instrument_function)) sims2_rgbx_row(void) { if (!quant_row(0)) sub_A0039752_lifted(); }
-static void __attribute__((no_profile_instrument_function)) sims2_alpha_row(void) { if (!quant_row(1)) sub_A003AA9F_lifted(); }
+static void __attribute__((no_profile_instrument_function)) sims2_rgbx_row(void) { if (!quant_row(0, 0)) sub_A0039752_lifted(); }
+static void __attribute__((no_profile_instrument_function)) sims2_alpha_row(void) { if (!quant_row(1, 0)) sub_A003AA9F_lifted(); }
 void sub_A0039752(void) __attribute__((alias("sims2_rgbx_row")));
 void sub_A003AA9F(void) __attribute__((alias("sims2_alpha_row")));
 
+#ifdef VOID_HAS_CASTAWAY
+#include "sims2_cs_native_trace.h"
+
+/* Indexed lookup 00779080 calls 00777940 with three copied arguments.
+ * The callee reuses the copies for its row pointer and wildcard predicate. */
+static uint32_t cs_find_resource(uint32_t self, uint32_t sp, uint32_t *cx, uint32_t *dx)
+{
+    uint32_t key = *dx;
+    MEM32(sp - 40) = g_ebp;
+    MEM32(sp - 32) = self;
+    uint32_t buckets = MEM32(self + 0x28);
+    *cx = buckets;
+    if (!buckets) return 0;
+    MEM32(sp - 44) = g_ebx;
+    MEM32(sp - 48) = self;
+    uint32_t group = MEM32(key + 4);
+    MEM32(sp - 52) = g_edi;
+    uint32_t type = MEM32(key), slot = (type + group) % buckets;
+    *dx = slot;
+    uint32_t nodes = MEM32(self + 0x1C);
+    for (; (int32_t)slot >= 0; slot = MEM32(nodes + slot * 16 + 12)) {
+        uint32_t node = nodes + slot * 16;
+        *dx = nodes;
+        if (MEM32(node) != type || MEM32(node + 4) != group) {
+            native_backedges(1);
+            continue;
+        }
+        *cx = slot;
+        uint32_t start = MEM32(node + 8), end = MEM32(node + 24);
+        uint32_t rows = MEM32(self + 4);
+        MEM32(sp - 16) = rows;
+        uint32_t low = MEM32(key + 8);
+        MEM32(sp - 36) = low;
+        uint32_t high = MEM32(key + 12);
+        *dx = high;
+        MEM32(sp - 24) = slot * 16;
+        MEM32(sp - 28) = end;
+        uint32_t first = start, last = end - 1;
+        while ((int32_t)first < (int32_t)last) {
+            uint32_t mid = (uint32_t)((int32_t)(first + last) >> 1);
+            uint32_t row = rows + mid * 16, h = MEM32(row + 4);
+            if (h < high || (h == high && MEM32(row) < low)) first = mid + 1;
+            else last = mid;
+            native_backedges(1);
+        }
+        uint32_t row = rows + last * 16;
+        if (last < end && MEM32(row) == low && MEM32(row + 4) == high) return row;
+        int any = MEM8(sp - 12) && high == 0;
+        MEM8(sp - 12) = any;
+        int zero = MEM8(sp - 8) && high != 0;
+        *dx = (high & ~255u) | (unsigned)zero;
+        if (!any && !zero) return 0;
+        *cx = nodes;
+        if (start >= end) return 0;
+        row = rows + start * 16;
+        for (uint32_t i = start; i < end; i++, row += 16) {
+            *cx = row;
+            if (MEM32(row) == low && (any || MEM32(row + 4) == 0)) return row;
+            native_backedges(1);
+        }
+        *cx = row;
+        return 0;
+    }
+    *cx = slot;
+    return 0;
+}
+
+void sub_00779080_lifted(void);
+void sub_00779080(void)
+{
+    uint32_t sp = g_esp, self = g_ecx;
+    if (MEM32(sp) != RECOMP_RETADDR || sp < 52 || !void_vm_writable(sp - 52, 68) ||
+        !void_vm_readable(self, 56) || !void_vm_writable(self + 44, 12)) {
+        sub_00779080_lifted();
+        return;
+    }
+    /* Use the original for exotic aliases between the lookup object and its
+     * stack. Its table ownership normally keeps all index arrays on the heap. */
+    uint32_t key = MEM32(sp + 4);
+    if ((uint32_t)(sp + 15 - self) < 68 + 55 || (uint32_t)(sp + 15 - key) < 68 + 15 ||
+        !void_vm_readable(key, 16)) {
+        sub_00779080_lifted();
+        return;
+    }
+    static unsigned hits;
+    cs_native_active(&hits, "dbpf lookup");
+    MEM32(sp - 4) = g_esi;
+    MEM32(sp - 8) = MEM32(sp + 12);
+    MEM32(sp - 12) = MEM32(sp + 8);
+    MEM32(sp - 16) = key;
+    MEM32(sp - 20) = 0x00779099;
+    uint32_t cx = self, dx = key;
+    uint32_t row = cs_find_resource(self, sp, &cx, &dx);
+    uint32_t result = 0, flags = 0;
+    if (row) {
+        MEM32(sp - 8) = g_edi;
+        cx = MEM32(self + 0x34) | 0x80000000u;
+        MEM32(self + 0x34) = cx;
+        result = self + 0x2C;
+        MEM32(result) = MEM32(row + 8);
+        if (MEM16(row + 12) == 0xFFFFu) {
+            MEM32(sp - 12) = g_ebx;
+            uint32_t ext = MEM32(self + 16);
+            MEM32(result + 4) = MEM32(ext + MEM16(row + 14) * 8);
+            dx = MEM32(ext + MEM16(row + 14) * 8 + 4);
+        } else {
+            dx = MEM16(row + 14);
+            MEM32(result + 8) = dx | 0x80000000u;
+            MEM32(result + 4) = MEM16(row + 12);
+        }
+        dx |= 0x80000000u;
+        MEM32(result + 8) = dx;
+        flags = dx;
+    }
+    g_eax = result; g_ecx = cx; g_edx = dx; g_esp = sp + 16;
+    g_flag_k = FK_TEST; g_flag_a = g_flag_b = flags; g_flag_cf = 0;
+}
+
+/* Castaway's frame holds the remaining capacity in the caller's fourth
+ * argument. Its medium/long back-references also count down in guest memory. */
+void sub_00E50A21_lifted(void);
+void sub_00E50A21(void)
+{
+    uint32_t sp = g_esp;
+    uint32_t out = MEM32(sp + 12), capacity = MEM32(sp + 16), consumed_ptr = MEM32(sp + 8);
+    /* If a write could change the return PC, let the lifted RET dispatch it. */
+    if (MEM32(sp) != RECOMP_RETADDR || capacity > INT32_MAX ||
+        (capacity && (uint64_t)out < (uint64_t)sp + 4 && (uint64_t)out + capacity > sp) ||
+        (consumed_ptr && (uint32_t)(sp + 3 - consumed_ptr) < 7)) {
+        sub_00E50A21_lifted();
+        return;
+    }
+    static unsigned hits;
+    cs_native_active(&hits, "qfs");
+
+    MEM32(sp - 4) = g_ebp;
+    uint32_t input = MEM32(sp + 4);
+    uint32_t at = input + ((MEM8(input) & 1u) ? 5u : 2u);
+    MEM32(sp - 20) = g_ebx;
+    MEM32(sp - 24) = g_esi;
+    MEM32(sp - 28) = g_edi;
+    MEM32(sp - 12) = out;
+    uint32_t edx = MEM8(at + 2);
+    MEM32(sp - 16) = (MEM8(at) << 16) | (MEM8(at + 1) << 8) | edx;
+    at += 3;
+    uint32_t result = UINT32_MAX;
+    for (;;) {
+        uint32_t c = MEM8(at++), plain, count = 0, distance = 0;
+        edx = (edx & ~255u) | c;
+        if (c < 0x80) {
+            MEM8(sp + 15) = MEM8(at++);
+            plain = c & 3;
+            count = ((c >> 2) & 7) + 3;
+            edx = count - 1;
+            distance = ((c & 0x60) << 3) + 1;
+        } else if (c < 0xC0) {
+            uint32_t b = MEM8(at++);
+            MEM8(sp + 15) = b;
+            MEM8(sp - 5) = MEM8(at++);
+            plain = b >> 6;
+            count = (c & 63) + 4;
+            edx = count - 1;
+            distance = ((b & 63) << 8) + 1;
+        } else if (c < 0xE0) {
+            MEM8(sp + 15) = MEM8(at++);
+            MEM8(sp - 5) = MEM8(at++);
+            plain = c & 3;
+            count = ((c & 12) << 6) + MEM8(at++) + 5;
+            edx = plain;
+            distance = ((c & 16) << 12) + 1;
+        } else if (c < 0xFC) {
+            plain = ((c & 31) << 2) + 4;
+        } else {
+            plain = edx = c & 3;
+            if ((int32_t)(MEM32(sp + 16) - plain) < 0) break;
+            qfs_copy(out, at, plain);
+            at += plain;
+            uint32_t consumed = MEM32(sp + 8);
+            g_flag_k = FK_TEST;
+            g_flag_a = g_flag_b = g_flag_cf = 0;
+            if (consumed) {
+                uint32_t start = MEM32(sp + 4);
+                g_flag_k = FK_CMP;
+                g_flag_a = at; g_flag_b = start; g_flag_cf = at < start;
+                at -= start;
+                MEM32(consumed) = at;
+            }
+            result = MEM32(sp - 16);
+            goto done;
+        }
+        uint32_t left = MEM32(sp + 16) - plain - count;
+        MEM32(sp + 16) = left;
+        if (c >= 0x80 && c < 0xE0) MEM32(sp - 12) = count - 1;
+        if ((int32_t)left < 0) break;
+        if (c < 0x80) out = MEM32(sp - 12);
+        qfs_copy(out, at, plain);
+        at += plain;
+        out += plain;
+        if (count) {
+            distance += c < 0x80 ? MEM8(sp + 15) : MEM8(sp - 5);
+            if (c >= 0xC0) distance += MEM8(sp + 15) << 8;
+            if (c < 0x80) {
+                qfs_copy(out, out - distance, count);
+                edx = UINT32_MAX;
+                out += count;
+            } else {
+                uint32_t src = out - distance;
+                /* The counter may itself be referenced by either copy span. */
+                if ((uint32_t)(sp - 9 - src) < count + 3 ||
+                    (uint32_t)(sp - 9 - out) < count + 3 ||
+                    MEM32(sp - 12) != count - 1) {
+                    uint32_t previous;
+                    do {
+                        MEM8(out++) = MEM8(src++);
+                        previous = MEM32(sp - 12);
+                        MEM32(sp - 12) = previous - 1;
+                    } while (previous);
+                } else {
+                    qfs_copy(out, src, count);
+                    out += count;
+                }
+            }
+        }
+        MEM32(sp - 12) = out;
+        native_backedges(1 + plain + count);
+    }
+    g_flag_k = FK_TEST; g_flag_a = g_flag_b = UINT32_MAX; g_flag_cf = 0;
+done:
+    g_eax = result; g_ecx = at; g_edx = edx;
+    g_edi = MEM32(sp - 28); g_esi = MEM32(sp - 24);
+    g_ebx = MEM32(sp - 20); g_ebp = MEM32(sp - 4);
+    g_esp = sp + 4;
+}
+
+void s2_cs_flythrough_default(void)
+{
+    static unsigned hits;
+    cs_native_active(&hits, "flythrough default false");
+}
+
+void sub_00D89BE1_lifted(void);
+void sub_00D89BE1(void)
+{
+    static unsigned hits;
+    if (!quant_row(0, 1)) sub_00D89BE1_lifted();
+    else cs_native_active(&hits, "rgbx");
+}
+void sub_00D8AF2E_lifted(void);
+void sub_00D8AF2E(void)
+{
+    static unsigned hits;
+    if (!quant_row(1, 1)) sub_00D8AF2E_lifted();
+    else cs_native_active(&hits, "a8");
+}
+#endif
+
 /* An unchanged pipeline still increments its application count. Dirty state,
  * changed programs and guest-stack aliases keep the original update path. */
+static inline int pipeline_unchanged(uint32_t sp, uint32_t self, uint32_t *descriptor_flags)
+{
+    if (sp < 16 || sp > UINT32_MAX - 8u || self > UINT32_MAX - 0xA0u ||
+        quant_overlap(self, 0xA0, sp - 16, 24)) return 0;
+    uint32_t arg = MEM32(sp + 4);
+    if (arg > UINT32_MAX - 16u || quant_overlap(arg, 16, sp - 16, 24)) return 0;
+    uint32_t descriptor = MEM32(arg + 12);
+    if (descriptor > UINT32_MAX - 3u || quant_overlap(descriptor, 3, sp - 16, 24)) return 0;
+    uint32_t flags = MEM8(descriptor + 2);
+    if (MEM32(self + 0x74) || MEM32(self + 0x78) || MEM32(self + 0x7C)) return 0;
+    if ((flags & 1u) && (MEM32(self + 0x98) != arg || MEM32(self + 0x1C) || MEM32(self + 0x20) ||
+                        MEM32(self + 0x24) || MEM32(self + 0x28) || MEM32(self + 0x2C))) return 0;
+    if ((flags & 2u) && (MEM32(self + 0x9C) != arg || MEM32(self + 0x70))) return 0;
+    *descriptor_flags = flags;
+    return 1;
+}
+
+#ifdef VOID_HAS_CASTAWAY
+void sub_00692ED0_lifted(void);
+void sub_00692ED0(void)
+{
+    static unsigned hits;
+    uint32_t sp = g_esp, self = g_ecx, flags;
+    if (sp < 16 || sp > UINT32_MAX - 8u || MEM32(sp) != RECOMP_RETADDR || !pipeline_unchanged(sp, self, &flags)) {
+        sub_00692ED0_lifted();
+        return;
+    }
+    uint32_t _flag_k, _flag_a, _flag_b, _cf;
+    RECOMP_ENTER(0x00692ED0u);
+    (void)_flag_k; (void)_flag_a; (void)_flag_b; (void)_cf;
+    MEM32(sp - 4) = g_ebx;
+    MEM32(sp - 8) = g_ebp;
+    MEM32(sp - 12) = g_esi;
+    if (flags & 1u) MEM32(sp - 16) = g_edi;
+    uint32_t count = MEM32(self + 0x18);
+    MEM32(self + 0x18) = count + 1u;
+    g_eax = g_ecx = g_edx = 0;
+    g_flag_k = FK_INC; g_flag_a = count; g_flag_b = 1; g_flag_cf = 0;
+    g_esp = sp + 8;
+    cs_native_active(&hits, "unchanged pipeline");
+}
+#endif
+
 void sub_A017FC00_lifted(void);
 void sub_A017FC00(void)
 {
-    uint32_t sp = g_esp, self = g_ecx;
-    if (sp < 16 || sp > UINT32_MAX - 8u || self > UINT32_MAX - 0xA0u ||
-        quant_overlap(self, 0xA0, sp - 16, 24)) goto original;
-    uint32_t arg = MEM32(sp + 4);
-    if (arg > UINT32_MAX - 16u || quant_overlap(arg, 16, sp - 16, 24)) goto original;
-    uint32_t descriptor = MEM32(arg + 12);
-    if (descriptor > UINT32_MAX - 3u || quant_overlap(descriptor, 3, sp - 16, 24)) goto original;
-    uint32_t flags = MEM8(descriptor + 2);
-    if (MEM32(self + 0x74) || MEM32(self + 0x78) || MEM32(self + 0x7C)) goto original;
-    if ((flags & 1u) && (MEM32(self + 0x98) != arg || MEM32(self + 0x1C) || MEM32(self + 0x20) ||
-                        MEM32(self + 0x24) || MEM32(self + 0x28) || MEM32(self + 0x2C))) goto original;
-    if ((flags & 2u) && (MEM32(self + 0x9C) != arg || MEM32(self + 0x70))) goto original;
+    uint32_t sp = g_esp, self = g_ecx, flags;
+    if (!pipeline_unchanged(sp, self, &flags)) goto original;
     uint32_t _flag_k, _flag_a, _flag_b, _cf;
     RECOMP_ENTER(0xA017FC00u);
     (void)_flag_k; (void)_flag_a; (void)_flag_b; (void)_cf;

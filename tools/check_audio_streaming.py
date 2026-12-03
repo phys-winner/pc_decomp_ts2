@@ -239,9 +239,23 @@ static aaudio_result_t AAudioStream_requestStart(AAudioStream *s)
     return AAUDIO_OK;
 }
 static aaudio_result_t AAudioStream_requestStop(AAudioStream *s) { assert(!machine && !s->closed); s->started = 0; return AAUDIO_OK; }
+static int close_joins_callback;
 static aaudio_result_t AAudioStream_close(AAudioStream *s)
 {
     assert(!machine && !s->closed);
+    /* One last callback, as AAudioStream_close does: it returns only after the data callback has
+     * finished. void_audio_open must still be holding the previous FIFO cursors here. */
+    if (close_joins_callback && s->asked.data && s->burst > 0 && s->burst <= 4096) {
+        static int16_t joined[2 * 4096];
+        s->asked.data(s, NULL, joined, s->burst);
+        if (recording) {
+            for (int i = 0; i < s->burst; ++i) {
+                assert(joined[2 * i + 1] == (int16_t)-joined[2 * i]);
+                assert(played_count < PLAYED_MAX);
+                played[played_count++] = joined[2 * i];
+            }
+        }
+    }
     s->closed = 1;
     s->started = 0;
     ++close_count;
@@ -497,6 +511,26 @@ def snd_harness(body, castaway=False):
 
 class SoundStreamingTest(unittest.TestCase):
     # ------------------------------------------------------------ audio.c
+    def test_reopen_joins_the_callback_before_clearing_the_fifo(self):
+        compile_probe("audio-reopen-fifo", audio_harness(r'''
+int main(void)
+{
+    assert(void_audio_open(11025, 48000) == 48000);
+    produce(0);
+    assert(fifo_level() > 256);
+    close_joins_callback = 1;
+    recording = 1;
+    played_count = 0;
+    assert(void_audio_open(11025, 48000) == 48000);
+    close_joins_callback = 0;
+    assert(heard() > 0);
+    assert(fifo_level() == 0);
+    assert(void_audio_pending_ms() == 0);
+    void_audio_close();
+    return 0;
+}
+'''), {}, compiler_override=CLANG, extra_flags=FLAGS)
+
     def test_aaudio_low_latency_stream_at_the_device_rate(self):
         compile_probe("audio-open", audio_harness(r'''
 int main(void)
@@ -924,7 +958,7 @@ typedef unsigned char jboolean;
 static void s2_touch_reset_cas_pan(void) {}
 static void void_clock_pause(int paused) { (void)paused; }
 static unsigned flushes, registry_flushes, wakes;
-static void void_readcache_flush_all(void) { ++flushes; }
+static void request_pause_flush(void) { ++flushes; }
 static void void_registry_flush(void) { ++registry_flushes; }
 static void void_audio_wake(void) { ++wakes; }
 static uint64_t audio_pause_state;

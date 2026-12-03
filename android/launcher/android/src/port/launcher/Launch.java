@@ -441,7 +441,6 @@ public final class Launch {
 
     /** The game's PortHooks.migrate, once per process, before the player's choices are read. */
     static synchronized void migrate(Context context, PortHooks hooks) {
-        keepCurrentTask(context);
         if (migrated) return;
         if (Spec.get(context).allFilesAccess && !Storage.allFiles(context)) return;
         try {
@@ -453,21 +452,6 @@ public final class Launch {
     }
 
     static boolean migrationPending() { return !migrated; }
-
-    /** Earlier builds left separate game tasks in Recents; keep the task being opened. */
-    private static void keepCurrentTask(Context context) {
-        if (!(context instanceof Activity)) return;
-        Activity activity = (Activity) context;
-        if (activity.isFinishing() || activity.isDestroyed()) return;
-        ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
-        for (ActivityManager.AppTask task : manager.getAppTasks()) {
-            try {
-                if (task.getTaskInfo().persistentId != activity.getTaskId()) task.finishAndRemoveTask();
-            } catch (IllegalArgumentException removed) {
-                android.util.Log.w("Launcher", "recent task already removed", removed);
-            }
-        }
-    }
 
     /* ------------------------------------------------------- the launcher */
 
@@ -549,7 +533,8 @@ public final class Launch {
         if (!present(launcher, d)) throw new ActivityNotFoundException(d.activity);
         recordStart(State.folder(launcher), d.id, build(launcher), renderer);
         State.put(launcher, State.CHOICES, "last", d.id);
-        Intent intent = new Intent().setClassName(launcher.getPackageName(), d.activity).putExtra(EXTRA_DISTRIBUTION, d.id);
+        Intent intent = new Intent().setClassName(launcher.getPackageName(), d.activity)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(EXTRA_DISTRIBUTION, d.id);
         if (renderer != null && !renderer.isEmpty()) intent.putExtra(EXTRA_RENDERER, renderer);
         if (d.intro) intent.putExtra(EXTRA_SKIP_INTRO, "1".equals(State.get(launcher, State.CHOICES, "intro." + d.id, d.introDefault ? "1" : "0")));
         if (qaNoBc(launcher)) intent.putExtra("qa_no_bc", true);
@@ -557,21 +542,51 @@ public final class Launch {
         launcher.startActivity(intent);
     }
 
-    /** Whether one of this app's tasks still shows the distribution's game and its process lives: a
-     *  game that ended its process itself (a native exit), crashed or was killed for memory leaves
-     *  its task in the recent apps, which would only start it anew. */
+    /** A live process alone is not resumable: its activity may have been destroyed. */
+    static boolean processRunning(Context context, Spec.Distribution d) {
+        ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        String process = process(context, d);
+        return manager != null && process != null && alive(manager, process);
+    }
+
+    private static boolean gameTask(Context context, ActivityManager.RecentTaskInfo info, String activity) {
+        return info.numActivities > 0 && (gameComponent(context, info.baseActivity, activity)
+            || gameComponent(context, info.topActivity, activity));
+    }
+
+    private static boolean gameComponent(Context context, ComponentName component, String activity) {
+        return component != null && context.getPackageName().equals(component.getPackageName())
+            && activity.equals(component.getClassName());
+    }
+
+    /** Whether a live game still has an activity; an empty recent task must not restart it. */
     static boolean running(Context context, Spec.Distribution d) {
+        if (!processRunning(context, d)) return false;
         ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
         try {
-            String process = process(context, d);
-            if (process != null && !alive(manager, process)) return false;
-            for (ActivityManager.AppTask task : manager.getAppTasks()) {
-                ActivityManager.RecentTaskInfo info = task.getTaskInfo();
-                if ((info.baseActivity != null && d.activity.equals(info.baseActivity.getClassName()))
-                        || (info.topActivity != null && d.activity.equals(info.topActivity.getClassName()))) return true;
-            }
+            for (ActivityManager.AppTask task : manager.getAppTasks())
+                if (gameTask(context, task.getTaskInfo(), d.activity)) return true;
         } catch (RuntimeException e) {
             android.util.Log.w("Launcher", "tasks: " + e);
+        }
+        return false;
+    }
+
+    /** Move a surviving activity's task, without ever creating an activity or a launch record.
+     *  taskId >= 0 restricts this to the native engine owner's task (duplicate onCreate guard). */
+    public static boolean moveGameTaskToFront(Activity caller, String activity, int taskId) {
+        ActivityManager manager = (ActivityManager) caller.getSystemService(Context.ACTIVITY_SERVICE);
+        if (manager == null) return false;
+        try {
+            for (ActivityManager.AppTask task : manager.getAppTasks()) {
+                ActivityManager.RecentTaskInfo info = task.getTaskInfo();
+                if ((taskId < 0 || info.persistentId == taskId) && gameTask(caller, info, activity)) {
+                    task.moveToFront();
+                    return true;
+                }
+            }
+        } catch (RuntimeException e) {
+            android.util.Log.w("Launcher", "resume task: " + e);
         }
         return false;
     }
@@ -587,20 +602,11 @@ public final class Launch {
 
     static boolean alive(ActivityManager manager, String process) {
         List<ActivityManager.RunningAppProcessInfo> processes = manager.getRunningAppProcesses();
-        if (processes != null) for (ActivityManager.RunningAppProcessInfo p : processes) if (process.equals(p.processName)) return true;
+        if (processes != null) for (ActivityManager.RunningAppProcessInfo p : processes) if (p.uid == android.os.Process.myUid() && process.equals(p.processName)) return true;
         return false;
     }
 
-    static void resume(Activity launcher, Spec.Distribution d) {
-        ActivityManager manager = (ActivityManager) launcher.getSystemService(Context.ACTIVITY_SERVICE);
-        for (ActivityManager.AppTask task : manager.getAppTasks()) {
-            ActivityManager.RecentTaskInfo info = task.getTaskInfo();
-            if ((info.baseActivity != null && d.activity.equals(info.baseActivity.getClassName()))
-                    || (info.topActivity != null && d.activity.equals(info.topActivity.getClassName()))) {
-                task.moveToFront();
-                if (info.persistentId == launcher.getTaskId()) launcher.finish();
-                return;
-            }
-        }
+    static boolean resume(Activity launcher, Spec.Distribution d) {
+        return processRunning(launcher, d) && moveGameTaskToFront(launcher, d.activity, -1);
     }
 }

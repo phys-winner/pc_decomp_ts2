@@ -85,7 +85,7 @@ def original_camera():
 def main():
     source=(ROOT/'android/host/sims2_touch.c').read_text()
     actual=''.join(function(source,sig) for sig in ('static float touch_float(',
-                   'static int touch_camera_basis(', 'static int touch_camera_translation('))
+                   'static int touch_camera_basis(', 'static int touch_camera_ground_delta(', 'static int touch_camera_translation('))
     oracle=original_camera();rng=random.Random(20261109);count=0;worst=0
     tan_type=C.CFUNCTYPE(C.c_float,C.c_float);tangent=tan_type(lambda x:math.tan(x) if math.isfinite(x) else math.nan)
     with tempfile.TemporaryDirectory(prefix='s2-camera-pan-') as folder:

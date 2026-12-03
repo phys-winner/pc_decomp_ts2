@@ -1267,13 +1267,20 @@ recomp_func_t void_resolve(uint32_t va);
 #define RECOMP_CALLER_VA g_cur_func
 #endif
 
+extern VOID_HIDDEN int void_heaptrack_enabled;
+void void_heaptrack_call(void (*target)(void), uint32_t pc);
+#define HT_IMPORT(target, pc) RECOMP_ICALL_RETURN(target, (void_heaptrack_enabled ? (pc) : RECOMP_RETADDR))
+#define HT_DIRECT(target, pc) RECOMP_CALL_RUN( \
+    __builtin_expect(void_heaptrack_enabled, 0) ? void_heaptrack_call(target, pc) : target())
+
 /* Direct call to a known recompiled function */
-#define RECOMP_CALL(func) do { \
+#define RECOMP_CALL(func) RECOMP_CALL_RUN(func())
+#define RECOMP_CALL_RUN(invoke) do { \
     uint32_t _caller = RECOMP_CALLER_VA; \
     PUSH32(esp, RECOMP_RETADDR); /* dummy return address */ \
     RECOMP_FLAGS_OUT(); \
     RECOMP_REGS_OUT(); \
-    func(); \
+    invoke; \
     RECOMP_REGS_IN(); \
     g_cur_func = _caller;  /* the callee RECOMP_ENTER clobbered it */ \
 } while(0)
@@ -1309,13 +1316,14 @@ recomp_func_t void_resolve(uint32_t va);
 } while (0)
 #endif
 
-#define RECOMP_ICALL(target_va) do { \
+#define RECOMP_ICALL(target_va) RECOMP_ICALL_RETURN(target_va, RECOMP_RETADDR)
+#define RECOMP_ICALL_RETURN(target_va, retaddr) do { \
     uint32_t _va = (uint32_t)(target_va); \
     RECOMP_ICALL_RECORD(_va); \
     recomp_func_t _fn; \
     RECOMP_RESOLVE_CACHED(_va, _fn); \
     uint32_t _caller = RECOMP_CALLER_VA; \
-    PUSH32(esp, RECOMP_RETADDR); \
+    PUSH32(esp, retaddr); \
     RECOMP_FLAGS_OUT(); \
     RECOMP_REGS_OUT(); \
     _fn(); \

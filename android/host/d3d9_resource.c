@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include "d3d9_thread.inc"
+#include "d3d9_memdiag.inc"
 
 
 /* ------------------------------------------------------------------ util */
@@ -53,6 +54,9 @@ void d3d_gpu_stats(void_gpu_stats *out)
 {
     if (s2r_on()) {
         memset(out, 0, sizeof *out);
+        out->native_renderer = 1;
+        s2r_gles_cache_stats(&out->sampler_entries, &out->sampler_creates, &out->sampler_deletes,
+            &out->sampler_overflow, &out->gles_program_entries, &out->gles_stage_entries);
         s2r_gpu_stats(&out->textures, &out->texture_bytes, &out->surfaces, &out->surface_bytes, &out->buffers,
             &out->buffer_bytes, &out->programs);
         return;
@@ -94,6 +98,7 @@ uint32_t d3d_wrap_surface(d3d_surface *s) { return s->com.guest; }
 static void run_surface_destroy(void *args)
 {
     d3d_surface *s = *(d3d_surface **)args;
+    md_surface_event(s, 2);
     if (s->screen_sized) d3d_scaled_remove(s);
     if (s2r_on()) { s2r_surface_release(s); free(s); return; }
     if (s->gl_msaa_depth) { glDeleteRenderbuffers(1, &s->gl_msaa_depth); s->gl_msaa_depth = 0; s->gl_msaa_samples = 0; }
@@ -107,6 +112,11 @@ static void run_surface_destroy(void *args)
 static void surface_destroy(void_com_object *o)
 {
     d3d_surface *s = (d3d_surface *)o;
+    md_surface_event(s, 1);
+    /* A default-pool lock owns a temporary guest allocation. Release can
+     * arrive before UnlockRect, including on texture-level surfaces. */
+    if (s->locked == 2 && s->lock_mem) void_gfree(s->lock_mem);
+    s->locked = 0; s->lock_mem = 0;
     if (s->sysmem) { void_gfree(s->sysmem); s->sysmem = 0; }
     d3d_rt_call(run_surface_destroy, &s, sizeof s);
 }
@@ -129,6 +139,7 @@ d3d_surface *d3d_surface_new(d3d_device *dev, uint32_t w, uint32_t h, uint32_t f
     s->pitch = s->fmt ? d3d_format_pitch(s->fmt, s->width) : s->width * 4;
     void_com_wrap(&s->com, &surface_class, 0);
     s->com.destroy = surface_destroy;
+    md_surface_event(s, 0);
     if (pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH) {
         s->sysmem = void_galloc(s->pitch * (s->fmt ? d3d_format_rows(s->fmt, s->height) : s->height));
     } else if (s->fmt && s->fmt->internal) {
@@ -447,6 +458,7 @@ static void_com_class texture_class, cube_class, volume_class;
 static void run_texture_destroy(void *args)
 {
     d3d_texture *t = *(d3d_texture **)args;
+    md_texture_event(t, 2);
     if (t->screen_sized) d3d_scaled_remove(t);
     if (s2r_on()) { s2r_texture_release(t); free(t->surfaces); free(t); return; }
     if (t->gl) {
@@ -460,6 +472,7 @@ static void run_texture_destroy(void *args)
 static void texture_destroy(void_com_object *o)
 {
     d3d_texture *t = (d3d_texture *)o;
+    md_texture_event(t, 1);
     int n = t->faces * (int)t->levels;
     for (int i = 0; i < n; ++i) {
         if (t->surfaces && t->surfaces[i]) {
@@ -508,6 +521,7 @@ d3d_texture *d3d_texture_new(d3d_device *dev, uint32_t rtype, uint32_t w, uint32
     t->surfaces = (d3d_surface **)calloc((size_t)t->faces * levels, sizeof *t->surfaces);
     if (pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH)
         t->sysmem = (uint32_t *)calloc((size_t)t->faces * levels, sizeof *t->sysmem);
+    md_texture_event(t, 0);
     t->scale = 1.0f;
     if (pool != D3DPOOL_SYSTEMMEM && pool != D3DPOOL_SCRATCH && f->internal) {
         /* A screen-sized target texture (a copy of the frame, a full-screen
@@ -575,6 +589,7 @@ uint32_t d3d_texture_surface(d3d_texture *t, uint32_t face, uint32_t level)
         s->level = level;
         void_com_wrap(&s->com, &surface_class, 0);
         s->com.destroy = surface_destroy;
+        md_surface_event(s, 0);
         t->surfaces[index] = s;
     }
     return t->surfaces[index]->com.guest;
@@ -947,6 +962,7 @@ static int buffer_storage_upload(d3d_buffer *b, int whole, int unsynchronized,
 static void run_buffer_destroy(void *args)
 {
     d3d_buffer *b = *(d3d_buffer **)args;
+    md_buffer_event(b, 2);
     if (s2r_on()) { s2r_buffer_release(b); free(b); return; }
     if (b->storage) buffer_storage_free(b);
     if (b->gl) {
@@ -959,6 +975,7 @@ static void run_buffer_destroy(void *args)
 static void buffer_destroy(void_com_object *o)
 {
     d3d_buffer *b = (d3d_buffer *)o;
+    md_buffer_event(b, 1);
     if (b->shadow) { void_gfree(b->shadow); b->shadow = 0; }
     d3d_rt_call(run_buffer_destroy, &b, sizeof b);
 }
@@ -986,6 +1003,7 @@ uint32_t d3d_buffer_create(d3d_device *dev, int index, uint32_t length, uint32_t
     b->dev = dev; b->index = index; b->size = length; b->usage = usage; b->format = format; b->pool = pool;
     b->shadow = void_galloc(length);
     if (!b->shadow) { free(b); return 0; }
+    md_buffer_event(b, 0);
     d3d_rt_call(run_buffer_create, &b, sizeof b);
     b->dirty_lo = 0xFFFFFFFFu;
     uint32_t guest = void_com_wrap(&b->com, index ? &ibuffer_class : &vbuffer_class, 0);

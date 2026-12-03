@@ -361,9 +361,10 @@ static void op_expr(char *out, size_t cap, uint32_t op, const char *a1, const ch
     case 15: snprintf(out, cap, "%s + %s * (1.0 - t.a)", a1, a2); break;               /* BLENDTEXTUREALPHAPM */
     case 16: snprintf(out, cap, "mix(%s, %s, %s.a)", a2, a1, cur); break;              /* BLENDCURRENTALPHA */
     case 18: snprintf(out, cap, "%s + vec4(%s.a) * %s", a1, a1, a2); break;            /* MODULATEALPHA_ADDCOLOR */
-    case 19: snprintf(out, cap, "vec4((%s * %s).rgb, (%s).a + (%s).a)", a1, a2, a1, a2); break; /* MODULATECOLOR_ADDALPHA */
+    /* COLOROP only: +Arg1.alpha is in RGB. Stage alpha stays the ALPHAOP result. */
+    case 19: snprintf(out, cap, "vec4((%s).rgb * (%s).rgb + vec3((%s).a), 0.0)", a1, a2, a1); break; /* MODULATECOLOR_ADDALPHA */
     case 20: snprintf(out, cap, "%s + vec4(1.0 - (%s).a) * %s", a1, a1, a2); break;   /* MODULATEINVALPHA_ADDCOLOR */
-    case 21: snprintf(out, cap, "vec4(((vec4(1.0) - %s) * %s).rgb, (%s).a + (%s).a)", a1, a2, a1, a2); break;
+    case 21: snprintf(out, cap, "vec4((vec3(1.0) - (%s).rgb) * (%s).rgb + vec3((%s).a), 0.0)", a1, a2, a1); break;
     case 24: snprintf(out, cap, "vec4(clamp(dot((%s).rgb - 0.5, (%s).rgb - 0.5) * 4.0, 0.0, 1.0))", a1, a2); break;
     default: snprintf(out, cap, "%s * %s", a1, a2); break;
     }
@@ -377,7 +378,7 @@ static void pixel_key(d3d_device *d, ff_fkey *k, uint32_t available, int vertex_
     k->specular = d->st.rs[29] != 0;                               /* D3DRS_SPECULARENABLE */
     for (uint32_t s = 0; s < 8; ++s) {
         const uint32_t *t = d->st.tss[s];
-        if (t[1] == 1) break;                                      /* COLOROP DISABLE ends the cascade */
+        if (!d3d_ff_stage_enabled(t, d->st.textures[s] != NULL)) break;
         k->stages[s][0] = t[1]; k->stages[s][1] = t[2]; k->stages[s][2] = t[3];
         k->stages[s][3] = t[4]; k->stages[s][4] = t[5]; k->stages[s][5] = t[6];
         d3d_texture *tex = (d3d_texture *)d->st.textures[s];

@@ -93,6 +93,11 @@ typedef unsigned int GLuint;
 typedef unsigned int GLenum;
 typedef struct {uint32_t type,ended;void *fence;} d3d_query;
 typedef struct {d3d_query *q;int wait,ready;GLuint any;} result_args;
+#define NULL ((void *)0)
+struct timespec { long long tv_sec,tv_nsec; };
+static int s2r_on(void){return 0;}
+static int s2r_query_answer(d3d_query *q,int wait,int *visible){(void)q;(void)wait;(void)visible;return 0;}
+static int nanosleep(const struct timespec *a,struct timespec *b){(void)a;(void)b;return 0;}
 #define GL_SYNC_FLUSH_COMMANDS_BIT 1
 #define GL_ALREADY_SIGNALED 0x911A
 #define GL_TIMEOUT_EXPIRED 0x911B

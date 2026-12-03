@@ -15,7 +15,6 @@ OUT = B.ROOT / 'build/20261028-ui/resize-test'
 CHECK = r'''
 static int target_w=800,target_h=360,input_w,input_h;
 static int callbacks;
-static __thread unsigned message_depth,touch_barrier_deferred,modal_message_depth;
 void s2_game_resolution(int *w,int *h){*w=target_w;*h=target_h;}
 uint64_t void_monotonic_ns(void){return 0;}
 void void_input_set_screen_size(int w,int h){input_w=w;input_h=h;}
@@ -70,13 +69,13 @@ uint32_t selftest(void){
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     source = (B.ROOT / 'android/host/user32.c').read_text()
-    state = source[source.index('typedef struct { uint32_t hwnd, msg, wparam, lparam, time, x, y; } qmsg_t;'):
+    state = source[source.index('typedef struct {', source.index('/* ------------------------------------------------------------ messages */')):
                    source.index('static void timers_post_due(void);')]
     prelude = T.PRELUDE.replace('int layout_size_valid;} window_t;',
                                 'int layout_size_valid;int w,h;} window_t;')
     actual = ''.join(function(source, name) for name in ('static queue_t *queue_for(',
-        'static void queue_push(', 'void void_post_message(', 'static int matches(', 'static int queue_take(',
-        'void s2_ui_scale_requested(', 'static void message_returned(', 'static uint32_t send_message('))
+        'static void queue_post(', 'static void queue_push(', 'void void_post_message(', 'static int matches(', 'static int queue_take(',
+        'void s2_ui_scale_requested(', 'static void message_returned(', 'static uint32_t send_message_owned(', 'static uint32_t send_message('))
     cfile, binary = OUT / 'check.c', OUT / 'check.elf'
     cfile.write_text(prelude + state + CHECK + actual + 'static void drive(void) {}\n' + TEST)
     subprocess.run([str(B.CLANG), *B.COMMON, '-O2', '-fno-builtin', '-fno-stack-protector', '-nostdlib',

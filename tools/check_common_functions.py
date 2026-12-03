@@ -4,6 +4,7 @@ from _ctypes import FreeLibrary
 import json
 from pathlib import Path
 import subprocess
+import zig_build
 import tempfile
 
 import build_android as build
@@ -255,7 +256,7 @@ def runtime_checks(folder, result):
     cases = 0
     for trace in (False, True):
         dll = folder / ('trace.dll' if trace else 'plain.dll')
-        subprocess.run(['zig', 'cc', '-target', 'x86_64-windows-gnu', '-shared', '-O2',
+        zig_build.run(['zig', 'cc', '-target', 'x86_64-windows-gnu', '-shared', '-O2',
                         '-fno-strict-aliasing', '-I' + str(ROOT / 'android/runtime'),
                         *(['-DRECOMP_TRACE'] if trace else []), str(folder / 'fixture.c'), '-o', str(dll)],
                        cwd=ROOT, check=True, capture_output=True)

@@ -60,6 +60,9 @@ def main():
     start = source.index('static const struct { const char *name; uint32_t id; } game_languages[]')
     end = source.index('\nstatic void steam_unknown(', start)
     code = source[start:end]
+    hook_start = code.index("\n/* CTSS catalog string fetch.")
+    hook_end = code.index("\n/* Android commits UTF-8 bytes;", hook_start)
+    code = code[:hook_start] + code[hook_end:]
     expected = dict(english=1, french=2, german=3, italian=4, spanish=5, swedish=6,
                     finnish=7, dutch=8, danish=9, brazilian=10, czech=11, japanese=14,
                     koreana=15, russian=16, schinese=17, tchinese=18, polish=20,

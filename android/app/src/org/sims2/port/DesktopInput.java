@@ -1,0 +1,156 @@
+package org.sims2.port;
+
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import java.util.HashMap;
+
+import static android.view.KeyEvent.*;
+
+/** Physical input on the game surface. Android controls above the surface own their events. */
+final class DesktopInput {
+    private final TouchLayer touch;
+    private final StylusInput stylus;
+    private final HashMap<Long,Integer> keys=new HashMap<>();
+    private boolean penGesture, implicitLeft;
+    private int buttons;
+    private long clickEpoch;
+    private float clickX,clickY;
+    private boolean worldTap;
+    private float wheelRest;
+
+    DesktopInput(TouchLayer touch,StylusInput stylus){
+        this.touch=touch;
+        this.stylus=stylus;
+        touch.cancelStylus=()->{stylus.cancel();release();};
+        touch.setOnHoverListener((view,e)->mouse(e)?pointer(e):stylus.onHover(view,e));
+        touch.setOnGenericMotionListener((view,e)->mouse(e)&&pointer(e));
+        touch.setOnTouchListener((view,e)->{
+            if(mouse(e))return pointer(e);
+            int action=e.getActionMasked();
+            if(action==MotionEvent.ACTION_DOWN){
+                penGesture=false;
+                // The CS finger path already owns validated taps and RMB pan.
+                int tool=e.getToolType(0);
+                boolean pen=e.isFromSource(InputDevice.SOURCE_STYLUS)||tool==MotionEvent.TOOL_TYPE_STYLUS||tool==MotionEvent.TOOL_TYPE_ERASER;
+                if(touch.castaway&&touch.acceptsStylus()&&pen
+                        &&e.getButtonState()==0&&touch.getWidth()>0&&touch.getHeight()>0){
+                    float x=e.getX()/touch.getWidth(),y=e.getY()/touch.getHeight();
+                    penGesture=(GameActivity.nativeTouchHitKind(x,y)&3)==2;
+                    if(penGesture)stylus.cancel();
+                }
+            }
+            if(!penGesture)return stylus.onTouch(view,e);
+            if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)penGesture=false;
+            return false; // View dispatch continues to TouchLayer.onTouchEvent.
+        });
+    }
+    private static boolean mouse(MotionEvent e){
+        return e.isFromSource(InputDevice.SOURCE_MOUSE)&&!e.isFromSource(InputDevice.SOURCE_STYLUS);
+    }
+    private void updateButtons(int state){
+        for(int i=0;i<3;i++){
+            int bit=1<<i;
+            if(((state^buttons)&bit)!=0)GameActivity.nativeMouseButton(i,(state&bit)!=0);
+        }
+        buttons=state;
+    }
+    private boolean pointer(MotionEvent e){
+        int action=e.getActionMasked();
+        if(action==MotionEvent.ACTION_CANCEL){worldTap=implicitLeft=false;updateButtons(0);return true;}
+        if(!touch.acceptsStylus()||touch.getWidth()==0||touch.getHeight()==0)return true;
+        if(action==MotionEvent.ACTION_HOVER_EXIT)return true;
+        float x=e.getX()/touch.getWidth(),y=e.getY()/touch.getHeight();
+        int state=e.getButtonState()&7;
+        if(action==MotionEvent.ACTION_DOWN){
+            if(touch.fingerOwnsCursor())touch.releaseFingerInput();
+            stylus.cancel();
+            implicitLeft=state==0; // adb input mouse tap can omit BUTTON_PRIMARY
+            worldTap=implicitLeft&&touch.castaway&&(GameActivity.nativeTouchHitKind(x,y)&3)==2;
+            if(worldTap){
+                clickEpoch=GameActivity.nativeTouchLayoutEpoch();clickX=x;clickY=y;
+                return true;
+            }
+        }
+        // Some devices provide the actual button mask on a subsequent generic edge.
+        if(implicitLeft&&state!=0){implicitLeft=false;worldTap=false;}
+        if(worldTap){
+            if(action==MotionEvent.ACTION_UP){
+                worldTap=implicitLeft=false;
+                GameActivity.nativeCsPoint(clickX,clickY,0,clickEpoch);
+                return true;
+            }
+            if(action!=MotionEvent.ACTION_MOVE||(x==clickX&&y==clickY))return true;
+            worldTap=false;
+            GameActivity.nativeMouseMove(clickX,clickY,false);updateButtons(1);
+        }
+        GameActivity.nativeMouseMove(x,y,false);
+        if(action==MotionEvent.ACTION_UP){state=0;implicitLeft=false;}
+        if(implicitLeft)state|=1;
+        updateButtons(state);
+        if(action==MotionEvent.ACTION_SCROLL){
+            wheelRest+=e.getAxisValue(MotionEvent.AXIS_VSCROLL)*120;
+            int units=(int)Math.max(-32767,Math.min(32767,wheelRest));
+            if(units!=0){GameActivity.nativeMouseWheel(units);wheelRest-=units;}
+        }
+        return true;
+    }
+    void release(){
+        for(int vk:new java.util.HashSet<>(keys.values()))GameActivity.nativeKey(vk,false);
+        keys.clear();worldTap=implicitLeft=false;wheelRest=0;updateButtons(0);
+    }
+    boolean key(KeyEvent event){
+        if(!touch.acceptsStylus()||!event.isFromSource(InputDevice.SOURCE_KEYBOARD)
+                ||event.isFromSource(InputDevice.SOURCE_GAMEPAD)||event.isFromSource(InputDevice.SOURCE_JOYSTICK))return false;
+        int code=event.getKeyCode(),vk=virtualKey(code);
+        if(vk==0)return false;
+        long id=((long)event.getDeviceId()<<32)|(code&0xffffffffL);
+        if(event.getAction()==ACTION_UP){
+            if(keys.remove(id)==null)return false;
+            if(!keys.containsValue(vk))GameActivity.nativeKey(vk,false);
+        }else if(event.getAction()==ACTION_DOWN){
+            keys.put(id,vk);GameActivity.nativeKey(vk,true);
+        }else return false;
+        return true;
+    }
+    private static int virtualKey(int code){
+        if(code>=KEYCODE_A&&code<=KEYCODE_Z)return 'A'+code-KEYCODE_A;
+        if(code>=KEYCODE_0&&code<=KEYCODE_9)return '0'+code-KEYCODE_0;
+        if(code>=KEYCODE_F1&&code<=KEYCODE_F12)return 0x70+code-KEYCODE_F1;
+        switch(code){
+        case KEYCODE_ESCAPE:return 27;
+        case KEYCODE_SPACE:return 32;
+        case KEYCODE_ENTER:case KEYCODE_NUMPAD_ENTER:return 13;
+        case KEYCODE_TAB:return 9;
+        case KEYCODE_DEL:return 8;
+        case KEYCODE_FORWARD_DEL:return 0x2e;
+        case KEYCODE_INSERT:return 0x2d;
+        case KEYCODE_PAGE_UP:return 0x21;
+        case KEYCODE_PAGE_DOWN:return 0x22;
+        case KEYCODE_MOVE_HOME:return 0x24;
+        case KEYCODE_MOVE_END:return 0x23;
+        case KEYCODE_DPAD_LEFT:return 0x25;
+        case KEYCODE_DPAD_UP:return 0x26;
+        case KEYCODE_DPAD_RIGHT:return 0x27;
+        case KEYCODE_DPAD_DOWN:return 0x28;
+        case KEYCODE_SHIFT_LEFT:return 0xa0;
+        case KEYCODE_SHIFT_RIGHT:return 0xa1;
+        case KEYCODE_CTRL_LEFT:return 0xa2;
+        case KEYCODE_CTRL_RIGHT:return 0xa3;
+        case KEYCODE_ALT_LEFT:return 0xa4;
+        case KEYCODE_ALT_RIGHT:return 0xa5;
+        case KEYCODE_MINUS:return 0xbd;
+        case KEYCODE_EQUALS:return 0xbb;
+        case KEYCODE_PERIOD:return 0xbe;
+        case KEYCODE_COMMA:return 0xbc;
+        case KEYCODE_SLASH:return 0xbf;
+        case KEYCODE_BACKSLASH:return 0xdc;
+        case KEYCODE_LEFT_BRACKET:return 0xdb;
+        case KEYCODE_RIGHT_BRACKET:return 0xdd;
+        case KEYCODE_SEMICOLON:return 0xba;
+        case KEYCODE_APOSTROPHE:return 0xde;
+        case KEYCODE_GRAVE:return 0xc0;
+        default:return 0;
+        }
+    }
+}

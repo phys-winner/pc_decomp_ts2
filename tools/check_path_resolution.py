@@ -15,7 +15,7 @@ OUT = ROOT / 'build/test/path-resolution'
 OUT.mkdir(parents=True, exist_ok=True)
 text = (ROOT / 'android/host/files.c').read_text()
 globals_start = text.index('typedef struct { const char *win;')
-globals_end = text.index('const char *void_root_dir(', globals_start)
+globals_end = text.index('typedef struct game_path_log', globals_start)
 overlay_start = text.index('typedef struct { char win[600];')
 overlay_end = text.index('\n', text.index('static int overlay_count;', overlay_start))
 start = text.index('const char *void_overlay_path(')
@@ -35,6 +35,12 @@ code = r'''
 #define WIN_MAX_PATH 260
 #include "dircache.h"
 #include "iostat.h"
+#include "sims2_packs.h"
+#include "sims2_extender.h"
+unsigned s2_extender_flags;
+const char s2_extender_downloads_dir[] = "";
+const char *s2_extender_download_name(unsigned i) { (void)i; return NULL; }
+const char *s2_extender_download_path(const char *p) { (void)p; return NULL; }
 /* dircache.c and iostat.c are not linked: no listing is cached, so every
  * lookup takes the resolver's own file-system path, and nothing is counted. */
 int dircache_lookup(const char *dir, const char *name, char *actual, size_t cap, unsigned char *type, int cached_only)
@@ -50,7 +56,7 @@ static int counted_lstat(const char *path, struct stat *st) { ++probes; return l
 static DIR *counted_opendir(const char *path) { ++scans; return opendir(path); }
 #define lstat counted_lstat
 #define opendir counted_opendir
-''' + text[globals_start:globals_end] + text[overlay_start:overlay_end] + '\n' + text[start:end] + r'''
+''' + text[globals_start:globals_end] + '\nstatic pthread_mutex_t cwd_lock=PTHREAD_MUTEX_INITIALIZER;\nstatic char cwd[WIN_MAX_PATH];\nstatic FILE *path_trace;\n' + text[overlay_start:overlay_end] + '\n' + text[start:end] + r'''
 #undef lstat
 #undef opendir
 static int failures;

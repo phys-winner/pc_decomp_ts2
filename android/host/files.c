@@ -7,6 +7,7 @@
  * as NTFS lookups are. */
 #define _GNU_SOURCE
 #include "host.h"
+#include "sims2_packs.h"
 #include "iostat.h"
 #include "dircache.h"
 #include "readcache.h"
@@ -370,6 +371,10 @@ static char *to_host_uncounted(const char *windows_path, int *parent_exists, cha
     if (normalized_out) snprintf(normalized_out, 1024, "%s", norm);
     if ((s2_extender_flags & S2_EXTENDER_GROUPS) &&
         !strcasecmp(norm, "C:\\Users\\Player\\Documents\\EA Games\\The Sims 2 Legacy\\Groups.cache")) return NULL;
+    const char *root = s2_game_root();
+    size_t root_len = strlen(root);
+    if (!strncasecmp(norm, root, root_len) && norm[root_len] == '\\' &&
+        !pack_path_enabled(norm + root_len + 1)) return NULL;
     const char *overlay = void_overlay_path(norm);
     if (overlay) {
         if (parent_exists) *parent_exists = 1;
@@ -545,8 +550,10 @@ static int neighborhood_mapping_count(void)
 
 static int neighborhood_path(const char *path)
 {
-    static const char suffix[] = "/Documents/EA Games/The Sims 2 Legacy/Neighborhoods";
-    size_t root = strlen(data_root), n = sizeof suffix - 1;
+    const char *suffix = s2_is_castaway()
+        ? "/Documents/Electronic Arts/The Sims Castaway Stories/Neighborhoods"
+        : "/Documents/EA Games/The Sims 2 Legacy/Neighborhoods";
+    size_t root = strlen(data_root), n = strlen(suffix);
     return path && root && strlen(path) >= root + n && !strncmp(path, data_root, root)
         && !strncasecmp(path + root, suffix, n) && (!path[root + n] || path[root + n] == '/');
 }
@@ -811,27 +818,40 @@ static void neighborhood_install_save_signal(void)
 
 static void neighborhood_save_post(void)
 {
-    int success = 0;
+    int completion = 0, success = 0;
     uint32_t caller = g_cur_func, message = ARG(0), hood = 0, lot = 0;
     if ((caller == 0xA0C31A9Eu || caller == 0xA0C31AA2u)
             && message && void_vm_readable(message, 0x28)
             && MEM32(message) == 0xA0DA4064u && MEM32(message + 0xc) == 0x6CCE5438u
             && void_vm_readable(g_ebp, 0x74)) {
+        completion = 1;
         hood = MEM32(g_ebp + 0x70);
         lot = MEM32(g_ebp + 0x44);
         uint32_t manager = g_edi - 4;
-        if (hood && lot && void_vm_readable(hood, 0x28) && void_vm_readable(lot, 0x28)
-                && void_vm_readable(manager, 0x18)) {
+        uint32_t hood14 = 0xffffffffu, lot14 = 0xffffffffu, lot18 = 0xffffffffu;
+        uint32_t manager_mode = void_vm_readable(manager, 0x18) ? MEM32(manager + 0x14) : 0xffffffffu;
+        if (hood && lot && void_vm_readable(hood, 0x28) && void_vm_readable(lot, 0x28)) {
+            hood14 = MEM32(hood + 0x14);
+            lot14 = MEM32(lot + 0x14);
+            lot18 = MEM32(lot + 0x18);
             success = MEM32(hood) == 0xA0DA4064u && MEM32(lot) == 0xA0DA4064u
                 && MEM32(hood + 0xc) == 0xED51D9B3u && MEM32(lot + 0xc) == 0x2D0D20ADu
-                && MEM32(hood + 0x24) == lot && MEM32(hood + 0x14) == 1
-                && MEM32(lot + 0x14) == 1 && MEM32(lot + 0x18) == 1
-                && MEM32(manager + 0x14) == 0x0BEA28C2u;
+                && MEM32(hood + 0x24) == lot && hood14 == 1
+                && lot14 == 1 && lot18 == 1;
         }
-        void_log("[files] normal Save result: caller=%08x success=%d hood=%08x lot=%08x",
-            caller, success, hood, lot);
+        void_log("[files] normal Save result: caller=%08x success=%d hood=%08x lot=%08x hood14=%08x lot14=%08x lot18=%08x manager_mode=%08x",
+            caller, success, hood, lot, hood14, lot14, lot18, manager_mode);
     }
     neighborhood_original_post(); // Preserve the original queueing and guest ABI.
+    if (completion) void_files_neighborhood_save_result(success);
+}
+
+/* Both editions reach this only after the original whole-Save result. */
+void void_files_neighborhood_save_result(int success)
+{
+    neighborhood_saved = 0;
+    void_log("[files] normal Save completion: edition=%s success=%d",
+        s2_is_castaway() ? "castaway" : "legacy", success);
     if (!success) return;
     void_regs registers;
     void_regs_save(&registers);
@@ -2039,6 +2059,11 @@ static void find_gather(void *arg, const char *name, unsigned char type)
     (void)type;
     find_match *m = (find_match *)arg;
     if (!strcmp(name, ".") || !strcmp(name, "..")) return;
+    char child[4096];
+    snprintf(child, sizeof child, "%s/%s", m->f->dir, name);
+    size_t root_len = strlen(game_root);
+    if (!strncmp(child, game_root, root_len) && child[root_len] == '/' &&
+        !pack_path_enabled(child + root_len + 1)) return;
     size_t n = strlen(m->pattern);
     if (m->all || !fnmatch(m->pattern, name, FNM_CASEFOLD) || (n && m->pattern[n - 1] == '.' && !strchr(name, '.'))) {
         find_t *f = m->f;
@@ -2311,7 +2336,9 @@ WINAPI_EXPORT(K32, MapViewOfFile, 5)
         if ((offset & (GUEST_GRANULARITY - 1)) || (writable && !(access & 1u))) {
             void_set_last_error(ERROR_ACCESS_DENIED_); return 0;
         }
-        uint32_t va = void_vm_alloc(0, (uint32_t)size, 0x3000u, 0x04u);
+        uint32_t va = void_mem_diag_enabled
+            ? void_md_vm_alloc(0, (uint32_t)size, 0x3000u, 0x04u, __FILE__, __LINE__, g_cur_func)
+            : void_vm_alloc(0, (uint32_t)size, 0x3000u, 0x04u);
         if (!va) return 0;
         void_blocking_begin();
         long long got = s2_zip_read(entry, GPTR(va), (size_t)size, offset);
@@ -2337,7 +2364,9 @@ WINAPI_EXPORT(K32, MapViewOfFile, 5)
         view->fd = dup(m->fd);
         if (view->fd < 0) { free(view); void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0; }
     }
-    uint32_t va = void_vm_map_file(m->fd, offset, (uint32_t)size, writable, shared);
+    uint32_t va = void_mem_diag_enabled
+        ? void_md_vm_map_file(m->fd, offset, (uint32_t)size, writable, shared, __FILE__, __LINE__, g_cur_func)
+        : void_vm_map_file(m->fd, offset, (uint32_t)size, writable, shared);
     if (view) {
         if (va) { view->address = va; view->next = neighborhood_views; neighborhood_views = view; }
         else { close(view->fd); free(view); }

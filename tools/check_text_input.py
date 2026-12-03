@@ -11,7 +11,7 @@ from check_virtual_query import function
 def main():
     source = (ROOT / 'android/host/input.c').read_text(encoding='utf-8')
     strings = (ROOT / 'android/host/strings.c').read_text(encoding='utf-8')
-    state = source[source.index('typedef struct { uint32_t msg, wparam, lparam; } pending_t;'):
+    state = source[source.rindex('typedef struct', 0, source.index('} pending_t;')):
                    source.index('void void_input_screen_size(')]
     prelude = r'''
 typedef unsigned char uint8_t;
@@ -27,12 +27,13 @@ static void *memcpy(void *dst, const void *src, size_t n) {
 }
 '''
     delivery = r'''
-static pending_t delivered[1024];
+typedef struct { uint32_t msg, wp, lp; } posted_t;
+static posted_t delivered[1024];
 static uint32_t delivered_count, destination;
 static uint32_t void_window_main(void) { return 123; }
 static void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     destination=hwnd; posts_unlocked += lock_depth == 0;
-    delivered[delivered_count++]=(pending_t){msg,wp,lp};
+    delivered[delivered_count++]=(posted_t){msg,wp,lp};
 }
 '''
     wrappers = r'''

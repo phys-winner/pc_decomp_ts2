@@ -12,7 +12,7 @@ from check_virtual_query import function
 
 def main():
     source = (ROOT / 'android/host/input.c').read_text(encoding='utf-8')
-    state = source[source.index('typedef struct { uint32_t msg, wparam, lparam; } pending_t;'):
+    state = source[source.index('typedef struct { uint32_t msg, wparam, lparam, warp_hwnd; } pending_t;'):
                    source.index('void void_input_screen_size(')]
     code = r'''
 typedef unsigned int uint32_t;

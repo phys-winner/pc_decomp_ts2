@@ -77,6 +77,8 @@ static int pthread_cond_timedwait(pthread_cond_t *c,pthread_mutex_t *p,const str
 }
 static void pthread_cond_broadcast(pthread_cond_t *c) { (void)c; }
 static uint32_t g_eax,g_ecx,g_esp;
+static double g_st_window[8];
+static double *g_st=g_st_window;
 static uint32_t thread_id=1;
 static uint32_t void_thread_id(void) { return thread_id; }
 typedef struct { uint32_t eax,ecx,esp; } void_regs;
@@ -185,13 +187,17 @@ static long lroundf(float value) { return (long)(value+.5f); }
     prelude = prelude.replace('#define MEM32(a) words[(uint32_t)(a)/4]', '''
 static uint32_t unreadable_tool;
 static unsigned unreadable_tool_reads;
+static uint32_t button_vtable_words[8];
 static uint32_t *checked_word(uint32_t address) {
+    if (address >= 0xA0E53EE8u && address < 0xA0E53EE8u + sizeof button_vtable_words)
+        return &button_vtable_words[(address - 0xA0E53EE8u) / 4];
     if (address == unreadable_tool && unreadable_tool) ++unreadable_tool_reads;
     return &words[address / 4];
 }
 #define MEM32(a) (*checked_word((uint32_t)(a)))''')
     prelude = prelude.replace('return readable && p+n<=sizeof words;',
-                              'return readable && p!=unreadable_tool && p+n<=sizeof words;')
+                              'return readable && p!=unreadable_tool && ((p<=sizeof words && n<=sizeof words-p) || '
+                              '(p>=0xA0E53EE8u && p<0xA0E53EE8u+sizeof button_vtable_words && n<=0xA0E53EE8u+sizeof button_vtable_words-p));')
     stubs = ''.join(f'void sub_{address}_lifted(void) {{ g_eax=g_ecx;g_esp+=4; }}\n' for address in modes)
     stubs += 'void sub_A06815D7_lifted(void){}void sub_A067D8A4_lifted(void){}void sub_A067D1BD_lifted(void){}\n'
     actual = (function(settings, 'static void touch_publish(') + function(settings, 'void s2_touch_input_context(') + function(settings, 'static void touch_mode(') +
@@ -333,7 +339,37 @@ __declspec(dllexport) int widgets(void) {
     if(touch_widget(0x300)!=0)return 17;
     typed(0x1600,0x1700,0x1800,0x1900,".?AVcTSWinDragAndDropMessageFilter@@");
     if(touch_widget(0x300)!=(4|TOUCH_DRAG_FILTER))return 30;
+    /* Relationship and family-tree procs arm a drag on the hit and on a plain child.
+     * A real cGZWinBtn and a slider keep their own gesture. */
+    const char *drags[]={".?AVcTSWinProcPanelRelationships@@",".?AVcTSWinProcRelationshipThumbnail@@",
+        ".?AVcTSWinProcFamilyTree@@",".?AVcTSWinProcFamilyTreeRelDialog@@"};
+    typed(0x300,0x1000,0x1100,0x1200,".?AVcGZWinFlatRect@@");
+    for(unsigned i=0;i<4;++i){
+        typed(0x1600,0x1700,0x1800,0x1900,drags[i]);
+        if(touch_widget(0x300)!=(4|TOUCH_DRAG_FILTER))return 31+i;
+    }
+    typed(0x400,0x1400,0x1410,0x1420,".?AVcGZWinFlatRect@@");
+    typed(0x2200,0x2300,0x2310,0x2320,".?AVcTSWinProcPanelRelationships@@");
+    MEM32(0x400+0xA0)=0x2100;MEM32(0x2100)=0x2110;MEM32(0x2110)=0x2100;MEM32(0x2118)=0x2200;
+    MEM32(0x300+0x58)=0x400;MEM32(0x300+0xA0)=0;MEM32(0x400+0x58)=0;
+    if(touch_widget(0x300)!=(4|TOUCH_DRAG_FILTER))return 35;
+    /* Pixel CAS: actual portrait vtable A0E53EEC, with the drag manager and
+     * cTSWinDragAndDropMessageFilter on the button itself. A confirm under
+     * the same relationship ancestor has no such filter. */
+    typed(0x300,0x1000,0x1100,0x1200,".?AVcGZWinBtn@@");
+    MEM32(0xA0E53EE8u)=0x1100;MEM32(0x300)=0xA0E53EECu;
+    if(touch_widget(0x300)!=0)return 37;
+    MEM32(0x300+0xA0)=0x1500;
+    typed(0x1600,0x1700,0x1800,0x1900,".?AVcTSWinDragAndDropMessageFilter@@");
+    if(touch_widget(0x300)!=(4|TOUCH_DRAG_FILTER))return 38;
+    typed(0x1600,0x1700,0x1800,0x1900,".?AVcTSWinProcFamilyTreeRelDialog@@");
+    if(touch_widget(0x300)!=0)return 39;
+    MEM32(0x300+0xA0)=0;
+    typed(0x300,0x1000,0x1100,0x1200,".?AVcGZWinSlider@@");
+    if(touch_widget(0x300)!=4)return 36;
+    MEM32(0x300)=0x1000;MEM32(0x300+0x58)=0;MEM32(0x300+0xA0)=0x1500;
     typed(0x1600,0x1700,0x1800,0x1900,".?AVcTSWinProcSimThumbnail@@");
+    typed(0x300,0x1000,0x1100,0x1200,".?AVcGZWinBtn@@");
     typed(0x300,0x1000,0x1100,0x1200,".?AVcGZWinTextEdit@@");
     MEM32(0x460)=8;if(touch_widget(0x300)!=8)return 25;
     MEM32(0x460)=9;if(touch_widget(0x300)!=8)return 26;

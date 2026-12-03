@@ -54,6 +54,7 @@ public static void main(String[] args)throws Exception{
 }}
 ''',
     }
+    stubs['org/sims2/port/launcher/Tombstone.java']=(ROOT/'android/launcher/android/src/port/launcher/Tombstone.java').read_text(encoding='utf-8').replace('package port.launcher;', 'package org.sims2.port.launcher;',1)
     with tempfile.TemporaryDirectory(prefix='sims2-session-log-') as directory:
         out = Path(directory)
         paths = []

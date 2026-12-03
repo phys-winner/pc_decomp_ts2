@@ -27,7 +27,14 @@ def source():
     prelude = next(n.value.value for n in main.body if isinstance(n, ast.Assign) and
                    any(isinstance(t, ast.Name) and t.id == 'prelude' for t in n.targets))
     prelude = prelude[:prelude.index('#define JNIEXPORT')]
-    prelude += '\nvoid sub_A06815D7_lifted(void){}void sub_A067D8A4_lifted(void){}\n'
+    prelude += '''
+static float fminf(float a,float b){return a<b?a:b;}
+static float fmaxf(float a,float b){return a>b?a:b;}
+static void (*void_dispatch_find(uint32_t va))(void){(void)va;return NULL;}
+void sub_A06815D7_lifted(void){}void sub_A067D8A4_lifted(void){}void sub_A067D1BD_lifted(void){}
+int s2_touch_rewards(void){return 0;}
+uint32_t s2_touch_modal_window(void){return 0;}
+'''
     prelude = prelude.replace('typedef unsigned pthread_mutex_t;', 'typedef _Atomic unsigned pthread_mutex_t;')
     prelude = prelude.replace('typedef unsigned pthread_cond_t;', 'typedef _Atomic unsigned pthread_cond_t;')
     prelude = prelude.replace('static unsigned fixture_barrier;', 'static _Atomic unsigned fixture_barrier;')
@@ -69,6 +76,10 @@ static uint32_t void_call_guest_this(uint32_t va,uint32_t self,int n,const uint3
         while depth:
             depth += (prelude[end] == '{') - (prelude[end] == '}'); end += 1
         prelude = prelude[:start] + body + '\n' + prelude[end:]
+    prelude += '''
+uint32_t s2_ui_pick(uint32_t root,int x,int y){uint32_t args[2]={(uint32_t)x,(uint32_t)y};return void_call_guest_this(MEM32(MEM32(root)+0xBC),root,2,args);}
+uint32_t s2_ui_mouse_pick(uint32_t root,int x,int y){return s2_ui_pick(root,x,y);}
+'''
     touch = (ROOT / 'android/host/sims2_touch.c').read_text()
     actual = '\n'.join(line for line in touch.splitlines() if not line.startswith('#include'))
     checks = r'''

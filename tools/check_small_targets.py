@@ -20,7 +20,9 @@ static uint8_t *guest_ptr(uint32_t p) {
 }
 #define GPTR(a) guest_ptr(a)
 #define MEM32(a) (*(uint32_t *)GPTR(a))
-static unsigned context, queries, stale_after, ground, overlay;
+#define MEM8(a) (*(uint8_t *)GPTR(a))
+static unsigned context, queries, stale_after, ground, overlay, become;
+static int become_held;
 static unsigned unavailable, tested;
 static uint32_t handset_base;
 static uint16_t handset_base_id;
@@ -40,7 +42,12 @@ static int clock_gettime(int clock, struct timespec *out) {
 }
 unsigned s2_touch_context(void) { return context; }
 unsigned s2_touch_layout_epoch(void) { return 1; }
-static const char *touch_type(uint32_t p) { (void)p; return ""; }
+static const char *tool_type = "";
+static const char *touch_type(uint32_t p) {
+    if (p == 0x4000) return tool_type;
+    if (p == 0x4800) return ".?AVcTSUserToolUndoableObject@@";
+    return "";
+}
 static void void_input_screen_size(int *w, int *h) { *w = *h = 200; }
 uint32_t s2_ui_pick(uint32_t root, int x, int y) {
     assert(root == 0x2000 && x >= 0 && x < 200 && y >= 0 && y < 200);
@@ -58,6 +65,8 @@ static void (*void_dispatch_find(uint32_t fn))(void) { return fn >= 6 && fn <= 1
 static uint32_t void_call_guest_this(uint32_t fn, uint32_t self, int n, const uint32_t *args) {
     if (fn == 0xA078D789u) {
         assert(self == 0x4000 && n == 5 && !args[2] && args[3] == 0x8fc0 && !args[4]);
+        if (become) context = become;
+        if (become_held) { MEM32(0x4854) = 1; MEM32(0x485C) = 1; }
         int x = (int)args[0], y = (int)args[1];
         for (unsigned i = 0; i < 3; ++i)
             if (x >= boxes[i][0] && x <= boxes[i][2] && y >= boxes[i][1] && y <= boxes[i][3])
@@ -145,7 +154,7 @@ CHECK = r"""
 static void reset(void) {
     memset(memory, 0, sizeof memory);
     memset(boxes, -1, sizeof boxes);
-    queries = stale_after = overlay = 0; ground = 1; context = S2_TOUCH_LIVE; center_offscreen = 0;
+    queries = stale_after = overlay = become = 0; become_held = 0; ground = 1; context = S2_TOUCH_LIVE; center_offscreen = 0;
     unavailable = tested = 0; handset_base = 0;
     handset_base_id = 0;
     elapsed_ns = test_cost_ns = pick_cost_ns = 0;
@@ -261,6 +270,71 @@ int main(void) {
     test_cost_ns = 120000000; tested = 0;
     assert(scan(&out, 100, 100, 12, 0) && tested == 1 && out.count == 1 && out.items[0].x == 100);
     puts("PASS live tap radius, native action filtering and budget, paired handsets, independent phones, ground order, model centers and stale selection");
+
+    /* Buy empty hand and Build sledge: counter plus the next pixel's plate. Live availability must not run. */
+    reset();
+    context = S2_TOUCH_BUY;
+    MEM32(0x4000) = 0xA0DE83FCu;
+    MEM32(0x4064) = 0x4800;
+    MEM32(0x4800) = 0xA0DEBB54u;
+    tool_type = ".?AVcTSUserToolObject@@";
+    box(0, 100, 100);
+    box(1, 101, 100);
+    ground = 0;
+    MEM32(0xA10CC288u) = 0xB800;
+    MEM32(0xB800) = 0xBA00; MEM32(0xB810) = 0xBB00; MEM32(0xB830) = 0xBC00;
+    MEM32(0xBA00 + 104) = 11; MEM32(0xBB00 + 156) = 12;
+    MEM32(0xBA00 + 60) = 13; MEM32(0xBC00 + 72) = 14;
+    unavailable = 3; tested = 0;
+    assert(scan(&out, 100, 100, 1, 0) && out.count == 2 && tested == 0);
+    assert(out.items[0].x == 100 && out.items[1].x == 101);
+    assert(out.items[0].key && out.items[1].key && out.items[0].key != out.items[1].key);
+    uint64_t plate = out.items[1].key;
+    assert(scan(&out, 101, 100, 1, plate));
+    queries = 0; stale_after = 1;
+    assert(!scan(&out, 101, 100, 1, plate) && !out.count);
+    reset();
+    context = S2_TOUCH_BUY;
+    MEM32(0x4000) = 0xA0DE83FCu;
+    MEM32(0x4064) = 0x4800; MEM32(0x4800) = 0xA0DEBB54u;
+    tool_type = ".?AVcTSUserToolObject@@";
+    MEM32(0x1034) = 1;
+    box(0, 100, 100);
+    assert(scan(&out, 100, 100, 1, 0) && out.count == 1 && !out.items[0].key);
+    MEM32(0x1034) = 0; MEM32(0x3020) = 0x4010;
+    assert(scan(&out, 100, 100, 1, 0) && out.count == 1 && !out.items[0].key);
+    MEM32(0x3020) = 0x4000;
+    MEM32(0x4854) = 1; MEM32(0x485C) = 0x4900;
+    box(0, 100, 100); box(1, 101, 100);
+    assert(scan(&out, 100, 100, 1, 0) && out.count == 1 && !out.items[0].key && out.items[0].x == 100);
+    MEM32(0x4854) = 0; MEM32(0x485C) = 0;
+    MEM32(0x4000) = 0xA0DE9DCCu;
+    assert(scan(&out, 100, 100, 1, 0) && out.count == 1 && !out.items[0].key);
+    reset();
+    context = S2_TOUCH_BUILD;
+    MEM32(0x4000) = 0xA0DEB3D0u;
+    box(0, 100, 100); box(1, 101, 100); ground = 0;
+    unavailable = 3; tested = 0;
+    MEM32(0xA10CC288u) = 0xB800;
+    MEM32(0xB800) = 0xBA00; MEM32(0xB810) = 0xBB00; MEM32(0xB830) = 0xBC00;
+    MEM32(0xBA00 + 104) = 11; MEM32(0xBB00 + 156) = 12;
+    MEM32(0xBA00 + 60) = 13; MEM32(0xBC00 + 72) = 14;
+    assert(scan(&out, 100, 100, 1, 0) && out.count == 2 && tested == 0);
+    assert(out.items[0].x == 100 && out.items[1].x == 101);
+    reset();
+    context = S2_TOUCH_BUY; MEM32(0x4000) = 0xA0DE83FCu;
+    MEM32(0x4064) = 0x4800; MEM32(0x4800) = 0xA0DEBB54u;
+    tool_type = ".?AVcTSUserToolObject@@";
+    box(0, 100, 100); box(1, 101, 100); ground = 0;
+    become = S2_TOUCH_LIVE;
+    assert(!scan(&out, 100, 100, 1, 0) && !out.count);
+    context = S2_TOUCH_BUY;
+    become = S2_TOUCH_BUILD;
+    assert(!scan(&out, 100, 100, 1, 0) && !out.count);
+    context = S2_TOUCH_BUY;
+    become = 0; become_held = 1;
+    assert(!scan(&out, 100, 100, 1, 0) && !out.count);
+    puts("PASS buy hand and build sledge keep both pixels and skip the live filter");
     return 0;
 }
 """
@@ -270,11 +344,13 @@ if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
     source = (root / "android/host/sims2_touch.c").read_text(encoding="utf-8")
     actual = "\n".join(function(source, sig) for sig in (
-        "int s2_touch_world_targets(", "static int touch_world_owner(",
+        "int s2_touch_world_targets(", "static int touch_object_kind(", "static int touch_world_pick_tool(",
+        "static int touch_world_owner(",
         "static uint64_t touch_world_object(", "static void touch_world_name(", "static uint32_t touch_scene_method(",
         "static uint32_t touch_world_member(", "static uint32_t touch_world_guid(", "static int touch_world_phone_base(",
         "static int touch_world_phone_duplicate(",
-        "static void touch_world_bounds(", "static void touch_world_anchor(", "static int touch_world_scan(",
+        "static void touch_world_bounds(", "static void touch_world_anchor(",
+        "static int touch_world_scan(",
     ))
     compile_probe("small-targets", PRELUDE + actual + CHECK, {
         "sims2_settings.h": (root / "android/host/sims2_settings.h").read_text(encoding="utf-8"),

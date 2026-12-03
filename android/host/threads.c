@@ -1592,7 +1592,42 @@ WINAPI_EXPORT(K32, SleepEx, 2)
 WINAPI_EXPORT(K32, SwitchToThread, 0) { sleep_ms(0); return 1; }
 
 /* ---------------------------------------------------------------- threads */
-static void thread_object_destroy(void_object *o) { (void)o; }
+/* A finished CreateThread keeps only its handle-visible bookkeeping. Its
+ * stack/TIB/TLS are retired under the machine before signaling completion;
+ * the running reference keeps this host object alive through thread_main. */
+static void thread_guest_cleanup(void_thread *t)
+{
+    pthread_mutex_lock(&threads_lock);
+    for (void_thread **link = &all_threads; *link; link = &(*link)->next_thread) {
+        if (*link == t) { *link = t->next_thread; break; }
+    }
+    t->next_thread = NULL;
+    pthread_mutex_unlock(&threads_lock);
+    if (t->tib) {
+        uint32_t array = MEM32(t->tib + 0x2C);
+        if (array && array != t->tib + 0xE10) {
+            for (unsigned i = 0; i < STATIC_TLS_MAX; ++i)
+                if (MEM32(array + 4 * i)) void_gfree(MEM32(array + 4 * i));
+            void_gfree(array);
+            MEM32(t->tib + 0x2C) = 0;
+        }
+    }
+    if (t->stack_lo) {
+        if (!void_vm_free(t->stack_lo, 0, 0x8000u)) void_log("[void] guest thread stack release failed");
+        t->stack_lo = t->stack_hi = 0;
+    }
+    if (t->tib) {
+        if (!void_vm_free(t->tib, 0, 0x8000u)) void_log("[void] guest thread TIB release failed");
+        t->tib = 0;
+    }
+}
+
+static void thread_object_destroy(void_object *o)
+{
+    void_thread *t = (void_thread *)o->data;
+    pthread_cond_destroy(&t->wake);
+    free(t);
+}
 
 /* Every guest thread waits while another holds the machine, so a holder on a
  * little core stretches everyone's time: on the Helio G90T the Sound.dll
@@ -1717,12 +1752,14 @@ static void *thread_main(void *arg)
     }
     t->exit_armed = 0;
     VLOG("[void] guest thread %u exits with %u", t->id, t->exit_code);
+    thread_guest_cleanup(t);
     void_machine_leave();
     pthread_mutex_lock(&wait_lock);
     t->object->signaled = 1;
     t->object->count = (int)t->exit_code;
     wake_waiters(t->object);
     pthread_mutex_unlock(&wait_lock);
+    t_self = NULL;
     void_object_release(t->object);
     return NULL;
 }
@@ -1746,7 +1783,9 @@ WINAPI_EXPORT(K32, CreateThread, 6)
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&t->pt, &attr, thread_main, t)) {
         pthread_attr_destroy(&attr);
+        thread_guest_cleanup(t);
         void_handle_close(handle);
+        void_object_release(t->object); /* no running pthread will drop this reference */
         void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_);
         return 0;
     }

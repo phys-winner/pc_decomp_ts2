@@ -31,7 +31,9 @@ import build_android as B
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/test/bc1-native'
 OUT.mkdir(parents=True, exist_ok=True)
-CASES = int(sys.argv[1]) if len(sys.argv) > 1 else 6000
+CS = '--castaway' in sys.argv
+cases_arg = [arg for arg in sys.argv[1:] if arg != '--castaway']
+CASES = int(cases_arg[0]) if cases_arg else 6000
 
 generated = (ROOT / 'generated/sims2-x86/sims2_A0080000.c').read_text()
 assert '/* 0xA00847A6: fst st(1) */' in generated, 'lifted EncodeBC1 lacks fst st(1) (tools/sse_ext.py)'
@@ -68,8 +70,10 @@ int void_vm_writable(uint32_t address, uint32_t size) { return address >= 0x1000
 void reference_A0084173(void);
 void sub_A0084173_lifted(void) { ++fallback_calls; reference_A0084173(); }
 ''' + f'#include "{ROOT.as_posix()}/android/host/sims2_bc1.c"\n' + '''
+uint32_t returned_flags;
 uint32_t check(uint32_t mode) {
     if (mode) reference_A0084173(); else sub_A0084173();
+    returned_flags = recomp_eflags(g_flag_k,g_flag_a,g_flag_b,g_flag_cf,1);
     return fallback_calls;
 }
 ''')
@@ -208,6 +212,37 @@ def block_kind(n):
     return b''.join(struct.pack('<4f', *[f32(v) for v in p]) for p in px)
 
 
+if CS:
+    from hashlib import sha256
+    from unicorn import UC_ARCH_X86, UC_MODE_32, x86_const as X
+    exe = Path('C:/Games/The Sims 2/Castaway Stories/TSBin/SimsCS.exe')
+    assert sha256(exe.read_bytes()).hexdigest() == 'cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081'
+    cs = pefile.PE(str(exe), fast_load=True)
+    cs_image = cs.get_memory_mapped_image()
+    cs_base = cs.OPTIONAL_HEADER.ImageBase
+    x86 = Uc(UC_ARCH_X86, UC_MODE_32)
+    x86.mem_map(cs_base, (len(cs_image) + 4095) & ~4095)
+    x86.mem_write(cs_base, cs_image)
+    x86.mem_map(0x10000, 0x2F0000)
+    x86.mem_map(stop, 4096)
+    for va, legacy in ((0x01407AB0, 0xA10583C0), (0x01407AC0, 0xA10583D0)):
+        assert cs_image[va-cs_base:va-cs_base+12] == arm.mem_read(guest+legacy,12)
+
+    def original_cs(colors, key, dither, regs, cw, fill):
+        x86.mem_write(COLORS, colors)
+        x86.mem_write(OUT_BLOCK-8, bytes(range(24)))
+        x86.mem_write(SP-0x800, fill + struct.pack('<4I', stop, OUT_BLOCK, key, dither))
+        for reg, value in zip(('EAX','ESP','ECX','EDX','EBX','ESI','EDI','EBP'), (COLORS, SP, *regs)):
+            x86.reg_write(getattr(X,'UC_X86_REG_'+reg), value)
+        x86.reg_write(X.UC_X86_REG_EFLAGS, 0x202)
+        x86.reg_write(X.UC_X86_REG_FPCW, cw)
+        x86.reg_write(X.UC_X86_REG_FPSW, 0)
+        x86.reg_write(X.UC_X86_REG_FPTAG, 0xffff)
+        x86.emu_start(0x00DC36F2, stop, count=2000000)
+        assert x86.reg_read(X.UC_X86_REG_EIP) == stop
+        return bytes(x86.mem_read(OUT_BLOCK-8,24)), x86.reg_read(X.UC_X86_REG_ECX)
+
+cs_differences = dict(block=0, ecx=0, eax=0, esp=0, flags=0)
 fallbacks = 0
 for n in range(CASES):
     colors = block_kind(n)
@@ -217,6 +252,13 @@ for n in range(CASES):
     cw = rng.choice((0x27F, 0x37F, 0x7F, 0x67F, 0xE7F))
     stack_fill = rng.randbytes(0x800)
     native = run(0, colors, color_key, dither, regs, cw, stack_fill)
+    if CS:
+        block, ecx = original_cs(colors, color_key, dither, regs, cw, stack_fill)
+        cs_differences['block'] += block != native['block']
+        cs_differences['ecx'] += ecx != struct.unpack('<I',arm.mem_read(base + symbols['g_m'] + 4, 4))[0]
+        cs_differences['eax'] += x86.reg_read(X.UC_X86_REG_EAX) != native['eax']
+        cs_differences['esp'] += x86.reg_read(X.UC_X86_REG_ESP) != native['esp']
+        cs_differences['flags'] += bool((x86.reg_read(X.UC_X86_REG_EFLAGS) ^ struct.unpack('<I',arm.mem_read(base + symbols['returned_flags'],4))[0]) & 0x8c5)
     lifted = run(1, colors, color_key, dither, regs, cw, stack_fill)
     label = (n, color_key, dither, colors.hex()[:64])
     assert native['block'] == lifted['block'], (label, 'block', native['block'].hex(), lifted['block'].hex())
@@ -229,7 +271,7 @@ for n in range(CASES):
     fallbacks += native['fallbacks']
     if (n + 1) % 1000 == 0:
         print(f'{n + 1} blocks match ({fallbacks} through the lifted body)', flush=True)
-print(f'PASS {CASES} blocks bit-exact; {fallbacks} handed back to the lifted body')
+print(f'PASS Legacy native versus lifted, {CASES} blocks bit-exact; {fallbacks} handed back to the lifted body')
 
 def reused():
     return struct.unpack('<Q',arm.mem_read(base+symbols['bc1_reused'],8))[0]
@@ -253,3 +295,6 @@ for key,dither,change in ((0,0,False),(0,0,True),(1,0,False),(1,1,False)):
         assert native[field]==repeated[field]==lifted[field],('cache',key,dither,change,field)
 arm.mem_write(guest+0xA10583C0,lum)
 print('PASS exact-block reuse; luminance, color-key and dithering invalidate the cache; bytes and original ABI agree')
+
+if CS:
+    assert not any(cs_differences.values()), (CASES, cs_differences)

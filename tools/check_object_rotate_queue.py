@@ -73,9 +73,9 @@ def source():
  begin=s.index(' if(mode==4)context=S2_TOUCH_BUY|S2_TOUCH_MODAL;');end=s.index(' drive();pthread_mutex_lock(p);return 1;',begin)
  callbacks=s[begin:end];s=s[:begin]+' rotation_wait_update();\n'+s[end:]
  s=s.replace('static void drive(void);','static void drive(void);static void rotation_wait_update(void);')
- extra=EXTRA+'\nstatic void rot_cost(void){g_eax=80;g_esp+=4;}\n'+'\nstatic void rotation_wait_update(void){'+callbacks+'}\n'
+ extra=EXTRA+'\nstatic void rot_no_selection(void){g_eax=0;g_esp+=4;}\n'+'\nstatic void rot_cost(void){g_eax=80;g_esp+=4;}\n'+'\nstatic void rotation_wait_update(void){'+callbacks+'}\n'
  s=s.replace('recomp_func_t void_resolve(uint32_t va){',extra+'\nrecomp_func_t void_resolve(uint32_t va){')
- mappings={0xA067AD3A:'rot_cost',0xA067BE89:'rot_cap',0xA078D60A:'rot_add',0xA078D8E9:'rot_release',0xA01C033D:'rot_construct',0xA01C0915:'rot_setid',0xA01C0874:'rot_param',0xA01C0388:'rot_destroy',0xA067C356:'rot_handler',0x80C:'rot_picker'}
+ mappings={0xA067B182:'rot_no_selection',0xA067AD3A:'rot_cost',0xA067BE89:'rot_cap',0xA078D60A:'rot_add',0xA078D8E9:'rot_release',0xA01C033D:'rot_construct',0xA01C0915:'rot_setid',0xA01C0874:'rot_param',0xA01C0388:'rot_destroy',0xA067C356:'rot_handler',0x80C:'rot_picker'}
  s=s.replace('case 0xA0957FE3:return sub_A0957FE3;',''.join(f'case 0x{k:X}:return {v};\n' for k,v in mappings.items())+'case 0xA0957FE3:return sub_A0957FE3;',1)
  return s+CHECK
 

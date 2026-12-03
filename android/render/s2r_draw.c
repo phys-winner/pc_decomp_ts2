@@ -353,6 +353,31 @@ static void trace_draw(s2r_device *d, const s2r_draw *dr)
         if (t) S2R_LOG("  sampler %u: %ux%u fmt %u (%s) levels %u lod %u kind %d rt %d", i, t->width, t->height, t->format,
             img ? s2r_gpu_name(img->gpu) : "no storage", t->levels, t->gl_lod, img ? img->kind : -1, img ? img->render_target : 0);
     }
+    /* One traced frame only (debug.s2.trace). Cascade matches d3d_ff_stage_enabled. */
+    {
+        char stg[1100] = {0};
+        int m = 0;
+        const float *world = s->transforms[256];
+        for (int i = 0; i < 8 && m < (int)sizeof stg - 96; ++i) {
+            const uint32_t *t = s->tss[i];
+            if (!d3d_ff_stage_enabled(t, s->textures[i] != NULL)) break;
+            /* c/a are op/arg1/arg2 (arg selector 0 is D3DTA_DIFFUSE). k is D3DTSS_CONSTANT (32). tmp is RESULTARG (28)==TEMP. */
+            m += snprintf(stg + m, sizeof stg - (size_t)m, " s%d c %u/%u/%u a %u/%u/%u tmp %u k %08X",
+                i, t[1], t[2], t[3], t[4], t[5], t[6], t[28] == 5u, t[32]);
+        }
+        S2R_LOG("  ff%s | vs %s ps %s | lighting %u spec %u amb %08X matd %.3f %.3f %.3f %.3f worldt %.2f %.2f %.2f",
+            stg, dr->vs ? dr->vs->name : "ff", dr->ps ? dr->ps->name : "ff", s->rs[137], s->rs[29], s->rs[139],
+            s->material[0], s->material[1], s->material[2], s->material[3], world[12], world[13], world[14]);
+        for (int i = 0; i < 8; ++i) {
+            if (!s->light_enable[i]) continue;
+            const float *lt = s->lights[i];
+            uint32_t ltype = 0;
+            memcpy(&ltype, &lt[0], sizeof ltype);
+            S2R_LOG("  light %d on type %u diff %.3f %.3f %.3f %.3f dir %.3f %.3f %.3f pos %.2f %.2f %.2f range %.3f att %.3f %.3f %.3f",
+                i, ltype, lt[1], lt[2], lt[3], lt[4], lt[16], lt[17], lt[18], lt[13], lt[14], lt[15],
+                lt[19], lt[21], lt[22], lt[23]);
+        }
+    }
 }
 
 /* ---------------------------------------------------------------- draw */

@@ -299,10 +299,11 @@ def build_source(touch_source=None):
              for n in ('input', 'user32', 'sims2_touch', 'core', 'threads')}
     if touch_source: paths['sims2_touch'] = touch_source.read_text(encoding='utf-8')
     u, i, touch, core, threads = (paths[n] for n in ('user32', 'input', 'sims2_touch', 'core', 'threads'))
-    state = u[u.index('typedef struct { uint32_t hwnd, msg, wparam, lparam, time, x, y; } qmsg_t;'):
+    state = u[u.index('typedef struct {', u.index('/* ------------------------------------------------------------ messages */')):
               u.index('static void timers_post_due(void);')]
-    state += i[i.index('typedef struct { uint32_t msg, wparam, lparam; } pending_t;'):i.index('void void_input_screen_size(')]
-    state += 'static __thread unsigned message_depth, touch_barrier_deferred, modal_message_depth;\n'
+    state += i[i.index('typedef struct { uint32_t msg, wparam, lparam, warp_hwnd; } pending_t;'):i.index('void void_input_screen_size(')]
+    # The production declaration is included in the queue state slice.
+
     prelude = T.PRELUDE.replace('static void drive(void);',
         'static void drive(void);\nstatic unsigned mono_ns,time_fail,read_only_stack;')
     prelude += '\nuint64_t void_monotonic_ns(void){return mono_ns;}\n'
@@ -324,9 +325,9 @@ void void_log(const char *s,...){
 ''')
     actual = ''.join(function(core, s) for s in ('void void_regs_save(', 'void void_regs_load('))
     actual += '\n'.join(line for line in touch.splitlines() if not line.startswith('#include'))
-    actual += ''.join(function(u, s) for s in ('static queue_t *queue_for(', 'static void queue_push(',
+    actual += ''.join(function(u, s) for s in ('static queue_t *queue_for(', 'static void queue_post(', 'static void queue_push(',
         'void void_post_message(', 'static int matches(', 'static int queue_take(', 'static void store_msg(',
-        'static void message_returned(', 'static uint32_t send_message(', 'static uint32_t dispatch_message('))
+        'static void message_returned(', 'static uint32_t send_message_owned(', 'static uint32_t send_message(', 'static uint32_t dispatch_message('))
     actual += ''.join(function(i, s) for s in ('static void pend(', 'int void_input_touch_barrier(', 'void void_input_pump('))
     actual += ''.join(function(threads, s) for s in ('uint32_t void_call_guest(', 'uint32_t void_call_guest_this('))
     lifted = ''

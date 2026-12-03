@@ -785,14 +785,19 @@ uint32_t void_audio_open(uint32_t min_rate, uint32_t max_rate)
     uint32_t rate = 48000u;
     if (rate > max_rate) rate = max_rate;
     if (rate < min_rate) rate = min_rate;
+#ifdef VOID_ANDROID_APP
+    pthread_mutex_lock(&device_lock);
+    /* BioShock b97d093 (audio_native.c): the old callback owns fifo_out until close has joined it.
+     * Resetting either cursor sooner lets that callback publish an old position into the new FIFO,
+     * and the unsigned level then stays full. */
+    stream_close();
+#endif
     atomic_store(&fifo_in, 0);
     atomic_store(&fifo_out, 0);
     atomic_store(&primed, 0);
     seen_underruns = atomic_load(&underruns);
     seen_underrun_frames = atomic_load(&underrun_frames);
 #ifdef VOID_ANDROID_APP
-    pthread_mutex_lock(&device_lock);
-    stream_close();
     retry_at = retry_delay = 0;
     prefer_normal = stalls = 0;
     uint64_t pause = void_audio_pause_state();

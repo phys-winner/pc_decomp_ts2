@@ -23,7 +23,7 @@ def main():
     decoder = Cs(CS_ARCH_X86, CS_MODE_32)
     decoder.detail = True
     sites = {}
-    for path in (B.ROOT / 'generated').rglob('*.c'):
+    for path in (B.ROOT / 'generated/sims2-x86').rglob('*.c'):
         for address, mnemonic in re.findall(r'/\* 0x([0-9A-F]+): (fsincos|fptan|fpatan)\s+\*/', path.read_text()):
             sites.setdefault(mnemonic, int(address, 16))
     assert set(sites) == {'fsincos', 'fptan', 'fpatan'}, sites

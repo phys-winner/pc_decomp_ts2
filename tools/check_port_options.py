@@ -56,7 +56,7 @@ public class OptionsCheck {
  public static void main(String[] args)throws Exception{
   Context context=new Context(new java.io.File(args[0]));Launch launch=new Launch();LinearLayout content=new LinearLayout();
   java.util.List<Spec.Option> visible=new java.util.ArrayList<>(Spec.instance.options);
-  visible.removeIf(option->option.rendererSetting);
+  visible.removeIf(option->option.rendererSetting||option.launcherOnly);
   PortOptions.append(context,content,launch,null);assert content.children.size()==visible.size();
   int selections=0;
   for(int i=0;i<visible.size();i++){
@@ -117,13 +117,15 @@ def main():
     required = {'game_language', 'screen_resolution', 'frame_rate_limit', 'ui_fsr', 'render_aa', 'render_msaa', 'render_upscaler'}
     assert required <= by_key.keys()
     generated = '''package org.sims2.port.launcher;import java.util.*;class Spec {
-static class Option {String key,type,value;Object title;boolean arm64Only,rendererSetting;List<String> choices=new ArrayList<>();List<Object> choiceTitles=new ArrayList<>();}
+static class Option {String key,type,value;Object title;boolean arm64Only,rendererSetting,launcherOnly;List<String> choices=new ArrayList<>();List<Object> choiceTitles=new ArrayList<>();}
 static Spec instance=new Spec();List<Option> options=new ArrayList<>();static Spec get(android.content.Context c){return instance;}
 List<Option> options(String distribution){assert distribution.equals("legacy");return options;}Spec(){Option o;
 '''
     for option in options:
         assert option['type'] in ('choice', 'bool')
         generated += 'o=new Option();'
+        if option.get('launcherOnly'):
+            generated += 'o.launcherOnly=true;'
         if option.get('rendererSetting'):
             generated += 'o.rendererSetting=true;'
         for name in ('key', 'type', 'default'):

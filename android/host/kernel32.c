@@ -225,7 +225,11 @@ WINAPI_EXPORT(K32, FileTimeToLocalFileTime, 2)
 /* --------------------------------------------------------------- memory */
 WINAPI_EXPORT(K32, VirtualAlloc, 4)
 {
-    uint32_t r = void_vm_alloc(ARG(0), ARG(1), ARG(2), ARG(3));
+    /* This import owns the guest machine; host-only VM callers must not
+     * inspect the shared guest register file (e.g. a new host thread). */
+    uint32_t r = void_mem_diag_enabled
+        ? void_md_vm_alloc(ARG(0), ARG(1), ARG(2), ARG(3), __FILE__, __LINE__, g_cur_func)
+        : void_vm_alloc(ARG(0), ARG(1), ARG(2), ARG(3));
     VLOG("[void] VirtualAlloc(%08X, %08X, %X, %X) = %08X", ARG(0), ARG(1), ARG(2), ARG(3), r);
     return r;
 }

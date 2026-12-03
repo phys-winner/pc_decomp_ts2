@@ -478,6 +478,314 @@
   },
   "options": [
     {
+      "key": "pack_ep1",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "EP1",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "University",
+        "ru": "Университет"
+      }
+    },
+    {
+      "key": "pack_ep2",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "EP2",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "Nightlife",
+        "ru": "Ночная жизнь"
+      }
+    },
+    {
+      "key": "pack_ep3",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "EP3",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "Open for Business",
+        "ru": "Бизнес"
+      }
+    },
+    {
+      "key": "pack_ep4",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "EP4",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "Pets",
+        "ru": "Питомцы"
+      }
+    },
+    {
+      "key": "pack_ep5",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "EP5",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "Seasons",
+        "ru": "Времена года"
+      }
+    },
+    {
+      "key": "pack_ep6",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "EP6",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "Bon Voyage",
+        "ru": "Путешествия"
+      }
+    },
+    {
+      "key": "pack_ep7",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "EP7",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "FreeTime",
+        "ru": "Увлечения"
+      }
+    },
+    {
+      "key": "pack_ep8",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "EP8",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "Apartment Life",
+        "ru": "Переезд в квартиру"
+      }
+    },
+    {
+      "key": "pack_sp1",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "SP1",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "Family Fun Stuff",
+        "ru": "Для дома и семьи"
+      }
+    },
+    {
+      "key": "pack_sp2",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "SP2",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "Glamour Life Stuff",
+        "ru": "Гламурная жизнь"
+      }
+    },
+    {
+      "key": "pack_sp4",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "SP4",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "Celebration! Stuff",
+        "ru": "Торжества"
+      }
+    },
+    {
+      "key": "pack_sp5",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "SP5",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "H&M Fashion Stuff",
+        "ru": "Стиль H&M"
+      }
+    },
+    {
+      "key": "pack_sp6",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "SP6",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "Teen Style Stuff",
+        "ru": "Молодёжный стиль"
+      }
+    },
+    {
+      "key": "pack_sp7",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "1",
+      "launcherOnly": true,
+      "presentFolder": "SP7",
+      "groupTitle": {
+        "en": "Expansion and stuff packs",
+        "ru": "Дополнения и каталоги"
+      },
+      "groupHint": {
+        "en": "Takes effect at the next game start; saves that use objects from a disabled pack may show missing objects.",
+        "ru": "Изменения вступят в силу при следующем запуске игры; в сохранениях могут пропасть объекты из отключённых дополнений."
+      },
+      "title": {
+        "en": "Kitchen & Bath Interior Design Stuff",
+        "ru": "Кухня и ванная: Дизайн интерьеров"
+      }
+    },
+    {
       "key": "mali_g51_workaround",
       "type": "bool",
       "default": "1",

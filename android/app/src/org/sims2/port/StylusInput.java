@@ -93,10 +93,11 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
     private StylusInput(TouchLayer touch){
         this.touch=touch;slop=8*touch.getContext().getResources().getDisplayMetrics().density;
     }
-    static void attach(TouchLayer touch){
+    static StylusInput attach(TouchLayer touch){
         StylusInput stylus=new StylusInput(touch);
         touch.cancelStylus=stylus::cancel;
         touch.setOnTouchListener(stylus);touch.setOnHoverListener(stylus);
+        return stylus;
     }
 
     private static boolean stylus(MotionEvent e,int index){

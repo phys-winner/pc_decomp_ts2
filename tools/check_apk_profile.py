@@ -105,7 +105,7 @@ def check_package(base):
         elif tool == 'clang.exe':
             Path(args[-1]).write_bytes(b'unpacker')
 
-    def compress(library, bcj="arm64"):
+    def compress(library, bcj="arm64", low_memory=False):
         assert bcj == ('armthumb' if library == arm32 else 'arm64')
         data = library.read_bytes()
         packed = base / 'fixture.xz'

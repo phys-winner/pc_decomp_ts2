@@ -1,4 +1,5 @@
 """Check the real export wrapper against the documented 12-byte Win32 ABI."""
+import zig_build
 import ctypes as ct
 from _ctypes import FreeLibrary
 from pathlib import Path
@@ -53,7 +54,7 @@ API uint32_t invoke(void *mem, uint32_t *state)
 '''.replace('/* MACRO */',macro).replace('/* BODY */',body)
     with tempfile.TemporaryDirectory(prefix='cs-power-status-') as tmp:
         folder=Path(tmp);path=folder/'check.c';path.write_text(source);dll=folder/'check.dll'
-        subprocess.run(['zig','cc','-target','x86_64-windows-gnu','-shared','-O2','-Iandroid/runtime',str(path),'-o',str(dll)],cwd=ROOT,check=True,capture_output=True)
+        zig_build.run(['zig','cc','-target','x86_64-windows-gnu','-shared','-O2','-Iandroid/runtime',str(path),'-o',str(dll)],cwd=ROOT,check=True,capture_output=True)
         lib=ct.CDLL(str(dll));lib.invoke.argtypes=(ct.c_void_p,ct.POINTER(ct.c_uint32))
         try:
             for out in (0,0x200,0x201):

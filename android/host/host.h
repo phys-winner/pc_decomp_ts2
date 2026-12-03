@@ -97,12 +97,17 @@ int void_vm_readable(uint32_t address, uint32_t size);
 int void_vm_find(const uint8_t *pattern, uint32_t length, uint32_t *hits, int max);   /* debugging */
 /* The [mem] report (iostat.c): guest pages committed/reserved/resident, Win32 heap footprints. */
 void void_vm_stats(uint64_t *committed, uint64_t *reserved, uint64_t *resident);
+void void_heaptrack_dump(void);
 void void_heap_stats(uint64_t *footprint, uint64_t *peak, int *count, uint64_t *released);
+void void_heap_live_stats(uint64_t *live_bytes, uint64_t *live_blocks);
 /* ... and what the GLES renderer holds (d3d9_resource.c, d3d9_shader.c): live objects with
  * their estimated storage, linked programs and the time spent compiling and linking GLSL. */
 typedef struct {
     uint64_t textures, texture_bytes, surfaces, surface_bytes, buffers, buffer_bytes;
     uint64_t programs, links, link_ns, compiles, compile_ns;
+    uint64_t sampler_entries, sampler_creates, sampler_deletes, sampler_overflow;
+    uint64_t gles_program_entries, gles_stage_entries;
+    int native_renderer;
 } void_gpu_stats;
 void d3d_gpu_stats(void_gpu_stats *out);
 void d3d_shader_stats(uint64_t *programs, uint64_t *links, uint64_t *link_ns, uint64_t *compiles, uint64_t *compile_ns);
@@ -126,6 +131,30 @@ uint32_t void_process_heap(void);
 uint32_t void_galloc(uint32_t size);
 void void_gfree(uint32_t va);
 uint32_t void_gstrdup(const char *s);
+
+/* Optional occupancy diagnostics, enabled once before guest memory startup.
+ * Caller labels are compile-time file/line strings, independent of host ASLR. */
+extern int void_mem_diag_enabled;
+uint32_t void_md_galloc(uint32_t size, const char *file, unsigned line);
+uint32_t void_md_gstrdup(const char *s, const char *file, unsigned line);
+int void_md_heap_free(uint32_t heap, uint32_t block);
+uint32_t void_md_heap_realloc(uint32_t heap, uint32_t block, uint32_t size, int zero, int in_place);
+uint32_t void_md_vm_alloc(uint32_t address, uint32_t size, uint32_t type, uint32_t protect,
+    const char *file, unsigned line, uint32_t caller);
+uint32_t void_md_vm_map_file(int fd, uint64_t offset, uint32_t size, int writable, int shared,
+    const char *file, unsigned line, uint32_t caller);
+void d3d_mem_diag_dump(void);
+void d3d_rt_mem_diag_dump(void);
+void s2r_gles_mem_diag_dump(void);
+#ifndef VOID_MEM_DIAG_IMPL
+#define void_galloc(n) (void_mem_diag_enabled ? void_md_galloc((n), __FILE__, __LINE__) : void_galloc(n))
+#define void_gstrdup(s) (void_mem_diag_enabled ? void_md_gstrdup((s), __FILE__, __LINE__) : void_gstrdup(s))
+#define void_heap_free(h,b) (void_mem_diag_enabled ? void_md_heap_free((h),(b)) : void_heap_free((h),(b)))
+#define void_heap_realloc(h,b,n,z,i) (void_mem_diag_enabled ? void_md_heap_realloc((h),(b),(n),(z),(i)) : void_heap_realloc((h),(b),(n),(z),(i)))
+/* caller_func is a guest function entry, not an exact CALL fall-through. */
+#define void_vm_alloc(a,n,t,p) (void_mem_diag_enabled ? void_md_vm_alloc((a),(n),(t),(p),__FILE__,__LINE__,0) : void_vm_alloc((a),(n),(t),(p)))
+#define void_vm_map_file(f,o,n,w,s) (void_mem_diag_enabled ? void_md_vm_map_file((f),(o),(n),(w),(s),__FILE__,__LINE__,0) : void_vm_map_file((f),(o),(n),(w),(s)))
+#endif
 
 /* --------------------------------------------------------- guest strings */
 size_t void_gstrlen(uint32_t va);
@@ -340,6 +369,7 @@ void void_reg_seed_string(const char *path, const char *name, const char *text);
 void void_reg_seed_dword(const char *path, const char *name, uint32_t value);
 void void_reg_set_string(const char *path, const char *name, const char *text);
 void void_reg_set_dword(const char *path, const char *name, uint32_t value);
+void void_reg_remove_tree(const char *path);
 uint32_t s2_language_init(const char *data_dir);
 
 /* ---------------------------------------------------------------- files */
@@ -350,6 +380,7 @@ const char *void_data_dir(void);
 int void_files_init(const char *game_root, const char *data_root);
 /* Called with the guest machine held, after guest process detach. */
 int void_files_flush_on_exit(void);
+void void_files_neighborhood_save_result(int success);
 void void_files_flush_for_pause(void);
 void void_files_overlay(const char *dir);
 const char *void_overlay_path(const char *windows_path);

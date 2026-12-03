@@ -11,7 +11,8 @@ STUBS={
 'android/view/View.java':'''package android.view;public class View {public interface Click {void click(View v);}public Click listener;public void setOnClickListener(Click c){listener=c;}public void setForceDarkAllowed(boolean b){}public void press(){listener.click(this);}}''',
 'android/widget/Button.java':'''package android.widget;public class Button extends android.view.View {public String text;public Button(android.content.Context c){}public void setAllCaps(boolean b){}public void setTextColor(int c){}public void setText(String s){text=s;}}''',
 'android/widget/CheckBox.java':'''package android.widget;public class CheckBox extends Button {boolean checked;public CheckBox(android.content.Context c){super(c);}public void setChecked(boolean b){checked=b;}public boolean isChecked(){return checked;}public void press(){checked=!checked;super.press();}}''',
-'android/widget/LinearLayout.java':'''package android.widget;public class LinearLayout {public java.util.List<android.widget.Button> children=new java.util.ArrayList<>();public void addView(android.widget.Button b){children.add(b);}}''',
+'android/widget/LinearLayout.java':'''package android.widget;public class LinearLayout {public android.content.Context getContext(){return new android.content.Context();}public java.util.List<android.widget.Button> children=new java.util.ArrayList<>();public void addView(android.widget.Button b){children.add(b);}}''',
+'android/widget/TextView.java':'package android.widget;public class TextView extends Button {public TextView(android.content.Context c){super(c);}}',
 'android/widget/Toast.java':'package android.widget;public class Toast {public static final int LENGTH_LONG=1;public static Toast makeText(android.content.Context c,String s,int length){return new Toast();}public void show(){}}',
 'android/app/AlertDialog.java':'''package android.app;public class AlertDialog {
  public interface Click {void click(AlertDialog d,int which);}public static AlertDialog latest;public CharSequence message;public Click positive,negative,choice;public boolean dismissed;
@@ -24,7 +25,7 @@ STUBS={
   public AlertDialog create(){return d;}public AlertDialog show(){d.show();return d;}}
 }''',
 'org/sims2/port/R.java':'package org.sims2.port;public class R {public static class style {public static final int PortDialog=1;}public static class string {public static final int cancel=2,enable=3,settings_save_failed=4;}}',
-'org/sims2/port/launcher/Spec.java':'''package org.sims2.port.launcher;public class Spec {static Option fixture=new Option();public static Spec get(android.content.Context c){return new Spec();}public java.util.List<Option> options(String d){return java.util.Collections.singletonList(fixture);}public static class Option {boolean arm64Only,rendererSetting;String type="choice",key="adaptive_ui",title="Adaptive";java.util.List<String> choices=java.util.Arrays.asList("0","1"),choiceTitles=java.util.Arrays.asList("Off","On");}}''',
+'org/sims2/port/launcher/Spec.java':'''package org.sims2.port.launcher;public class Spec {static Option fixture=new Option();public static Spec get(android.content.Context c){return new Spec();}public java.util.List<Option> options(String d){return java.util.Collections.singletonList(fixture);}public static class Option {boolean arm64Only,rendererSetting,launcherOnly;String type="choice",key="adaptive_ui",title="Adaptive";java.util.List<String> choices=java.util.Arrays.asList("0","1"),choiceTitles=java.util.Arrays.asList("Off","On");}}''',
 'org/sims2/port/launcher/Launch.java':'package org.sims2.port.launcher;public class Launch {String distribution(){return "legacy";}static String option(android.content.Context c,Spec.Option o){return State.value;}}',
 'org/sims2/port/launcher/State.java':'package org.sims2.port.launcher;public class State {static final String CHOICES="choices";static int writes;static boolean fail;static String value="0";static String get(android.content.Context c,String file,String k,String fallback){return fallback;}static boolean put(android.content.Context c,String file,String k,String v){assert k.equals("option.adaptive_ui");if(fail)return false;writes++;value=v;return true;}}',
 'org/sims2/port/launcher/Texts.java':'package org.sims2.port.launcher;public class Texts {static final int OPTIONS=1,OK=2,CANCEL=3,CONTINUE=4,RENDERER=5,E_SAVE_OPTION=6;static String of(android.content.Context c,Object o){return o.toString();}static String t(android.content.Context c,int i){return "label";}}',
@@ -44,7 +45,7 @@ public class WarningCheck extends android.content.Context {
   assert State.writes==1&&State.value.equals("1")&&c.refreshes==1;
   c.selectOption(option,"0");assert State.writes==2&&State.value.equals("0");
   c.hooks.problem="unavailable";c.selectOption(option,"1");assert State.writes==2;c.hooks.problem=null;
-  android.widget.LinearLayout content=new android.widget.LinearLayout();PortOptions.append(c,content,new Launch());
+  android.widget.LinearLayout content=new android.widget.LinearLayout();PortOptions.append(c,content,new Launch(),null);
   android.widget.Button button=content.children.get(0);assert button.text.endsWith("Off");
   button.press();android.app.AlertDialog choices=android.app.AlertDialog.latest;choices.choice.click(choices,1);
   warning=android.app.AlertDialog.latest;assert choices.dismissed&&warning.message.equals("RED WARNING")&&State.writes==2;
@@ -55,7 +56,7 @@ public class WarningCheck extends android.content.Context {
   button.press();choices=android.app.AlertDialog.latest;choices.choice.click(choices,0);
   assert State.writes==4&&State.value.equals("0")&&button.text.endsWith("Off");
   option.type="bool";State.value="1";
-  content=new android.widget.LinearLayout();PortOptions.append(c,content,new Launch());
+  content=new android.widget.LinearLayout();PortOptions.append(c,content,new Launch(),null);
   android.widget.CheckBox checkbox=(android.widget.CheckBox)content.children.get(0);
   assert checkbox.isChecked();android.app.AlertDialog previous=android.app.AlertDialog.latest;
   checkbox.press();assert !checkbox.isChecked()&&State.value.equals("0")&&State.writes==5;

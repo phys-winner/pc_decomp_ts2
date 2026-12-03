@@ -33,7 +33,8 @@ static uint32_t void_call_guest_this(uint32_t va,uint32_t self,int n,const uint3
   if(atomic_load(&rot_block_stage)==2){atomic_store(&rot_blocked,1);while(!atomic_load(&rot_allow)){} }
   return 0x2000;
  }
- if(va==0xA067BE89){if(self!=0x1000||n)bad=102;return MEM32(0x1064)!=0;}
+ if(va==0xA067B182){if((self!=0x1000&&self!=0x3000)||n||args)bad=113;return 0;}
+ if(va==0xA067BE89){if((self!=0x1000&&self!=0x3000)||n||args)bad=102;return MEM32(self+0x64)!=0;}
  if(va==0xA078D60A){if(self!=0x1000||n)bad=103;atomic_fetch_add(&rot_adds,1);return atomic_fetch_add(&rot_refs,1)+1;}
  if(va==0xA078D8E9){if(self!=0x1000||n||atomic_load(&rot_refs)!=2)bad=104;atomic_fetch_add(&rot_releases,1);return atomic_fetch_add(&rot_refs,(unsigned)-1)-1;}
  if(va==0xA01C033D){if(self!=0x6000||n)bad=105;atomic_fetch_add(&rot_constructs,1);return 1;}

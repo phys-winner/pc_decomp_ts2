@@ -194,7 +194,7 @@ int main(void){
  reset();fixture_pick=0x2400;MEM32(0x24E8)|=0x200000;fixture_mouse_pick=0x2800;
  assert(touch_input_pick(0x1000,400,500)==0x2800);
  assert(touch_fling_apply(400,500,2,128,size,3,owner)&&wheels==240&&warps==1);
- fixture_mouse_pick=0x2000;assert(touch_input_pick(0x1000,400,500)==0x2400);
+ fixture_mouse_pick=0x2000;assert(touch_input_pick(0x1000,400,500)==0x2000); /* native button under the overlay */
  assert(!touch_fling_apply(400,500,2,128,size,3,owner)&&wheels==240&&warps==1);
  reset();fixture_pick=0x2800;fixture_flags=8|32;assert(touch_fling_apply(400,500,2,128,size,3,owner)&&pages==1&&!wheels);
  for(unsigned n=0;n<8;++n){

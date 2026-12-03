@@ -31,27 +31,30 @@ static uint32_t rgb24_clamp(int32_t v)
 
 /* 1 when this row was written here. 0 leaves every guest byte and the host
  * FP flags as they were, so the caller runs the lifted body. */
-static int rgb24_row(void)
+static int rgb24_row(int cs)
 {
+    const uint32_t scale = cs ? 0x011AB654u : 0xA0D9C79Cu;
+    const uint32_t first_table = cs ? 0x01405D98u : 0xA10518B0u;
     uint32_t self = g_ecx, sp = g_esp, in = MEM32(sp + 12);
     uint32_t n = MEM32(self + 0x68), x = MEM32(sp + 4), y = MEM32(sp + 8);
     const uint32_t frame = 0x60u;
+    if (cs && MEM32(sp) != RECOMP_RETADDR) return 0;
     if ((self | sp | in) & 3u || !n || n > 4096u || sp < frame || sp > UINT32_MAX - 16u ||
         self > UINT32_MAX - 128u || MEM32(self + 4) != 20u ||
         MEM32(self + 0x54) || MEM32(self + 0x10) || MEM32(self + 0x5C) ||
         (g_fpu_cw & 0x3Fu) != 0x3Fu || (g_fpu_cw & 0x300u) == 0x100u ||
-        MEM32(0xA0D9C79Cu) != 0x437F0000u) return 0;
+        MEM32(scale) != 0x437F0000u) return 0;
     uintptr_t fp = (uintptr_t)g_stp;
     if ((fp & 7u) || fp < (uintptr_t)(g_stbuf + 2) || fp > (uintptr_t)(g_stbuf + X87_WINDOW - 10)) return 0;
     int depth = X87_DEPTH(g_stp);
     if (depth < 0 || depth > 6) return 0;
     uint32_t table = MEM32(self + 0x34);
-    if (table != 0xA10518B0u && table != 0xA1051930u) return 0;
+    if (table != first_table && table != first_table + 128u) return 0;
     uint64_t start = (uint64_t)MEM32(self + 0x20) +
         (uint64_t)MEM32(self + 0x60) * x + (uint64_t)MEM32(self + 0x64) * y;
     if (start > UINT32_MAX - n * 3u || in > UINT32_MAX - n * 16u) return 0;
     uint32_t out = (uint32_t)start, bias = table + 4u * ((y & 3u) + 8u * (x & 3u));
-    uint32_t at[6] = { self, sp - frame, in, out, table, 0xA0D9C79Cu };
+    uint32_t at[6] = { self, sp - frame, in, out, table, scale };
     uint32_t bytes[6] = { 128, frame + 16u, n * 16u, n * 3u, 128, 4 };
     for (unsigned i = 0; i < 6; ++i)
         for (unsigned j = 0; j < i; ++j)
@@ -109,7 +112,7 @@ static int rgb24_row(void)
     }
 
     uint32_t _flag_k, _flag_a, _flag_b, _cf;
-    RECOMP_ENTER(0xA00390A6u);
+    RECOMP_ENTER(cs ? 0x00D89535u : 0xA00390A6u);
     (void)_flag_k; (void)_flag_a; (void)_flag_b; (void)_cf;
     for (uint32_t i = 0; i < n * 3u; ++i) MEM8(out + i) = packed[i];
 
@@ -157,6 +160,18 @@ static int rgb24_row(void)
 
 static void __attribute__((no_profile_instrument_function)) sims2_rgb24_row(void)
 {
-    if (!rgb24_row()) sub_A00390A6_lifted();
+    if (!rgb24_row(0)) sub_A00390A6_lifted();
 }
 void sub_A00390A6(void) __attribute__((alias("sims2_rgb24_row")));
+
+#ifdef VOID_HAS_CASTAWAY
+#include "sims2_cs_native_trace.h"
+
+void sub_00D89535_lifted(void);
+void sub_00D89535(void)
+{
+    static unsigned hits;
+    if (!rgb24_row(1)) sub_00D89535_lifted();
+    else cs_native_active(&hits, "rgb24");
+}
+#endif

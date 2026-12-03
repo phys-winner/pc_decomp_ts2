@@ -88,7 +88,7 @@ int s2_catalog_info(uint32_t);
 void s2_catalog_track(uint32_t);
 '''
     actual = function(touch, 'static int touch_live_hud_context(') + '\n' + touch[touch.index('static const uint32_t touch_swipe_ids'):touch.index('static int touch_swipe_group')] + '\n'.join(function(touch, signature) for signature in [
-        'static const char *touch_type(uint32_t object)\n{', 'static int touch_ui_button(', 'static int touch_swipe_group(', 'static int touch_swipe_owner(', 'static uint32_t touch_vertical_band(', 'static int touch_time_index(', 'static unsigned touch_time_state(', 'static uint32_t touch_time_band(', 'static int touch_swipe_apply(', 'static int touch_grid_proc(',
+        'static const char *touch_type(uint32_t object)\n{', 'static int touch_ui_button(', 'static int touch_swipe_group(', 'static int touch_swipe_owner(', 'static uint32_t touch_vertical_band(', 'static int touch_time_index(', 'static unsigned touch_time_state(', 'static uint32_t touch_time_band(', 'static int touch_swipe_apply(', 'static int touch_drag_proc(', 'static int touch_grid_proc(',
         'static uint32_t touch_bound_catalog_proc(', 'static uint32_t touch_town_catalog_proc(', 'static unsigned touch_widget(',
         'static int touch_grid_apply(', 'static int touch_catalog_apply('])
     actual = next(line for line in touch.splitlines() if line.startswith('enum { TOUCH_DRAG_FILTER')) + '\n' + actual

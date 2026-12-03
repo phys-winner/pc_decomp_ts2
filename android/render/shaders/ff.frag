@@ -214,9 +214,10 @@ vec4 ff_op(int op, vec4 a1, vec4 a2, vec4 t, vec4 diffuse, vec4 cur)
     if (op == 15) return a1 + a2 * (1.0 - t.a);
     if (op == 16) return mix(a2, a1, cur.a);
     if (op == 18) return a1 + vec4(a1.a) * a2;
-    if (op == 19) return vec4((a1 * a2).rgb, a1.a + a2.a);
+    /* COLOROP only. RGB gets +Arg1.alpha; ff_stage keeps ALPHAOP in .a. */
+    if (op == 19) return vec4(a1.rgb * a2.rgb + vec3(a1.a), 0.0);
     if (op == 20) return a1 + vec4(1.0 - a1.a) * a2;
-    if (op == 21) return vec4(((vec4(1.0) - a1) * a2).rgb, a1.a + a2.a);
+    if (op == 21) return vec4((vec3(1.0) - a1.rgb) * a2.rgb + vec3(a1.a), 0.0);
     if (op == 24) return vec4(clamp(dot(a1.rgb - 0.5, a2.rgb - 0.5) * 4.0, 0.0, 1.0));
     return a1 * a2;
 }

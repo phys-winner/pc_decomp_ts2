@@ -34,6 +34,8 @@ static void void_end_modal_messages(unsigned previous) {
     assert(modal_message_depth == previous + 1);
     modal_message_depth = previous;
 }
+static int s2_is_castaway(void) { return 0; }
+static const char *s2_profile_game_name(void) { return "The Sims 2"; }
 #include "../android/host/sims2_settings.c"
 void s2_touch_reset_camera(void) {}
 int s2_loading_animations(void) { return 1; }

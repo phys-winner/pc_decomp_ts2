@@ -364,8 +364,6 @@ WINAPI_EXPORT(DBG, MiniDumpWriteDump, 7)
 /* ================================================================== gdi32 */
 #define GDI "gdi32.dll"
 WINAPI_EXPORT(GDI, GetStockObject, 1) { return 0x00050000u + (ARG(0) & 0xFFu); }
-WINAPI_EXPORT(GDI, DeleteObject, 1) { return 1; }
-WINAPI_EXPORT(GDI, SelectObject, 2) { return 0x00050010u; }
 WINAPI_EXPORT(GDI, SetBkColor, 2) { return 0xFFFFFFu; }
 WINAPI_EXPORT(GDI, SetTextColor, 2) { return 0; }
 WINAPI_EXPORT(GDI, SetBkMode, 2) { return 1; }
@@ -399,13 +397,35 @@ WINAPI_EXPORT(GDI, GetTextExtentExPointW, 7)
 }
 
 /* ------------------------------------------------- gdi32 for Sims 2 */
-/* Device contexts are opaque; the screen is the main window's surface.
+/* Memory DCs track their selected bitmap; the screen is the main window's surface.
  * Bitmaps (CreateDIBSection / CreateCompatibleBitmap) are host records with
  * guest-visible bits, enough for GetObject / GetDIBits / SetDIBits round
  * trips (cursor images, thumbnails). */
-typedef struct { int w, h, bpp; uint32_t bits, stride; int alive; } gdi_bitmap;
+typedef struct { int w, h, bpp; uint32_t bits, stride, dc; int alive; } gdi_bitmap;
 static gdi_bitmap gdi_bitmaps[256];
 #define GDI_BITMAP_BASE 0x000B0000u
+#define GDI_DC_BASE 0x000C0000u
+/* Immortal default bitmap, distinct from all stock font/brush/palette handles. */
+#define GDI_DEFAULT_BITMAP 0x000D0000u
+typedef struct { uint32_t bitmap; int alive, memory; } gdi_dc;
+static gdi_dc gdi_dcs[256];
+
+static gdi_dc *gdi_dc_get(uint32_t h)
+{
+    if (h < GDI_DC_BASE || h >= GDI_DC_BASE + 256u) return NULL;
+    gdi_dc *dc = &gdi_dcs[h - GDI_DC_BASE];
+    return dc->alive ? dc : NULL;
+}
+
+static uint32_t gdi_dc_new(int memory)
+{
+    for (uint32_t i = 0; i < 256; ++i) {
+        if (gdi_dcs[i].alive) continue;
+        gdi_dcs[i] = (gdi_dc){GDI_DEFAULT_BITMAP, 1, memory};
+        return GDI_DC_BASE + i;
+    }
+    return 0;
+}
 
 static gdi_bitmap *gdi_bitmap_get(uint32_t h)
 {
@@ -434,9 +454,51 @@ static uint32_t gdi_bitmap_new(int w, int h, int bpp)
     return 0;
 }
 
-WINAPI_EXPORT(GDI, CreateDCA, 4) { return 0x00040002u; }
-WINAPI_EXPORT(GDI, CreateCompatibleDC, 1) { return 0x00040003u; }
-WINAPI_EXPORT(GDI, DeleteDC, 1) { return 1; }
+WINAPI_EXPORT(GDI, DeleteObject, 1)
+{
+    uint32_t handle = ARG(0);
+    if (handle >= GDI_BITMAP_BASE && handle < GDI_BITMAP_BASE + 256u) {
+        gdi_bitmap *b = gdi_bitmap_get(handle);
+        /* A selected bitmap remains valid until deselected and deleted again. */
+        if (!b || b->dc) return 0;
+        if (!void_heap_free(void_process_heap(), b->bits)) return 0;
+        memset(b, 0, sizeof *b);
+        return 1;
+    }
+    return handle != 0; /* Other GDI objects remain stock/opaque handles. */
+}
+
+WINAPI_EXPORT(GDI, SelectObject, 2)
+{
+    uint32_t handle = ARG(1);
+    if (handle == GDI_DEFAULT_BITMAP ||
+        (handle >= GDI_BITMAP_BASE && handle < GDI_BITMAP_BASE + 256u)) {
+        gdi_dc *dc = gdi_dc_get(ARG(0));
+        gdi_bitmap *b = gdi_bitmap_get(handle);
+        if (!dc || !dc->memory || (handle != GDI_DEFAULT_BITMAP && !b)) return 0;
+        if (b && b->dc && b->dc != ARG(0)) return 0; /* Only one memory DC. */
+        uint32_t previous = dc->bitmap;
+        gdi_bitmap *old = gdi_bitmap_get(previous);
+        if (old) old->dc = 0;
+        dc->bitmap = handle;
+        if (b) b->dc = ARG(0);
+        return previous;
+    }
+    return 0x00050010u; /* Fonts/brushes do not replace the bitmap. */
+}
+
+WINAPI_EXPORT(GDI, CreateDCA, 4) { return gdi_dc_new(0); }
+WINAPI_EXPORT(GDI, CreateCompatibleDC, 1) { return gdi_dc_new(1); }
+WINAPI_EXPORT(GDI, DeleteDC, 1)
+{
+    gdi_dc *dc = gdi_dc_get(ARG(0));
+    if (!dc) return 0;
+    /* Deleting a DC deselects its bitmap; ownership stays with the caller. */
+    gdi_bitmap *b = gdi_bitmap_get(dc->bitmap);
+    if (b) b->dc = 0;
+    memset(dc, 0, sizeof *dc);
+    return 1;
+}
 WINAPI_EXPORT(GDI, CreateSolidBrush, 1) { return 0x00090000u | (ARG(0) & 0xFFFFu); }
 WINAPI_EXPORT(GDI, GetDCOrgEx, 2) { MEM32(ARG(1)) = 0; MEM32(ARG(1) + 4) = 0; return 1; }
 WINAPI_EXPORT(GDI, GetClipBox, 2)

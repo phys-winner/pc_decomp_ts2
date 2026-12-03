@@ -68,7 +68,7 @@ static uint32_t void_call_guest_this(uint32_t va,uint32_t self,int count,const u
     actual = ''.join(function(source, signature) for signature in (
         'static const char *touch_type(uint32_t object)\n{',
         'static int touch_ui_button(',
-        'static int touch_grid_proc(', 'static uint32_t touch_bound_catalog_proc(',
+        'static int touch_drag_proc(', 'static int touch_grid_proc(', 'static uint32_t touch_bound_catalog_proc(',
         'static uint32_t touch_cas_grid_proc(',
         'static unsigned touch_widget(',
         'static int touch_cas_grid_apply(', 'static int touch_grid_apply(', 'static int touch_catalog_apply('))

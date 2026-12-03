@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
@@ -66,64 +67,9 @@ void void_regs_load(const void_regs *r)
 }
 
 /* --------------------------------------------------------------- logging */
-static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
-static FILE *log_file;
-static atomic_int log_in_signal;
-
-void void_log_open(const char *path)
-{
-    pthread_mutex_lock(&log_lock);
-    if (log_file) fclose(log_file);
-    /* SessionLog begins and rotates Android sessions before the native host starts. */
-    log_file = path ? fopen(path,
-#ifdef VOID_ANDROID_APP
-        "a"
-#else
-        "w"
-#endif
-    ) : NULL;
-    if (log_file) setvbuf(log_file, NULL, _IOLBF, 0);
-    pthread_mutex_unlock(&log_lock);
-}
-
-static void log_va(const char *fmt, va_list ap)
-{
-    char line[2048];
-    vsnprintf(line, sizeof line, fmt, ap);
-    if (atomic_load_explicit(&log_in_signal, memory_order_relaxed)) {
-        /* A faulting thread may already own the log mutex or stdio's lock. */
-        size_t length = strlen(line);
-        line[length++] = '\n';
-        ssize_t written = write(STDERR_FILENO, line, length);
-        if (log_file) written = write(fileno(log_file), line, length);
-        (void)written;
-        return;
-    }
-    pthread_mutex_lock(&log_lock);
-    fprintf(stderr, "%s\n", line);
-    if (log_file) fprintf(log_file, "%s\n", line);
-#ifdef __ANDROID__
-    __android_log_write(ANDROID_LOG_INFO, "Sims2", line);
-#endif
-    pthread_mutex_unlock(&log_lock);
-}
-
-void void_log(const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    log_va(fmt, ap);
-    va_end(ap);
-}
-
-void void_log_flush(void)
-{
-    if (atomic_load_explicit(&log_in_signal, memory_order_relaxed)) return;
-    pthread_mutex_lock(&log_lock);
-    fflush(stderr);
-    if (log_file) fflush(log_file);
-    pthread_mutex_unlock(&log_lock);
-}
+/* log_in_signal is set from the host signal handler in this file. The queue lives in log_queue.inc. */
+static int log_in_signal;
+#include "log_queue.inc"
 
 /* ------------------------------------------------------------- dispatch */
 typedef struct { uint32_t va; void_fn fn; } slot_t;
@@ -555,7 +501,7 @@ static void on_signal(int signo, siginfo_t *info, void *context)
 {
     (void)context;
     port_crash_marker_signal(crash_marker, signo);   /* one pwrite, before anything that can fault again */
-    atomic_store_explicit(&log_in_signal, 1, memory_order_relaxed);
+    __atomic_store_n(&log_in_signal, 1, __ATOMIC_RELAXED);
     uintptr_t fault = (uintptr_t)info->si_addr;
     char where[96] = "";
     uint32_t guest_va = 0;

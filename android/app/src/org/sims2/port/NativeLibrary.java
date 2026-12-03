@@ -33,12 +33,30 @@ final class NativeLibrary {
     /** Whether lib<library>.so must be unpacked before it can load: the first start of a build. */
     static boolean needsUnpack(Context context, String library) {
         String file = "lib" + library + ".so";
-        if (new File(context.getFilesDir(), file).isFile()) return false;
+        if (developmentLibrary(context, file) != null) return false;
         String[] entry = entry(context.getAssets(), file);
         if (entry == null) return false;
         File dir = new File(context.getFilesDir(), "native");
         return new File(dir, file).length() != Long.parseLong(entry[1])
             || !entry[2].equals(read(new File(dir, file + ".sha256")).trim());
+    }
+
+    /** Overrides from before an APK update must never silently replace its packed engine. */
+    private static synchronized File developmentLibrary(Context context, String name) {
+        File dev = new File(context.getFilesDir(), name);
+        if (!dev.isFile()) return null;
+        boolean debug = (context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        try {
+            long updated = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).lastUpdateTime;
+            if (debug || dev.lastModified() > updated) return dev;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            if (debug) return dev;
+        }
+        File stale = new File(dev.getPath() + ".stale");
+        boolean renamed = dev.renameTo(stale);
+        android.util.Log.i("Sims2", "native: stale development engine " + dev.getName()
+            + (renamed ? " renamed to " + stale.getName() : " ignored (rename failed)"));
+        return null;
     }
 
     private static String assetDirectory() {
@@ -68,8 +86,8 @@ final class NativeLibrary {
     /** The file System.load will open, or null when the library is in the APK's lib folder. */
     static File prepare(Context context, String library) throws IOException {
         String file = "lib" + library + ".so";
-        File dev = new File(context.getFilesDir(), file);
-        if (dev.isFile()) return dev;
+        File dev = developmentLibrary(context, file);
+        if (dev != null) return dev;
         String[] entry = entry(context.getAssets(), file);
         if (entry == null) return null;
         long size = Long.parseLong(entry[1]);

@@ -20,13 +20,32 @@ from unicorn import arm64_const as A, x86_const as X
 import build_android as B
 
 ROOT = Path(__file__).resolve().parents[1]
+CS = '--castaway' in sys.argv
+SCALE = 0x011AB654 if CS else 0xA0D9C79C
+TABLE = 0x01405D98 if CS else 0xA10518B0
+SECOND_TABLE = TABLE + 128
+RGB24 = 0x00D89535 if CS else 0xA00390A6
+DIFFUSE = 0x00D894C3 if CS else 0xA0039034
+chunk = 'castaway-x86/castaway_00D88000.c' if CS else 'sims2-x86/sims2_A0038000.c'
+exe = Path('C:/Games/The Sims 2/Castaway Stories/TSBin/SimsCS.exe') if CS else ROOT/'generated/input/Sims2EP9.exe'
+if CS:
+    import hashlib
+    assert hashlib.sha256(exe.read_bytes()).hexdigest() == 'cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081'
 SMALL_YIELD = '--small-yield' in sys.argv
 OUT = ROOT / 'build/test/rgb24-native'
+if CS:
+    OUT = OUT / 'castaway'
 if SMALL_YIELD:
     OUT = OUT / 'small-yield'
 OUT.mkdir(parents=True, exist_ok=True)
-generated = (ROOT / 'generated/sims2-x86/sims2_A0038000.c').read_text(encoding='utf-8')
+generated = (ROOT / 'generated'/chunk).read_text(encoding='utf-8')
 
+
+# Label the extracted CS bodies with the harness's stable reference names.
+if CS:
+    for legacy, cs_entry in (('A00390A6','00D89535'), ('A0039752','00D89BE1'), ('A003AA9F','00D8AF2E'),
+                             ('A0039034','00D894C3'), ('A00377E3','00D87C93'), ('A0038D18','00D891A7')):
+        generated = generated.replace('sub_' + cs_entry, 'sub_' + legacy)
 
 def body(name):
     begin = generated.index('void sub_' + name + '(void) {')
@@ -62,7 +81,7 @@ void reference_A00390A6(void);
 void sub_A00390A6_lifted(void) { ++fallback_calls; reference_A00390A6(); }
 ''' + f'#include "{(ROOT / "android/host/sims2_rgb24.c").as_posix()}"\n' + r'''
 uint32_t check(uint32_t mode) {
-    if (mode == 1) return rgb24_row();
+    if (mode == 1) return rgb24_row(CHECK_CS);
     sub_A00390A6();
     return recomp_eflags(g_flag_k, g_flag_a, g_flag_b, g_flag_cf, 1);
 }
@@ -71,6 +90,18 @@ binary = OUT / 'check.elf'
 command = [str(B.CLANG), *B.COMMON, '-O2', '-fno-builtin', '-fno-stack-protector', '-nostdlib',
            '-DRECOMP_TRACE', '-Iandroid/runtime', '-Iandroid/host',
            '-Wl,--gc-sections,-e,check', str(source), str(reference), '-o', str(binary)]
+command.insert(1, '-DCHECK_CS=' + str(int(CS)))
+if CS:
+    command[1:1] = ['-DVOID_HAS_CASTAWAY', '-mno-outline-atomics']
+    harness = source.read_text()
+    harness = harness.replace('recomp_machine_t g_m;', 'void void_log(const char *fmt, ...) {}\nrecomp_machine_t g_m;')
+    harness += """
+uint32_t g_icall_trace_idx, g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
+recomp_func_t void_resolve(uint32_t va) { __builtin_trap(); }
+"""
+    for legacy, cs_entry in (('A00390A6','00D89535'), ('A0039752','00D89BE1'), ('A003AA9F','00D8AF2E')):
+        harness = harness.replace('sub_' + legacy, 'sub_' + cs_entry)
+    source.write_text(harness)
 if SMALL_YIELD:
     command.insert(1, '-DRECOMP_YIELD_EVERY=1')
 build = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
@@ -79,7 +110,7 @@ assert build.returncode == 0, build.stderr
 assert not build.stderr.strip(), build.stderr
 elf = ELFFile(io.BytesIO(binary.read_bytes()))
 symbols = {s.name: s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()}
-base, guest, native_stack, stop = 0x10000000, 0x2000000000, 0x50000000, 0x60000000
+base, guest, native_stack, stop = 0x10000000, 0x2000000000, 0x50000000, (0xDEAD0000 if CS else 0x60000000)
 arm = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
 arm.mem_map(base, 0x200000)
 arm.mem_map(guest + 0x10000, 0x2F0000)
@@ -93,7 +124,7 @@ if rel:
     for r in rel.iter_relocations():
         assert r['r_info_type'] == 1027, r['r_info_type']
         arm.mem_write(base + r['r_offset'], struct.pack('<Q', base + r['r_addend']))
-pe = pefile.PE(str(ROOT / 'generated/input/Sims2EP9.exe'), fast_load=True)
+pe = pefile.PE(str(exe), fast_load=True)
 image = pe.get_memory_mapped_image()
 imagebase = pe.OPTIONAL_HEADER.ImageBase
 x86 = Uc(UC_ARCH_X86, UC_MODE_32)
@@ -104,7 +135,7 @@ x86.mem_map(0x10000, 0x2F0000)
 x86.mem_map(stop, 0x1000)
 regs = [X.UC_X86_REG_EAX, X.UC_X86_REG_ECX, X.UC_X86_REG_EDX, X.UC_X86_REG_ESP,
         X.UC_X86_REG_EBX, X.UC_X86_REG_ESI, X.UC_X86_REG_EDI, X.UC_X86_REG_EBP]
-rng = random.Random(0xA00390A6)
+rng = random.Random(RGB24)
 cases = pixels_checked = rejections = fast_rows = fallback_rows = 0
 fell_back = []
 rejected = []
@@ -155,7 +186,7 @@ def fp_reg(uc, index):
     return ext_bits(mant, exp), mant, exp
 
 
-def compare(values, *, x=0, y=0, cw=0x37F, table=0xA10518B0, fpcr=0, expected_fast=True,
+def compare(values, *, x=0, y=0, cw=0x37F, table=TABLE, fpcr=0, expected_fast=True,
             alias=None, label='', try_reject=False, field=None, strides=(0, 0), live=0,
             backedges=0, hook=False, bias_override=None, out_delta=0, align=None,
             diffusion=None, table_bytes=None, loose_x87=False):
@@ -173,7 +204,7 @@ def compare(values, *, x=0, y=0, cw=0x37F, table=0xA10518B0, fpcr=0, expected_fa
     elif alias == 'bias_output':
         out = table
     elif alias == 'scale_output':
-        out = 0xA0D9C79C
+        out = SCALE
     elif alias == 'input_stack':
         inp = sp - 64
     if align == 'self':
@@ -204,16 +235,16 @@ def compare(values, *, x=0, y=0, cw=0x37F, table=0xA10518B0, fpcr=0, expected_fa
     if table_bytes is not None:
         regions.append((table, len(table_bytes)))
     for uc, offset in ((x86, 0), (arm, guest)):
-        for t in (0xA10518B0, 0xA1051930):
+        for t in (TABLE, SECOND_TABLE):
             uc.mem_write(t + offset, image[t - imagebase:t - imagebase + 128])
-        uc.mem_write(0xA0D9C79C + offset, image[0xA0D9C79C - imagebase:0xA0D9C7A0 - imagebase])
+        uc.mem_write(SCALE + offset, image[SCALE - imagebase:(SCALE+4) - imagebase])
         uc.mem_write(out - 32 + offset, output)
         uc.mem_write(self + offset, bytes(obj))
         uc.mem_write(sp - below + offset, stack)
         if payload:
             uc.mem_write(inp + offset, payload)
         if alias == 'scale_output':
-            uc.mem_write(0xA0D9C79C + offset, image[0xA0D9C79C - imagebase:0xA0D9C7A0 - imagebase])
+            uc.mem_write(SCALE + offset, image[SCALE - imagebase:(SCALE+4) - imagebase])
         if bias_override is not None:
             uc.mem_write(table + 4 * ((y & 3) + 8 * (x & 3)) + offset, raw(bias_override))
         if diffusion is not None:
@@ -283,7 +314,7 @@ def compare(values, *, x=0, y=0, cw=0x37F, table=0xA10518B0, fpcr=0, expected_fa
         return
     arm.reg_write(A.UC_ARM64_REG_X0, 0)
     try:
-        x86.emu_start(0xA00390A6, stop, count=50_000_000)
+        x86.emu_start(RGB24, stop, count=50_000_000)
         arm.emu_start(base + symbols['check'], stop, count=50_000_000)
     except Exception as error:
         raise AssertionError((label, 'emulation', error)) from error
@@ -340,9 +371,9 @@ def compare(values, *, x=0, y=0, cw=0x37F, table=0xA10518B0, fpcr=0, expected_fa
     calls = struct.unpack('<I', arm.mem_read(base + symbols['fallback_calls'], 4))[0]
     trace_n = struct.unpack('<I', arm.mem_read(base + symbols['g_enter_idx'], 4))[0]
     trace = struct.unpack('<2I', arm.mem_read(base + symbols['g_enter_trace'], 8))
-    assert trace[0] == 0xA00390A6, (label, 'entry trace VA', hex(trace[0]))
+    assert trace[0] == RGB24, (label, 'entry trace VA', hex(trace[0]))
     if loose_x87:
-        assert trace_n == 2 and trace[1] == 0xA0039034, (label, 'diffusion trace', trace_n, hex(trace[1]))
+        assert trace_n == 2 and trace[1] == DIFFUSE, (label, 'diffusion trace', trace_n, hex(trace[1]))
     else:
         assert trace_n == 1, (label, 'entry trace count', trace_n)
     assert bool(calls) != expected_fast, (label, 'guard', calls)
@@ -404,7 +435,7 @@ if __name__ == '__main__':
     compare([(0, 0x33800000, bits(1.0), 0x7FC00001)], label='zero tiny one, unread NaN')
     print(f'smoke ok, {cases} cases', flush=True)
 
-    for table in (0xA10518B0, 0xA1051930):
+    for table in (TABLE, SECOND_TABLE):
         for x_low in range(4):
             for y_low in range(4):
                 for pc in (0, 0x200, 0x300):
@@ -420,7 +451,7 @@ if __name__ == '__main__':
         row = [rand_pixel(rng) for _ in range(width)]
         compare(row, x=width & 1, y=0xA1000000 | (width & 3),
                 cw=(0x7F, 0x27F, 0x37F)[width % 3] | ((0, 0xC00)[width & 1]),
-                table=(0xA10518B0, 0xA1051930)[width & 1],
+                table=(TABLE, SECOND_TABLE)[width & 1],
                 fpcr=(0, 0x400000, 0x800000, 0xC00000)[width & 3],
                 out_delta=width % 8,
                 label=f'width {width}')
@@ -433,7 +464,7 @@ if __name__ == '__main__':
         compare(row, x=rng.randrange(4) | (0x10000 if i & 1 else 0),
                 y=(0xCAFE0000 if i & 2 else 0) | rng.randrange(4),
                 cw=rng.choice((0x7F, 0x27F, 0x37F, 0xC7F, 0xE7F, 0xF7F)),
-                table=rng.choice((0xA10518B0, 0xA1051930)),
+                table=rng.choice((TABLE, SECOND_TABLE)),
                 fpcr=rng.choice((0, 0x400000, 0x800000, 0xC00000)),
                 out_delta=i % 8,
                 label=f'random {i}')
@@ -473,7 +504,7 @@ if __name__ == '__main__':
     compare(nonzero_b, backedges=65534, hook=True, label='yield one edge still fits')
     compare(zero_b, backedges=65534, hook=False, label='null hook counts both edges')
     compare(nonzero_b * 3, backedges=23, x=1, label='backedge count backward')
-    compare([(bits(0.5), bits(0.25), 0, 0), (bits(0.5),) * 4], y=1, table=0xA1051930,
+    compare([(bits(0.5), bits(0.25), 0, 0), (bits(0.5),) * 4], y=1, table=SECOND_TABLE,
             label='mixed zero blue')
 
     # Values the guard refuses. Exact sums agree in every host rounding mode;
@@ -501,7 +532,7 @@ if __name__ == '__main__':
     compare([(bits(0.2), bits(0.4), bits(0.6), 0)], diffusion=messy, loose_x87=True,
             expected_fast=False, fpcr=0xC00000, cw=0x37F, label='diffusion inexact host chop')
 
-    copied = image[0xA1051930 - imagebase:0xA1051930 - imagebase + 128]
+    copied = image[SECOND_TABLE - imagebase:SECOND_TABLE - imagebase + 128]
     compare([rand_pixel(rng) for _ in range(5)], table=0x190000, table_bytes=copied,
             expected_fast=False, fpcr=0xC00000, label='wrong table address, real dither bytes')
 
@@ -511,7 +542,7 @@ if __name__ == '__main__':
         boundary += [(v, v, v, 0) for v in (mid - 1, mid, mid + 1)]
     for pix in boundary:
         assert pixel_ok(pix), hex(pix[0])
-    for table in (0xA10518B0, 0xA1051930):
+    for table in (TABLE, SECOND_TABLE):
         for x in (0, 1):
             for y in range(4):
                 for pc in (0, 0x200, 0x300):
@@ -522,11 +553,11 @@ if __name__ == '__main__':
     row = [(a, b, c, 0) for a in specials for b in (0, bits(1.0), 0x33800000) for c in (0, bits(0.5), bits(1.0))]
     for y in range(4):
         for x in (0, 1):
-            compare(row, x=x, y=y | 0x55000000, table=0xA1051930, label=f'endpoints {x} {y}')
+            compare(row, x=x, y=y | 0x55000000, table=SECOND_TABLE, label=f'endpoints {x} {y}')
 
     print(f'PASS original-x86/actual-ARM64 R8G8B8: {cases} cases, {pixels_checked} pixels, '
           f'{fast_rows} fast rows, {fallback_rows} lifted compares, {rejections} no-effect rejections')
-    small = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--small-yield'],
+    small = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--small-yield'] + (['--castaway'] if CS else []),
                            cwd=ROOT, capture_output=True, text=True)
     (OUT / 'small-yield.txt').write_text(small.stdout + small.stderr, encoding='utf-8')
     assert small.returncode == 0, small.stdout + small.stderr

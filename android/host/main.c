@@ -4,6 +4,8 @@
 #define _GNU_SOURCE
 #include "readcache.h"
 #include "host.h"
+#include "sims2_packs.h"
+#include "dircache.h"
 #include "input.h"
 #include "iostat.h"
 #include "sims2_settings.h"
@@ -34,6 +36,7 @@ void void_process_exit(uint32_t code, int run_detach)
     }
     if (!void_files_flush_on_exit() && run_detach && !code) code = 74;
     void_registry_flush();
+    void_heaptrack_dump();
     void_android_game_exited((int)code);
     void_log("[void] process exit %u", code);
     void_log_flush();
@@ -68,10 +71,11 @@ static const char *packs[][2] = {
 
 static int pack_present(const char *folder)
 {
+    if (!pack_enabled(folder)) return 0;
     char path[1200];
     snprintf(path, sizeof path, "%s/%s/TSData", void_root_dir(), folder);
     struct stat st;
-    return !stat(path, &st) && S_ISDIR(st.st_mode);
+    return !dircache_stat(path, &st) && S_ISDIR(st.st_mode);
 }
 
 static void seed_registry(uint32_t language)
@@ -89,12 +93,22 @@ static void seed_registry(uint32_t language)
         return;
     }
     char key[512], value[512], installed[1024] = "";
+    char enabled[128] = "Base", disabled[128] = "";
     for (size_t i = 0; i < sizeof packs / sizeof packs[0]; ++i) {
-        if (!pack_present(packs[i][1])) continue;
+        char *list = pack_enabled(packs[i][1]) ? enabled : disabled;
+        size_t n = strlen(list);
+        snprintf(list + n, 128 - n, "%s%s", n ? "," : "", packs[i][1]);
+    }
+    void_log("[packs] enabled=%s disabled=%s", enabled, *disabled ? disabled : "none");
+    for (size_t i = 0; i < sizeof packs / sizeof packs[0]; ++i) {
         snprintf(key, sizeof key, "%s\\%s", UC_KEY, packs[i][0]);
+        if (!pack_present(packs[i][1])) {
+            void_reg_remove_tree(key);
+            continue;
+        }
         snprintf(value, sizeof value, "C:\\Games\\The Sims 2 Legacy\\%s", packs[i][1]);
         void_reg_set_string(key, "path", value);
-        void_reg_seed_dword(key, "Installed", 1);
+        void_reg_set_dword(key, "Installed", 1);
         if (!strcmp(packs[i][0], "Sims2EP9.exe"))
             void_reg_seed_string(key, "Game Registry", "Electronic Arts\\The Sims 2 Ultimate Collection 25");
         size_t n = strlen(installed);

@@ -206,6 +206,10 @@ static void run_event(const script_event *e)
     } else if (!strcmp(e->action, "quit")) {
         void_log("[script] quit");
         write_profile();
+        if (void_heaptrack_enabled) {
+            void_heaptrack_dump();
+            void_log_flush();
+        }
         _exit(0);
     } else {
         void_log("[script] unknown action '%s'", e->action);

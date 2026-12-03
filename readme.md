@@ -79,6 +79,11 @@ $env:PORT_LAUNCHER = 'android/launcher'
 python tools/build_game_apk.py --abi both --skip-native --library-arm64 build/castaway/native-arm64/libsims2.so --library-arm32 build/castaway/native-arm32/libsims2.so
 ```
 
+`--jobs 1` also limits the native linker to one thread. The APK builder's
+`--low-memory` mode hashes and compresses engines with bounded buffers, one
+XZ stream at a time and a dictionary capped at 16 MiB. It keeps the same
+unpacked engine bytes and independent chunk format; the APK size can differ.
+
 ### Running the development engine without a phone
 
 Linux x86-64 (including WSL) can run the same statically recompiled functions

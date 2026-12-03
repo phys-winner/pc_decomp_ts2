@@ -16,11 +16,13 @@
  *
  * tools/build_android.py calls s2_normal_map_row at the loop's entry with the
  * registers published. It computes the row with the lifted code's arithmetic
- * (x87 as double in the same order, fstp roundings, the lifter's fdivp/fdivrp
+ * (x87 as double in the same order, fstp roundings, the lifter's fdivrp
  * divide-by-zero rule, the SSE2 normalize in float with rsqrtss as
- * 1/sqrtf), then leaves what the loop leaves: the frame's locals, the callee
- * frame of the last normalize call, the x87 slots under the stack top and the
- * SSE registers of that call, the scratch registers and the back-edge count.
+ * 1/sqrtf). A zero sample count is the original fdivp, not the lifter's
+ * keep-the-dividend rule. It then leaves what the loop leaves: the frame's
+ * locals, the callee frame of the last normalize call, the x87 slots under the
+ * stack top and the SSE registers of that call, the scratch registers and the
+ * back-edge count.
  * Anything it does not recognise returns 0 and the lifted loop runs. */
 #include "host.h"
 #ifdef __ANDROID__
@@ -50,15 +52,24 @@ typedef struct {
 
 static inline uint32_t nm_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 
-/* The lifted fdivp by the sample count: 0 leaves the dividend (the lifter's
- * rule), 2 and 4 scale by an exact power of two (the same single rounding as
- * the division), 3 divides. */
+/* fdivp by the sample count. 1 skips the division. 2 and 4 scale by an exact
+ * power of two (one rounding, same as the division). 3 divides. 0 is a masked
+ * x87 invalid operation: the exe's fstp of that indefinite is float 0xFFC00000,
+ * and the SSE2 normalize then stores a zero vector. The lifter would have kept
+ * the dividend instead. */
 static inline double nm_average(double v, int count)
 {
     if (count == 4) return v * 0.25;
     if (count == 2) return v * 0.5;
     if (count == 3) return v / 3.0;
-    return v;   /* 1: no division; 0: the lifter keeps the dividend */
+    if (count == 0) {
+        float indef;
+        uint32_t bits = 0xFFC00000u;
+        memcpy(&indef, &bits, 4);
+        (void)v;
+        return (double)indef;
+    }
+    return v;
 }
 
 /* One texel; `record` (constant at each call) keeps the state the loop leaves. */
@@ -263,10 +274,18 @@ static int nm_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t bn)
 
 static void nm_store(uint32_t address, float value) { MEM32(address) = nm_bits(value); }
 
-static int nm_run(int may_yield)
+static int nm_run(int may_yield, int cs)
 {
     static int checked, usable, logged;
-    if (!checked) {
+    if (cs) {
+        uint32_t target = MEM32(0x013FEC34u);
+        if (target != 0x00DCCD30u && target != 0x00DCFFC7u) return 0;
+        uint32_t constants = target == 0x00DCCD30u ? 0x01246180u : 0x012461B0u;
+        if (MEM32(constants) != 0x40400000u || MEM32(constants + 16) != 0x3F000000u ||
+            MEM32(constants + 32) != 0x28800000u || MEM32(0x01199500u) != 0xBF800000u ||
+            MEM32(0x01228A84u) != 0 || MEM32(0x011E2F5Cu) != 0x3E000000u ||
+            MEM32(0x011993CCu) != 0x3F800000u || MEM32(0x011989B8u) != 0x3F000000u) return 0;
+    } else if (!checked) {
         checked = 1;
         /* The loop's x87 constants (-1, 0, 1/8, 1, 1/2) and the SSE2 body's
          * (threshold, 3, 1/2) are .rdata; a different build of the exe keeps
@@ -277,7 +296,7 @@ static int nm_run(int may_yield)
                  MEM32(0xA0E2E720u) == 0x3F000000u && MEM32(0xA0E2E730u) == 0x28800000u;
         if (!usable) void_log("[normalmap] constants differ: lifted pixel loop kept");
     }
-    if (!usable || MEM32(NM_NORMALIZE_SLOT) != NM_NORMALIZE_SSE2) return 0;
+    if (!cs && (!usable || MEM32(NM_NORMALIZE_SLOT) != NM_NORMALIZE_SSE2)) return 0;
     const uint32_t bp = g_ebp, sp = g_esp;
     if (sp != bp - NM_FRAME || sp < 0x10000u || bp > 0xFFFF0000u || !void_vm_writable(sp - 16u, NM_FRAME + 16u + 0x20u))
         return 0;
@@ -394,6 +413,8 @@ static int nm_run(int may_yield)
     g_ebx = (uint32_t)w;
     g_ecx = r.unorm ? out : nm_bits(s.v[2]);
     g_edx = occ ? 8u : next;
+    /* n addresses the last texel (element w-1). n[1] is element w, the dword
+     * 0xA001DFDB reads: [edx + ebx*4 + 4] with ebx = w-1 and edx the below row. */
     g_esi = occ ? nm_bits(n[1]) : bp - 0x90u;
     g_edi = bp - 0x38u;
     if (s.full) { g_flag_k = FK_EFLAGS; g_flag_a = s.comi; }
@@ -477,11 +498,11 @@ static void nm_restore(const nm_snapshot *s)
     memcpy(g_xmm, s->xmm, sizeof s->xmm);
 }
 
-int s2_normal_map_row(void)
+static int normal_map_row(int cs)
 {
     int mode = nm_mode();
     if (mode == 0) return 0;
-    if (mode == 1) return nm_run(1);
+    if (mode == 1) return nm_run(1, cs);
     const uint32_t sp = g_esp, bp = g_ebp;
     const int32_t w = (int32_t)MEM32(bp - 0x4Cu);
     const uint32_t out = MEM32(bp - 0x20u), row = w > 0 && w <= 32768 ? 16u * (uint32_t)w : 0;
@@ -489,7 +510,7 @@ int s2_normal_map_row(void)
         return 0;
     uint32_t flags[4] = { g_flag_k, g_flag_a, g_flag_b, g_flag_cf };
     if (!nm_capture(&nm_before, sp, bp, out, row, flags)) return 0;
-    if (!nm_run(0)) return 0;
+    if (!nm_run(0, cs)) return 0;
     uint32_t after[4] = { g_flag_k, g_flag_a, g_flag_b, g_flag_cf };
     if (!nm_capture(&nm_native, sp, bp, out, row, after)) { nm_restore(&nm_before); return 0; }
     nm_restore(&nm_before);
@@ -573,7 +594,7 @@ static uint32_t nm_heights_expected_edges;
 static uint8_t *nm_heights_expected;
 static uint32_t nm_heights_out, nm_heights_size;
 
-static int nm_heights(int may_yield, uint8_t *into)
+static int nm_heights(int cs, int may_yield, uint8_t *into)
 {
     const uint32_t bp = g_ebp, sp = g_esp;
     if (sp != bp - NM_FRAME || sp < 0x10000u || bp > 0xFFFF0000u || !void_vm_writable(sp - 4u, NM_FRAME + 4u + 0x20u)) return 0;
@@ -590,7 +611,7 @@ static int nm_heights(int may_yield, uint8_t *into)
     double *top = g_stp;
     if (top - g_stbuf < 4 || top >= g_stbuf + X87_WINDOW - 9) return 0;
     float kb, kg, kr;
-    memcpy(&kb, GPTR(0xA0E19BB4u), 4); memcpy(&kg, GPTR(0xA0E19BB0u), 4); memcpy(&kr, GPTR(0xA0E19BACu), 4);
+    memcpy(&kb, GPTR(cs ? 0x01234C14u : 0xA0E19BB4u), 4); memcpy(&kg, GPTR(cs ? 0x01234C10u : 0xA0E19BB0u), 4); memcpy(&kr, GPTR(cs ? 0x01234C0Cu : 0xA0E19BACu), 4);
     const float *s = (const float *)GPTR(row);
     float *d = (float *)(into ? into : (uint8_t *)GPTR(dst));
     const double b = kb, g = kg, r = kr;
@@ -636,18 +657,18 @@ static int nm_heights(int may_yield, uint8_t *into)
     return 1;
 }
 
-int s2_normal_map_heights(void)
+static int normal_map_heights(int cs)
 {
     const int mode = nm_mode();
     if (mode == 0) return 0;
-    if (mode == 1) return nm_heights(1, NULL);
+    if (mode == 1) return nm_heights(cs, 1, NULL);
     const int32_t w = (int32_t)MEM32(g_ebp - 0x4Cu);
     if (w <= 0 || w > 32768) return 0;
     const uint32_t size = 4u * (uint32_t)w + 8u;
     uint8_t *buffer = (uint8_t *)realloc(nm_heights_expected, size);
     if (!buffer) return 0;
     nm_heights_expected = buffer;
-    if (!nm_heights(0, buffer)) return 0;
+    if (!nm_heights(cs, 0, buffer)) return 0;
     nm_heights_out = MEM32(g_ebp - 0x18u);
     nm_heights_size = size;
     s2_normal_map_heights_pending = 1;
@@ -679,3 +700,24 @@ void s2_normal_map_heights_check(void)
     if (nm_heights_rows <= 2 || !(nm_heights_rows & 1023))
         void_log("[normalmap] height rows checked %u, %u differ", nm_heights_rows, nm_heights_bad);
 }
+
+int s2_normal_map_row(void) { return normal_map_row(0); }
+int s2_normal_map_heights(void) { return normal_map_heights(0); }
+
+#ifdef VOID_HAS_CASTAWAY
+#include "sims2_cs_native_trace.h"
+int s2_cs_normal_map_row(void)
+{
+    static unsigned hits;
+    int admitted = normal_map_row(1);
+    if (admitted) cs_native_active(&hits, "normal map pixels");
+    return admitted;
+}
+int s2_cs_normal_map_heights(void)
+{
+    static unsigned hits;
+    int admitted = normal_map_heights(1);
+    if (admitted) cs_native_active(&hits, "normal map heights");
+    return admitted;
+}
+#endif

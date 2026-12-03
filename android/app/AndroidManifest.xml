@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.sims2.port"
-    android:versionCode="9" android:versionName="0.4-dev">
+    android:versionCode="10" android:versionName="0.4.1-dev">
   <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="37" />
   <uses-feature android:glEsVersion="0x00030001" android:required="true" />
   <!-- launcher:manifest -->
@@ -14,6 +14,7 @@
         android:launchMode="singleTop">
     </activity>
     <activity android:name=".CastawayActivity" android:exported="true" android:process=":castaway"
+        android:taskAffinity="org.sims2.port.castaway"
         android:screenOrientation="sensorLandscape"
         android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode"
         android:launchMode="singleTop" />

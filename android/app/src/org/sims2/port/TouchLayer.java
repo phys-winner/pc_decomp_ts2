@@ -26,10 +26,11 @@ final class TouchLayer extends View {
     private final Map<Integer,Integer> keys=new HashMap<>();
     private final Map<Integer,float[]> chordPoints=new HashMap<>();
     private final float threshold,density;
-    private final boolean castaway;
+    final boolean castaway;
+    private static final int CS_PINCH=1, CS_ORBIT=2, CS_PAN=3;
     private int csDrag, csPairMode;
     private float csPairX, csPairY, csPairSpan, csTurn;
-    private static final int CS_MOVE=3, CS_UP=5, CS_CANCEL=6;
+    static final int CS_MOVE=3, CS_UP=5, CS_CANCEL=6;
     private final OverScroller fling;
     private final int minFling,maxFling;
     private VelocityTracker velocity;
@@ -135,7 +136,7 @@ final class TouchLayer extends View {
         if(preview!=null&&preview.expected!=value)preview=null;
         if(pickup){
             originToken=value;
-            preview=new Preview(downX,downY);
+            preview=new Preview(pickupAnchor.aimX,pickupAnchor.aimY);
         }
         if(token!=value&&(fillArmed||(held&&(originKind&3)==2)||(pending!=null&&(pending.kind&3)==2&&(!pending.down||pending.capturesWorld())&&!pickup)||(cameraContact&&pointer>=0)))releaseAll();
         if(token!=value)pickupAnchor=null;
@@ -160,7 +161,7 @@ final class TouchLayer extends View {
     /** StylusInput: whether a drag from a point of this hit kind moves the camera, as a finger's does
      *  (navigation() on the world or the HUD's background, not CAS), for the current context and tool. */
     boolean stylusPans(int kind){
-        if(castaway)return false; // Its native drag protocol differs; the pen stays a plain mouse.
+        if(castaway)return false; // DesktopInput sends CS world pen contacts through the finger drag protocol.
         int c=GameActivity.nativeTouchContext(),t=(int)GameActivity.nativeTouchToolToken();
         boolean navigation=(c&(TOWN|CAS))!=0&&!(c==TOWN&&t==TOWN_LOT_TOOL)||t==1||(c&LIVE)!=0&&t==0;
         return navigation&&(c&(BLOCKERS|TEXT_FOCUS|CAS))==0&&((kind&3)==2||(kind&PAN_BACKGROUND)!=0);
@@ -318,6 +319,25 @@ final class TouchLayer extends View {
         return objectControlsVisible()&&preview!=null&&!camera&&!singleCamera&&pending==null&&commandSerial==0&&keys.isEmpty();
     }
     boolean canCancelObject(){return objectControlsVisible()&&commandSerial==0&&!stream&&keys.isEmpty();}
+    private boolean townLotReady(){
+        return townLotControlsVisible()&&!stream&&pending==null&&commandSerial==0&&keys.isEmpty()&&pointer<0&&!held;
+    }
+    boolean canPlaceTownLot(){return townLotReady();}
+    boolean canCancelTownLot(){
+        return townLotControlsVisible()&&!stream&&commandSerial==0&&keys.isEmpty()&&pointer<0&&!held
+                &&(pending==null||pending.mode==TOWN);
+    }
+    void placeTownLot(){
+        if(!canPlaceTownLot())return;
+        consumed=true;
+        // Press at the cursor the lot drag already left. The release is this Click, not a bare timer.
+        pending=new Click(0,0,2,TOWN,GameActivity.nativeTouchToolToken());
+        pending.mouseDown(false);
+    }
+    void cancelTownLot(){
+        if(!canCancelTownLot())return;
+        releaseAll();controllerKey(ESC);
+    }
     private final class Preview{
         final float x,y;final long expected,size,epoch;final int mode,width,height;
         Preview(float x,float y){
@@ -374,6 +394,7 @@ final class TouchLayer extends View {
     private final class Click{
         final float x,y;final int kind,mode;final long expected;boolean down;int button;
         boolean shifted;
+        float aimX,aimY;
         final long size=originSize,epoch=originEpoch;
         final int width=getWidth(),height=getHeight();
         final Preview placement;
@@ -387,11 +408,12 @@ final class TouchLayer extends View {
         float worldScale(){return Math.min(width/(float)(int)size,height/(float)(int)(size>>>32));}
         void pointTarget(GameActivity.WorldTarget target){
             float scale=worldScale();
-            GameActivity.nativeMouseMove((target.x*scale+(width-(int)size*scale)*.5f)/width,
-                    (target.y*scale+(height-(int)(size>>>32)*scale)*.5f)/height,false);
+            aimX=target.x*scale+(width-(int)size*scale)*.5f;
+            aimY=target.y*scale+(height-(int)(size>>>32)*scale)*.5f;
+            GameActivity.nativeMouseMove(aimX/width,aimY/height,false);
         }
         void mouseDown(boolean worldTap){
-            shifted=worldTap&&testingCheats&&GameActivity.nativeTestingCheats();
+            shifted=worldTap&&mode==LIVE&&testingCheats&&GameActivity.nativeTestingCheats();
             if(shifted)key(0xA0,true);
             if(button==0&&(kind&3)==2&&(int)expected==1&&(mode==BUY||mode==BUILD))pickupAnchor=this;
             GameActivity.nativeMouseButton(button,true);down=true;handler.postDelayed(release,90);
@@ -400,7 +422,7 @@ final class TouchLayer extends View {
             this(x,y,kind,mode,expected,null);
         }
         Click(float x,float y,int kind,int mode,long expected,Preview placement){
-            this.x=x;this.y=y;this.kind=kind;this.mode=mode;this.expected=expected;
+            this.x=x;this.y=y;aimX=x;aimY=y;this.kind=kind;this.mode=mode;this.expected=expected;
             this.placement=placement;
             release=()->{
                 if(pending!=this)return;
@@ -420,7 +442,8 @@ final class TouchLayer extends View {
                     if(worldMatches())GameActivity.nativeCsPoint(x/width,y/height,0,epoch);
                     pending=null;return;
                 }
-                boolean worldTap=(kind&3)==2&&mode==LIVE&&((int)expected==0||(int)expected==1);
+                boolean worldTap=(kind&3)==2&&((mode==LIVE&&((int)expected==0||(int)expected==1))
+                        ||((mode==BUY||mode==BUILD)&&((int)expected==1||(int)expected==5)));
                 if((kind&3)==2){
                     if((placement!=null&&!placement.matches())||(!worldTap&&!validate(x,y,expected,mode))
                             ||(placement!=null&&!placement.matches())){pending=null;return;}
@@ -451,6 +474,11 @@ final class TouchLayer extends View {
         }
     }
     private void click(float x,float y){pending=new Click(x,y,originKind,originContext,originToken);handler.postDelayed(pending.press,50);}
+    /* A short slide on a plain button is still a click. Drag, scroll, swipe, and text keep their gestures. */
+    private boolean sloppyButton(float x,float y){
+        return (originKind&HOLD_BUTTON)!=0&&(originKind&(4|8|16|256|512))==0
+                &&Math.hypot(x-gestureX,y-gestureY)<=threshold*3;
+    }
     void controllerKey(int vk){if(!blocked&&!retired){key(vk,true);handler.postDelayed(()->key(vk,false),90);}}
     void controllerRotate(int direction){rotateObjectPreview(direction);}
     void controllerClick(float x,float y,boolean right){
@@ -543,11 +571,16 @@ final class TouchLayer extends View {
                 if(csPairMode==0){
                     csTurn+=yaw;
                     float span=Math.abs(p[2]-csPairSpan), vertical=p[1]-csPairY;
-                    float orbit=Math.max(Math.abs(vertical),Math.abs(csTurn));
-                    if(span>threshold&&span>=orbit)csPairMode=1;
-                    else if(orbit>threshold&&p[2]>=threshold*2){csPairMode=2;yaw=csTurn;dy=vertical;zoomRest=0;}
+                    float travel=(float)Math.hypot(p[0]-csPairX,vertical);
+                    float orbit=Math.abs(csTurn);
+                    if(travel>threshold&&travel>orbit&&travel>span)csPairMode=CS_PAN;
+                    else if(span>threshold&&span>=orbit)csPairMode=CS_PINCH;
+                    else if(orbit>threshold&&p[2]>=threshold*2){csPairMode=CS_ORBIT;yaw=csTurn;dy=vertical;zoomRest=0;}
                 }
-                if(csPairMode==2){
+                if(csPairMode==CS_PAN){
+                    if(csDrag==0)csDrag=GameActivity.nativeCsDragBegin(2,csPairX/getWidth(),csPairY/getHeight(),originEpoch);
+                    if(csDrag!=0)GameActivity.nativeCsDragSample(csDrag,CS_MOVE,p[0]/getWidth(),p[1]/getHeight(),0,0);
+                }else if(csPairMode==CS_ORBIT){
                     float ax=csPairX/getWidth(),ay=csPairY/getHeight();
                     if(csDrag==0)csDrag=GameActivity.nativeCsDragBegin(4,ax,ay,originEpoch);
                     if(csDrag!=0&&(yaw!=0||dy!=0))
@@ -556,7 +589,7 @@ final class TouchLayer extends View {
                     zoomRest=Math.max(-8*step,Math.min(8*step,zoomRest+zoom));
                     int detents=(int)(zoomRest/step);
                     if(detents!=0&&GameActivity.nativeCsPoint(p[0]/getWidth(),p[1]/getHeight(),detents,originEpoch)){
-                        csPairMode=1;zoomRest-=detents*step;
+                        csPairMode=CS_PINCH;zoomRest-=detents*step;
                     }
                 }
             }else if((c&(CAS|TEXT_FOCUS))==0){
@@ -658,7 +691,7 @@ final class TouchLayer extends View {
             if(pending!=null){if((pending.kind&3)==1)pending.finishUi();else releaseAll();}
             // Finishing a text-field UI click may have opened the Android editor synchronously.
             if(retired||blocked)return true;
-            if(pointer>=0)releaseAll();
+            if(pointer>=0||held)releaseAll();
             boolean stopOnly=flinging;stopFling();releaseVelocity();velocity=VelocityTracker.obtain();velocity.addMovement(e);
             preview=null;pickupAnchor=null;
             // Snapshots must follow the owner-thread FIFO fence.
@@ -870,7 +903,9 @@ final class TouchLayer extends View {
                     GameActivity.nativeMouseButton(0,false);held=heldWorld=heldButton=false;
                 }
                 else if(!consumed&&!longPressed&&!multi&&(!tapMoved&&(e.getEventTime()-chordTime<450||(originKind&(PIE_ITEM|PIE_DISMISS))!=0)
-                        ||tool==2&&(originKind&3)==2)&&(!dragging||(tool==2&&(originKind&3)==2))){
+                        ||tool==2&&(originKind&3)==2
+                        ||sloppyButton(e.getX(idx),e.getY(idx)))
+                        &&(!dragging||(tool==2&&(originKind&3)==2)||sloppyButton(e.getX(idx),e.getY(idx)))){
                     if((originKind&3)==1)click(downX,downY);
                     else if(tool==2&&(originContext==BUY||originContext==BUILD))previewObject(e.getX(idx),e.getY(idx));
                     else click(downX,downY);

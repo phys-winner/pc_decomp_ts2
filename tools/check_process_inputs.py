@@ -16,12 +16,15 @@ gl = (ROOT / 'android/host/d3d9_gl.c').read_text()
 helpers = gl[gl.index('typedef struct { GLint size; GLenum type; GLboolean norm; } attr_format;'):gl.index('static int bgra_of(')]
 start = gl.index('int d3d_process_inputs(')
 actual = gl[start:gl.index('\n}\n', start) + 3]
-source = '#include "d3d9_internal.h"\n' + helpers + actual + r'''
+source = '#include "d3d9_internal.h"\nstatic GLuint process_temp[16];\nstatic int process_temp_count;\n' + helpers + actual + r'''
 static d3d_device device;
 static d3d_decl decl;
 static d3d_buffer buffer;
 static uint32_t calls, stride_seen;
 static uintptr_t offset_seen;
+int s2r_on(void){return 0;}
+void glGenBuffers(GLsizei n,GLuint *objects){(void)n;(void)objects;__builtin_trap();}
+void glBufferData(GLenum target,GLsizeiptr size,const void *data,GLenum usage){(void)target;(void)size;(void)data;(void)usage;__builtin_trap();}
 void glBindBuffer(GLenum target, GLuint object) { ++calls; }
 void glEnableVertexAttribArray(GLuint index) { ++calls; }
 void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm, GLsizei stride, const void *pointer) {

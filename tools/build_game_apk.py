@@ -74,16 +74,23 @@ def xz_tool():
     raise SystemExit("xz 5.4 or newer is needed (XZ Utils; Git for Windows has one in mingw64/bin)")
 
 
-def compress_library(library, bcj="arm64"):
+def compress_library(library, bcj="arm64", low_memory=False):
     """XZ with an ARM branch filter and word-aligned LZMA literals (lc=0, lp=2), a CHUNK-sized
     dictionary and one independent stream per CHUNK, which the device unpacks in
     parallel straight into the mapped library file. Cached by content.
+    low_memory streams sequentially with a dictionary capped at 16 MiB.
     bcj is the xz filter name: arm64, or armthumb for armeabi-v7a.
     Returns (path, sha256, unpacked size, comma-separated stream sizes)."""
-    data = library.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
+    hasher, size = hashlib.sha256(), 0
+    with library.open("rb") as source:
+        for data in iter(lambda: source.read(1 << 20), b""):
+            hasher.update(data)
+            size += len(data)
+    if not size:
+        raise ValueError("Cannot compress an empty native library")
+    digest = hasher.hexdigest()
     cache = NATIVE_XZ if bcj == "arm64" else NATIVE_XZ / bcj
-    out = cache / f"{library.name}.{digest[:16]}.{CHUNK >> 20}m-lp2.xz"
+    out = cache / f"{library.name}.{digest[:16]}.{CHUNK >> 20}m-lp2{'.lm16' if low_memory else ''}.xz"
     table = out.with_suffix(".sizes")
     if not (out.is_file() and table.is_file()):
         cache.mkdir(parents=True, exist_ok=True)
@@ -91,18 +98,71 @@ def compress_library(library, bcj="arm64"):
             old.unlink()
         tool = xz_tool()
 
-        def pack(at):
-            return subprocess.run([tool, "--stdout", "--" + bcj, f"--lzma2=preset=9e,dict={CHUNK},lc=0,lp=2,pb=2",
-                                   "--check=crc32", "--threads=1"],
-                                  input=data[at:at + CHUNK], capture_output=True, check=True).stdout
-
-        with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 4) - 2)) as pool:
-            streams = list(pool.map(pack, range(0, len(data), CHUNK)))
         part = out.with_suffix(".part")
-        part.write_bytes(b"".join(streams))
-        table.write_text(",".join(str(len(s)) for s in streams))
-        part.replace(out)
-    return out, digest, len(data), table.read_text()
+        if low_memory:
+            command = [tool, "--stdout", "--" + bcj,
+                       f"--lzma2=preset=9e,dict={min(CHUNK, 16 << 20)},lc=0,lp=2,pb=2",
+                       "--check=crc32", "--threads=1"]
+            sent, sent_size, sizes = hashlib.sha256(), 0, []
+            try:
+                with part.open("wb", buffering=0) as target, library.open("rb") as source:
+                    while True:
+                        data = source.read(min(1 << 20, CHUNK))
+                        if not data:
+                            break
+                        start = part.stat().st_size
+                        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=target)
+                        try:
+                            remaining = CHUNK
+                            while data:
+                                process.stdin.write(data)
+                                sent.update(data)
+                                sent_size += len(data)
+                                remaining -= len(data)
+                                data = source.read(min(1 << 20, remaining)) if remaining else b""
+                            process.stdin.close()
+                            code = process.wait()
+                            if code:
+                                raise subprocess.CalledProcessError(code, command)
+                        finally:
+                            try:
+                                process.stdin.close()
+                            finally:
+                                try:
+                                    if process.poll() is None:
+                                        process.kill()
+                                finally:
+                                    process.wait()
+                        sizes.append(part.stat().st_size - start)
+                if sent_size != size or sent.hexdigest() != digest:
+                    raise RuntimeError(f"{library.name} changed while compressing")
+            except BaseException:
+                part.unlink(missing_ok=True)
+                raise
+        else:
+            data = library.read_bytes()
+            if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+                raise RuntimeError(f"{library.name} changed while compressing")
+
+            def pack(at):
+                return subprocess.run([tool, "--stdout", "--" + bcj, f"--lzma2=preset=9e,dict={CHUNK},lc=0,lp=2,pb=2",
+                                       "--check=crc32", "--threads=1"],
+                                      input=data[at:at + CHUNK], capture_output=True, check=True).stdout
+
+            with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 4) - 2)) as pool:
+                streams = list(pool.map(pack, range(0, len(data), CHUNK)))
+            part.write_bytes(b"".join(streams))
+            sizes = [len(stream) for stream in streams]
+        pending = table.with_name(table.name + ".part")
+        try:
+            pending.write_text(",".join(map(str, sizes)))
+            part.replace(out)
+            pending.replace(table)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            pending.unlink(missing_ok=True)
+            raise
+    return out, digest, size, table.read_text()
 
 
 def build_unpacker(abi="arm64"):
@@ -201,10 +261,13 @@ def vulkan_drivers():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--abi", choices=("both", "arm64", "arm32"))
-    parser.add_argument("--no-castaway", action="store_true", help="Package Legacy only, without Castaway code or data")
+    parser.add_argument("--no-castaway", "--legacy-only", dest="no_castaway", action="store_true", help="Package Legacy only, without Castaway code or data")
+    parser.add_argument("--version-code", type=int, help="Override the generated manifest versionCode")
+    parser.add_argument("--version-name", help="Override the generated manifest versionName")
     parser.add_argument("--install", action="store_true")
     parser.add_argument("--serial", default=os.environ.get("S2_SERIAL"))
     parser.add_argument("--skip-native", action="store_true")
+    parser.add_argument("--low-memory", action="store_true", help="One build job; stream engine compression sequentially with a 16 MiB dictionary")
     parser.add_argument("--java-only", action="store_true", help="no native library in the APK (see --push-lib)")
     parser.add_argument("--push-lib", action="store_true",
                         help="copy the built library into the installed app's files (development)")
@@ -215,6 +278,8 @@ def main():
     parser.add_argument("--library-arm32", type=Path,
                         help="existing ARM32 engine; provide a path for every requested ABI")
     args = parser.parse_args()
+    if args.version_code is not None and args.version_code < 1:
+        parser.error("--version-code must be positive")
     build_root, output_root = (ROOT / "build").resolve(), OUT.resolve()
     if output_root == build_root or not output_root.is_relative_to(build_root):
         parser.error("APK output must be a strict subdirectory of build/")
@@ -244,7 +309,7 @@ def main():
             parser.error(f"APK output would remove input: {source}")
     if not args.skip_native:
         for target in abis:
-            subprocess.run([sys.executable, str(ROOT / "tools/build_android.py"), "--shared", "--jobs", "12",
+            subprocess.run([sys.executable, str(ROOT / "tools/build_android.py"), "--shared", "--jobs", "1" if args.low_memory else "12",
                             "--abi", target, *(["--no-castaway"] if args.no_castaway else [])], check=True)
     if not args.java_only or args.push_lib:
         for target, library in libraries.items():
@@ -260,6 +325,12 @@ def main():
                     header[5] != 1 or int.from_bytes(header[16:18], "little") != 3 or
                     int.from_bytes(header[18:20], "little") != machine):
                 parser.error(f"{library}: expected a little-endian {target} ELF shared library")
+            if args.no_castaway:
+                # Reject accidentally reused merged engines, including --skip-native / explicit paths.
+                import mmap
+                with library.open("rb") as engine, mmap.mmap(engine.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    if any(data.find(marker) >= 0 for marker in (b"castaway_", b"Castaway resolver ")):
+                        parser.error(f"{library}: Castaway module present; rebuild with --no-castaway")
     if OUT.exists():
         shutil.rmtree(OUT)
     (OUT / "classes").mkdir(parents=True)
@@ -290,6 +361,16 @@ def main():
         manifest_text = re.sub(r'    <activity android:name="\.CastawayActivity"[\s\S]*?/>\s*', '', manifest.read_text(encoding="utf-8"))
         manifest = OUT / "AndroidManifest.xml"
         manifest.write_text(manifest_text, encoding="utf-8")
+    if args.version_code is not None or args.version_name is not None:
+        original = manifest.read_text(encoding="utf-8")
+        import re
+        for attribute, value in (("versionCode", args.version_code), ("versionName", args.version_name)):
+            if value is not None:
+                from xml.sax.saxutils import quoteattr
+                original = re.sub(r'android:' + attribute + r'="[^"]*"',
+                                  lambda match: "android:" + attribute + "=" + quoteattr(str(value)), original, count=1)
+        manifest = OUT / "AndroidManifest.xml"
+        manifest.write_text(original, encoding="utf-8")
     prepared = port_launcher.prepare(spec_path, manifest, OUT / "launcher")
     assets = OUT / "assets"
     shutil.copytree(prepared["assets"], assets)
@@ -372,7 +453,7 @@ def main():
             apk.write(build_unpacker(target), libdir + "/libs2xz.so")
             if not args.java_only:
                 # libs2xz.so maps this stored asset directly and unpacks it in parallel.
-                packed, digest, size, sizes = compress_library(library, "armthumb" if arm32 else "arm64")
+                packed, digest, size, sizes = compress_library(library, "armthumb" if arm32 else "arm64", low_memory=args.low_memory)
                 apk.write(packed, native + "/libsims2.so.xz", compress_type=zipfile.ZIP_STORED)
                 apk.writestr(native + "/index.txt", f"libsims2.so {size} {digest} {CHUNK} {sizes}\n")
     aligned = OUT / "aligned.apk"

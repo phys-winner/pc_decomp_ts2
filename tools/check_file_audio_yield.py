@@ -25,6 +25,13 @@ PRELUDE = r'''
 #define ERROR_PATH_NOT_FOUND_ 3
 #define ERROR_FILE_NOT_FOUND_ 2
 #define ERROR_INVALID_HANDLE_ 6
+#define ERROR_ACCESS_DENIED_ 5
+static int neighborhood_inflight,neighborhood_saved;
+static int original_game_object(const char *p){(void)p;return 0;}
+static int refuse_game_path(const char *p){(void)p;return 0;}
+static int neighborhood_scratch(const char *p){(void)p;return 0;}
+static int neighborhood_mutation(const char *p,const char *q){(void)p;(void)q;return 1;}
+static int neighborhood_path(const char *p){(void)p;return 0;}
 #define WIN_MAX_PATH 260
 #define VLOG(...) ((void)0)
 #define VOID_OBJ_FIND 1
@@ -34,6 +41,7 @@ PRELUDE = r'''
 #include "readcache.h"
 #include "zip_files.h"
 #include "sims2_extender.h"
+#include "sims2_packs.h"
 unsigned s2_extender_flags;
 const char s2_extender_downloads_dir[] = "";
 const char *s2_extender_download_name(unsigned index){(void)index;return NULL;}
@@ -61,6 +69,7 @@ typedef struct {const char *win;char host[1024];} mount_t;
 static mount_t mounts[8];static int mount_count=1;
 typedef struct {char win[600];char host[1100];} overlay_t;
 static overlay_t overlays[64];static int overlay_count;
+static char game_root[1024]="/fixture-game";
 static char cwd[260]="C:\\";
 static pthread_mutex_t cwd_lock=PTHREAD_MUTEX_INITIALIZER;
 static unsigned char guest_memory[1024];

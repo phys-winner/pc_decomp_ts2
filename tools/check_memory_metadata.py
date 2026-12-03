@@ -21,6 +21,7 @@ from check_virtual_query import function
 
 OUT = B.ROOT / 'build/test/memory-metadata'
 PRELUDE = r'''
+static void ht_init(void) {}
 typedef unsigned char uint8_t;
 #define UINT8_MAX 255
 typedef unsigned short uint16_t;

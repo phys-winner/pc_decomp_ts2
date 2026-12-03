@@ -401,7 +401,7 @@ static void_com_class malloc_class;
 COM_METHOD(imalloc, QueryInterface, 3) { MEM32(ARG(2)) = THIS_; return S_OK_; }
 COM_METHOD(imalloc, AddRef, 1) { return 2; }
 COM_METHOD(imalloc, Release, 1) { return 1; }
-COM_METHOD(imalloc, Alloc, 2) { return void_galloc(ARG(1)); }
+COM_METHOD(imalloc, Alloc, 2) { return void_heap_alloc(void_process_heap(), ARG(1), 1); }
 COM_METHOD(imalloc, Realloc, 3) { return void_heap_realloc(void_process_heap(), ARG(1), ARG(2), 0, 0); }
 COM_METHOD(imalloc, Free, 2) { if (ARG(1)) void_gfree(ARG(1)); return 0; }
 COM_METHOD(imalloc, GetSize, 2) { return ARG(1) ? void_heap_size(void_process_heap(), ARG(1)) : 0xFFFFFFFFu; }
@@ -981,33 +981,53 @@ uint32_t s2_language_init(const char *data_dir)
 
 static const char *steam_language(void) { return game_languages[game_language].name; }
 
+/* CTSS catalog string fetch. The lifted body returns success in AL and uses ret 0xC.
+ * A matching Russian replacement calls the guest string assign, which overwrites
+ * eax/ecx/flags/FPU; the caller must still see the original success and registers. */
 void sub_A01EC080_lifted(void);
 void sub_A01EC080(void)
 {
     uint32_t self = g_ecx, out = MEM32(g_esp + 4), index = MEM32(g_esp + 8);
     uint8_t language = MEM8(g_esp + 12);
     sub_A01EC080_lifted();
-    if (!(g_eax & 0xFF) || index != 2 || (language != 13 && language != 255) ||
-        game_languages[game_language].id != 16 || MEM32(self + 0x0C) != 0x43545353u ||
-        !void_vm_readable(out, 28) || MEM32(out) != 0xA0D9B470u) return;
-    uint32_t length = MEM32(out + 0x14);
-    uint32_t data = MEM32(out + 0x18) > 15 ? MEM32(out + 4) : out + 4;
-    if (!length || length > 512 || !void_vm_readable(data, length)) return;
-    uint64_t hash = 14695981039346656037ull;
-    for (uint32_t i = 0; i < length; ++i) hash = (hash ^ MEM8(data + i)) * 1099511628211ull;
-    static const struct { uint64_t hash; const char *text; } descriptions[] = {
+    /* Language byte 13 is the CTSS Russian slot (255 = current). Registry id 16 is
+     * separate and must not be accepted as this byte. Index 1 is the name pair,
+     * index 2 the description pair. */
+    if ((g_eax & 0xFF) && (index == 1 || index == 2) && (language == 13 || language == 255) &&
+        game_languages[game_language].id == 16 && MEM32(self + 0x0C) == 0x43545353u &&
+        void_vm_readable(out, 28) && MEM32(out) == 0xA0D9B470u) {
+        uint32_t length = MEM32(out + 0x14);
+        uint32_t data = MEM32(out + 0x18) > 15 ? MEM32(out + 4) : out + 4;
+        if (length && length <= 512 && void_vm_readable(data, length)) {
+            uint64_t hash = 14695981039346656037ull;
+            for (uint32_t i = 0; i < length; ++i) hash = (hash ^ MEM8(data + i)) * 1099511628211ull;
+            typedef struct { uint64_t hash; const char *text; } uni_text;
+            /* English name bytes from U001/U002/U003 neighborhood CTSS pair 1. */
+            static const uni_text names[] = {
+                {0xb5a28b2b747986ffull, "Государственный университет"},
+                {0xcb5a4b40ecfdc760ull, "Ла Фиеста Тек"},
+                {0xaeb6719cbccde66eull, "Академия Ле Тур"},
+            };
+            static const uni_text descriptions[] = {
 #include "sims2_university_ru.inc"
-    };
-    for (size_t i = 0; i < sizeof descriptions / sizeof descriptions[0]; ++i) {
-        if (descriptions[i].hash != hash) continue;
-        const char *translation = descriptions[i].text;
-        uint32_t text = void_gstrdup(translation);
-        if (text) {
-            uint32_t args[] = { text, (uint32_t)strlen(translation) };
-            void_call_guest_this(0xA01ACFBEu, out, 2, args);
-            void_gfree(text);
+            };
+            const uni_text *table = index == 1 ? names : descriptions;
+            size_t count = index == 1 ? sizeof names / sizeof names[0] : sizeof descriptions / sizeof descriptions[0];
+            for (size_t i = 0; i < count; ++i) {
+                if (table[i].hash != hash) continue;
+                const char *translation = table[i].text;
+                void_regs saved;
+                void_regs_save(&saved);
+                uint32_t text = void_gstrdup(translation);
+                if (text) {
+                    uint32_t args[] = { text, (uint32_t)strlen(translation) };
+                    void_call_guest_this(0xA01ACFBEu, out, 2, args);
+                    void_gfree(text);
+                }
+                void_regs_load(&saved);
+                break;
+            }
         }
-        return;
     }
 }
 
@@ -1120,3 +1140,163 @@ CDECL_EXPORT(STEAM, SteamInternal_ContextInit)
     }
     return data + 8;
 }
+
+/* WALL_LIGHT_BEGIN: port enhancement; only the render-origin room query moves.
+ * Field 0x52 is a field ID, not an offset. Bit 9 enables placement height;
+ * the requested policy covers all negative-height objects with that flag. */
+#include <math.h>
+typedef struct { uint32_t owner, interface; float height; } walllight_scope;
+static _Thread_local walllight_scope walllight_active;
+static struct { uint32_t owner; float height; } walllight_seen[64];
+static unsigned walllight_seen_count, walllight_log_count;
+
+void sub_A0265D0D_lifted(void);
+void sub_A07DDD90_lifted(void);
+
+static int walllight_readable(uint32_t p, uint32_t n)
+{
+    return p && n && p <= UINT32_MAX - (n - 1) && void_vm_readable(p, n);
+}
+
+static uint32_t walllight_method(uint32_t object, uint32_t offset)
+{
+    if (!walllight_readable(object, 4)) return 0;
+    uint32_t table = MEM32(object);
+    if (!walllight_readable(table, offset + 4)) return 0;
+    uint32_t target = MEM32(table + offset);
+    return target && void_dispatch_find(target) ? target : 0;
+}
+
+static walllight_scope walllight_resolve(uint32_t entry)
+{
+    walllight_scope scope = {0};
+    if (entry < 4 || !walllight_readable(entry - 4, 4)) return scope;
+    uint32_t adjust = MEM32(entry - 4);
+    if (entry < adjust || entry - adjust < 0x144) return scope;
+    uint32_t interface = entry - adjust, base = interface - 0x140;
+    /* A0265D0D's adjustor yields root+0x144. The vbptr at root+4,
+     * slot +8, locates IObjectV exactly as A0261070/A0261182 do. */
+    if (!walllight_readable(base, 4)) return scope;
+    uint32_t vbtable = MEM32(base);
+    if (!walllight_readable(vbtable, 12)) return scope;
+    int64_t objectv = (int64_t)base + (int32_t)MEM32(vbtable + 8);
+    if (objectv <= 0 || objectv > UINT32_MAX) return scope;
+    uint32_t getter = walllight_method((uint32_t)objectv, 0x1E0);
+    if (!getter) return scope;
+    uint32_t owner = void_call_guest_this(getter, (uint32_t)objectv, 0, NULL);
+    if (!walllight_readable(owner, 0x228)) return scope;
+    /* A0541850 returns this exact float in ST(0); reading it avoids changing
+     * the FPU stack, and rejects unfamiliar height getter implementations. */
+    if (walllight_method(owner, 0xB4) != 0xA0541850u) return scope;
+    float height;
+    memcpy(&height, GPTR(owner + 0x224), sizeof height);
+    if (!isfinite(height) || !(height < 0.f)) return scope;
+    uint32_t flags_getter = walllight_method(owner, 0x34), field = 0x52;
+    if (!flags_getter || !(void_call_guest_this(flags_getter, owner, 1, &field) & 0x200)) return scope;
+    scope.owner = owner; scope.interface = interface; scope.height = height;
+    return scope;
+}
+
+void sub_A0265D0D(void)
+{
+    walllight_scope previous = walllight_active;
+    walllight_active = (walllight_scope){0};
+    void_regs saved;
+    void_regs_save(&saved);
+    if (g_esp >= 0x100 && void_vm_writable(g_esp - 0x100, 0x100))
+        walllight_active = walllight_resolve(g_ecx);
+    void_regs_load(&saved);
+    sub_A0265D0D_lifted();
+    walllight_active = previous;
+}
+
+static int walllight_correct(uint32_t caller, uint32_t bp, uint32_t out,
+                             uint32_t xyz, uint32_t interface, const float raw[3], float corrected[3])
+{
+    if (!walllight_active.owner || interface != walllight_active.interface ||
+        caller != 0xA0265D0Du || bp < 0x50 || out != bp - 0x50 || xyz != bp - 0x38 ||
+        !isfinite(walllight_active.height) || !(walllight_active.height < 0.f) ||
+        !isfinite(raw[0]) || !isfinite(raw[1]) || !isfinite(raw[2])) return 0;
+    memcpy(corrected, raw, 3 * sizeof(float));
+    corrected[2] = raw[2] - walllight_active.height;
+    return isfinite(corrected[2]);
+}
+
+static int walllight_trace(void)
+{
+    if (walllight_log_count >= 64) return 0;
+    unsigned i;
+    for (i = 0; i < walllight_seen_count; ++i)
+        if (walllight_seen[i].owner == walllight_active.owner) break;
+    if (i < walllight_seen_count && walllight_seen[i].height == walllight_active.height) return 0;
+    if (i == walllight_seen_count) ++walllight_seen_count;
+    walllight_seen[i].owner = walllight_active.owner;
+    walllight_seen[i].height = walllight_active.height;
+    ++walllight_log_count;
+    return 1;
+}
+
+static int walllight_room(uint32_t service, uint32_t location, int *room, unsigned *group)
+{
+    uint32_t method = walllight_method(service, 0x140);
+    if (!method) return 0;
+    uint32_t args[] = { location, 0, 0 };
+    *room = (int16_t)void_call_guest_this(method, service, 3, args);
+    *group = *room < 0 ? 0x8000u : (unsigned)*room; /* A03A97D0 */
+    return 1;
+}
+
+void sub_A07DDD90(void)
+{
+    uint32_t sp = g_esp, bp = g_ebp;
+    if (!walllight_active.owner || g_cur_func != 0xA0265D0Du || bp < 0x50 ||
+        !walllight_readable(sp, 12) || !walllight_readable(bp - 0x1C, 4)) goto unchanged;
+    uint32_t out = MEM32(sp + 4), xyz = MEM32(sp + 8);
+    if (!walllight_readable(xyz, 12) || !out || !void_vm_writable(out, 12) ||
+        sp < 0x100 || !void_vm_writable(sp - 0x100, 0x100)) goto unchanged;
+    float raw[3], corrected[3];
+    memcpy(raw, GPTR(xyz), sizeof raw);
+    if (!walllight_correct(g_cur_func, bp, out, xyz, MEM32(bp - 0x1C), raw, corrected)) goto unchanged;
+
+    /* Reserve a new cdecl frame below entry SP, with xyz/raw-location ABOVE
+     * its return/args. A07DDD90 and its callees grow downward, so scratch
+     * cannot be overwritten. No caller locals or source xyz are modified. */
+    uint32_t frame = sp - 0x40, scratch = sp - 0x20, rawloc = sp - 0x10;
+    memcpy(GPTR(frame), GPTR(sp), 12);
+    memcpy(GPTR(scratch), corrected, sizeof corrected);
+    int trace = walllight_trace(), rawfloor = 0, rawroom = 0, room = 0;
+    unsigned rawgroup = 0, group = 0;
+    int rawknown = 0, known = 0;
+    if (trace) {
+        void_regs saved;
+        void_regs_save(&saved);
+        g_esp = frame;
+        MEM32(frame + 4) = rawloc; /* raw query, still original xyz */
+        sub_A07DDD90_lifted();
+        rawfloor = (int32_t)MEM32(rawloc + 8);
+        g_esp = frame; /* diagnostic calls must stay below scratch */
+        rawknown = walllight_room(saved.edi, rawloc, &rawroom, &rawgroup);
+        void_regs_load(&saved);
+    }
+    MEM32(frame + 4) = out;
+    MEM32(frame + 8) = scratch;
+    g_esp = frame;
+    sub_A07DDD90_lifted();
+    MEM32(frame + 8) = xyz; /* restore substituted argument slot */
+    g_esp = sp + 4; /* original cdecl ret; caller still owns both arguments */
+    if (trace) {
+        int floor = (int32_t)MEM32(out + 8);
+        void_regs saved;
+        void_regs_save(&saved);
+        g_esp = frame;
+        known = walllight_room(saved.edi, out, &room, &group);
+        void_regs_load(&saved);
+        void_log("[walllight] owner=%08X height=%.4f z=%.4f corrected_z=%.4f raw_floor=%d raw_room=%d raw_group=%04X raw_known=%d floor=%d room=%d group=%04X known=%d",
+                 walllight_active.owner, walllight_active.height, raw[2], corrected[2],
+                 rawfloor, rawroom, rawgroup, rawknown, floor, room, group, known);
+    }
+    return;
+unchanged:
+    sub_A07DDD90_lifted();
+}
+/* WALL_LIGHT_END */

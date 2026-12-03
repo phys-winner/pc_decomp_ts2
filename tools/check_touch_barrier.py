@@ -12,6 +12,7 @@ from check_virtual_query import function
 
 OUT = B.ROOT / 'build/test/touch-barrier'
 PRELUDE = r'''
+#define VOID_MEM_DIAG_IMPL
 #include "host.h"
 #include "input.h"
 #include "sims2_settings.h"
@@ -238,17 +239,17 @@ def main():
     paths = {n: (B.ROOT / ('android/host/' + n + '.c')).read_text(encoding='utf-8')
              for n in ('input', 'user32', 'sims2_touch', 'core')}
     u, i, touch, core = (paths[n] for n in ('user32', 'input', 'sims2_touch', 'core'))
-    state = u[u.index('typedef struct { uint32_t hwnd, msg, wparam, lparam, time, x, y; } qmsg_t;'):
+    state = u[u.index('typedef struct {', u.index('/* ------------------------------------------------------------ messages */')):
               u.index('static void timers_post_due(void);')]
-    state += i[i.index('typedef struct { uint32_t msg, wparam, lparam; } pending_t;'):
+    state += i[i.index('typedef struct { uint32_t msg, wparam, lparam, warp_hwnd; } pending_t;'):
                i.index('void void_input_screen_size(')]
-    state += 'static __thread unsigned message_depth, touch_barrier_deferred, modal_message_depth;\n'
+    # Declaration is now included in the production queue-state slice.
     actual = ''.join(function(core, s) for s in ('void void_regs_save(', 'void void_regs_load('))
     actual += '\n'.join(line for line in touch.splitlines() if not line.startswith('#include'))
-    actual += ''.join(function(u, s) for s in ('static queue_t *queue_for(', 'static void queue_push(',
+    actual += ''.join(function(u, s) for s in ('static queue_t *queue_for(', 'static void queue_post(', 'static void queue_push(',
         'void void_post_message(', 'static int matches(', 'static int queue_take(', 'static void store_msg(',
         'unsigned void_begin_modal_messages(', 'void void_end_modal_messages(',
-        'static void message_returned(', 'static uint32_t send_message(', 'static uint32_t dispatch_message('))
+        'static void message_returned(', 'static uint32_t send_message_owned(', 'static uint32_t send_message(', 'static uint32_t dispatch_message('))
     actual += ''.join(function(i, s) for s in ('static void pend(', 'int void_input_touch_barrier(', 'void void_input_pump('))
     # Bodies appear later than callbacks in the original files; retain declarations.
     forward = 'static void queue_push(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);\n'

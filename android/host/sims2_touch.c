@@ -1412,20 +1412,36 @@ static int touch_swipe_apply(uint32_t window, int amount, unsigned context, uint
     return 1;
 }
 
+/* Portraits and family-tree rows start a drag through cGZWinDragAndDropManager.
+ * The filter object is not always the picked window's own proc. */
+static int touch_drag_proc(const char *proc)
+{
+    return !strcmp(proc, ".?AVcTSWinDragAndDropMessageFilter@@") ||
+        !strcmp(proc, ".?AVcTSWinProcPanelRelationships@@") ||
+        !strcmp(proc, ".?AVcTSWinProcRelationshipThumbnail@@") ||
+        !strcmp(proc, ".?AVcTSWinProcFamilyTree@@") ||
+        !strcmp(proc, ".?AVcTSWinProcFamilyTreeRelDialog@@");
+}
+
 static unsigned touch_widget(uint32_t window)
 {
     unsigned flags = 0;
+    int drag_source = 0, direct_drag = 0, direct_button = 0, direct_text = 0, direct_slider = 0;
     for (unsigned depth = 0; window && depth < 16 && void_vm_readable(window, 0xA4); ++depth) {
         const char *type = touch_type(window);
         int index, group = touch_swipe_group(window, &index);
         if (group) flags |= group == 1 ? 256 | touch_time_state(window) : group == 3 ? 256 : 512;
+        /* Ordinary buttons keep clicks; portrait buttons have their own drag filter. */
+        if (!depth && MEM32(window) == 0xA0E53EECu && !strcmp(type, ".?AVcGZWinBtn@@")) direct_button = 1;
         if (!depth && touch_ui_button(window)) {
             uint32_t id = MEM32(window + 0x10);
             if (id == 0x2BF08BECu || id == 0xCCB70002u || id == 0x67D97B2Fu) flags |= 128;
         }
-        if (strstr(type, "cGZWinSlider@@") || strstr(type, "cGZWinScrollbar") || strstr(type, "cGZWinSpinner@@"))
+        if (strstr(type, "cGZWinSlider@@") || strstr(type, "cGZWinScrollbar") || strstr(type, "cGZWinSpinner@@")) {
             flags |= 4;
-        if (!depth && s2_touch_text_editable(window)) flags |= 16;
+            if (!depth) direct_slider = 1;
+        }
+        if (!depth && s2_touch_text_editable(window)) { flags |= 16; direct_text = 1; }
         if (strstr(type, "cGZWinGrid@@") || strstr(type, "cGZWinListBox@@") || strstr(type, "cGZWinTreeView") ||
             !strcmp(type, ".?AVcTSWinListBox@@"))
             flags |= 8;
@@ -1444,7 +1460,8 @@ static unsigned touch_widget(uint32_t window)
             for (unsigned n = 0; node != head && node && n < 64 && void_vm_readable(node, 12); ++n) {
                 uint32_t object = MEM32(node + 8);
                 const char *proc = touch_type(object);
-                if (!depth && !strcmp(proc, ".?AVcTSWinDragAndDropMessageFilter@@")) flags |= 4 | TOUCH_DRAG_FILTER;
+                if (touch_drag_proc(proc)) drag_source = 1;
+                if (!depth && !strcmp(proc, ".?AVcTSWinDragAndDropMessageFilter@@")) direct_drag = 1;
                 if (strstr(proc, "cTSWinProc") && strstr(proc, "Catalog")) flags |= 8;
                 if (touch_grid_proc(object) || touch_cas_grid_proc(object, window)) flags |= 8 | 32;
                 if (!strcmp(proc, ".?AVcTSWinProcCatalogThumbnail@@")) { flags |= 64; s2_catalog_track(object); }
@@ -1453,6 +1470,9 @@ static unsigned touch_widget(uint32_t window)
         }
         window = MEM32(window + 0x58);
     }
+    /* Priming belongs on the portrait, not on the confirm button, a field, or a slider. */
+    if (drag_source && (!direct_button || direct_drag) && !direct_text && !direct_slider)
+        flags |= 4 | TOUCH_DRAG_FILTER;
     return flags;
 }
 
@@ -1463,7 +1483,7 @@ static uint32_t touch_input_pick(uint32_t root, int x, int y)
     if (!hit || !void_vm_readable(hit, 0xEC) || !(MEM32(hit + 0xE8) & 0x200000u) ||
         !void_vm_readable(MEM32(root), 0xC4)) return hit;
     uint32_t widget = s2_ui_mouse_pick(root, x, y);
-    return (touch_widget(widget) & (4 | 8 | 16)) ? widget : hit;
+    return touch_ui_button(widget) || (touch_widget(widget) & (4 | 8 | 16)) ? widget : hit;
 }
 
 static uint32_t touch_pie_owner(uint32_t window)
@@ -1776,6 +1796,11 @@ static uint32_t touch_ui_target(uint32_t root, uint32_t hit, int *x, int *y, int
             MEM32(parent) == 0xA0DDA24Cu) row_menu = touch_pie_owner(parent);
         if (row_menu ? (MEM32(window + 0xE8) & 3) == 3 && touch_pie_item(window, row_menu)
                      : touch_ui_button(window)) {
+            /* Time controls must only receive a direct tap. Expanding them can turn a
+             * queue/HUD tap into a click on the pause indicator or a neighboring speed. */
+            uint32_t id = MEM32(window + 0x10);
+            if (!row_menu && (id == 0x6C364770u || id == 0x27D7258Fu || id == 0x57E01CC1u ||
+                id == 0x37E01CC3u || id == 0x47E01CC5u)) continue;
             /* The native pie hit test requires a child of the row, including its label. */
             uint32_t bounds = row_menu ? touch_pie_label(window) : window;
             if (!bounds) continue;
@@ -2297,9 +2322,37 @@ int s2_touch_world_confirm(int x, int y, uint64_t key)
     return key && (touch_query(x, y, 1, NULL, key, NULL) & 3) == 2;
 }
 
-static int touch_world_owner(uint32_t manager, uint32_t tool, uint32_t root, unsigned epoch)
+static int touch_object_kind(uint32_t tool)
 {
-    return s2_touch_context() == S2_TOUCH_LIVE && s2_touch_layout_epoch() == epoch &&
+    if (!tool || !void_vm_readable(tool, 0x100) || MEM32(tool) != 0xA0DE83FCu ||
+        strcmp(touch_type(tool), ".?AVcTSUserToolObject@@")) return 0;
+    uint32_t selected = MEM32(tool + (MEM8(tool + 0xFC) ? 0x68 : 0x64));
+    if (!selected || !void_vm_readable(selected, 0x60) || MEM32(selected) != 0xA0DEBB54u ||
+        strcmp(touch_type(selected), ".?AVcTSUserToolUndoableObject@@")) return 0;
+    uint32_t state = MEM32(selected + 0x54), object = MEM32(selected + 0x5C);
+    /* Original constructor is empty0/NULL; state2/4 are not an empty Hand. */
+    if (!state && !object) return 1;
+    return (state == 1 || state == 3) && object ? 2 : 0;
+}
+
+/* Scene hit is tool slot 29 (0xA078D789) on these vtables. Buy/Build scan only the empty Hand and the sledgehammer. */
+static int touch_world_pick_tool(uint32_t tool)
+{
+    if (!tool || !void_vm_readable(tool, 8)) return 0;
+    uint32_t table = MEM32(tool), scene = MEM32(tool + 4);
+    unsigned mode = s2_touch_context();
+    if (!scene || !void_vm_readable(scene, 4)) return 0;
+    if (mode == S2_TOUCH_LIVE && table == 0xA0DE9374u) return 1;
+    if (mode != S2_TOUCH_BUY && mode != S2_TOUCH_BUILD) return 0;
+    if (table == 0xA0DEB3D0u) return 1;
+    return table == 0xA0DE83FCu && touch_object_kind(tool) == 1;
+}
+
+static int touch_world_owner(uint32_t manager, uint32_t tool, uint32_t root, unsigned epoch, unsigned origin)
+{
+    /* Same pointer can become a held object, or Buy can become Live/Build, between callbacks. */
+    return s2_touch_context() == origin && touch_world_pick_tool(tool) &&
+        s2_touch_layout_epoch() == epoch &&
         win_manager == manager && void_vm_readable(manager, 0x48) &&
         MEM32(manager + 0x44) == root && !MEM32(manager + 0x34) &&
         tool_handler && void_vm_readable(tool_handler, 0x24) && MEM32(tool_handler + 0x20) == tool;
@@ -2441,10 +2494,10 @@ static void touch_world_anchor(s2_world_target *target, uint32_t node, uint32_t 
 static int touch_world_scan(uint32_t manager, uint32_t tool, uint32_t root, int x, int y,
     int radius, uint64_t expected, s2_world_targets *out)
 {
-    unsigned epoch = s2_touch_layout_epoch();
+    unsigned epoch = s2_touch_layout_epoch(), origin = s2_touch_context();
     uint32_t stack = g_esp, scratch = stack - 64;
-    if (!tool || !void_vm_readable(tool, 8) || MEM32(tool) != 0xA0DE9374u ||
-        !touch_world_owner(manager, tool, root, epoch) || !void_vm_writable(scratch, 64)) {
+    if (!touch_world_pick_tool(tool) ||
+        !touch_world_owner(manager, tool, root, epoch, origin) || !void_vm_writable(scratch, 64)) {
         if (!expected) {
             out->count = 1;
             out->items[0] = (s2_world_target){ .x = x, .y = y, .anchor_x = x, .anchor_y = y };
@@ -2471,7 +2524,7 @@ static int touch_world_scan(uint32_t manager, uint32_t tool, uint32_t root, int 
             int step = distance > 32 * 32 ? 8 : distance > 16 * 16 ? 4 : distance > 8 ? 2 : 1;
             if (dx % step || dy % step) continue;
             uint32_t hit = s2_ui_pick(root, sx, sy);
-            if (!touch_world_owner(manager, tool, root, epoch)) goto stale;
+            if (!touch_world_owner(manager, tool, root, epoch, origin)) goto stale;
             if (!hit || (hit != scene_window && strcmp(touch_type(hit), ".?AVcTSWinSceneGraph@@"))) continue;
 
             uint32_t args[5] = { (uint32_t)sx, (uint32_t)sy, 0, scratch, 0 };
@@ -2496,7 +2549,7 @@ static int touch_world_scan(uint32_t manager, uint32_t tool, uint32_t root, int 
             }
             if (expected) {
                 g_esp = stack;
-                return (key ? key == expected : ground.key == expected) && touch_world_owner(manager, tool, root, epoch);
+                return (key ? key == expected : ground.key == expected) && touch_world_owner(manager, tool, root, epoch, origin);
             }
             if (!key) continue;
             unsigned i = 0;
@@ -2512,7 +2565,7 @@ static int touch_world_scan(uint32_t manager, uint32_t tool, uint32_t root, int 
             }
         }
     }
-    if (expected || !touch_world_owner(manager, tool, root, epoch)) goto stale;
+    if (expected || !touch_world_owner(manager, tool, root, epoch, origin)) goto stale;
     for (unsigned i = 1; i < out->count; ++i) {
         s2_world_target target = out->items[i];
         uint32_t node = nodes[i];
@@ -2527,7 +2580,8 @@ static int touch_world_scan(uint32_t manager, uint32_t tool, uint32_t root, int 
         nodes[j] = node;
         distances[j] = distance;
     }
-    if (out->count && void_vm_readable(0xA10CC288u, 4)) {
+    int live_action = s2_touch_context() == S2_TOUCH_LIVE && MEM32(tool) == 0xA0DE9374u;
+    if (live_action && out->count && void_vm_readable(0xA10CC288u, 4)) {
         /* StandardAction uses this test for the currently selected Sim. */
         uint32_t simulator = MEM32(0xA10CC288u);
         uint32_t actor = touch_world_member(touch_world_member(simulator, 104), 156);
@@ -2543,7 +2597,7 @@ static int touch_world_scan(uint32_t manager, uint32_t tool, uint32_t root, int 
                 (now.tv_sec - started.tv_sec) * 1000000000LL + now.tv_nsec - started.tv_nsec >= 120000000) break;
             uint32_t args[] = { actor, (uint32_t)out->items[i].key };
             int available = void_call_guest_this(test, service, 2, args) & 255;
-            if (!touch_world_owner(manager, tool, root, epoch)) goto stale;
+            if (!touch_world_owner(manager, tool, root, epoch, origin)) goto stale;
             if (!available) continue;
             out->items[count] = out->items[i];
             nodes[count++] = nodes[i];
@@ -2552,19 +2606,19 @@ static int touch_world_scan(uint32_t manager, uint32_t tool, uint32_t root, int 
     }
     unsigned count = 0;
     for (unsigned i = 0; i < out->count; ++i) {
-        if (out->count > 1 && touch_world_phone_duplicate(out, (uint32_t)out->items[i].key)) continue;
+        if (live_action && out->count > 1 && touch_world_phone_duplicate(out, (uint32_t)out->items[i].key)) continue;
         out->items[count] = out->items[i];
         nodes[count++] = nodes[i];
     }
     out->count = count;
-    if (!touch_world_owner(manager, tool, root, epoch)) goto stale;
+    if (!touch_world_owner(manager, tool, root, epoch, origin)) goto stale;
     if (out->count > 1) {
         uint32_t view = MEM32(tool + 4);
         for (unsigned i = 0; i < out->count; ++i) {
             touch_world_anchor(&out->items[i], nodes[i], view, scratch, width, height);
-            if (!touch_world_owner(manager, tool, root, epoch)) goto stale;
+            if (!touch_world_owner(manager, tool, root, epoch, origin)) goto stale;
             touch_world_name(&out->items[i], scratch + 16);
-            if (!touch_world_owner(manager, tool, root, epoch)) goto stale;
+            if (!touch_world_owner(manager, tool, root, epoch, origin)) goto stale;
         }
     }
     /* A separate target choice is needed only when at least two objects were hit. */
@@ -2834,19 +2888,6 @@ static int touch_fill_type(uint32_t tool)
     if (MEM32(tool) == 0xA0DE8DA8u && !strcmp(touch_type(tool), ".?AVcTSUserToolFloorPattern@@")) return 1;
     if (MEM32(tool) == 0xA0DE9DCCu && !strcmp(touch_type(tool), ".?AVcTSUserToolWallpaper@@")) return 2;
     return 0;
-}
-
-static int touch_object_kind(uint32_t tool)
-{
-    if (!tool || !void_vm_readable(tool, 0x100) || MEM32(tool) != 0xA0DE83FCu ||
-        strcmp(touch_type(tool), ".?AVcTSUserToolObject@@")) return 0;
-    uint32_t selected = MEM32(tool + (MEM8(tool + 0xFC) ? 0x68 : 0x64));
-    if (!selected || !void_vm_readable(selected, 0x60) || MEM32(selected) != 0xA0DEBB54u ||
-        strcmp(touch_type(selected), ".?AVcTSUserToolUndoableObject@@")) return 0;
-    uint32_t state = MEM32(selected + 0x54), object = MEM32(selected + 0x5C);
-    /* Original constructor is empty0/NULL; state2/4 are not an empty Hand. */
-    if (!state && !object) return 1;
-    return (state == 1 || state == 3) && object ? 2 : 0;
 }
 
 /* Field 0x52 is a Sim object field ID, NOT a byte offset. Match A067C414. */
@@ -4255,14 +4296,16 @@ void s2_touch_barrier(unsigned serial)
         }
         result |= gestures;
         if ((result & TOUCH_DRAG_FILTER) && void_vm_readable(MEM32(root), 0xC4)) {
-            /* The drag manager needs a move of over three logical pixels inside the source. */
+            /* The drag manager needs a move of over three logical pixels inside the source.
+             * Four logical pixels is 4*ui_factor screen pixels. A 32px portrait still contains
+             * that step through factor 12 (48 screen pixels). */
             double factor = s2_ui_factor();
             int start_x, start_y, width, height;
             int step = (int)(4 * factor);
             step += step < 4 * factor;
             touch_window_center(hit, factor, &start_x, &start_y);
             void_input_screen_size(&width, &height);
-            if (step > 0 && step <= 15 && start_x >= 0 && start_x < width - step && start_y >= 0 && start_y < height &&
+            if (step > 0 && step <= 48 && start_x >= 0 && start_x < width - step && start_y >= 0 && start_y < height &&
                 s2_ui_mouse_pick(root, start_x, start_y) == hit && s2_ui_mouse_pick(root, start_x + step, start_y) == hit) {
                 target_x = start_x;
                 target_y = start_y;

@@ -46,9 +46,20 @@ static uint64_t written LINE;           /* the game's thread: bytes recorded */
 static uint64_t tail_seen;              /* its last look at tail */
 static uint32_t unpublished;            /* records since the last publish */
 static uint64_t open_at;                /* the record d3d_rt_begin handed out */
-static uint32_t open_size;
+static uint32_t open_size, open_payload_bytes;
 static void *open_big;                  /* its heap payload, if big */
 static d3d_rt_fn open_fn;
+static _Atomic uint64_t md_rt_ring, md_rt_inline, md_rt_big, md_rt_big_allocs, md_rt_big_frees;
+void d3d_rt_mem_diag_dump(void)
+{
+    if (!void_mem_diag_enabled) return;
+    uint64_t consumed = atomic_load(&tail), published = atomic_load(&head);
+    void_log("[memdiag] host subsystem=render_queue ring=%llu inline=%llu big_live=%llu big_allocs=%llu big_frees=%llu published_pending=%llu",
+        (unsigned long long)atomic_load(&md_rt_ring), (unsigned long long)atomic_load(&md_rt_inline),
+        (unsigned long long)atomic_load(&md_rt_big), (unsigned long long)atomic_load(&md_rt_big_allocs),
+        (unsigned long long)atomic_load(&md_rt_big_frees),
+        (unsigned long long)(published - consumed));
+}
 static int threaded = -1;
 static pthread_t render_thread;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -258,6 +269,7 @@ void d3d_rt_start(void)
     if (!threaded) { void_log("[rt] render thread off: GL calls run inline"); return; }
     void *ring_memory = NULL;   /* aligned_alloc is API 28 */
     ring = posix_memalign(&ring_memory, 64, RING_BYTES) ? NULL : (uint8_t *)ring_memory;
+    if (void_mem_diag_enabled && ring) atomic_store(&md_rt_ring, RING_BYTES);
     if (!ring || pthread_create(&render_thread, NULL, render_main, NULL) != 0) {
         void_log("[rt] no render thread: GL calls run inline");
         threaded = 0;
@@ -279,19 +291,26 @@ void *d3d_rt_begin(d3d_rt_fn fn, uint32_t size)
         int d = inline_depth++;
         if (d >= INLINE_DEPTH) void_fatal("render calls nested %d deep", d);
         if (size > inline_cap[d]) {
+            if (void_mem_diag_enabled && inline_payload[d]) atomic_fetch_sub(&md_rt_inline, inline_cap[d]);
             free(inline_payload[d]);
             inline_cap[d] = size > 4096 ? size : 4096;
             inline_payload[d] = (uint8_t *)malloc(inline_cap[d]);
+            if (void_mem_diag_enabled && inline_payload[d]) atomic_fetch_add(&md_rt_inline, inline_cap[d]);
         }
         inline_fn[d] = fn;
         return inline_payload[d];
     }
     open_fn = fn;
+    open_payload_bytes = size;
     open_big = NULL;
     uint32_t payload = size;
     if (size > BIG_BYTES) {
+        /* Keep the requested length in the ring record; run_big owns it. */
         open_big = malloc(size);
-        payload = sizeof(void *) + sizeof(d3d_rt_fn);
+        if (void_mem_diag_enabled && open_big) {
+            atomic_fetch_add(&md_rt_big, size); atomic_fetch_add(&md_rt_big_allocs, 1);
+        }
+        payload = sizeof(void *) + sizeof(d3d_rt_fn) + (void_mem_diag_enabled ? sizeof(uint32_t) : 0);
     }
     uint32_t need = (uint32_t)((sizeof(rec_t) + payload + 15u) & ~15u);
     uint64_t at = written;
@@ -332,7 +351,12 @@ static void run_big(void *payload)
     d3d_rt_fn fn;
     memcpy(&p, payload, sizeof p);
     memcpy(&fn, (uint8_t *)payload + sizeof p, sizeof fn);
+    uint32_t bytes = 0;
+    if (void_mem_diag_enabled) memcpy(&bytes, (uint8_t *)payload + sizeof p + sizeof fn, sizeof bytes);
     fn(p);
+    if (void_mem_diag_enabled && p) {
+        atomic_fetch_sub(&md_rt_big, bytes); atomic_fetch_add(&md_rt_big_frees, 1);
+    }
     free(p);
 }
 
@@ -351,6 +375,8 @@ void d3d_rt_commit(void)
         uint8_t *p = (uint8_t *)r + sizeof *r;
         memcpy(p, &open_big, sizeof open_big);
         memcpy(p + sizeof open_big, &open_fn, sizeof open_fn);
+        if (void_mem_diag_enabled)
+            memcpy(p + sizeof open_big + sizeof open_fn, &open_payload_bytes, sizeof open_payload_bytes);
         open_big = NULL;
     }
     written = open_at + open_size;

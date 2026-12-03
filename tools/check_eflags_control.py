@@ -9,6 +9,7 @@ from itertools import product
 from pathlib import Path
 import struct
 import subprocess
+import zig_build
 import tempfile
 
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_32
@@ -87,7 +88,7 @@ def compile_fixture(out, cases):
     (out / 'host_boundary.inc').write_text(host_functions('core.c', 'void_regs_save', 'void_regs_load') +
         host_functions('threads.c', 'void_call_guest') + '\n#include "guest_jmp.c"\n', encoding='ascii')
     dll = out / 'eflags_control.dll'
-    subprocess.run(['zig', 'cc', '-target', 'x86_64-windows-gnu', '-shared', '-O2', '-fno-strict-aliasing',
+    zig_build.run(['zig', 'cc', '-target', 'x86_64-windows-gnu', '-shared', '-O2', '-fno-strict-aliasing',
                     '-I', str(out), '-Iandroid/runtime', '-Iandroid/host', 'tools/fixtures/eflags_control.c',
                     '-o', str(dll)], cwd=ROOT, check=True)
 
@@ -96,7 +97,7 @@ def compile_fixture(out, cases):
     fallback = out / 'fallback.c'
     fallback.write_text('#define RECOMP_GENERATED_CODE\n#define RECOMP_LOCAL_REGS\n#include <recomp_types.h>\n' +
         emit_blocks({pc: blocks[pc]}) + f'\nuint32_t entry(int *df) {{ return block_{pc:08X}(df); }}\n', encoding='ascii')
-    subprocess.run(['zig', 'cc', '-target', 'x86-windows-gnu', '-c',
+    zig_build.run(['zig', 'cc', '-target', 'x86-windows-gnu', '-c',
                     '-I', str(ROOT / 'reference/pcrecomp/runtime/recomp32'), fallback.name,
                     '-o', 'fallback.obj'], cwd=out, check=True)
     return dll

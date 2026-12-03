@@ -76,8 +76,9 @@ final class Texts {
         RESTORE_NEIGHBORHOODS_WARNING = 264,
         RESTORING_NEIGHBORHOODS = 265,
         NEIGHBORHOODS_RESTORED = 266,
-        RESTORE_NEIGHBORHOODS_FAILED = 267;
-    static final int LAST = RESTORE_NEIGHBORHOODS_FAILED;
+        RESTORE_NEIGHBORHOODS_FAILED = 267,
+        SWITCH_TITLE = 268, SWITCH_RETURN = 269, SWITCH_START = 270, SWITCH_WARNING = 271, SWITCH_WAIT = 272, SWITCH_TIMEOUT = 273, SWITCH_NO_TASK = 274;
+    static final int LAST = SWITCH_NO_TASK;
 
     private static final int BASE_LANGUAGE_COUNT = 4;
 
@@ -566,6 +567,13 @@ final class Texts {
         {"Restoring neighborhoods…", "Восстановление районов…", "Nachbarschaften werden wiederhergestellt…", "Przywracanie sąsiedztw…"},
         {"Neighborhoods restored.", "Районы восстановлены.", "Nachbarschaften wurden wiederhergestellt.", "Przywrócono sąsiedztwa."},
         {"Could not restore neighborhoods.", "Не удалось восстановить районы.", "Nachbarschaften konnten nicht wiederhergestellt werden.", "Nie udało się przywrócić sąsiedztw."},
+        {"%s is running", "%s запущена", "%s läuft", "%s jest uruchomiona"},
+        {"Return to %s", "Вернуться в %s", "Zurück zu %s", "Wróć do %s"},
+        {"Close %1$s and start %2$s", "Закрыть %1$s и запустить %2$s", "%1$s schließen und %2$s starten", "Zamknij %1$s i uruchom %2$s"},
+        {"Closing the game loses unsaved progress.", "При закрытии игры несохранённый прогресс будет потерян.", "Beim Schließen geht ungespeicherter Fortschritt verloren.", "Zamknięcie gry spowoduje utratę niezapisanych postępów."},
+        {"Closing the other game…", "Закрытие другой игры…", "Das andere Spiel wird geschlossen…", "Zamykanie drugiej gry…"},
+        {"The other game did not close. Try again.", "Другая игра не закрылась. Повторите попытку.", "Das andere Spiel wurde nicht geschlossen. Erneut versuchen.", "Druga gra nie została zamknięta. Spróbuj ponownie."},
+        {"The game process is still running, but its window is unavailable. Close it before starting a game.", "Процесс игры ещё работает, но её окно недоступно. Закройте его перед запуском игры.", "Der Spielprozess läuft noch, aber sein Fenster ist nicht verfügbar. Schließen Sie ihn, bevor Sie ein Spiel starten.", "Proces gry nadal działa, ale jej okno jest niedostępne. Zamknij go przed uruchomieniem gry."},
     };
 
     private static int languageIndex = -1;
@@ -980,6 +988,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "Restauration des quartiers…",
             /* NEIGHBORHOODS_RESTORED */ "Quartiers restaurés.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "Impossible de restaurer les quartiers.",
+            /* SWITCH_TITLE */ "%s est en cours",
+            /* SWITCH_RETURN */ "Revenir à %s",
+            /* SWITCH_START */ "Fermer %1$s et lancer %2$s",
+            /* SWITCH_WARNING */ "La fermeture du jeu entraîne la perte des progrès non enregistrés.",
+            /* SWITCH_WAIT */ "Fermeture de l’autre jeu…",
+            /* SWITCH_TIMEOUT */ "L’autre jeu ne s’est pas fermé. Réessayez.",
+            /* SWITCH_NO_TASK */ "Le processus du jeu est toujours actif, mais sa fenêtre est indisponible. Fermez-le avant de lancer un jeu.",
         };
     }
 
@@ -1253,6 +1268,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "Ripristino dei quartieri in corso…",
             /* NEIGHBORHOODS_RESTORED */ "Quartieri ripristinati.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "Impossibile ripristinare i quartieri.",
+            /* SWITCH_TITLE */ "%s è in esecuzione",
+            /* SWITCH_RETURN */ "Torna a %s",
+            /* SWITCH_START */ "Chiudi %1$s e avvia %2$s",
+            /* SWITCH_WARNING */ "Chiudendo il gioco perderai i progressi non salvati.",
+            /* SWITCH_WAIT */ "Chiusura dell’altro gioco…",
+            /* SWITCH_TIMEOUT */ "L’altro gioco non si è chiuso. Riprova.",
+            /* SWITCH_NO_TASK */ "Il processo del gioco è ancora attivo, ma la sua finestra non è disponibile. Chiudilo prima di avviare un gioco.",
         };
     }
 
@@ -1526,6 +1548,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "Restaurando barrios…",
             /* NEIGHBORHOODS_RESTORED */ "Barrios restaurados.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "No se pudieron restaurar los barrios.",
+            /* SWITCH_TITLE */ "%s está en ejecución",
+            /* SWITCH_RETURN */ "Volver a %s",
+            /* SWITCH_START */ "Cerrar %1$s e iniciar %2$s",
+            /* SWITCH_WARNING */ "Al cerrar el juego se perderá el progreso sin guardar.",
+            /* SWITCH_WAIT */ "Cerrando el otro juego…",
+            /* SWITCH_TIMEOUT */ "El otro juego no se cerró. Inténtalo de nuevo.",
+            /* SWITCH_NO_TASK */ "El proceso del juego sigue activo, pero su ventana no está disponible. Ciérralo antes de iniciar un juego.",
         };
     }
 
@@ -1799,6 +1828,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "Återställer kvarteren…",
             /* NEIGHBORHOODS_RESTORED */ "Kvarteren har återställts.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "Det gick inte att återställa kvarteren.",
+            /* SWITCH_TITLE */ "%s körs",
+            /* SWITCH_RETURN */ "Återgå till %s",
+            /* SWITCH_START */ "Stäng %1$s och starta %2$s",
+            /* SWITCH_WARNING */ "Om du stänger spelet förloras osparade framsteg.",
+            /* SWITCH_WAIT */ "Stänger det andra spelet…",
+            /* SWITCH_TIMEOUT */ "Det andra spelet stängdes inte. Försök igen.",
+            /* SWITCH_NO_TASK */ "Spelprocessen körs fortfarande, men fönstret är inte tillgängligt. Stäng den innan du startar ett spel.",
         };
     }
 
@@ -2072,6 +2108,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "Palautetaan naapurustoja…",
             /* NEIGHBORHOODS_RESTORED */ "Naapurustot palautettiin.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "Naapurustoja ei voitu palauttaa.",
+            /* SWITCH_TITLE */ "%s on käynnissä",
+            /* SWITCH_RETURN */ "Palaa peliin %s",
+            /* SWITCH_START */ "Sulje %1$s ja käynnistä %2$s",
+            /* SWITCH_WARNING */ "Pelin sulkeminen hävittää tallentamattoman edistymisen.",
+            /* SWITCH_WAIT */ "Suljetaan toista peliä…",
+            /* SWITCH_TIMEOUT */ "Toinen peli ei sulkeutunut. Yritä uudelleen.",
+            /* SWITCH_NO_TASK */ "Peliprosessi on yhä käynnissä, mutta sen ikkuna ei ole käytettävissä. Sulje se ennen pelin käynnistämistä.",
         };
     }
 
@@ -2345,6 +2388,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "Buurten herstellen…",
             /* NEIGHBORHOODS_RESTORED */ "Buurten hersteld.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "Buurten konden niet worden hersteld.",
+            /* SWITCH_TITLE */ "%s is actief",
+            /* SWITCH_RETURN */ "Terug naar %s",
+            /* SWITCH_START */ "%1$s sluiten en %2$s starten",
+            /* SWITCH_WARNING */ "Bij het sluiten van het spel gaat niet-opgeslagen voortgang verloren.",
+            /* SWITCH_WAIT */ "Het andere spel wordt gesloten…",
+            /* SWITCH_TIMEOUT */ "Het andere spel is niet gesloten. Probeer opnieuw.",
+            /* SWITCH_NO_TASK */ "Het spelproces draait nog, maar het venster is niet beschikbaar. Sluit het voordat je een spel start.",
         };
     }
 
@@ -2618,6 +2668,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "Gendanner nabolag…",
             /* NEIGHBORHOODS_RESTORED */ "Nabolag gendannet.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "Nabolagene kunne ikke gendannes.",
+            /* SWITCH_TITLE */ "%s kører",
+            /* SWITCH_RETURN */ "Vend tilbage til %s",
+            /* SWITCH_START */ "Luk %1$s og start %2$s",
+            /* SWITCH_WARNING */ "Når spillet lukkes, mistes fremskridt, som ikke er gemt.",
+            /* SWITCH_WAIT */ "Lukker det andet spil…",
+            /* SWITCH_TIMEOUT */ "Det andet spil blev ikke lukket. Prøv igen.",
+            /* SWITCH_NO_TASK */ "Spilprocessen kører stadig, men vinduet er ikke tilgængeligt. Luk den, før du starter et spil.",
         };
     }
 
@@ -2891,6 +2948,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "Restaurando vizinhanças…",
             /* NEIGHBORHOODS_RESTORED */ "Vizinhanças restauradas.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "Não foi possível restaurar as vizinhanças.",
+            /* SWITCH_TITLE */ "%s está em execução",
+            /* SWITCH_RETURN */ "Voltar para %s",
+            /* SWITCH_START */ "Fechar %1$s e iniciar %2$s",
+            /* SWITCH_WARNING */ "Ao fechar o jogo, o progresso não salvo será perdido.",
+            /* SWITCH_WAIT */ "Fechando o outro jogo…",
+            /* SWITCH_TIMEOUT */ "O outro jogo não fechou. Tente novamente.",
+            /* SWITCH_NO_TASK */ "O processo do jogo ainda está ativo, mas a janela está indisponível. Feche-o antes de iniciar um jogo.",
         };
     }
 
@@ -3164,6 +3228,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "Obnovování sousedství…",
             /* NEIGHBORHOODS_RESTORED */ "Sousedství byla obnovena.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "Sousedství se nepodařilo obnovit.",
+            /* SWITCH_TITLE */ "%s běží",
+            /* SWITCH_RETURN */ "Vrátit se do %s",
+            /* SWITCH_START */ "Zavřít %1$s a spustit %2$s",
+            /* SWITCH_WARNING */ "Zavřením hry ztratíte neuložený postup.",
+            /* SWITCH_WAIT */ "Zavírání druhé hry…",
+            /* SWITCH_TIMEOUT */ "Druhá hra se nezavřela. Zkuste to znovu.",
+            /* SWITCH_NO_TASK */ "Proces hry stále běží, ale její okno není dostupné. Před spuštěním hry jej zavřete.",
         };
     }
 
@@ -3437,6 +3508,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "街を復元中…",
             /* NEIGHBORHOODS_RESTORED */ "街を復元しました。",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "街を復元できませんでした.",
+            /* SWITCH_TITLE */ "%s は実行中です",
+            /* SWITCH_RETURN */ "%s に戻る",
+            /* SWITCH_START */ "%1$s を終了して %2$s を開始",
+            /* SWITCH_WARNING */ "ゲームを終了すると、保存していない進行状況が失われます。",
+            /* SWITCH_WAIT */ "もう一方のゲームを終了中…",
+            /* SWITCH_TIMEOUT */ "もう一方のゲームを終了できませんでした。もう一度お試しください。",
+            /* SWITCH_NO_TASK */ "ゲームのプロセスは実行中ですが、ウィンドウを利用できません。ゲームを起動する前に終了してください。",
         };
     }
 
@@ -3710,6 +3788,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "마을 복원 중…",
             /* NEIGHBORHOODS_RESTORED */ "마을을 복원했습니다.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "마을을 복원하지 못했습니다.",
+            /* SWITCH_TITLE */ "%s 실행 중",
+            /* SWITCH_RETURN */ "%s(으)로 돌아가기",
+            /* SWITCH_START */ "%1$s 종료 후 %2$s 시작",
+            /* SWITCH_WARNING */ "게임을 종료하면 저장하지 않은 진행 상황이 사라집니다.",
+            /* SWITCH_WAIT */ "다른 게임 종료 중…",
+            /* SWITCH_TIMEOUT */ "다른 게임이 종료되지 않았습니다. 다시 시도하세요.",
+            /* SWITCH_NO_TASK */ "게임 프로세스가 아직 실행 중이지만 창을 사용할 수 없습니다. 게임을 시작하기 전에 종료하세요.",
         };
     }
 
@@ -3983,6 +4068,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "正在恢复社区…",
             /* NEIGHBORHOODS_RESTORED */ "社区已恢复。",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "无法恢复社区.",
+            /* SWITCH_TITLE */ "%s 正在运行",
+            /* SWITCH_RETURN */ "返回 %s",
+            /* SWITCH_START */ "关闭 %1$s 并启动 %2$s",
+            /* SWITCH_WARNING */ "关闭游戏将丢失未保存的进度。",
+            /* SWITCH_WAIT */ "正在关闭另一款游戏…",
+            /* SWITCH_TIMEOUT */ "另一款游戏未能关闭。请重试。",
+            /* SWITCH_NO_TASK */ "游戏进程仍在运行，但窗口不可用。请先关闭该进程，再启动游戏。",
         };
     }
 
@@ -4256,6 +4348,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "正在還原社區…",
             /* NEIGHBORHOODS_RESTORED */ "社區已還原。",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "無法還原社區.",
+            /* SWITCH_TITLE */ "%s 正在執行",
+            /* SWITCH_RETURN */ "返回 %s",
+            /* SWITCH_START */ "關閉 %1$s 並啟動 %2$s",
+            /* SWITCH_WARNING */ "關閉遊戲將遺失未儲存的進度。",
+            /* SWITCH_WAIT */ "正在關閉另一款遊戲…",
+            /* SWITCH_TIMEOUT */ "另一款遊戲未能關閉。請重試。",
+            /* SWITCH_NO_TASK */ "遊戲程序仍在執行，但視窗無法使用。請先關閉該程序，再啟動遊戲。",
         };
     }
 
@@ -4529,6 +4628,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "กำลังกู้คืนละแวกบ้าน…",
             /* NEIGHBORHOODS_RESTORED */ "กู้คืนละแวกบ้านแล้ว",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "กู้คืนละแวกบ้านไม่ได้.",
+            /* SWITCH_TITLE */ "%s กำลังทำงาน",
+            /* SWITCH_RETURN */ "กลับไปที่ %s",
+            /* SWITCH_START */ "ปิด %1$s แล้วเริ่ม %2$s",
+            /* SWITCH_WARNING */ "การปิดเกมจะทำให้ความคืบหน้าที่ยังไม่ได้บันทึกสูญหาย",
+            /* SWITCH_WAIT */ "กำลังปิดเกมอื่น…",
+            /* SWITCH_TIMEOUT */ "ปิดเกมอื่นไม่สำเร็จ โปรดลองอีกครั้ง",
+            /* SWITCH_NO_TASK */ "กระบวนการเกมยังทำงานอยู่ แต่ไม่สามารถใช้หน้าต่างได้ โปรดปิดก่อนเริ่มเกม",
         };
     }
 
@@ -4802,6 +4908,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "Gjenoppretter nabolag…",
             /* NEIGHBORHOODS_RESTORED */ "Nabolagene er gjenopprettet.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "Kunne ikke gjenopprette nabolagene.",
+            /* SWITCH_TITLE */ "%s kjører",
+            /* SWITCH_RETURN */ "Tilbake til %s",
+            /* SWITCH_START */ "Lukk %1$s og start %2$s",
+            /* SWITCH_WARNING */ "Når spillet lukkes, går ulagret fremdrift tapt.",
+            /* SWITCH_WAIT */ "Lukker det andre spillet…",
+            /* SWITCH_TIMEOUT */ "Det andre spillet ble ikke lukket. Prøv igjen.",
+            /* SWITCH_NO_TASK */ "Spillprosessen kjører fortsatt, men vinduet er utilgjengelig. Lukk den før du starter et spill.",
         };
     }
 
@@ -5075,6 +5188,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "A restaurar vizinhanças…",
             /* NEIGHBORHOODS_RESTORED */ "Vizinhanças restauradas.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "Não foi possível restaurar as vizinhanças.",
+            /* SWITCH_TITLE */ "%s está em execução",
+            /* SWITCH_RETURN */ "Voltar a %s",
+            /* SWITCH_START */ "Fechar %1$s e iniciar %2$s",
+            /* SWITCH_WARNING */ "Ao fechar o jogo, o progresso não guardado será perdido.",
+            /* SWITCH_WAIT */ "A fechar o outro jogo…",
+            /* SWITCH_TIMEOUT */ "O outro jogo não fechou. Tente novamente.",
+            /* SWITCH_NO_TASK */ "O processo do jogo ainda está ativo, mas a janela está indisponível. Feche-o antes de iniciar um jogo.",
         };
     }
 
@@ -5348,6 +5468,13 @@ final class Texts {
             /* RESTORING_NEIGHBORHOODS */ "Környékek visszaállítása…",
             /* NEIGHBORHOODS_RESTORED */ "A környékek visszaálltak.",
             /* RESTORE_NEIGHBORHOODS_FAILED */ "Nem sikerült visszaállítani a környékeket.",
+            /* SWITCH_TITLE */ "%s fut",
+            /* SWITCH_RETURN */ "Vissza ide: %s",
+            /* SWITCH_START */ "%1$s bezárása és %2$s indítása",
+            /* SWITCH_WARNING */ "A játék bezárásakor a nem mentett előrehaladás elvész.",
+            /* SWITCH_WAIT */ "A másik játék bezárása…",
+            /* SWITCH_TIMEOUT */ "A másik játék nem zárult be. Próbáld újra.",
+            /* SWITCH_NO_TASK */ "A játék folyamata még fut, de az ablaka nem érhető el. Játék indítása előtt zárd be.",
         };
     }
 }

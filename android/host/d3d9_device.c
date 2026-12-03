@@ -358,8 +358,20 @@ static int bind_surface(d3d_surface **slot, d3d_surface *s)
     return 1;
 }
 
-static void make_backbuffer(d3d_device *dev)
+static void make_backbuffer(d3d_device *dev, const char *reason)
 {
+    uint32_t requested_w = dev->pp[0], requested_h = dev->pp[1];
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+        /* A fresh CS profile has no activeDeviceDisplayMode yet and requests
+         * 800x600. Its UI bitmap and input already use our fitted desktop:
+         * synchronize before allocating color/depth or setting the viewport.
+         * CreateDevice and Reset both write these effective pp back to guest. */
+        int gw, gh;
+        s2_game_resolution(&gw, &gh);
+        dev->pp[0] = (uint32_t)gw; dev->pp[1] = (uint32_t)gh;
+    }
+#endif
     uint32_t w = dev->pp[0], h = dev->pp[1];
     if (!w || !h) {
         int ww, hh;
@@ -379,6 +391,17 @@ static void make_backbuffer(d3d_device *dev)
     bind_surface(&dev->rt[0], dev->backbuffer);
     if (dev->auto_depth) bind_surface(&dev->ds, dev->auto_depth);
     dev->fbo_dirty = 1;
+    int root_w, root_h, input_w, input_h, screen_w, screen_h;
+    int32_t x, y, pw, ph;
+    s2_game_resolution(&root_w, &root_h);
+    void_input_screen_size(&input_w, &input_h);
+    s2_physical_size(&screen_w, &screen_h);
+    s2r_fit(w, h, (uint32_t)screen_w, (uint32_t)screen_h, &x, &y, &pw, &ph);
+    float scale = d3d_screen_scale(w);
+    void_log("[d3d9] %s requested=%ux%u effective=%ux%u root-target=%dx%d input=%dx%d "
+             "stored=%ux%u screen=%dx%d present=(%d,%d,%d,%d)",
+             reason, requested_w, requested_h, w, h, root_w, root_h, input_w, input_h,
+             d3d_scaled_size(w, scale), d3d_scaled_size(h, scale), screen_w, screen_h, x, y, pw, ph);
 }
 
 /* ======================================================= device methods */
@@ -449,7 +472,7 @@ COM_METHOD(dev, Reset, 2)
     }
     for (int i = 0; i < 14; ++i) d->pp[i] = MEM32(pp + 4u * (uint32_t)i);
     if (!d->pp[2]) d->pp[2] = 22;
-    make_backbuffer(d);
+    make_backbuffer(d, "Reset");
     for (int i = 0; i < 14; ++i) MEM32(pp + 4u * (uint32_t)i) = d->pp[i];
     default_state(d, &d->st);
     memset(d->bound, 0, sizeof d->bound);   /* slots rebound outside bind_guest */
@@ -485,6 +508,7 @@ static int64_t frame_budget_ns(void)
 }
 
 void s2_preview_frame_submitted(void);
+#include "sims2_window_search.h"
 
 void d3d_present(d3d_device *d)
 {
@@ -519,6 +543,12 @@ void d3d_present(d3d_device *d)
     d3d_rt_call(run_present, &a, sizeof a);
     d3d_rt_flush();
     ++d->frame;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway())
+        s2_window_present(&s2_cs_window_binding, &s2_cs_window_state, d->frame);
+    else
+#endif
+        s2_window_present(&s2_base_window_binding, &s2_base_window_state, d->frame);
     d3d_rt_frame_wait(1);
     s2_preview_frame_submitted();
     frame_start = void_monotonic_ns();   /* the next frame's work starts here */
@@ -1541,7 +1571,7 @@ uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, ui
     for (int i = 0; i < 14; ++i) dev->pp[i] = MEM32(pp + 4u * (uint32_t)i);
     if (!dev->pp[2]) dev->pp[2] = 22;
     if (!dev->pp[7]) dev->pp[7] = window;
-    void_log("[d3d9] CreateDevice window=%08X behavior=%08X backbuffer=%ux%u format=%u count=%u ms=%u swap=%u "
+    void_log("[d3d9] CreateDevice window=%08X behavior=%08X requested-backbuffer=%ux%u format=%u count=%u ms=%u swap=%u "
         "windowed=%u autodepth=%u/%u flags=%08X refresh=%u interval=%08X",
         window, behavior, dev->pp[0], dev->pp[1], dev->pp[2], dev->pp[3], dev->pp[4], dev->pp[6], dev->pp[8],
         dev->pp[9], dev->pp[10], dev->pp[11], dev->pp[12], dev->pp[13]);
@@ -1549,7 +1579,7 @@ uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, ui
     *out = void_com_wrap(&dev->com, &device_class, 0);
     dev->com.destroy = device_destroy;
     void_com_addref((void_com_object *)void_com_host(d3d9));
-    make_backbuffer(dev);
+    make_backbuffer(dev, "CreateDevice");
     for (int i = 0; i < 14; ++i) MEM32(pp + 4u * (uint32_t)i) = dev->pp[i];
     default_state(dev, &dev->st);
     set_default_viewport(dev, dev->backbuffer);

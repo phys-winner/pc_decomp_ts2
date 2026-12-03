@@ -291,6 +291,41 @@ public final class GamePreferences implements PortHooks {
             OFFER_TITLE[column], ETC2_TEXTURES[column] };
     }
 
+    /** Installation identity is shared by folder adoption, ZIP staging and readiness. */
+    private static File installationChild(File root, String path) {
+        File at = root;
+        for (String name : path.split("/")) {
+            if (at == null) return null;
+            File direct = new File(at, name);
+            if (direct.exists()) { at = direct; continue; }
+            File[] files = at.listFiles();
+            at = null;
+            if (files != null) for (File file : files) if (name.equalsIgnoreCase(file.getName())) { at = file; break; }
+        }
+        return at;
+    }
+
+    @Override public java.util.List<String> missing(Context context, String distribution, String part, File folder) {
+        java.util.List<String> absent = new java.util.ArrayList<>();
+        if (!"game".equals(part)) return absent;
+        String[] required = LEGACY.equals(distribution)
+            ? new String[] {"Base/TSData/", "EP9/TSData/", "EP9/TSData/Res/Config/globalProps.xml"}
+            : CASTAWAY.equals(distribution)
+                ? new String[] {"TSData/Res/Config/globalProps.xml", "TSData/Res/Sound/Island.package"}
+                : new String[0];
+        for (String path : required) {
+            File file = installationChild(folder, path);
+            if (file == null || (path.endsWith("/") ? !file.isDirectory() || !file.canRead()
+                    : !file.isFile() || !file.canRead() || file.length() == 0)) absent.add(path);
+        }
+        return absent;
+    }
+
+    @Override public void verifyInstallation(Context context, String distribution, String part, File folder) throws IOException {
+        java.util.List<String> absent = missing(context, distribution, part, folder);
+        if (!absent.isEmpty()) throw new IOException(distribution + ": " + String.join(", ", absent));
+    }
+
     @Override public void migrate(Context context){
         org.sims2.port.launcher.PortOptions.migrateUpscaler(context);
         if(context.getSharedPreferences("controls",Context.MODE_PRIVATE).getBoolean("show_fps",false))

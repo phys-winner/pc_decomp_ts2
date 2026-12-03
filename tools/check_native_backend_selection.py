@@ -7,6 +7,7 @@ real renderer expression in GameActivity, compiled and executed.
 import re
 import shutil
 import subprocess
+import zig_build
 import tempfile
 from pathlib import Path
 
@@ -63,7 +64,7 @@ def compile_and_run_c(source, work):
     zig = shutil.which("zig")
     if not zig:
         raise SystemExit("zig not on PATH")
-    subprocess.run([zig, "cc", "-target", "x86_64-windows-gnu", "-std=c11", "-Wall", "-Wextra", "-Werror",
+    zig_build.run([zig, "cc", "-target", "x86_64-windows-gnu", "-std=c11", "-Wall", "-Wextra", "-Werror",
         "-o", str(exe), str(src_path)], check=True, cwd=work)
     subprocess.run([str(exe)], check=True)
 

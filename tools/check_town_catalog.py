@@ -26,11 +26,14 @@ API unsigned changed(void){return changes;}
 def main():
     source=(ROOT/'android/host/sims2_touch.c').read_text()
     actual='\n'.join(function(source,s) for s in ('static const char *touch_type(uint32_t object)\n{','static int touch_grid_proc(','static uint32_t touch_town_catalog_proc(','static int touch_grid_apply('))
+    prelude=PRELUDE
+    for signature in ('static int touch_grid_proc(', 'static uint32_t touch_town_catalog_proc(', 'static int touch_grid_apply('):
+        prelude='\n'.join(line for line in prelude.splitlines() if not line.startswith(signature))+'\n'
     pe=pefile.PE(str(ROOT/'generated/input/Sims2EP9.exe'));image=pe.get_memory_mapped_image()
     cases=json.loads((ROOT/'tools/fixtures/town-catalogues.json').read_text())['cases']
     with tempfile.TemporaryDirectory(prefix='s2-town-catalog-') as folder:
         base=Path(folder);c=base/'test.c';obj=base/'test.obj';dll=base/'test.dll'
-        c.write_text(PRELUDE+'\ntypedef long long int64_t;\n#define S2_TOUCH_CAS 4\n#define void_vm_writable void_vm_readable\n'+actual+CHECK)
+        c.write_text(prelude+'\ntypedef long long int64_t;\n#define S2_TOUCH_CAS 4\n#define void_vm_writable void_vm_readable\n'+actual+CHECK)
         subprocess.run([str(CLANG),'--target=x86_64-pc-windows-msvc','-O2','-fno-builtin','-fno-stack-protector','-c',str(c),'-o',str(obj)],check=True)
         subprocess.run([str(CLANG.with_name('ld.lld.exe')),'-flavor','link','/dll','/noentry','/out:'+str(dll),str(obj)],check=True)
         lib=ctypes.CDLL(str(dll));lib.image_data.restype=ctypes.c_void_p;lib.read32.restype=ctypes.c_uint

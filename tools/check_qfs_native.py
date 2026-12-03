@@ -6,6 +6,7 @@ unchanged original Lot36 package. Instruction counts are operation evidence,
 not measured Android load time.
 """
 import io
+import sys
 from pathlib import Path
 import random
 import struct
@@ -18,30 +19,38 @@ from unicorn import arm64_const as A, x86_const as X
 
 import build_android as B
 from dbpf import Package
+import os
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / 'build/test/qfs-native'
+CS = '--castaway' in sys.argv
+entry = 0x00E50A21 if CS else 0xA09CC369
+name = f'sub_{entry:08X}'
+OUT = ROOT / ('build/test/qfs-native-cs' if CS else 'build/test/qfs-native')
 OUT.mkdir(parents=True, exist_ok=True)
 source = OUT / 'check.c'
-source.write_text('#include "host.h"\nrecomp_machine_t g_m;\n'
+prelude = ('#define VOID_HAS_CASTAWAY 1\n#include "host.h"\nvoid sub_00E50A21_lifted(void) { __builtin_trap(); }\n'
+           'void void_log(const char *fmt, ...) {}\n') if CS else ''
+source.write_text(prelude + '#include "host.h"\nrecomp_machine_t g_m;\n'
                   f'#include "{ROOT.as_posix()}/android/host/sims2_fast.c"\n'
-                  'uint32_t check(void) { sub_A09CC369(); '
+                  'uint32_t check(void) { ' + name + '(); '
                   'return recomp_eflags(g_flag_k, g_flag_a, g_flag_b, g_flag_cf, 1); }\n')
-generated = (ROOT / 'generated/sims2-x86/sims2_A09C8000.c').read_text()
-begin = generated.index('void sub_A09CC369(void) {')
+generated = (ROOT / ('generated/castaway-x86/castaway_00E50000.c' if CS else 'generated/sims2-x86/sims2_A09C8000.c')).read_text()
+begin = generated.index('void ' + name + '(void) {')
 end = generated.index('\n}\n', begin) + 3
 lifted = OUT / 'lifted.c'
 lifted.write_text('#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n'
-                  'void (*recomp_yield_hook)(void);\n' + generated[begin:end].replace('sub_A09CC369', 'check_lifted_body') +
+                  '#undef RECOMP_RET_JUMP\n#define RECOMP_RET_JUMP(x) __builtin_trap()\n'
+                  'void (*recomp_yield_hook)(void);\n' + generated[begin:end].replace(name, 'check_lifted_body') +
                   '\nuint32_t check_lifted(void) { check_lifted_body(); '
                   'return recomp_eflags(g_flag_k, g_flag_a, g_flag_b, g_flag_cf, 1); }\n')
 binary = OUT / 'check.elf'
-subprocess.run([str(B.CLANG), '--target=aarch64-linux-android30', '-O2', '-ffunction-sections',
+subprocess.run([str(B.CLANG), '--target=aarch64-linux-android30', '-mno-outline-atomics', '-O2', '-ffunction-sections',
                 '-fdata-sections', '-fno-stack-protector', '-nostdlib', '-Iandroid/runtime', '-Iandroid/host',
                 '-Wl,--gc-sections,-e,check,-u,check_lifted', str(source), str(lifted), '-o', str(binary)], cwd=ROOT, check=True)
 elf = ELFFile(io.BytesIO(binary.read_bytes()))
 symbols = {s.name: s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()}
 base, guest_base, native_stack, stop = 0x10000000, 0x2000000000, 0x50000000, 0x60000000
+if CS: stop = 0xDEAD0000
 arm = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
 arm.mem_map(base, 0x200000)
 arm.mem_map(guest_base + 0x10000, 0x2F0000)
@@ -54,7 +63,7 @@ if relocations:
     for r in relocations.iter_relocations():
         assert r['r_info_type'] == 1027
         arm.mem_write(base + r['r_offset'], struct.pack('<Q', base + r['r_addend']))
-pe = pefile.PE(str(ROOT / 'generated/input/Sims2EP9.exe'), fast_load=True)
+pe = pefile.PE(str(ROOT / ('generated/input/SimsCS.exe' if CS else 'generated/input/Sims2EP9.exe')), fast_load=True)
 image = pe.get_memory_mapped_image()
 x86 = Uc(UC_ARCH_X86, UC_MODE_32)
 x86.mem_map(pe.OPTIONAL_HEADER.ImageBase, (len(image) + 0xFFFF) & ~0xFFFF)
@@ -75,9 +84,10 @@ def compare(stream, expanded, capacity, consumed, label, measure=False, declared
     if output_address is not None: out = output_address
     if consumed == 'stack': consumed = sp + 16
     elif consumed == 'result': consumed = result
-    elif consumed == 'scratch': consumed = sp - 4
+    elif consumed == 'scratch': consumed = sp - (16 if CS else 4)
     elif consumed in ['saved_ebx', 'saved_ebp', 'saved_esi', 'saved_edi']:
-        consumed = sp - {'saved_ebx': 16, 'saved_ebp': 20, 'saved_esi': 24, 'saved_edi': 28}[consumed]
+        slots = {'saved_ebx': 20 if CS else 16, 'saved_ebp': 4 if CS else 20, 'saved_esi': 24, 'saved_edi': 28}
+        consumed = sp - slots[consumed]
     consumed = int(consumed)
     data = bytearray(rng.randbytes(0x80000))
     data[0x10000:0x10000 + len(stream)] = stream
@@ -99,10 +109,10 @@ def compare(stream, expanded, capacity, consumed, label, measure=False, declared
     if measure:
         for uc, name in [(x86, 'x86'), (arm, 'arm64')]:
             # Re-instrument translated blocks already used by earlier cases.
-            uc.ctl_remove_cache(0xA09CC369, 0xA09CC54D) if name == 'x86' else uc.ctl_remove_cache(base, base + 0x200000)
+            uc.ctl_remove_cache(entry, entry + 0x200) if name == 'x86' else uc.ctl_remove_cache(base, base + 0x200000)
             def tick(uc, address, size, user, name=name): local[name] += 1
             hooks.append((uc, uc.hook_add(UC_HOOK_CODE, tick)))
-    x86.emu_start(0xA09CC369, stop, count=30_000_000)
+    x86.emu_start(entry, stop, count=30_000_000)
     arm.emu_start(base + symbols['check'], stop, count=30_000_000)
     for uc, h in hooks: uc.hook_del(h)
     assert x86.reg_read(X.UC_X86_REG_EIP) == stop, f'{label}: x86 runaway'
@@ -133,7 +143,7 @@ def compare(stream, expanded, capacity, consumed, label, measure=False, declared
     if verify_payload and capacity >= len(expanded):
         assert bytes(arm.mem_read(guest_base + out, len(expanded))) == expanded, f'{label}: independently decoded output'
         expected_return = len(expanded) if declared is None else declared
-        if consumed == sp - 4: expected_return = len(stream)
+        if consumed == sp - (16 if CS else 4): expected_return = len(stream)
         assert actual[0] == expected_return, f'{label}: return size'
     elif verify_payload:
         assert actual[0] == 0xFFFFFFFF, f'{label}: missing capacity failure'
@@ -209,29 +219,40 @@ for consumed in ['saved_ebx', 'saved_ebp', 'saved_esi', 'saved_edi']:
 
 # These aliasing cases deliberately change the original decoder's scratch
 # after its capacity check. Original x86 is the oracle for their changed output.
-for body, size, output in [
+alias_cases = [
     (b'\x01\x05\x02\xFC', 4, 0x2C0000 + 12),
     (b'\x80\x40\x05\x02\xFC', 5, 0x2C0000 + 12),
     (b'\xC1\x00\x05\x00\x02\xFC', 6, 0x2C0000 - 9),
     (b'\xC1\x00\x00\x00\x02\xFC', 6, 0x2C0000 - 8),
     (b'\xC1\x01\x00\x00\x00\xFC', 6, 0x2C0000 + 12),
-]:
+]
+if CS:
+    # CS places the header size at -16, distance byte at -5 and countdown
+    # at -12. Keep the return PC intact when writing into the guest frame.
+    alias_cases = [(b'\xFC', 0, 0x2C0000 - 16),
+                   (b'\xFFabc', 3, 0x2C0000 - 16),
+                   (b'\xE0abcd\x00\x00\xFC', 7, 0x2C0000 - 24)]
+for body, size, output in alias_cases:
     compare(header(body, bytes(size)), bytes(size), size, 'result',
             f'literals alias stack scratch out{output:#x} body{body.hex()}',
             output_address=output, verify_payload=False)
 
-package = Package(Path(r'C:\Games\The Sims 2 Legacy\Base\TSData\Res\UserData\Neighborhoods\N001\Lots\N001_Lot36.package'))
+if not CS:
+    package = Package(Path(os.environ.get('S2_QFS_TEST_PACKAGE', r'C:\Games\The Sims 2 Legacy\Base\TSData\Res\UserData\Neighborhoods\N001\Lots\N001_Lot36.package')))
+else:
+    package = Package(Path(r'C:/Games/The Sims 2/Castaway Stories/TSData/Res/UserData/Neighborhoods/N001/Lots/N001_Lot1.package'))
 real = 0
-for entry in package.entries:
-    raw = package.raw(entry)
-    if package.key(entry) not in package.compressed or raw[4:6] != b'\x10\xFB': continue
-    expanded = package.read(entry)
+for resource in package.entries:
+    raw = package.raw(resource)
+    if package.key(resource) not in package.compressed or raw[4:6] != b'\x10\xFB': continue
+    expanded = package.read(resource)
     for capacity in [len(expanded), max(0, len(expanded) - 1)]:
         compare(raw[4:], expanded, capacity, 'result' if real % 2 else 0,
-                f'Lot36 resource{real} cap{capacity}', measure=real < 8 and capacity == len(expanded))
+                f'{package.path.name} resource{real} cap{capacity}', measure=real < 8 and capacity == len(expanded))
     real += 1
 
-print(f'QFS native PASS: {cases} original-x86/actual-ARM64 cases, {real} real Lot36 streams; '
+assert real > 0
+print(f'QFS {package.path.name} native PASS: {cases} original-x86/actual-ARM64 cases, {real} real package streams; '
       'all GPRs, arithmetic flags, scratch/arguments, capacity errors, output and canaries')
 print(f'Instruction sample ({counts["cases"]} cases): x86 {counts["x86"]}, ARM64 {counts["arm64"]}; '
       f'lifted ARM64 {counts["lifted_arm64"]}; '

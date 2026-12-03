@@ -157,5 +157,106 @@ def main():
     print('PASS native strncmp/memchr/strcspn/std::find:', result)
 
 
+def check_castaway():
+    import hashlib
+    from pathlib import Path
+    exe = Path('C:/Games/The Sims 2/Castaway Stories/TSBin/SimsCS.exe')
+    assert hashlib.sha256(exe.read_bytes()).hexdigest() == 'cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081'
+    entries = dict(memcpy=0xcff130, memmove=0xd006b0, memset=0xcffc90, strlen=0xcff0a0,
+                   memchr=0xd03730, strcspn=0xd05190, strchr=0xd04a80)
+    folder = OUT / 'castaway'
+    folder.mkdir(parents=True, exist_ok=True)
+    ref = '#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n'
+    for va in entries.values():
+        chunk = B.ROOT / f'generated/castaway-x86/castaway_{va & ~32767:08X}.c'
+        name = f'void sub_{va:08X}'
+        s = chunk.read_text().split(name + '(void) {',1)[1].split('\n}',1)[0]
+        ref += name + '_lifted(void) {' + s + '\n}\n'
+    (folder/'reference.c').write_text(ref)
+    c = PRELUDE + """
+uint32_t g_icall_trace_idx, g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
+void (*recomp_yield_hook)(void);
+recomp_func_t void_resolve(uint32_t va) { __builtin_trap(); }
+int void_vm_writable(uint32_t a, uint32_t n) { return a >= 0x10000 && (uint64_t)a+n <= 0x100000; }
+int void_vm_readable(uint32_t a, uint32_t n) { return void_vm_writable(a,n); }
+uint32_t activations;
+void void_log(const char *fmt, ...) { ++activations; }
+char *strchr(const char *s, int c) { while (*s && *s != (char)c) ++s; return *s == (char)c ? (char *)s : 0; }
+"""
+    c += '#include "crt_native.c"\n'
+    for name, va in entries.items():
+        c += f'uint32_t check_{name}(void) {{ sub_{va:08X}(); return recomp_eflags(g_flag_k,g_flag_a,g_flag_b,g_flag_cf,1); }}\n'
+    source, binary = folder/'check.c', folder/'check.elf'
+    source.write_text(c)
+    subprocess.run([str(B.CLANG), *B.COMMON,'-mno-outline-atomics','-DVOID_HAS_CASTAWAY','-O2','-fno-builtin','-fno-stack-protector',
+        '-nostdlib','-Iandroid/host','-Iandroid/runtime','-Wl,--gc-sections,-e,check_memcpy,'+
+        ','.join('-u,check_'+n for n in entries),str(source),str(folder/'reference.c'),
+        'android/host/sims2_fast.c','-o',str(binary)],check=True)
+    elf = ELFFile(io.BytesIO(binary.read_bytes()))
+    symbols = {s.name:s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()}
+    base, guest, stack, stop = 0x10000000, 0x2000000000, 0x50000000, 0xdead0000
+    arm, x86 = Uc(UC_ARCH_ARM64,UC_MODE_ARM), Uc(UC_ARCH_X86,UC_MODE_32)
+    pe = pefile.PE(str(exe),fast_load=True)
+    image = pe.get_memory_mapped_image()
+    for uc, off in ((arm,guest),(x86,0)):
+        uc.mem_map(off + pe.OPTIONAL_HEADER.ImageBase,(len(image)+4095)&~4095)
+        uc.mem_write(off + pe.OPTIONAL_HEADER.ImageBase,image)
+        uc.mem_map(off+0x10000,0xf0000)
+        uc.mem_map(stop,4096)
+    arm.mem_map(base,0x200000)
+    arm.mem_map(stack,0x10000)
+    for seg in elf.iter_segments():
+        if seg['p_type']=='PT_LOAD': arm.mem_write(base+seg['p_vaddr'],seg.data())
+    relocations = elf.get_section_by_name('.rela.dyn')
+    for r in relocations.iter_relocations() if relocations else ():
+        assert r['r_info_type']==1027
+        arm.mem_write(base+r['r_offset'],struct.pack('<Q',base+r['r_addend']))
+    rng = random.Random(0xcff130)
+    for name, va in entries.items():
+        for i in range(1200):
+            sp = 0x80000 + (i % 16)*4
+            data = bytearray(rng.randbytes(1024))
+            src, dst = 0x30040 + i%4, 0x30200 + rng.randrange(4)
+            n = rng.randrange(0,320)
+            if name in ('memcpy','memmove') and i%3: dst = src + rng.randrange(-24,25)
+            value = rng.getrandbits(32)
+            if name in ('memchr','strchr','strlen','strcspn'):
+                if i%2: src &= ~3
+                data[64+330] = 0
+                data[512+20] = 0
+                value = data[64+rng.randrange(16,190)] if i%3 else value
+            args = {'memcpy':(dst,src,n),'memmove':(dst,src,n),'memset':(dst,value,n),'strlen':(src,0,0),
+                    'memchr':(src,value,n),'strchr':(src,value,0),'strcspn':(src,dst,0)}[name]
+            frame = rng.randbytes(64)+struct.pack('<4I',stop,*args)
+            regs = [rng.getrandbits(32) for _ in range(8)]
+            regs[3] = sp
+            for uc, off in ((arm,guest),(x86,0)):
+                uc.mem_write(off+sp-64,frame)
+                uc.mem_write(off+0x30000,bytes(data))
+            regids = [getattr(X,'UC_X86_REG_'+r) for r in ('EAX','ECX','EDX','ESP','EBX','ESI','EDI','EBP')]
+            for reg, v in zip(regids,regs): x86.reg_write(reg,v)
+            x86.reg_write(X.UC_X86_REG_EFLAGS,0x202)
+            arm.mem_write(base+symbols['g_m'],struct.pack('<8I',*regs)+bytes(192))
+            arm.reg_write(A.UC_ARM64_REG_SP,stack+0xf000)
+            arm.reg_write(A.UC_ARM64_REG_LR,stop)
+            try:
+                arm.emu_start(base+symbols['check_'+name],stop,count=2000000)
+            except Exception as error:
+                raise AssertionError((name,i,args,hex(arm.reg_read(A.UC_ARM64_REG_X0)))) from error
+            x86.emu_start(va,stop,count=2000000)
+            assert arm.reg_read(A.UC_ARM64_REG_PC)==x86.reg_read(X.UC_X86_REG_EIP)==stop
+            expected = tuple(x86.reg_read(r) for r in regids)
+            actual = struct.unpack('<8I',arm.mem_read(base+symbols['g_m'],32))
+            assert expected == actual,(name,i,args,expected,actual)
+            flags = x86.reg_read(X.UC_X86_REG_EFLAGS),arm.reg_read(A.UC_ARM64_REG_X0)
+            assert not (flags[0]^flags[1]) & 0x8d5,(name,i,args,flags)
+            for addr,size in ((0x30000,1024),(sp-64,80)):
+                assert x86.mem_read(addr,size)==arm.mem_read(guest+addr,size),(name,i,args,hex(addr))
+        print(f'PASS {name} 1200 original-x86 / ARM64 cases',flush=True)
+    assert struct.unpack('<I',arm.mem_read(base+symbols['activations'],4))[0] == len(entries)
+
+
 if __name__ == '__main__':
-    main()
+    import sys
+    if '--castaway' in sys.argv: check_castaway()
+    else: main()

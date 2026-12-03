@@ -24,6 +24,8 @@ COMMON = r'''
 #define ERROR_INVALID_ADDRESS_ 487
 #define ERROR_NOT_ENOUGH_MEMORY_ 8
 #define ERROR_ACCESS_DENIED_ 5
+// VM-only fixtures do not initialize heap tracking (host and Android probe).
+static void ht_init(void) {}
 static uint32_t error;
 static void void_set_last_error(uint32_t e) { error=e; }
 #define MEM32(a) (*(uint32_t *)GPTR(a))

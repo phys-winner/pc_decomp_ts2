@@ -28,6 +28,7 @@ HOST = r'''
 typedef unsigned GLuint,GLenum,GLbitfield;
 typedef void *GLsync;
 typedef struct {unsigned size,usage,gl;struct d3d_buffer_storage *storage;} d3d_buffer;
+static void md_buffer_event(const d3d_buffer *b,int event){(void)b;(void)event;}
 /* the native renderers are off in these probes (s2r.h) */
 static int s2r_on(void){return 0;}
 __attribute__((unused)) static void s2r_buffer_upload(d3d_buffer *b,uint32_t lo,uint32_t n,int whole,int unsync,const uint8_t *src){(void)b;(void)lo;(void)n;(void)whole;(void)unsync;(void)src;assert(0);}

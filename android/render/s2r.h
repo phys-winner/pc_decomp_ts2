@@ -13,6 +13,8 @@ typedef struct d3d_buffer d3d_buffer;
 typedef struct d3d_query d3d_query;
 typedef struct d3d_shader d3d_shader;
 
+/* Logical back buffer fitted into the output window, shared by both backends and diagnostics. */
+void s2r_fit(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, int32_t *x, int32_t *y, int32_t *w, int32_t *h);
 int s2r_on(void);
 /* The device's context on the render thread (CreateDevice); 0 fails device creation. */
 int s2r_init(d3d_device *mirror);
@@ -53,6 +55,10 @@ void s2r_fill(d3d_surface *dst, const uint32_t *rect, uint32_t color);
 void s2r_read_surface(d3d_surface *src, uint32_t dst_mem, uint32_t dst_pitch);
 int s2r_read_rgba(d3d_surface *s, const uint32_t *rect, float *out);
 void s2r_present(d3d_device *d, uint64_t game_cpu_ns, uint64_t game_wait_ns, uint64_t syncs, uint64_t rt_wait_ns);
+/* Approximate atomic snapshots of native GLES retained cache entries. */
+void s2r_gles_cache_stats(uint64_t *entries, uint64_t *creates, uint64_t *deletes, uint64_t *overflow,
+    uint64_t *programs, uint64_t *stages);
+
 /* The [mem] report's GPU objects (iostat.c through d3d_gpu_stats). */
 void s2r_gpu_stats(uint64_t *textures, uint64_t *texture_bytes, uint64_t *surfaces, uint64_t *surface_bytes,
     uint64_t *buffers, uint64_t *buffer_bytes, uint64_t *programs);

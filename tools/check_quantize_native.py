@@ -14,11 +14,30 @@ from unicorn import arm64_const as A, x86_const as X
 import build_android as B
 
 ROOT=Path(__file__).resolve().parents[1]
+CS = '--castaway' in sys.argv
+SCALE = 0x011AB654 if CS else 0xA0D9C79C
+TABLE = 0x01405D98 if CS else 0xA10518B0
+SECOND_TABLE = TABLE + 128
+RGBX = 0x00D89BE1 if CS else 0xA0039752
+ALPHA = 0x00D8AF2E if CS else 0xA003AA9F
+chunk = 'castaway-x86/castaway_00D88000.c' if CS else 'sims2-x86/sims2_A0038000.c'
+exe = Path('C:/Games/The Sims 2/Castaway Stories/TSBin/SimsCS.exe') if CS else ROOT/'generated/input/Sims2EP9.exe'
+if CS:
+    import hashlib
+    assert hashlib.sha256(exe.read_bytes()).hexdigest() == 'cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081'
 SMALL_YIELD='--small-yield' in sys.argv
 OUT=ROOT/'build/test/quantize-native'
+if CS:
+    OUT = OUT / 'castaway'
 if SMALL_YIELD:OUT=OUT/'small-yield'
 OUT.mkdir(parents=True,exist_ok=True)
-generated=(ROOT/'generated/sims2-x86/sims2_A0038000.c').read_text()
+generated=(ROOT/'generated'/chunk).read_text()
+# Label the extracted CS bodies with the harness's stable reference names.
+if CS:
+    for legacy, cs_entry in (('A00390A6','00D89535'), ('A0039752','00D89BE1'), ('A003AA9F','00D8AF2E'),
+                             ('A0039034','00D894C3'), ('A00377E3','00D87C93'), ('A0038D18','00D891A7')):
+        generated = generated.replace('sub_' + cs_entry, 'sub_' + legacy)
+
 bodies=[]
 for name in ('A0039752','A003AA9F'):
     begin=generated.index('void sub_'+name+'(void) {')
@@ -49,7 +68,7 @@ void sub_A0039752_lifted(void) { ++fallback_calls; reference_A0039752(); }
 void sub_A003AA9F_lifted(void) { ++fallback_calls; reference_A003AA9F(); }
 '''+f'#include "{ROOT.as_posix()}/android/host/sims2_fast.c"\n'+'''
 uint32_t check(uint32_t alpha, uint32_t mode) {
-    if(mode==1) return quant_row(alpha);
+    if(mode==1) return quant_row(alpha, CHECK_CS);
     if(mode==2) { if(alpha)reference_A003AA9F();else reference_A0039752(); }
     else { if(alpha)sub_A003AA9F();else sub_A0039752(); }
     return recomp_eflags(g_flag_k,g_flag_a,g_flag_b,g_flag_cf,1);
@@ -59,6 +78,18 @@ binary=OUT/'check.elf'
 command=[str(B.CLANG),'--target=aarch64-linux-android30','-O2','-ffp-contract=off','-fno-builtin',
          '-ffunction-sections','-fdata-sections','-fno-stack-protector','-nostdlib','-DRECOMP_TRACE',
          '-Iandroid/runtime','-Iandroid/host','-Wl,--gc-sections,-e,check',str(source),str(reference),'-o',str(binary)]
+command.insert(1, '-DCHECK_CS=' + str(int(CS)))
+if CS:
+    command[1:1] = ['-DVOID_HAS_CASTAWAY', '-mno-outline-atomics']
+    harness = source.read_text()
+    harness = harness.replace('recomp_machine_t g_m;', 'void void_log(const char *fmt, ...) {}\nrecomp_machine_t g_m;')
+    harness += """
+uint32_t g_icall_trace_idx, g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
+recomp_func_t void_resolve(uint32_t va) { __builtin_trap(); }
+"""
+    for legacy, cs_entry in (('A00390A6','00D89535'), ('A0039752','00D89BE1'), ('A003AA9F','00D8AF2E')):
+        harness = harness.replace('sub_' + legacy, 'sub_' + cs_entry)
+    source.write_text(harness)
 if SMALL_YIELD:command.insert(1,'-DRECOMP_YIELD_EVERY=1')
 build=subprocess.run(command,cwd=ROOT,capture_output=True,text=True)
 (OUT/'warnings.txt').write_text(build.stderr)
@@ -66,7 +97,7 @@ assert build.returncode==0,build.stderr
 assert not build.stderr.strip(),build.stderr
 elf=ELFFile(io.BytesIO(binary.read_bytes()))
 symbols={s.name:s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()}
-base,guest,native_stack,stop=0x10000000,0x2000000000,0x50000000,0x60000000
+base,guest,native_stack,stop=0x10000000,0x2000000000,0x50000000,(0xDEAD0000 if CS else 0x60000000)
 arm=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
 arm.mem_map(base,0x200000)
 arm.mem_map(guest+0x10000,0x2F0000)
@@ -79,7 +110,7 @@ if rel:
     for r in rel.iter_relocations():
         assert r['r_info_type']==1027
         arm.mem_write(base+r['r_offset'],struct.pack('<Q',base+r['r_addend']))
-pe=pefile.PE(str(ROOT/'generated/input/Sims2EP9.exe'),fast_load=True)
+pe=pefile.PE(str(exe),fast_load=True)
 image=pe.get_memory_mapped_image();imagebase=pe.OPTIONAL_HEADER.ImageBase
 x86=Uc(UC_ARCH_X86,UC_MODE_32)
 for uc,offset in ((arm,guest),(x86,0)):
@@ -88,14 +119,14 @@ for uc,offset in ((arm,guest),(x86,0)):
 x86.mem_map(0x10000,0x2F0000);x86.mem_map(stop,0x1000)
 regs=[X.UC_X86_REG_EAX,X.UC_X86_REG_ECX,X.UC_X86_REG_EDX,X.UC_X86_REG_ESP,
       X.UC_X86_REG_EBX,X.UC_X86_REG_ESI,X.UC_X86_REG_EDI,X.UC_X86_REG_EBP]
-rng=random.Random(0xA0039752)
+rng=random.Random(RGBX)
 def bits(v):return struct.unpack('<I',struct.pack('<f',v))[0]
 def raw(v):return struct.pack('<I',v)
 cases=0
 pixels_checked=0
 rejections=0
 operations=[]
-def compare(alpha,values,*,x=0,y=0,cw=0x37F,table=0xA10518B0,fpcr=0,expected_fast=True,
+def compare(alpha,values,*,x=0,y=0,cw=0x37F,table=TABLE,fpcr=0,expected_fast=True,
             alias=None,measure=False,label='',try_reject=False,field=None,strides=(0,0),live=0,
             backedges=0,hook=False,bias_override=None):
     global cases,pixels_checked,rejections
@@ -104,7 +135,7 @@ def compare(alpha,values,*,x=0,y=0,cw=0x37F,table=0xA10518B0,fpcr=0,expected_fas
     if alias=='stack_output':out=sp-32
     if alias=='self_output':out=self
     if alias=='bias_output':out=table
-    if alias=='scale_output':out=0xA0D9C79C
+    if alias=='scale_output':out=SCALE
     if alias=='input_stack':inp=sp-64
     initial=[rng.getrandbits(32),self,rng.getrandbits(32),sp]+[rng.getrandbits(32) for _ in range(4)]
     obj=bytearray(rng.randbytes(128));struct.pack_into('<I',obj,4,28 if alpha else 22)
@@ -116,11 +147,11 @@ def compare(alpha,values,*,x=0,y=0,cw=0x37F,table=0xA10518B0,fpcr=0,expected_fas
     output=rng.randbytes(strides[0]*x+strides[1]*y+max(n*4,1)+64)
     xmm=rng.randbytes(128)
     for uc,offset in ((x86,0),(arm,guest)):
-        for t in (0xA10518B0,0xA1051930):uc.mem_write(t+offset,image[t-imagebase:t-imagebase+128])
-        uc.mem_write(0xA0D9C79C+offset,image[0xA0D9C79C-imagebase:0xA0D9C7A0-imagebase])
+        for t in (TABLE,SECOND_TABLE):uc.mem_write(t+offset,image[t-imagebase:t-imagebase+128])
+        uc.mem_write(SCALE+offset,image[SCALE-imagebase:(SCALE+4)-imagebase])
         uc.mem_write(out-32+offset,output);uc.mem_write(self+offset,bytes(obj))
         uc.mem_write(sp-128+offset,stack);uc.mem_write(inp+offset,payload)
-        if alias=='scale_output':uc.mem_write(0xA0D9C79C+offset,image[0xA0D9C79C-imagebase:0xA0D9C7A0-imagebase])
+        if alias=='scale_output':uc.mem_write(SCALE+offset,image[SCALE-imagebase:(SCALE+4)-imagebase])
         if bias_override is not None:uc.mem_write(table+4*((y&3)+8*(x&3))+offset,raw(bias_override))
     for r,v in zip(regs,initial):x86.reg_write(r,v)
     x86.reg_write(X.UC_X86_REG_EFLAGS,0x202)
@@ -169,9 +200,9 @@ def compare(alpha,values,*,x=0,y=0,cw=0x37F,table=0xA10518B0,fpcr=0,expected_fas
     count={'x86':0,'native':0};hooks=[]
     if measure:
         for uc,key in ((x86,'x86'),(arm,'native')):
-            uc.ctl_remove_cache(0xA0039752,0xA003AC60) if key=='x86' else uc.ctl_remove_cache(base,base+0x200000)
+            uc.ctl_remove_cache(RGBX,ALPHA+0x200) if key=='x86' else uc.ctl_remove_cache(base,base+0x200000)
             hooks.append((uc,uc.hook_add(UC_HOOK_CODE,lambda u,a,s,d,key=key:count.__setitem__(key,count[key]+1))))
-    x86.emu_start(0xA003AA9F if alpha else 0xA0039752,stop,count=50_000_000)
+    x86.emu_start(ALPHA if alpha else RGBX,stop,count=50_000_000)
     arm.emu_start(base+symbols['check'],stop,count=50_000_000)
     for uc,h in hooks:uc.hook_del(h)
     assert x86.reg_read(X.UC_X86_REG_EIP)==stop,(label,'x86 runaway')
@@ -197,7 +228,7 @@ def compare(alpha,values,*,x=0,y=0,cw=0x37F,table=0xA10518B0,fpcr=0,expected_fas
     assert arm.reg_read(A.UC_ARM64_REG_FPCR)==fpcr,(label,'host FPCR')
     calls=struct.unpack('<I',arm.mem_read(base+symbols['fallback_calls'],4))[0]
     assert arm.mem_read(base+symbols['g_enter_idx'],4)==raw(1),(label,'entry trace count')
-    assert arm.mem_read(base+symbols['g_enter_trace'],4)==raw(0xA003AA9F if alpha else 0xA0039752),(label,'entry trace VA')
+    assert arm.mem_read(base+symbols['g_enter_trace'],4)==raw(ALPHA if alpha else RGBX),(label,'entry trace VA')
     assert bool(calls)!=expected_fast,(label,'guard',calls)
     if expected_fast:assert arm.reg_read(A.UC_ARM64_REG_FPSR)==0x08000000,(label,'host FPSR')
     cases+=1
@@ -226,10 +257,15 @@ if __name__=='__main__':
                         label=f'yield threshold 1 {alpha} {n}')
         print('PASS RECOMP_YIELD_EVERY=1/non-null hook: six no-effect rejections')
         sys.exit(0)
+    if CS:
+        for alpha in (0, 1):
+            for i in range(1000):
+                row = [tuple(bits(rng.random()) for _ in range(4)) for _ in range(rng.randrange(1, 25))]
+                compare(alpha, row, x=rng.randrange(4), y=rng.randrange(4), table=rng.choice((TABLE, SECOND_TABLE)), label=f'random {alpha} {i}')
     for alpha in (0,1):
         compare(alpha,[(bits(.25),bits(.5),bits(.75),bits(.5))],label=f'smoke {alpha}')
     for alpha in (0,1):
-        for table in (0xA10518B0,0xA1051930):
+        for table in (TABLE,SECOND_TABLE):
             for parity in (0,1):
                 for cw in (pc|rc|0x7F for pc in (0,0x200,0x300) for rc in (0,0x400,0x800,0xC00)):
                     for mode in (0,0x400000,0x800000,0xC00000):
@@ -268,7 +304,7 @@ if __name__=='__main__':
         mid=bits((k+.5)/255)
         boundary += [(v,)*4 for v in (mid-1,mid,mid+1)]
     for alpha in (0,1):
-        for table in (0xA10518B0,0xA1051930):
+        for table in (TABLE,SECOND_TABLE):
             for x in (0,1):
                 for pc in (0,0x200,0x300):
                     for mode in (0,0x400000,0x800000,0xC00000,0x3000000):
@@ -276,15 +312,16 @@ if __name__=='__main__':
                                 label=f'byte thresholds {alpha} {table:x} {x} {pc:x} {mode:x}')
     for alpha in (0,1):
         row=[(bits(.25),bits(.5),bits(.75),bits((i&3)/4)) for i in range(256)]
-        compare(alpha,row,table=0xA1051930,measure=True,label=f'256-pixel {alpha}')
+        compare(alpha,row,table=SECOND_TABLE,measure=True,label=f'256-pixel {alpha}')
     print('PASS original-x86/actual-ARM64 and no-effect rejection cases:',cases)
-    small=subprocess.run([sys.executable,str(Path(__file__).resolve()),'--small-yield'],cwd=ROOT,capture_output=True,text=True)
+    small=subprocess.run([sys.executable,str(Path(__file__).resolve()),'--small-yield'] + (['--castaway'] if CS else []),cwd=ROOT,capture_output=True,text=True)
     (OUT/'small-yield.txt').write_text(small.stdout+small.stderr)
     assert small.returncode==0,small.stdout+small.stderr
     print(small.stdout.strip())
+    if CS: sys.exit(0)
     profile=ROOT/'build/pgo/abb24fae-20261022.profdata'
     B.OUT=OUT/'patched'
-    patched,_=B.override_source(ROOT/'generated/sims2-x86/sims2_A0038000.c',True)
+    patched,_=B.override_source(ROOT/'generated'/chunk,True)
     for kind,path,flags in (
         ('generated',patched,[f for f in B.GENERATED_FLAGS if f not in ('-w','-DRECOMP_GENERATED_CODE')]+
          ['-DRECOMP_LOCAL_REGS','-DRECOMP_PLAIN_MEMORY','-Igenerated/sims2-x86']),
@@ -295,21 +332,47 @@ if __name__=='__main__':
         assert r.returncode==0,r.stderr
         if kind=='native':
             old=(OUT/'baseline/sims2_fast.c');old.parent.mkdir(exist_ok=True)
-            old.write_text(path.read_text().split('/* The embedded D3DX X8R8G8B8/A8 row writers.')[0])
+            unit = path.read_text()
+            start = unit.index('static int quant_row(')
+            end = unit.index('/* An unchanged pipeline', start)
+            old.write_text(unit[:start] + unit[end:])
             baseline=subprocess.run([str(B.CLANG),*flags,'-fprofile-instr-use='+str(profile),'-c',str(old),'-o',str(OUT/'baseline.o')],cwd=ROOT,capture_output=True,text=True)
             (OUT/'baseline.warnings.txt').write_text(baseline.stderr)
             assert baseline.returncode==0,baseline.stderr
-            def known_warning(text):return bool(re.fullmatch(r'warning: profile data may be out of date: of \d+ functions, 1 has mismatched data that will be ignored \[-Wprofile-instr-out-of-date\]\n1 warning generated\.\n',text))
-            assert known_warning(r.stderr) and known_warning(baseline.stderr),(r.stderr,baseline.stderr)
-            print('PASS complete native PGO unit: zero new warnings; same one pre-existing A015DC50 profile-hash warning as untouched baseline')
+            def mismatches(warnings):
+                if not warnings: return 0
+                match = re.fullmatch(r'warning: profile data may be out of date: of \d+ functions, (\d+) (?:has|have) mismatched data that will be ignored \[-Wprofile-instr-out-of-date\]\n1 warning generated\.\n', warnings)
+                assert match, warnings
+                return int(match[1])
+            baseline_mismatches = mismatches(baseline.stderr)
+            assert mismatches(r.stderr) == baseline_mismatches, (r.stderr,baseline.stderr)
+            print(f'PASS native PGO: {baseline_mismatches} mismatches with and without row writers')
         else:
-            assert not r.stderr.strip(),r.stderr
-            print('PASS complete generated unit with production PGO: zero warnings')
+            # Current shared heap instrumentation changes trained CFG hashes.
+            # Compare the same current unit with just the two row overrides off.
+            baseline_path = OUT / 'generated-before-rows.c'
+            baseline_text = path.read_bytes()
+            for address in (RGBX, ALPHA):
+                name = ('sub_%08X' % address).encode()
+                baseline_text = baseline_text.replace(name + b'_lifted(void)', name + b'(void)')
+            baseline_path.write_bytes(baseline_text)
+            baseline = subprocess.run([str(B.CLANG), *flags, '-fprofile-instr-use='+str(profile),
+                                       '-c', str(baseline_path), '-o', str(OUT/'generated-before-rows.o')],
+                                      cwd=ROOT, capture_output=True, text=True)
+            assert baseline.returncode == 0, baseline.stderr
+            def profile_mismatches(warnings):
+                if not warnings.strip(): return 0
+                match = re.fullmatch(r'warning: profile data may be out of date: of \d+ functions, (\d+) (?:has|have) mismatched data that will be ignored \[-Wprofile-instr-out-of-date\]\n1 warning generated\.\n', warnings)
+                assert match, warnings
+                return int(match[1])
+            generated_mismatches = profile_mismatches(baseline.stderr)
+            assert profile_mismatches(r.stderr) == generated_mismatches, (r.stderr, baseline.stderr)
+            print(f'PASS generated PGO: {generated_mismatches} mismatches with and without row overrides')
     objdump=B.TOOLCHAIN/'bin/llvm-objdump.exe'
     (OUT/'native.s').write_text(subprocess.check_output([str(objdump),'-d',str(OUT/'native.o')],text=True))
     import json
     (OUT/'results.json').write_text(json.dumps(dict(cases=cases,pixels_checked=pixels_checked,
         no_effect_rejections=rejections,operation_counts=operations,
         small_yield_no_effect_rejections=6,
-        generated_pgo_warnings=0,native_new_warnings=0,native_preexisting_profile_hash_warnings=1),indent=2))
+        generated_preexisting_profile_hash_mismatches=generated_mismatches,native_new_warnings=0,native_preexisting_profile_hash_mismatches=baseline_mismatches),indent=2))
     print(OUT)

@@ -28,7 +28,7 @@ if _CASTAWAY_REPORT.is_file() and "--no-castaway" not in sys.argv:
     MODULES = ("sims2", "ijl15", "castaway")
 CASTAWAY_NATIVE_CPS = frozenset(int(pc, 0) for pc in json.loads(
     (ROOT / "config/Castaway.json").read_bytes()).get("resolver_native_entries", []))
-NDK = Path(os.environ.get("ANDROID_NDK", r"C:\Users\Xilonen\AppData\Local\Android\Sdk\ndk\27.2.12479018"))
+NDK = Path(os.environ.get("ANDROID_NDK", str(Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "Android/Sdk/ndk/27.2.12479018")))
 TOOLCHAIN = NDK / "toolchains/llvm/prebuilt/windows-x86_64"
 CLANG = TOOLCHAIN / "bin/clang.exe"
 CLANGXX = TOOLCHAIN / "bin/clang++.exe"
@@ -170,6 +170,7 @@ def glslang_build_info():
 # every call and the dispatch table bind to the native version while the host
 # can still run the lifted body for differential checks.
 NATIVE_OVERRIDES = (
+    "sub_A0265D0D", "sub_A07DDD90",  # lowered height-enabled objects: anchor room light group (sims2_shims.c)
     "sub_A01B8D75", "sub_A01EA190", "sub_A024FB30", "sub_A02E63A0", "sub_A0362A10",
     "sub_A05F982C", "sub_A05FA6E6", "sub_A05FB453", "sub_A06B1356", "sub_A0BC6360",  # TS2 Extender
     "sub_A06CF346", "sub_A06EFF84",  # TS2 Extender Open for Business uniform fix
@@ -214,6 +215,7 @@ NATIVE_OVERRIDES = (
     "sub_A05E01E5",   # original CAS paint keeps the bounded native window pan before child painting
     "sub_A0972F48",   # modal dialogs: temporarily fit fixed layouts (sims2_settings.c)
     "sub_A05D8ED0", "sub_A05DBD1C",   # cancel thumbnail requests before window-procedure detach
+    "sub_A07588F7",   # CAS thumbnail queue: one counted item per submitted frame
     "sub_A0648ADF",   # options categories: temporarily fit fixed layouts (sims2_settings.c)
     "sub_A064785E",   # options resize: keep the fit through category reconstruction (sims2_settings.c)
     "sub_A06491B9",   # whole options panel visibility: balance the temporary fit (sims2_settings.c)
@@ -246,7 +248,7 @@ NATIVE_OVERRIDES = (
     "sub_A07B6484",   # lot information card hide: restore the requested scale (sims2_settings.c)
     "sub_A07B6F59",   # lot information refresh: retain fit during hide/show (sims2_settings.c)
     "sub_A07B2A6F",   # lot information destructor: release any remaining fit (sims2_settings.c)
-    "sub_A0931546",   # the window tree's search by ID, walked natively (android/host/sims2_fast.c)
+    "sub_A0931546",   # the window tree's search by ID, shared walk (android/host/sims2_base_window.c)
     "sub_A014189B",   # uint32 hash-table lookup, with native bucket traversal (sims2_fast.c)
     "sub_A0ADFAE0",   # material parameter name vector and MSVC small-string selection (sims2_fast.c)
     "sub_A052F900",   # object/person bounded word attributes (sims2_fast.c)
@@ -280,6 +282,11 @@ if "castaway" in MODULES:
     NATIVE_OVERRIDES += ("sub_0092C320", "sub_00708CC1")  # CS canvas and inverse mouse transform
     NATIVE_OVERRIDES += ("sub_004C7274", "sub_004C6B63", "sub_004C6518", "sub_004C62B4")  # CS drag / attachment
     NATIVE_OVERRIDES += ("sub_00E53162", "sub_0040FB70", "sub_00E4AFF0")  # CS service lifetimes through CRT teardown
+    NATIVE_OVERRIDES += ("sub_00E50A21", "sub_00779080", "sub_00692ED0", "sub_0062145A")
+    NATIVE_OVERRIDES += ("sub_00D89BE1", "sub_00D8AF2E", "sub_00D89535")
+    NATIVE_OVERRIDES += ("sub_006CB7EF",)  # CS window tree lookup by ID
+    NATIVE_OVERRIDES += ("sub_00CFF130", "sub_00D006B0", "sub_00CFFC90", "sub_00CFF0A0", "sub_00D03730",
+                         "sub_00D04A80", "sub_00D05190")
 
 
 # With RECOMP_LOCAL_REGS a lifted body works on local copies of the
@@ -500,11 +507,16 @@ def touch_camera_hover_guard(text):
     return declaration + text[:start] + body.replace(anchor, anchor + check, 1) + text[end.end():]
 
 
-def native_normal_map_rows(text):
-    """D3DXComputeNormalMap's pixel loop (0xA001DD67) runs natively: android/host/sims2_normalmap.c
+def native_normal_map_rows(text, castaway=False):
+    """D3DXComputeNormalMap's pixel and height loops run natively: android/host/sims2_normalmap.c
     computes the row and leaves the loop's state, or returns 0 and the lifted loop runs."""
-    marker = b"void sub_A001D884(void) {"
-    if marker not in text:
+    if castaway:
+        sites = b"00D3D3AE 00D3D891 00D3DC21 00D3D838 00D3D888 0x1199500 0x1199500"
+    else:
+        sites = b"A001D884 A001DD67 A001E0F7 A001DD0E A001DD5E (-0x5F25FC18) 0xa0da03e8"
+    sites = dict(zip(b"owner pixel pixel_end height height_end operand address".split(), sites.split()))
+    marker = (b"void sub_%(owner)s(void) {" % sites)
+    if marker not in text and not castaway:
         return text
     if text.count(marker) != 1:
         raise ValueError("duplicate D3DXComputeNormalMap body")
@@ -514,30 +526,30 @@ def native_normal_map_rows(text):
         raise ValueError("unterminated D3DXComputeNormalMap body")
     body = text[start:end.end()]
     newline = b"\r\n" if b"\r\n" in body else b"\n"
-    anchor = b"L_A001DD67:" + newline
-    entry = anchor + b"    fp_push(*(float*)&MEM32((-0x5F25FC18))); /* 0xA001DD67: fld dword ptr [0xa0da03e8] */"
-    exit_ = b"L_A001E0F7:" + newline + b"    PUSH32(esp, MEM32(ebp + (-0x20))); /* 0xA001E0F7: push dword ptr [ebp - 0x20] */"
+    anchor = (b"L_%(pixel)s:" % sites) + newline
+    entry = anchor + (b"    fp_push(*(float*)&MEM32(%(operand)s)); /* 0x%(pixel)s: fld dword ptr [%(address)s] */" % sites)
+    exit_ = (b"L_%(pixel_end)s:" % sites) + newline + (b"    PUSH32(esp, MEM32(ebp + (-0x20))); /* 0x%(pixel_end)s: push dword ptr [ebp - 0x20] */" % sites)
     if body.count(entry) != 1 or body.count(exit_) != 1:
         raise ValueError("D3DXComputeNormalMap pixel loop layout changed")
     # After the loop the only live state is ebx (= the width) and its last compare.
     hook = (b"    RECOMP_REGS_OUT();" + newline +
-            b"    if (s2_normal_map_row()) { RECOMP_REGS_IN(); _flag_k = FK_CMP; _flag_a = _flag_b = ebx; _cf = 0; "
-            b"goto L_A001E0F7; }" + newline +
+            b"    if (s2_normal_map_row()) { RECOMP_REGS_IN(); _flag_k = FK_CMP; _flag_a = _flag_b = ebx; _cf = 0; " +
+            (b"goto L_%(pixel_end)s; }" % sites) + newline +
             b"    RECOMP_REGS_IN();" + newline)
     # debug.s2.normalmap=check: the lifted loop ran after a native trial; compare their states.
     check = (b"    if (s2_normal_map_pending) { RECOMP_REGS_OUT(); s2_normal_map_check(_flag_k, _flag_a, _flag_b, _cf); "
              b"RECOMP_REGS_IN(); }" + newline)
     body = body.replace(anchor, anchor + hook, 1)
-    body = body.replace(b"L_A001E0F7:" + newline, b"L_A001E0F7:" + newline + check, 1)
-    # The height row of the row below (0xA001DD0E-0xA001DD5C), right after its reader returns.
+    body = body.replace((b"L_%(pixel_end)s:" % sites) + newline, (b"L_%(pixel_end)s:" % sites) + newline + check, 1)
+    # The height row of the row below, right after its reader returns.
     heights_at = (b"    RECOMP_FLAGS_IN();" + newline +
-                  b"    eax = MEM32(ebp + (-0x4C)); /* 0xA001DD0E: mov eax, dword ptr [ebp - 0x4c] */")
-    heights_exit = b"L_A001DD5E:" + newline
+                  (b"    eax = MEM32(ebp + (-0x4C)); /* 0x%(height)s: mov eax, dword ptr [ebp - 0x4c] */" % sites))
+    heights_exit = (b"L_%(height_end)s:" % sites) + newline
     if body.count(heights_at) != 1 or body.count(heights_exit) != 1:
         raise ValueError("D3DXComputeNormalMap height row layout changed")
     heights = (b"    RECOMP_FLAGS_IN();" + newline +
                b"    RECOMP_REGS_OUT();" + newline +
-               b"    if (s2_normal_map_heights()) { RECOMP_REGS_IN(); goto L_A001DD5E; }" + newline +
+               (b"    if (s2_normal_map_heights()) { RECOMP_REGS_IN(); goto L_%(height_end)s; }" % sites) + newline +
                b"    RECOMP_REGS_IN();" + newline +
                heights_at[len(b"    RECOMP_FLAGS_IN();" + newline):])
     body = body.replace(heights_at, heights, 1)
@@ -547,6 +559,10 @@ def native_normal_map_rows(text):
                     b"extern void s2_normal_map_check(unsigned int, unsigned int, unsigned int, unsigned int);" + newline +
                     b"extern int s2_normal_map_heights(void), s2_normal_map_heights_pending;" + newline +
                     b"extern void s2_normal_map_heights_check(void);" + newline)
+    if castaway:
+        for name in (b"s2_normal_map_row(", b"s2_normal_map_heights("):
+            declarations = declarations.replace(name, b"s2_cs_" + name[3:])
+            body = body.replace(name, b"s2_cs_" + name[3:])
     return declarations + text[:start] + body + text[end.end():]
 
 
@@ -852,6 +868,37 @@ _INCOMING_FIXED = (
     b"/* 0x00784049: je 0x784057 */")
 
 
+def castaway_save_completion_site(text, filename=None):
+    """Observe the original whole-Save result without reading a message layout."""
+    if filename != "castaway_00E78000.c":
+        return text
+    if b"void_files_neighborhood_save_result(" in text:
+        raise ValueError("Castaway Save handler was already instrumented")
+    header = b"void sub_00E7D85A(void) {"
+    if text.count(header) != 1:
+        raise ValueError("Castaway Save handler layout changed")
+    start = text.index(header)
+    end = FUNCTION_END.search(text, start)
+    if end is None:
+        raise ValueError("Castaway Save handler end is missing")
+    body = text[start:end.end()]
+    guards = (
+        b"MEM8(ebp + (-0x28)) = (uint8_t)(LO8(eax)); /* 0x00E81376: mov byte ptr [ebp - 0x28], al */",
+        b"MEM8(ebp + (-0x18)) = (uint8_t)(LO8(eax)); /* 0x00E81385: mov byte ptr [ebp - 0x18], al */",
+    )
+    eol = b"\r\n" if b"\r\n" in body else b"\n"
+    site = (b"    RECOMP_ICALL(MEM32(edx + 0x10)); /* 0x00E8141B: call dword ptr [edx + 0x10] */"
+            + eol + b"    RECOMP_FLAGS_IN();")
+    if any(body.count(guard) != 1 or text.count(guard) != 1 for guard in (*guards, site)):
+        raise ValueError("Castaway whole-Save completion site changed")
+    hook = eol.join((b"", b"    RECOMP_REGS_OUT();",
+        b'    void_log("[files] CS Save result: result38_ok=%u result4c_ok=%u", (unsigned)MEM8(ebp + (-0x28)), (unsigned)MEM8(ebp + (-0x18)));',
+        b"    void_files_neighborhood_save_result(MEM8(ebp + (-0x28)) == 1 && MEM8(ebp + (-0x18)) == 1);",
+        b"    RECOMP_REGS_IN();"))
+    return (b"void void_files_neighborhood_save_result(int);" + eol
+            + b"void void_log(const char *, ...);" + eol + text.replace(site, site + hook, 1))
+
+
 def castaway_incoming_flag_sites(text, filename=None):
     """Use the incoming lazy flags at sub_00784049's entry je.
 
@@ -879,6 +926,34 @@ def castaway_incoming_flag_sites(text, filename=None):
     return text[:starts[0].start()] + body + text[end.end():]
 
 
+# Original FF 15 (absolute IAT) and E8 (direct) instructions in the three PEs.
+# Preserve the import return PC; direct calls into lifted wrappers must keep
+# their sentinel because Castaway uses it to distinguish computed returns.
+_HEAP_IAT = (rb"a0d9a1d8|a0d9a0f8|a0d9a3e8|a0d9a134|a0d9a420|"
+             rb"11951b0|1195128|11952c8|11951a4|6004d04c")
+_HEAP_WRAPPERS = (rb"A00CF717|A01BE421|A0831A6F|A083A371|A08461F2|A0849A00|A0824632|"
+                  rb"0040E786|00DE499A|00D025F5|00D02670|00D04436|00D04BB5|00D0DFA9|00D0E334|"
+                  rb"6004723C|600494CF|60049B6C|6004A355")
+_HEAP_IMPORT_CALL = re.compile(rb"RECOMP_ICALL\(([^\n;]+)\);( /\* 0x([0-9A-F]{8}): call dword ptr "
+                               rb"\[0x(?:" + _HEAP_IAT + rb")\] \*/)")
+_HEAP_DIRECT_CALL = re.compile(rb"RECOMP_CALL\((sub_(?:" + _HEAP_WRAPPERS + rb"))\);"
+                               rb"( /\* 0x([0-9A-F]{8}): call 0x[0-9a-f]+ \*/)")
+
+
+def heaptrack_calls(text):
+    def annotate(match, length, macro):
+        pc = int(match[3], 16) + length
+        return macro + b"(" + match[1] + b", 0x%08Xu);" % pc + match[2]
+
+    # SimsCS loads LocalAlloc from [01195128] into EDI at 00E6B766.
+    for pc in (0x00E6B76C, 0x00E6B79E):
+        call = b"RECOMP_ICALL(edi); /* 0x%08X: call edi */" % pc
+        text = text.replace(call, b"HT_IMPORT(edi, 0x%08Xu); /* 0x%08X: call edi */" % (pc + 2, pc))
+    text = _HEAP_IMPORT_CALL.sub(lambda m: annotate(m, 6, b"HT_IMPORT"), text)
+    text = _HEAP_DIRECT_CALL.sub(lambda m: annotate(m, 5, b"HT_DIRECT"), text)
+    return text
+
+
 def override_source(source, local_xmm):
     """The file to compile for a generated source and its extra flags: a
     patched copy under build/ when it defines one of NATIVE_OVERRIDES or (with
@@ -904,6 +979,21 @@ def override_source(source, local_xmm):
         if b"goto _ljump; }" in text:
             text = direct_jump_tables(text, module_image(module))
         if module == "castaway":
+            if source.name == "castaway_00D38000.c":
+                text = native_normal_map_rows(text, castaway=True)
+            if source.name == "castaway_009D0000.c":
+                newline = b"\r\n" if b"\r\n" in text else b"\n"
+                anchor = newline.join((
+                    b"    if (TEST_Z(_flag_a, _flag_b)) goto L_009D7340; /* 0x009D72E0: je 0x9d7340 */",
+                    b"L_009D72E2:",
+                    b"    MEM32(esp + 0x24) = esi; /* 0x009D72E2: mov dword ptr [esp + 0x24], esi */",
+                    b"    MEM8(esp + 0x28) = (uint8_t)(1); /* 0x009D72E6: mov byte ptr [esp + 0x28], 1 */"))
+                if text.count(anchor) != 1:
+                    raise ValueError("expected one Castaway flythrough default")
+                replacement = anchor.replace(b"(uint8_t)(1)", b"(uint8_t)(0)")
+                text = (b"void s2_cs_flythrough_default(void);" + newline +
+                        text.replace(anchor, replacement + newline + b"    s2_cs_flythrough_default();"))
+            text = castaway_save_completion_site(text, source.name)
             patched = castaway_drag_sites.apply(text, source.name)
             if patched is not text:
                 text = patched
@@ -960,6 +1050,8 @@ def override_source(source, local_xmm):
             text = castaway_incoming_flag_sites(text, source.name)
         if local_xmm:
             text = localize_registers(text)
+        if module in ("sims2", "castaway", "ijl15"):
+            text = heaptrack_calls(text)
     if text == original:
         return source, []
     patched = OUT / "patched" / source.parent.name / source.name
@@ -1010,7 +1102,9 @@ def generated_sources():
 def host_sources():
     excludes = {"sims2_resource.c", "sims2_safe_quit.c"} if RELEASE is not None else set()
     if "castaway" not in available_modules():
-        excludes.add("castaway_resolver.c")  # its generated .inc files are optional too
+        # Do not link even empty Castaway-only translation units: their FILE symbols
+        # otherwise leave castaway_ names in a Legacy engine's symbol table.
+        excludes.update(("castaway_resolver.c", "sims2_castaway_audio.c", "sims2_castaway_lifetime.c"))
     return sorted(p for p in (ROOT / "android/host").glob("*.c") if p.name not in excludes) + [
         ROOT / "android/launcher/native/zipmount.c"]
 
@@ -1312,6 +1406,10 @@ def main():
         source = castaway_resolver_source(source)
         obj = OUT / host_dir / (source.stem + ".o")
         flags = host_flags + (["-DVOID_RT_CHECK"] if args.rt_check and source.stem.startswith("d3d9_") else [])
+        if source.name in ("sims2_window_search.c", "sims2_cs_window.c", "sims2_base_window.c"):
+            # Its fused guest frames use the lift's memory and tracing modes.
+            flags = [f for f in flags if f != "-DRECOMP_TRACE"] + [
+                f for f in GENERATED_FLAGS if f in ("-DRECOMP_TRACE", "-DRECOMP_PLAIN_MEMORY", "-fmax-type-align=1")]
         if source.name == "castaway_resolver.c" and args.castaway_opt != 2:
             flags = [flag for flag in flags if flag != "-O2"] + [f"-O{args.castaway_opt}"]
             print(f"[host] Castaway protected code: -O{args.castaway_opt}")
@@ -1390,6 +1488,7 @@ def main():
     page = "4096" if args.abi == "arm32" else "16384"
     link_target = TARGET[:-len(str(API))] + str(MIN_API)
     link = [str(CLANGXX), "--target=" + link_target, "-fuse-ld=lld", "-Wl,--no-undefined", "-static-libstdc++", "-Wl,--gc-sections", "-Wl,-z,nostart-stop-gc",
+            f"-Wl,--threads={args.jobs}",
             f"-Wl,-z,max-page-size={page}", f"-Wl,-z,common-page-size={page}",
             "-Wl,--build-id=sha1", "@" + str(response), "-o", str(output), "-lm", "-lz", "-llog", "-ldl", "-lEGL", "-lGLESv3"]
     if args.abi == "arm32":

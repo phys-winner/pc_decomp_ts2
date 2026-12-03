@@ -361,7 +361,6 @@ void s2r_pace(void);
 /* The builtin shaders (s2r_shaderlib.h S2R_BUILTIN_*): GLSL ES body, SPIR-V words; NULL when missing. */
 const char *s2r_builtin_gles(int which);
 const uint32_t *s2r_builtin_spirv(int which, uint32_t *words);
-void s2r_fit(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, int32_t *x, int32_t *y, int32_t *w, int32_t *h);
 /* The app cache folder (Vulkan pipeline cache, SPIR-V of device translations). */
 const char *s2r_cache_dir(void);
 

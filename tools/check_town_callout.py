@@ -110,19 +110,19 @@ def source(touch_source, current):
     prelude += 'uint64_t void_monotonic_ns(void){return 1000000000ull;}\n'
     prelude = prelude.replace('return a>=0x10000 && (uint64_t)a+n<=0x30000;',
         'return (a>=0x10000 && (uint64_t)a+n<=0x30000) || (a>=0xA0000000 && (uint64_t)a+n<=0xA1210000);')
-    state = u[u.index('typedef struct { uint32_t hwnd, msg, wparam, lparam, time, x, y; } qmsg_t;'):
+    state = u[u.index('typedef struct {', u.index('/* ------------------------------------------------------------ messages */')):
               u.index('static void timers_post_due(void);')]
-    state += i[i.index('typedef struct { uint32_t msg, wparam, lparam; } pending_t;'):i.index('void void_input_screen_size(')]
-    state += 'static __thread unsigned message_depth,touch_barrier_deferred,modal_message_depth;\n'
+    state += i[i.index('typedef struct { uint32_t msg, wparam, lparam, warp_hwnd; } pending_t;'):i.index('void void_input_screen_size(')]
+    # Current queue state slice includes message-depth declarations.
     actual = ''.join(function(core, sig) for sig in ('void void_regs_save(', 'void void_regs_load('))
     actual += '\n'.join(line for line in touch.splitlines() if not line.startswith('#include'))
-    actual += ''.join(function(u, sig) for sig in ('static queue_t *queue_for(', 'static void queue_push(',
+    actual += ''.join(function(u, sig) for sig in ('static queue_t *queue_for(', 'static void queue_post(', 'static void queue_push(',
         'void void_post_message(', 'static int matches(', 'static int queue_take(', 'static void store_msg(',
-        'static void message_returned(', 'static uint32_t send_message(', 'static uint32_t dispatch_message('))
+        'static void message_returned(', 'static uint32_t send_message_owned(', 'static uint32_t send_message(', 'static uint32_t dispatch_message('))
     actual += ''.join(function(i, sig) for sig in ('static void pend(', 'int void_input_touch_barrier(', 'void void_input_pump('))
     utility = T.CHECK[:T.CHECK.index('uint32_t void_call_guest(')]
     callbacks = function(T.CHECK, 'uint32_t void_call_guest(')
-    callbacks += function(T.CHECK, 'uint32_t void_call_guest_this(').replace('return 0x13000;', 'return picked;')
+    callbacks += function(T.CHECK, 'uint32_t void_call_guest_this(').replace('return 0x13000;', 'return picked;').replace('if(va==0xA067AD3Au)', 'if(va==0xA067BE89u||va==0xA067B182u){return 0;}if(va==0xA067AD3Au)')
     forward = 'static void queue_push(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);\n'
     forward += 'static void message_returned(void);\nstatic uint32_t send_message(uint32_t,uint32_t,uint32_t,uint32_t);\n'
     return f'#define HAS_TOWN_FIX {int(current)}\n' + prelude + state + forward + actual + utility + callbacks + function(T.CHECK, 'static void reset(') + CHECK

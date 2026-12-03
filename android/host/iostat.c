@@ -90,10 +90,11 @@ static long proc_kb(const char *path, const char *key)
 
 static void report_memory(void)
 {
-    uint64_t committed, reserved, resident, footprint, peak, released;
+    uint64_t committed, reserved, resident, footprint, peak, released, live_bytes, live_blocks;
     int heaps;
     void_vm_stats(&committed, &reserved, &resident);
     void_heap_stats(&footprint, &peak, &heaps, &released);
+    void_heap_live_stats(&live_bytes, &live_blocks);
     struct mallinfo host = mallinfo();
     void_gpu_stats gpu;
     memset(&gpu, 0, sizeof gpu);
@@ -102,13 +103,16 @@ static void report_memory(void)
     d3d_program_cache_stats(&hits, &misses, &stored);
     const double mb = 1048576.0;
     void_log("[mem] rss %.0f MB swap %.0f MB | guest committed %.0f resident %.0f heaps %d footprint %.0f peak %.0f MB "
-        "(freed pages returned %.0f MB) | "
-        "host malloc %.0f MB | gl textures %llu %.0f MB surfaces %llu %.0f MB buffers %llu %.0f MB programs %llu "
+        "(freed pages returned %.0f MB) guest live %.1f MB blocks %llu | "
+        "host malloc %.0f MB | gl textures %llu %.0f MB surfaces %llu %.0f MB buffers %llu %.0f MB %s %llu gles_programs %llu gles_stages %llu samplers %llu/%llu/%llu/%llu "
         "(links %llu %.2f s, compiles %llu %.2f s; binaries loaded %llu, missed %llu, stored %.1f MB)",
         proc_kb("/proc/self/status", "VmRSS:") / 1024.0, proc_kb("/proc/self/status", "VmSwap:") / 1024.0,
-        committed / mb, resident / mb, heaps, footprint / mb, peak / mb, released / mb, (double)host.uordblks / mb,
+        committed / mb, resident / mb, heaps, footprint / mb, peak / mb, released / mb, live_bytes / mb, (unsigned long long)live_blocks, (double)host.uordblks / mb,
         (unsigned long long)gpu.textures, gpu.texture_bytes / mb, (unsigned long long)gpu.surfaces, gpu.surface_bytes / mb,
-        (unsigned long long)gpu.buffers, gpu.buffer_bytes / mb, (unsigned long long)gpu.programs,
+        (unsigned long long)gpu.buffers, gpu.buffer_bytes / mb, gpu.native_renderer ? "rt_shaders" : "programs", (unsigned long long)gpu.programs,
+        (unsigned long long)gpu.gles_program_entries, (unsigned long long)gpu.gles_stage_entries,
+        (unsigned long long)gpu.sampler_entries, (unsigned long long)gpu.sampler_creates,
+        (unsigned long long)gpu.sampler_deletes, (unsigned long long)gpu.sampler_overflow,
         (unsigned long long)gpu.links, gpu.link_ns / 1e9, (unsigned long long)gpu.compiles, gpu.compile_ns / 1e9,
         (unsigned long long)hits, (unsigned long long)misses, stored / mb);
 }

@@ -3,6 +3,13 @@
 #include "host.h"
 #include "guest_jmp.h"
 
+/* The standalone CRT bridge also runs without the host heap. */
+extern void void_heaptrack_unwind(void) __attribute__((weak));
+static void reset_heaptrack_frames(void)
+{
+    if (void_heaptrack_unwind) void_heaptrack_unwind();
+}
+
 static __thread guest_jmp_frame *frames;
 
 void void_guest_jmp_leave(guest_jmp_frame *frame)
@@ -44,6 +51,7 @@ void void_guest_jmp_try_resume(void)
         g_cur_func = frame->caller;
         static __thread unsigned trace;
         if (trace++ < 16) void_log("[jmp] resume env=%08X eax=%08X caller=%08X", env, g_eax, g_cur_func);
+        reset_heaptrack_frames();
         void_castaway_reset_thread();
         longjmp(frame->host, 1);
     }
@@ -52,6 +60,7 @@ void void_guest_jmp_try_resume(void)
 
 void void_guest_jmp_unwind(uint32_t entry_esp)
 {
+    reset_heaptrack_frames();
     guest_jmp_frame **p = &frames;
     while (*p) {
         if ((*p)->entry_esp < entry_esp) *p = (*p)->prev;
@@ -59,4 +68,4 @@ void void_guest_jmp_unwind(uint32_t entry_esp)
     }
 }
 
-void void_guest_jmp_reset(void) { frames = NULL; }
+void void_guest_jmp_reset(void) { frames = NULL; reset_heaptrack_frames(); }

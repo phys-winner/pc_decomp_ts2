@@ -8,6 +8,10 @@ import xml.etree.ElementTree as ET
 import check_touch as T
 
 EXTRA = r'''
+ Object neighborhoodSession;
+ static boolean nativeNeighborhoodActive(boolean active){return true;}
+ void bindHeightButton(android.widget.Button button,int direction){}
+ void stopHeightRepeat(){}
  int cheatMenuContext;boolean cheatCatalogRequest;long cheatMenuSize,cheatMenuEpoch;
  java.util.List<CheatCommands.Command> cheats;
  static long cheatReply=(9L<<32)|1;static int nativeCheatRequests,nativeCheatCancels;static String lastCommand;

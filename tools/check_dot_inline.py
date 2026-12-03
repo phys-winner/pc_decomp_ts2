@@ -241,7 +241,7 @@ print('PASS: optional trace caller/callee entries and caller VA restore')
 
 B.OUT=OUT/'pipeline'
 production_path,_=B.override_source(ROOT/'generated/sims2-x86/sims2_A0AF0000.c',True)
-assert production_path.read_bytes().replace(b'\r\n',b'\n')==B.localize_registers(patched).replace(b'\r\n',b'\n')
+assert production_path.read_bytes().replace(b'\r\n',b'\n')==B.localize_registers(B.heaptrack_calls(patched)).replace(b'\r\n',b'\n')
 print('PASS: real override_source pipeline emits the checked source; generated input remains unchanged')
 
 objdump=B.TOOLCHAIN/'bin/llvm-objdump.exe'

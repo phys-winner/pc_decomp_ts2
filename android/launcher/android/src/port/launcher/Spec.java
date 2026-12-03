@@ -97,9 +97,10 @@ final class Spec {
     }
 
     static final class Option {
-        String key, type, value, extra;
+        String key, type, value, extra, presentFolder;
+        Object groupTitle, groupHint;
         int defaultMinRamGiB;
-        boolean arm64Only, rendererSetting;
+        boolean arm64Only, rendererSetting, launcherOnly;
         Object title, hint;
         /* A bool option's question before the first start while it is off and the player never set
            it (LauncherActivity.offerOption); null: none. */
@@ -297,7 +298,11 @@ final class Spec {
             option.defaultMinRamGiB = o.optInt("defaultMinRamGiB", 0);
             option.arm64Only = o.optBoolean("arm64Only", false);
             option.rendererSetting = o.optBoolean("rendererSetting", false);
+            option.launcherOnly = o.optBoolean("launcherOnly", false);
             option.extra = o.optString("extra", "");
+            option.presentFolder = o.optString("presentFolder", "");
+            option.groupTitle = o.opt("groupTitle");
+            option.groupHint = o.opt("groupHint");
             option.title = o.opt("title") != null ? o.opt("title") : option.key;
             option.hint = o.opt("hint");
             option.offer = o.opt("offer");

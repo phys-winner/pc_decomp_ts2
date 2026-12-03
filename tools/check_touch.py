@@ -209,13 +209,15 @@ public class GameActivity extends ActivityBase {
  }
  static void nativeCsCancelPoint(){csCancels++;}
  static int csDragId,csDragKey,csPan,csOrbit,csEnd,csAbort,csMoves,csYaw,csPitch;
+ static float csAnchorX,csMoveX;
  static int nativeCsDragBegin(int key,float x,float y,long epoch){
   assert epoch==layoutEpoch&&csDragKey==0;
+  csAnchorX=x;
   csDragKey=key;if(key==2)csPan++;else if(key==4)csOrbit++;else throw new AssertionError();return ++csDragId;
  }
  static void nativeCsDragSample(int id,int phase,float x,float y,float dx,float dy){
   assert id==csDragId&&csDragKey!=0;
-  if(phase==3){csMoves++;if(dx!=0)csYaw++;if(dy!=0)csPitch++;}
+  if(phase==3){csMoves++;csMoveX=x;if(dx!=0)csYaw++;if(dy!=0)csPitch++;}
   else {if(phase==5)csEnd++;else{assert phase==6;csAbort++;}csDragKey=0;}
  }
  static WorldTarget[] nativeTouchTargets(float x,float y,int radius){
@@ -327,17 +329,25 @@ public class TouchCheck {
   assert GameActivity.csPan==2&&GameActivity.csEnd==1&&GameActivity.csAbort==1&&GameActivity.csMoves==2;
   // Constant-span pitch and twist share a native MMB gesture, not wheel
   // detents. The remaining finger starts a new pan after its own slop.
-  t.onTouchEvent(two(2,0,1000,550,1200,550));
+  t.onTouchEvent(two(2,0,1100,400,1100,600)); // twist first selects orbit
   t.onTouchEvent(two(2,0,1100,450,1100,650));
   t.onTouchEvent(two(2,0,1000,500,1200,500));assert GameActivity.csWheel==0;
   t.onTouchEvent(two(6,1,1000,500,1200,500));
   t.onTouchEvent(one(2,1030,510));t.onTouchEvent(one(1,1030,510));Handler.advance(50);
   assert GameActivity.csOrbit==1&&GameActivity.csPan==3&&GameActivity.csEnd==3;
   assert GameActivity.csYaw>0&&GameActivity.csPitch>0&&GameActivity.csDragKey==0;
+  for(int dx:new int[]{0,50}){
+   int pans=GameActivity.csPan;
+   t.onTouchEvent(one(0,1000,500));t.onTouchEvent(two(5,1,1000,500,1200,500));
+   t.onTouchEvent(two(2,0,1000+dx,540,1200+dx,540));
+   assert GameActivity.csPan==pans+1&&GameActivity.csDragKey==2&&GameActivity.csWheel==0;
+   t.onTouchEvent(one(3,1050,540));
+  }
   t.onTouchEvent(one(0,1000,500));t.onTouchEvent(two(5,1,1000,500,1200,500));
   t.onTouchEvent(two(2,0,990,500,1210,500));assert GameActivity.csWheel==0;
   t.onTouchEvent(two(2,0,980,500,1220,500));assert GameActivity.csWheel==1;
   assert GameActivity.csX==1100f/2400&&GameActivity.csY==500f/1080;
+  t.onTouchEvent(two(2,0,1010,500,1190,500));assert GameActivity.csWheel<1; // reverse pinch
   int cancels=GameActivity.csCancels;t.onTouchEvent(one(3,980,500));assert GameActivity.csCancels==cancels+1;
   for(String e:GameActivity.contactEvents.subList(contacts,GameActivity.contactEvents.size()))assert !e.startsWith("button:"):e;
   assert GameActivity.moves==moves&&GameActivity.targetQueries==legacyTargets&&GameActivity.cameraCommands==legacyCamera&&GameActivity.clicks==mouse;
@@ -354,6 +364,15 @@ public class TouchCheck {
   Handler.advance(1);assert GameActivity.textRequests==edits+1&&GameActivity.clicks==mouse+2;
   assert GameActivity.csClicks==points&&GameActivity.targetQueries==legacyTargets&&GameActivity.cameraCommands==legacyCamera;
   noExtra(editor);
+  GameActivity.context=TouchLayer.LIVE;GameActivity.kind=2;
+  TouchLayer live=new TouchLayer(new android.content.Context(),true);
+  live.onTouchEvent(one(0,1700,480));
+  live.onTouchEvent(one(2,1680,480));Handler.advance(500);
+  live.onTouchEvent(one(2,1100,480));Handler.advance(350);
+  live.onTouchEvent(one(1,850,480));
+  assert GameActivity.csAnchorX==1700f/2400&&GameActivity.csMoveX==850f/2400;
+  assert GameActivity.csDragKey==0&&GameActivity.csClicks==points;
+  noExtra(live);
  }
  static void touchUx(){
   TouchLayer t=layer(128,1,0);GameActivity.events.clear();GameActivity.pickX=.5f;GameActivity.pickY=.5f;
@@ -565,6 +584,48 @@ public class TouchCheck {
   assert GameActivity.clicks==selected;GameActivity.confirmTarget=true;
   tap(targets,600,500);clean();GameActivity.layoutEpoch++;GameActivity.chooseTarget.accept(ground);
   assert GameActivity.clicks==selected;noExtra(targets);GameActivity.worldTargets=null;
+  GameActivity.WorldTarget counter=new GameActivity.WorldTarget(600,500,600,500,31,new byte[0]);
+  GameActivity.WorldTarget plate=new GameActivity.WorldTarget(610,505,640,520,32,new byte[0]);
+  for(int mode:new int[]{256,512}){
+   int tool=mode==256?1:5;
+   TouchLayer buy=layer(mode,2,tool);buy.syncToolToken(GameActivity.nativeTouchToolToken());
+   buy.testingCheats(true);GameActivity.testingCheatsEnabled=true;
+   GameActivity.worldTargets=new GameActivity.WorldTarget[]{plate};
+   int queries=GameActivity.targetQueries;GameActivity.events.clear();
+   tap(buy,600,500);Handler.advance(50);
+   if(GameActivity.targetQueries!=queries+1||!GameActivity.events.contains("move:610:505"))
+    throw new AssertionError("buy "+mode+" q="+GameActivity.targetQueries+"/"+queries+" "+GameActivity.events+" shift="+GameActivity.keys[0xA0]);
+   assert GameActivity.events.contains("button:true:610:505")&&!GameActivity.keys[0xA0];
+   clean();GameActivity.testingCheatsEnabled=false;
+   if(tool==1){
+    GameActivity.tool=2;buy.syncToolToken(GameActivity.nativeTouchToolToken());
+    assert buy.canUseObjectPreview();
+    buy.rotateObjectPreview();
+    assert Math.abs(GameActivity.rotateX-610f/2400f)<.0001f&&Math.abs(GameActivity.rotateY-505f/1080f)<.0001f;
+   }
+   noExtra(buy);
+   buy=layer(mode,2,tool);buy.syncToolToken(GameActivity.nativeTouchToolToken());
+   GameActivity.worldTargets=new GameActivity.WorldTarget[]{counter,plate};
+   queries=GameActivity.targetQueries;int clicks=GameActivity.clicks;
+   tap(buy,600,500);clean();
+   assert GameActivity.targetQueries==queries+1&&GameActivity.clicks==clicks&&GameActivity.shownTargets.length==2;
+   GameActivity.context=2;buy.syncContext(2);GameActivity.chooseTarget.accept(plate);
+   assert GameActivity.clicks==clicks;
+   buy=layer(mode,2,tool);buy.syncToolToken(GameActivity.nativeTouchToolToken());
+   tap(buy,600,500);clean();GameActivity.tool=tool==1?5:1;buy.syncToolToken(GameActivity.nativeTouchToolToken());
+   GameActivity.chooseTarget.accept(plate);assert GameActivity.clicks==clicks;
+   buy=layer(mode,2,tool);buy.syncToolToken(GameActivity.nativeTouchToolToken());
+   tap(buy,600,500);clean();GameActivity.layoutEpoch++;GameActivity.chooseTarget.accept(plate);
+   assert GameActivity.clicks==clicks;noExtra(buy);
+  }
+  TouchLayer held=layer(256,2,2);held.syncToolToken(GameActivity.nativeTouchToolToken());
+  GameActivity.worldTargets=new GameActivity.WorldTarget[]{plate};
+  int queries=GameActivity.targetQueries;GameActivity.events.clear();
+  tap(held,600,500);Handler.advance(50);
+  assert GameActivity.targetQueries==queries&&held.canUseObjectPreview()&&!GameActivity.mouse;
+  held.placeObjectPreview();Handler.advance(50);
+  assert GameActivity.targetQueries==queries&&GameActivity.events.contains("button:true:600:500");
+  noExtra(held);GameActivity.worldTargets=null;GameActivity.layoutEpoch=0;GameActivity.context=128;
   for(int mode:new int[]{2,66,3,1026,4,64}){
    TouchLayer back=layer(mode,1,0);GameActivity.events.clear();back.back();
    int expected=mode==2?0x70:27;assert GameActivity.events.get(0).equals("key:"+expected+":true");
@@ -582,6 +643,27 @@ public class TouchCheck {
   assert GameActivity.clicks==clicks&&GameActivity.cameraCommands==pans&&GameActivity.events.contains("move:850:560");
   t.rotateObjectPreview();assert GameActivity.keys[0xBC];clean();
   tap(t,850,560);clean();assert GameActivity.clicks==clicks+1;noExtra(t);
+  assert t.canPlaceTownLot()&&t.canCancelTownLot();
+  GameActivity.x=.4f;GameActivity.y=.5f;GameActivity.events.clear();int clears=GameActivity.catalogClears;int moves=GameActivity.moves;
+  t.placeTownLot();assert GameActivity.clicks==clicks+2&&GameActivity.events.contains("button:true:960:540")&&GameActivity.moves==moves&&GameActivity.catalogClears==clears;
+  Handler.advance(89);assert GameActivity.mouse;Handler.advance(1);assert !GameActivity.mouse&&t.canPlaceTownLot();
+  t.onTouchEvent(one(0,600,500));assert !t.canPlaceTownLot()&&!t.canCancelTownLot();
+  t.placeTownLot();t.cancelTownLot();assert GameActivity.clicks==clicks+2&&GameActivity.events.stream().noneMatch(s->s.equals("key:27:true"));
+  t.onTouchEvent(one(1,600,500));clean();
+  GameActivity.events.clear();clears=GameActivity.catalogClears;t.cancelTownLot();
+  assert GameActivity.events.get(0).equals("key:27:true")&&GameActivity.catalogClears==clears&&GameActivity.events.stream().noneMatch(s->s.equals("catalog-clear"));
+  Handler.advance(90);assert GameActivity.events.contains("key:27:false");noExtra(t);
+  // A second Place during the 90ms press does nothing. Cancel, or a new hold, retires that Click; its release cannot lift the later button.
+  GameActivity.x=.4f;GameActivity.y=.5f;GameActivity.events.clear();int once=GameActivity.clicks;int moved=GameActivity.moves;
+  t.placeTownLot();t.placeTownLot();
+  assert GameActivity.clicks==once+1&&GameActivity.mouse&&GameActivity.moves==moved&&!t.canPlaceTownLot()&&t.canCancelTownLot();
+  t.cancelTownLot();assert !GameActivity.mouse&&GameActivity.clicks==once+1&&GameActivity.events.contains("key:27:true");
+  Handler.advance(200);assert !GameActivity.mouse&&!GameActivity.keys[27];
+  t.placeTownLot();GameActivity.kind=1|4;
+  t.onTouchEvent(one(0,400,400));t.onTouchEvent(one(2,520,400));assert GameActivity.mouse;
+  Handler.advance(200);assert GameActivity.mouse;
+  t.onTouchEvent(one(1,520,400));assert !GameActivity.mouse;GameActivity.kind=2;noExtra(t);
+  TouchLayer buyLot=layer(256,2,2);clicks=GameActivity.clicks;buyLot.placeTownLot();buyLot.cancelTownLot();assert GameActivity.clicks==clicks;noExtra(buyLot);
   t=layer(512,2,0);clicks=GameActivity.clicks;tap(t,600,500);clean();assert GameActivity.clicks==clicks;
   t=layer(512,0,3);tap(t,600,500);clean();assert GameActivity.clicks==clicks;
   t=layer(0,1,0);tap(t,600,500);clean();assert GameActivity.clicks==clicks+1;noExtra(t);
@@ -647,12 +729,28 @@ public class TouchCheck {
   assert GameActivity.events.indexOf("button:true:600:500")<GameActivity.events.indexOf("move:608:500");
   assert GameActivity.events.indexOf("move:608:500")<GameActivity.events.indexOf("move:1000:650");
   assert GameActivity.events.get(GameActivity.events.size()-1).equals("button:false:1000:650");noExtra(drag);
+  // A relationship panel is a drag source and a grid. The drag wins; the list does not scroll.
+  TouchLayer rel=layer(4,1|4|8|(8<<18),0);GameActivity.events.clear();int wheel=GameActivity.wheel;
+  rel.onTouchEvent(one(0,600,500));rel.onTouchEvent(one(2,1000,650));rel.onTouchEvent(one(1,1000,650));
+  assert GameActivity.events.indexOf("button:true:600:500")<GameActivity.events.indexOf("move:608:500");
+  assert GameActivity.events.indexOf("move:608:500")<GameActivity.events.indexOf("move:1000:650");
+  assert GameActivity.wheel==wheel&&GameActivity.events.get(GameActivity.events.size()-1).equals("button:false:1000:650");noExtra(rel);
+  // A short slide on an enabled button still clicks at the down point. A long slide does not.
+  TouchLayer check=layer(4,1|65536,0);GameActivity.events.clear();int clicks=GameActivity.clicks;
+  check.onTouchEvent(one(0,600,500));check.onTouchEvent(one(2,620,500));check.onTouchEvent(one(1,620,500));clean();
+  assert GameActivity.clicks==clicks+1&&GameActivity.events.contains("button:true:600:500")&&!GameActivity.events.contains("button:true:620:500");
+  check=layer(4,1|65536,0);clicks=GameActivity.clicks;GameActivity.events.clear();
+  check.onTouchEvent(one(0,600,500));check.onTouchEvent(one(2,680,500));check.onTouchEvent(one(1,680,500));clean();
+  assert GameActivity.clicks==clicks&&GameActivity.events.stream().noneMatch(s->s.startsWith("button"));
+  check=layer(4,1|8|65536,0);clicks=GameActivity.clicks;GameActivity.events.clear();
+  check.onTouchEvent(one(0,600,500));check.onTouchEvent(one(2,620,500));check.onTouchEvent(one(1,620,500));clean();
+  assert GameActivity.clicks==clicks&&GameActivity.events.stream().noneMatch(s->s.startsWith("button"));
   for(int lift:new int[]{0,1}){
    TouchLayer t=layer(4,1|4,0);t.onTouchEvent(one(0,600,500));t.onTouchEvent(one(2,650,500));assert GameActivity.mouse;
    t.onTouchEvent(two(5,1,650,500,1000,600));t.onTouchEvent(two(2,0,700,500,1500,900));assert Math.round(GameActivity.x*2400)==700;
    t.onTouchEvent(two(6,lift,700,500,1500,900));if(lift==0){assert !GameActivity.mouse;t.onTouchEvent(event(1,0,new int[]{19},new float[]{1500},new float[]{900}));}else{assert GameActivity.mouse;t.onTouchEvent(one(1,700,500));}clean();
   }
-  TouchLayer t=layer(4,1|8,0);int clicks=GameActivity.clicks,wheel=GameActivity.wheel;t.onTouchEvent(one(0,600,500));t.onTouchEvent(one(2,600,600));t.onTouchEvent(one(1,600,600));clean();assert GameActivity.clicks==clicks&&GameActivity.wheel!=wheel;
+  TouchLayer t=layer(4,1|8,0);clicks=GameActivity.clicks;wheel=GameActivity.wheel;t.onTouchEvent(one(0,600,500));t.onTouchEvent(one(2,600,600));t.onTouchEvent(one(1,600,600));clean();assert GameActivity.clicks==clicks&&GameActivity.wheel!=wheel;
   t=layer(8|1|1024,1|8|16,0);wheel=GameActivity.wheel;int edits=GameActivity.textRequests;t.onTouchEvent(one(0,600,500));t.onTouchEvent(one(2,600,400));assert !GameActivity.mouse;t.onTouchEvent(one(1,600,400));clean();assert GameActivity.wheel!=wheel&&GameActivity.textRequests==edits&&GameActivity.clicks==clicks;
   t=layer(4,1|16,0);int requests=GameActivity.textRequests;tap(t,600,500);Handler.advance(139);assert GameActivity.textRequests==requests;Handler.advance(1);assert GameActivity.textRequests==requests+1&&!GameActivity.mouse;
   t=layer(0,17,0);tap(t,600,500);clean();assert GameActivity.textRequests==requests+2;requests=GameActivity.textRequests;
@@ -747,6 +845,17 @@ public class TouchCheck {
   a.placeButton.performClick();a.placeButton.performClick();clean();assert GameActivity.clicks==clicks+1&&!a.placeButton.enabled;
   tap(a.touch,600,500);a.onPause();a.onResume();a.refreshObjectControls();assert !a.placeButton.enabled;
   for(int mode:new int[]{1,2,4,8,16,32,64,128,256|1,256|1024,512|16}){GameActivity.context=mode;a.refreshObjectControls();assert a.objectControls.visibility==8;}
+  GameActivity town=new GameActivity();GameActivity.active=town;GameActivity.context=64;GameActivity.tool=7;GameActivity.kind=2;
+  town.createObjectControls(new FrameLayout(town));town.refreshObjectControls();
+  assert town.objectControls.visibility==0&&town.placeButton.visibility==0&&town.cancelButton.visibility==0&&town.rotateButton.enabled&&town.placeButton.enabled&&town.cancelButton.enabled&&town.placeButton.alpha==1f;
+  clicks=GameActivity.clicks;int clears=GameActivity.catalogClears;GameActivity.events.clear();
+  town.placeButton.performClick();assert !town.placeButton.enabled;town.placeButton.performClick();
+  clean();town.refreshObjectControls();assert GameActivity.clicks==clicks+1&&town.placeButton.enabled&&GameActivity.catalogClears==clears;
+  GameActivity.events.clear();town.cancelButton.performClick();
+  assert GameActivity.events.contains("key:27:true")&&GameActivity.events.stream().noneMatch(s->s.equals("catalog-clear"))&&GameActivity.catalogClears==clears;
+  Handler.advance(90);assert !GameActivity.keys[27];
+  town.rotateButton.performClick();assert GameActivity.keys[0xBC];clean();
+  GameActivity.active=a;GameActivity.tool=2;GameActivity.context=512|16;a.refreshObjectControls();assert a.objectControls.visibility==8;
   assert a.helpButton.description.equals(GameActivity.text(R.string.interface_settings));
   for(int mode:new int[]{2,2|64,2|128,2|256,2|512}){GameActivity.context=mode;a.refreshObjectControls();assert a.helpButton.visibility==0;}
   GamePreferences.targetHint=false;

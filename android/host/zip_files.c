@@ -1,6 +1,7 @@
 /* The launcher owns ZIP parsing and the descriptor; game paths stay rooted in its sidecar. */
 #define _GNU_SOURCE
 #include "host.h"
+#include "sims2_packs.h"
 #include "zip_files.h"
 #include <dirent.h>
 #include <errno.h>
@@ -42,7 +43,7 @@ int s2_zip_path(const char *host) { return relative(host) != NULL; }
 const zm_entry *s2_zip_find(const char *host)
 {
     const char *p = relative(host);
-    const zm_entry *e = p ? zm_find(game_zip, p) : NULL;
+    const zm_entry *e = p && pack_path_enabled(p) ? zm_find(game_zip, p) : NULL;
     return e && !(e->flags & ZM_SIDECAR) ? e : NULL;
 }
 
@@ -61,7 +62,7 @@ int s2_zip_stat(const char *host, struct stat *st)
     }
     host = clean;
     const char *p = relative(host);
-    if (!p) { errno = ENOENT; return -1; }
+    if (!p || !pack_path_enabled(p)) { errno = ENOENT; return -1; }
     const zm_entry *e = zm_find(game_zip, p);
     if (!e && *p && !zm_list(game_zip, p, any_entry, NULL)) { errno = ENOENT; return -1; }
     memset(st, 0, sizeof *st);
@@ -92,6 +93,7 @@ typedef struct {
 static int child(const zm_entry *e, void *arg)
 {
     children *c = arg;
+    if (!pack_path_enabled_n(e->path, e->length)) return 0;
     const char *p = e->path + c->skip;
     size_t n = e->length - c->skip;
     const char *slash = memchr(p, '/', n);

@@ -140,7 +140,7 @@ static void pixel_key(const s2r_device *d, ff_pkey *k, int vertex_shader, int al
     k->alpha_func = (uint8_t)alpha_func;
     for (uint32_t s = 0; s < 8; ++s) {
         const uint32_t *t = d->dev->st.tss[s];
-        if (t[1] == 1) break;
+        if (!d3d_ff_stage_enabled(t, d->dev->st.textures[s] != NULL)) break;
         ff_pstage *st = &k->st[s];
         st->colorop = (uint8_t)t[1]; st->carg1 = (uint8_t)t[2]; st->carg2 = (uint8_t)t[3];
         st->alphaop = (uint8_t)t[4]; st->aarg1 = (uint8_t)t[5]; st->aarg2 = (uint8_t)t[6];

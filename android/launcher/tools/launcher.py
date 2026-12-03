@@ -392,6 +392,7 @@ def expand_manifest(text, spec, package):
     body = [
         "    <!-- The launcher base (tools/launcher.py): the home-screen entry. -->",
         f'    <activity android:name="{package}.LauncherActivity" android:exported="true"{where}',
+        f'        android:taskAffinity="{package}"',
         '        android:theme="@android:style/Theme.Material.NoActionBar"',
         f'        android:configChanges="{changes}">',
         "      <intent-filter>",

@@ -319,6 +319,28 @@ void void_reg_set_dword(const char *path, const char *name, uint32_t value)
     pthread_mutex_unlock(&reg_lock);
 }
 
+/* Installation metadata follows launcher choices, including keys from earlier runs. */
+void void_reg_remove_tree(const char *path)
+{
+    char p[512];
+    snprintf(p, sizeof p, "%s", path);
+    normalize_path(p);
+    size_t n = strlen(p);
+    int changed = 0;
+    pthread_mutex_lock(&reg_lock);
+    for (int i = 0; i < key_count;) {
+        reg_key *k = &keys[i];
+        if (!strncasecmp(k->path, p, n) && (!k->path[n] || k->path[n] == '\\')) {
+            for (int j = 0; j < k->count; ++j) free(k->values[j].data);
+            free(k->values);
+            *k = keys[--key_count];
+            changed = 1;
+        } else ++i;
+    }
+    if (changed) save_store();
+    pthread_mutex_unlock(&reg_lock);
+}
+
 /* --------------------------------------------------------------- handles */
 typedef struct { char path[512]; } regkey_t;
 static void regkey_destroy(void_object *o) { (void)o; }
