@@ -104,7 +104,7 @@ def apk_facts(path, tools):
     signer = tool(tools, "apksigner")
     if signer:
         verified = run(signer, "verify", "--print-certs", path)
-        digest = re.search(r"^Signer #1 certificate SHA-256 digest: ([0-9a-f]{64})$", verified.stdout, re.M)
+        digest = re.search(r"^(?:Signer #1|V[0-9.]+ Signer):? certificate SHA-256 digest: ([0-9a-f]{64})$", verified.stdout, re.M)
         if verified.returncode == 0 and digest:
             facts["signer"] = digest.group(1)
         else:
