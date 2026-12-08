@@ -18,9 +18,9 @@ static struct {
 } request;
 static struct {
     struct cs_packet_world world;
-    uint32_t thread, tool, iface, deque, slot;
+    uint32_t thread, tool, exact, iface, deque, slot;
     uint32_t raw, object, event, router_event, route_frame, callback, end_stack;
-    unsigned id, epoch, wnd, translator, phase, route, native_end;
+    unsigned id, epoch, wnd, translator, phase, route, native_end, trace, warmed;
     uint64_t physical, expires;
     int key, width, height, x, y, px, py;
     int sent, accepted, appended, ack, held, owned, widget_owned, abort, busy, body, warp, ending;
@@ -74,7 +74,10 @@ unsigned s2_cs_drag_begin(int key, int x, int y, unsigned epoch)
         }
     }
     pthread_mutex_unlock(&drag_lock);
-    if (id) void_wait_broadcast();
+    if (id) {
+        void_log("[cs-drag] offered %u key=%d anchor=%d,%d", id, key, x, y);
+        void_wait_broadcast();
+    }
     return id;
 }
 
@@ -106,6 +109,37 @@ static uint32_t binding(unsigned key)
 {
     uint32_t p = void_call_guest_this(0x0060A25Cu, drag.world.router - 8, 1, &key);
     return p && void_vm_readable(p, 4) ? MEM32(p) : 0;
+}
+
+/* Live mode 0052CC1E binds resource 8946CBB1 to plain RMB. The
+ * original 005DC6D8 stores the point, then 004BFE90 handles DOWN only:
+ * selection consumes it; empty ground returns false so high-bit pan arms.
+ * MOVE/UP return false. Keep the real router's order and result forwarding.
+ * This inherited callback is shared by other tools: pin its derived slot too. */
+#define CS_EXACT_VT 0x011A48F0u
+#define CS_EXACT_PROC 0x005DC6D8u
+static int exact_ok(uint32_t p)
+{
+    if (!p) return 1;
+    if (drag.key != 2 || !void_vm_readable(p, 0x1C) || MEM32(p) != CS_EXACT_VT ||
+        MEM32(p + 4) != drag.iface || MEM8(p + 0x10) ||
+        !void_vm_readable(CS_EXACT_VT, 0x78)) return 0;
+    static const uint32_t slots[][2] = {
+        {4, 0x005DC767u}, {8, 0x005DC77Eu}, {0x20, CS_EXACT_PROC},
+        {0x38, 0x00BD95E8u}, {0x44, 0x004BFE90u}, {0x74, 0x005DC876u},
+    };
+    for (unsigned i = 0; i < sizeof slots / sizeof *slots; ++i)
+        if (MEM32(CS_EXACT_VT + slots[i][0]) != slots[i][1] || !void_dispatch_find(slots[i][1])) return 0;
+    return 1;
+}
+static uint32_t object_vt(uint32_t p)
+{
+    return p && void_vm_readable(p, 4) ? MEM32(p) : 0;
+}
+static uint32_t object_proc(uint32_t p)
+{
+    uint32_t vt = object_vt(p);
+    return vt && vt <= UINT32_MAX - 0x24 && void_vm_readable(vt, 0x24) ? MEM32(vt + 0x20) : 0;
 }
 
 struct ref_abi { uint32_t vt, add, release; };
@@ -219,6 +253,8 @@ static void finish(void)
         void_call_guest_this(ref_method(i)->release, ref_object(i), 0, NULL);
     }
     void_regs_load(&saved);
+    void_log("[cs-drag] finished %u phase=%u sent=%d accepted=%d appended=%d ack=%d",
+        drag.id, drag.phase, drag.sent, drag.accepted, drag.appended, drag.ack);
     memset(&drag, 0, sizeof drag);
     pthread_mutex_lock(&drag_lock);
     atomic_store(&drag_id, 0);
@@ -228,21 +264,81 @@ static void finish(void)
 static int prepare(void)
 {
     if (!s2_cs_drag_same(&drag.world, drag.epoch, 0, drag.id) || !drag.world.router ||
-        !capture_supported() ||
-        !void_vm_readable(drag.world.router, 0x54) || !empty() || MEM32(drag.world.router + 0x2C) ||
-        void_input_cs_idle_generation() != drag.physical || !s2_cs_drag_hit(&drag.world, drag.x, drag.y) ||
+        !capture_supported() || !void_vm_readable(drag.world.router, 0x54) ||
+        MEM32(drag.world.router + 0x2C) || void_input_cs_idle_generation() != drag.physical) {
+        void_log("[cs-drag] %u rejected by scene, capture or input state", drag.id);
+        return 0;
+    }
+    /* A hover awaiting the frame-side drain is ordinary work. Leave the down
+     * pending and revalidate the same anchor at the next owner pump. */
+    if (!empty()) return -1;
+    if (!s2_cs_drag_hit(&drag.world, drag.x, drag.y) ||
         !void_dispatch_find(0x0060A25Cu) || !void_dispatch_find(0x00609E40u) ||
-        !void_dispatch_find(0x0060B452u) || !void_dispatch_find(0x00709024u) || !void_dispatch_find(tool_proc())) return 0;
+        !void_dispatch_find(0x0060B452u) || !void_dispatch_find(0x00709024u) || !void_dispatch_find(tool_proc())) {
+        void_log("[cs-drag] %u rejected by anchor hit or missing native method", drag.id);
+        return 0;
+    }
     void_regs saved;
     void_regs_save(&saved);
     drag.tool = binding(0x80000000u | (unsigned)drag.key);
-    int ok = !binding((unsigned)drag.key) && drag.tool && void_vm_readable(drag.tool, 0x40) &&
-        MEM32(drag.tool) == tool_vt() && attached() && !active() && MEM32(drag.tool + 0x1C) == drag.world.view &&
-        (drag.key == 2 ? !MEM8(drag.tool + 0x28) && !MEM32(drag.tool + 0x30) :
-            !MEM8(drag.tool + 0x34) && !MEM32(drag.tool + 0x38) && !MEM32(drag.tool + 0x3C));
-    for (unsigned i = 0; i < 5 && ok; ++i) ok = ref_ok(ref_object(i), ref_method(i));
+    uint32_t exact = drag.exact = binding((unsigned)drag.key);
+    const char *reason = NULL;
+    int ref = -1;
+    /* Admit only the original Live selection tool alongside pan. Orbit uses
+     * key 4 and still rejects every unknown plain binding. */
+    if (!exact_ok(exact)) reason = "exact-binding";
+    else if (!drag.tool) reason = "missing-high-binding";
+    else if (!void_vm_readable(drag.tool, 0x40)) reason = "tool-readable";
+    else if (MEM32(drag.tool) != tool_vt()) reason = "tool-vtable";
+    else if (!attached()) reason = "attachment";
+    else if (active()) reason = "active";
+    else if (MEM32(drag.tool + 0x1C) != drag.world.view) reason = "view";
+    /* Orbit +34 is a skip-next-move latch (not initialized by 004C6552),
+     * +38 is its lazily cached resource (004C6589). Only +3C counts active
+     * orbit ownership. Pan +30 holds its active command resource. */
+    else if (drag.key == 2 ? MEM32(drag.tool + 0x30) :
+        MEM32(drag.tool + 0x3C)) reason = "tool-state";
+    for (unsigned i = 0; i < 5 && !reason; ++i)
+        if (!ref_ok(ref_object(i), ref_method(i))) { reason = "reference"; ref = (int)i; }
+    int ok = !reason;
+    if (!ok) {
+        int readable = drag.tool && void_vm_readable(drag.tool, 0x40);
+        uint32_t obj = ref >= 0 ? ref_object((unsigned)ref) : 0;
+        uint32_t vt = obj && void_vm_readable(obj, 4) ? MEM32(obj) : 0;
+        int methods = vt && void_vm_readable(vt, 12);
+        const struct ref_abi *expected = ref >= 0 ? ref_method((unsigned)ref) : NULL;
+        uint32_t toolvt = readable ? MEM32(drag.tool) : 0;
+        uint32_t proc = toolvt && void_vm_readable(toolvt, 0x24) ? MEM32(toolvt + 0x20) : 0;
+        void_log("[cs-drag] %u rejected native reason=%s key=%d exact=%08X exactvt=%08X exactproc=%08X tool=%08X vt=%08X proc=%08X attach=%08X/%08X view=%08X/%08X state=%u,%u,%u,%08X,%08X,%08X ref=%d obj=%08X refvt=%08X add=%08X release=%08X expected=%08X,%08X,%08X dispatch=%d,%d",
+            drag.id, reason, drag.key, exact, object_vt(exact), object_proc(exact), drag.tool, toolvt, proc,
+            readable ? MEM32(drag.tool + 4) : 0, drag.iface,
+            readable ? MEM32(drag.tool + 0x1C) : 0, drag.world.view,
+            readable ? MEM8(drag.tool + 0x28) : 0, readable ? MEM8(drag.tool + 0x29) : 0,
+            readable ? MEM8(drag.tool + 0x34) : 0, readable ? MEM32(drag.tool + 0x30) : 0,
+            readable ? MEM32(drag.tool + 0x38) : 0, readable ? MEM32(drag.tool + 0x3C) : 0,
+            ref, obj, vt, methods ? MEM32(vt + 4) : 0, methods ? MEM32(vt + 8) : 0,
+            expected ? expected->vt : 0, expected ? expected->add : 0, expected ? expected->release : 0,
+            expected ? !!void_dispatch_find(expected->add) : 0,
+            expected ? !!void_dispatch_find(expected->release) : 0);
+    }
+    if (ok) void_log("[cs-drag] admitted %u key=%d exact=%08X exactvt=%08X exactproc=%08X tool=%08X",
+        drag.id, drag.key, exact, object_vt(exact), object_proc(exact), drag.tool);
     if (ok) for (; retained < 5; ++retained)
         void_call_guest_this(ref_method(retained)->add, ref_object(retained), 0, NULL);
+    if (ok && !drag.warmed) {
+        /* A real pointer enters the scene before pressing a camera button.
+         * Let the original unpressed MOVE establish hover/activation first;
+         * it owns no camera receipt and must drain before the tagged DOWN. */
+        drag.warmed=1;
+        ok=drag.x<=INT16_MAX && drag.y<=INT16_MAX &&
+            void_input_cs_position(drag.physical,drag.width,drag.height,drag.x,drag.y);
+        if (ok) {
+            uint32_t args[]={drag.world.hwnd,0x200u,0,(uint32_t)drag.y<<16|(uint16_t)drag.x};
+            void_call_guest(0x0066FD40u,4,args,1);
+            drag.trace=0;
+            void_log("[cs-drag] warmed %u anchor=%d,%d pending=%d",drag.id,drag.x,drag.y,!empty());
+        }
+    }
     void_regs_load(&saved);
     return ok;
 }
@@ -259,6 +355,9 @@ void s2_cs_drag_tick(int offer)
         if (request.end || void_monotonic_ns() >= request.expires) {
             atomic_store(&drag_id, 0); pthread_mutex_unlock(&drag_lock); return;
         }
+        if (void_cs_input_window() != request.world.hwnd) {
+            pthread_mutex_unlock(&drag_lock); return;
+        }
         drag.id = drag_id; drag.thread = void_thread_id(); drag.world = request.world;
         drag.epoch = request.epoch; drag.physical = request.physical; drag.expires = request.expires;
         drag.width = request.width; drag.height = request.height; drag.key = request.key;
@@ -268,10 +367,11 @@ void s2_cs_drag_tick(int offer)
     }
     end = request.end;
     pthread_mutex_unlock(&drag_lock);
-    if (fresh) {
+    if (drag.phase == CS_DRAG_DOWN && !retained && !end && offer && void_monotonic_ns() < drag.expires) {
         drag.busy = 1;
         int ok = prepare();
         drag.busy = 0;
+        if (ok < 0 && !drag.abort) return;
         if (!ok) drag.abort = 1;
     }
     if (end == CS_DRAG_CANCEL || !current() || (drag.phase && void_monotonic_ns() >= drag.expires)) {
@@ -279,11 +379,15 @@ void s2_cs_drag_tick(int offer)
     }
     if (end && drag.phase == CS_DRAG_DOWN && !drag.owned) { finish(); return; }
     if (!offer || drag.sent) return;
+    if (drag.phase==CS_DRAG_DOWN && !empty()) return;
     int x = drag.px, y = drag.py;
     if (!drag.phase) {
         if (!empty()) return;
         pthread_mutex_lock(&drag_lock);
-        if (request.end) drag.phase = CS_DRAG_UP;
+        /* Pan samples are absolute and coalesced. A slow guest can receive
+         * the last move and UP between polls, including its only move. */
+        if (request.end && !(drag.key == 2 && request.dirty && request.end == CS_DRAG_UP))
+            drag.phase = CS_DRAG_UP;
         else if (request.dirty) {
             drag.phase = CS_DRAG_MOVE;
             if (drag.key == 2) { x = request.mx; y = request.my; request.dirty = 0; }
@@ -349,9 +453,18 @@ static unsigned message(void)
     if (drag.phase == CS_DRAG_MOVE) return 0x200;
     return (drag.key == 2 ? 0x204u : 0x207u) + (drag.phase == CS_DRAG_UP);
 }
+/* One diagnostic per original dispatch stage and gesture; owner-only. */
+static void trace_stage(unsigned bit, const char *name, uint32_t a, uint32_t b, uint32_t c)
+{
+    if (!owner() || drag.phase != CS_DRAG_DOWN || (drag.trace & bit)) return;
+    drag.trace |= bit;
+    void_log("[cs-drag-path] id=%u stage=%s a=%08X b=%08X c=%08X current=%d capture=%u",
+        drag.id, name, a, b, c, current(), void_cs_drag_capture(drag.id, drag.world.hwnd));
+}
 uint32_t s2_cs_drag_translator(unsigned msg)
 {
     if (!owner()) return 0;
+    trace_stage(1, "translator", msg, drag.wnd, message());
     unsigned prev = drag.translator;
     drag.translator = drag.wnd == drag.id && msg == message() ? drag.id : 0;
     return prev;
@@ -376,6 +489,7 @@ int s2_cs_drag_owned_warp(int x, int y)
 uint32_t s2_cs_drag_raw(uint32_t payload)
 {
     if (!owner()) return 0;
+    trace_stage(2, "raw", payload, drag.translator, drag.id);
     uint32_t prev = drag.raw;
     drag.raw = drag.translator == drag.id ? payload : 0;
     return prev;
@@ -384,6 +498,7 @@ int s2_cs_drag_post(uint32_t payload, uint32_t object, uint32_t target, uint32_t
 {
     *previous = 0;
     if (!owner()) return 1;
+    trace_stage(4, "post", payload, object, target);
     *previous = drag.object;
     drag.object = 0;
     if (!drag.raw || payload != drag.raw) return 1;
@@ -398,6 +513,7 @@ int s2_cs_drag_manager(uint32_t object, uint32_t manager, uint32_t event, uint32
 {
     *previous = 0;
     if (!owner()) return 1;
+    trace_stage(8, "manager", object, manager, event);
     *previous = drag.event;
     drag.event = 0;
     if (!drag.object || object != drag.object) return 1;
@@ -411,6 +527,15 @@ int s2_cs_drag_router(uint32_t scene, uint32_t router, uint32_t event, uint32_t 
 {
     *previous = 0;
     if (!owner()) return 1;
+    trace_stage(16, "router", scene, router, event);
+    unsigned route_trace=event==drag.event ? 64u : 32u;
+    if (drag.phase==CS_DRAG_DOWN && drag.event && !(drag.trace & route_trace) &&
+        void_vm_readable(event,16) && void_vm_readable(drag.event,16)) {
+        drag.trace|=route_trace;
+        void_log("[cs-drag-event] id=%u tagged=%d source=%08X:%u,%d,%d,%08X nested=%08X:%u,%d,%d,%08X empty=%d held=%u",
+            drag.id,event==drag.event,drag.event,MEM32(drag.event),(int)MEM32(drag.event+4),(int)MEM32(drag.event+8),MEM32(drag.event+12),
+            event,MEM32(event),(int)MEM32(event+4),(int)MEM32(event+8),MEM32(event+12),empty(),MEM32(drag.world.router+0x2C));
+    }
     *previous = drag.router_event;
     drag.router_event = 0;
     if (!drag.event || event != drag.event) return 1;
@@ -465,6 +590,16 @@ int s2_cs_drag_route(unsigned phase, uint32_t router, uint32_t frame, unsigned *
     drag.route = 0;
     if (!phase) return 1;
     if (router != drag.world.router - 8 || !current() || drag.phase != phase) { drag.abort = 1; return 0; }
+    /* The FIFO can wait across frames. Recheck before the router takes any
+     * refs or calls +38/+20 on either map entry, including replacements. */
+    void_regs saved;
+    void_regs_save(&saved);
+    uint32_t exact = binding((unsigned)drag.key);
+    int same = exact == drag.exact && exact_ok(exact) &&
+        binding(0x80000000u | (unsigned)drag.key) == drag.tool &&
+        object_vt(drag.tool) == tool_vt() && object_proc(drag.tool) == tool_proc();
+    void_regs_load(&saved);
+    if (!same) { drag.abort = 1; return 0; }
     drag.route = phase;
     drag.route_frame = frame;
     return 1;
@@ -481,14 +616,22 @@ void s2_cs_drag_route_done(unsigned phase, unsigned previous)
     drag.phase = drag.sent = drag.accepted = drag.appended = drag.ack = 0;
 }
 
-/* Permit only the original high-bit leg of the exact popped record. An
- * unexpected new exact-key binding is handled as a rejected owned packet,
- * never called with the synthetic down/move. Unowned events are unchanged. */
+/* The original router calls the known plain RMB selection tool first, then
+ * passes its result to pan (0060A3C9 -> 0060A445). Do not synthesize a second
+ * press/release or force its result to false. Unknown/replaced tools abort. */
 int s2_cs_drag_callback(uint32_t target, uint32_t tool, uint32_t args, uint32_t frame, int high)
 {
     if (!owner() || !drag.route || drag.route_frame != frame) return 1;
-    if (!high || drag.abort || tool != drag.tool || target != tool_proc() ||
-        MEM32(args) != (unsigned)drag.key || MEM32(args + 4) != drag.route || MEM8(args + 12)) {
+    if (drag.abort || MEM32(args) != (unsigned)drag.key || MEM32(args + 4) != drag.route) {
+        drag.abort = 1; return 0;
+    }
+    if (!high) {
+        if (!drag.exact || tool != drag.exact || target != CS_EXACT_PROC || !exact_ok(tool) || MEM8(args + 12)) {
+            drag.abort = 1; return 0;
+        }
+        return 1; /* router owns the temporary ref and original result */
+    }
+    if (tool != drag.tool || target != tool_proc() || (MEM8(args + 12) && !drag.exact)) {
         drag.abort = 1; return 0;
     }
     drag.callback = args - 4; /* ordinary RECOMP_ICALL pushes DEAD0000 here */
@@ -543,6 +686,24 @@ void sub_004C7274_lifted(void);
 void sub_004C6B63_lifted(void);
 void sub_004C6518_lifted(void);
 void sub_004C62B4_lifted(void);
+/* The original orbit MOVE checks its skip latch before dereferencing the
+ * point. Consume either stale constructor bytes or recenter feedback with
+ * that exact native branch; never normalize the guest field from the host. */
+static int orbit_consume_latch(void (*native)(void), uint32_t sp, unsigned key)
+{
+    void_regs saved;
+    void_regs_save(&saved);
+    uint32_t args[] = {key, 3, 0, 0};
+    g_esp = sp;
+    for (int i = 3; i >= 0; --i) PUSH32(g_esp, args[i]);
+    PUSH32(g_esp, RECOMP_RETADDR);
+    g_ecx = drag.tool;
+    native();
+    int ok = g_esp == sp && (g_eax & 255u) && !MEM8(drag.tool + 0x34);
+    void_regs_load(&saved);
+    return ok;
+}
+
 static void callback(void (*native)(void), int orbit)
 {
     uint32_t sp = g_esp;
@@ -560,8 +721,11 @@ static void callback(void (*native)(void), int orbit)
         g_eax = (g_eax & ~255u) | 1u;
         return;
     }
-    if (tagged && (!current() || !attached() || (type == 4 ? active() : !drag.owned) ||
-        (orbit && (type == 3 || type == 4) && MEM8(drag.tool + 0x34)))) {
+    if (tagged && (!current() || !attached() || (type == 4 ? active() : !drag.owned))) {
+        drag.abort = 1; g_esp += 20; g_eax &= ~255u; return;
+    }
+    if (orbit && tagged && type == 3 && MEM8(drag.tool + 0x34) &&
+        !orbit_consume_latch(native, sp, key)) {
         drag.abort = 1; g_esp += 20; g_eax &= ~255u; return;
     }
     int old_body = drag.body, old_warp = drag.warp, old_ending = drag.ending;
@@ -570,7 +734,10 @@ static void callback(void (*native)(void), int orbit)
     drag.warp = orbit && tagged && type == 3;
     drag.end_stack = end && !orbit ? sp : 0;
     drag.ending = end;
+    int was_panning = !orbit && tagged && type == CS_DRAG_MOVE && MEM8(drag.tool + 0x28);
     native();
+    if (!orbit && tagged && type == CS_DRAG_MOVE && !was_panning && MEM8(drag.tool + 0x28))
+        void_log("[cs-drag] native pan %u at %d,%d", drag.id, drag.px, drag.py);
     drag.ending = old_ending;
     drag.end_stack = old_end;
     drag.warp = old_warp;
@@ -581,18 +748,7 @@ static void callback(void (*native)(void), int orbit)
             (!orbit || MEM32(drag.tool + 0x3C) == 1);
         if (type == 3 && orbit) {
             if (ok && attached() && MEM8(drag.tool + 0x34) == 1) {
-                void_regs saved;
-                void_regs_save(&saved);
-                /* The exact original type-3 skip tests latch before point or
-                 * active. Call the body (not an untagged working wrapper). */
-                uint32_t args[] = {key, 3, 0, 0};
-                g_esp = sp; /* below even the popped original callback frame */
-                for (int i = 3; i >= 0; --i) PUSH32(g_esp, args[i]);
-                PUSH32(g_esp, RECOMP_RETADDR);
-                g_ecx = drag.tool;
-                native();
-                ok = g_esp == sp && (g_eax & 255u) && !MEM8(drag.tool + 0x34);
-                void_regs_load(&saved);
+                ok = orbit_consume_latch(native, sp, key);
             } else ok = 0;
         }
         if (type == 5) ok = ok && !active() && (!orbit || !MEM32(drag.tool + 0x3C));

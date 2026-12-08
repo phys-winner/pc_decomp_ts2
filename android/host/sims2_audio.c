@@ -16,8 +16,9 @@
  *   0xA00E9E0D  fill: render up to the FIFO's high mark  (GetCurrentPosition, Lock, Unlock)
  *   0xA00EA0DD  service thread: runs when the output asks (a 10 ms Sleep loop)
  *
- * The rest of SND (voices, streams, the mixer, its lock, the start and stop of
- * its thread) runs unchanged. DirectSound itself is not provided any more. */
+ * SND retains its voices, streams, mixer lock and thread lifetime. Both games'
+ * four-point interpolation kernel below is native; the rest of its mix runs
+ * unchanged. DirectSound itself is not provided any more. */
 #include "host.h"
 
 #ifdef S2_CASTAWAY_AUDIO
@@ -28,6 +29,8 @@
 #define sub_A00E9931 sub_01070CC2
 #define sub_A00E9E0D sub_01071217
 #define sub_A00EA0DD sub_010714E7
+#define sub_A00EF830 sub_01077650
+#define sub_A00EF830_lifted sub_01077650_lifted
 #define sub_A00E9ACB_lifted sub_01070E5C_lifted
 #define sub_A00E9C68_lifted sub_01071024_lifted
 #define sub_A00E98CB_lifted sub_01070C5C_lifted
@@ -41,6 +44,7 @@
 /* SND state. The configuration (156 bytes at 0xA10FE9BC) is restored from a
  * snapshot taken when it was last applied (0xA10FEA6C) whenever it is applied
  * again while SND is open: the output's rate and channels go into both. */
+#define SND_QUALITY_APPLIED SND_ADDRESS(0xA10FF8C6u, 0x01472036u)
 #define SND_CONFIG        SND_ADDRESS(0xA10FE9BCu, 0x01471114u)
 #define SND_SNAPSHOT      SND_ADDRESS(0xA10FEA6Cu, 0x014711C4u)
 #define SNAPSHOT(field)   (SND_SNAPSHOT + ((field) - SND_CONFIG))
@@ -96,6 +100,17 @@ void sub_A00E9C68(void)
     if (!low || low > high) { low = 11025; high = 48000; }
     uint32_t rate = void_audio_open(low, high);
     MEM16(SND_RATE) = MEM16(SNAPSHOT(SND_RATE)) = (uint16_t)rate;
+    /* Both games leave SND's library-default interpolation at 25 (linear),
+     * independently of their sound preset. Four-point is selected at >=50.
+     * Upgrade that default, including the snapshot restored by subsequent
+     * applies, while preserving explicit alternative quality values. */
+    if (MEM8(SND_CONFIG + 0x1Cu) == 25) {
+        MEM8(SND_CONFIG + 0x1Cu) = MEM8(SND_SNAPSHOT + 0x1Cu) = 100;
+        MEM8(SND_QUALITY_APPLIED) = 100;    /* SND's applied interpolation quality */
+        void_log("[snd] default interpolation: linear (25) -> native cubic (100)");
+    }
+    void_log("[snd] interpolation quality: config=%u snapshot=%u applied=%u",
+             MEM8(SND_CONFIG + 0x1Cu), MEM8(SND_SNAPSHOT + 0x1Cu), MEM8(SND_QUALITY_APPLIED));
     if (start_mixer) {
         g_esp = sp - 16;                /* the parameter block, below the caller's frame */
         uint32_t params = g_esp;
@@ -189,6 +204,41 @@ void sub_A00EA0DD(void)
     MEM8(SND_THREAD_ALIVE) = 0;
     g_eax = 0;
     g_esp = sp + 8;
+}
+
+/* SND's SIMD four-point kernels (Base A00EF830 / CS 01077650) square t twice,
+ * multiplying the cubic coefficient by t^4. Their scalar references
+ * (Base A00EF761 / CS 01077581) correctly use t^3.
+ * Keep its four-sample history contract and 16.16 phase, but evaluate the
+ * scalar Catmull-Rom polynomial natively instead of the faulty SIMD path. */
+void sub_A00EF830_lifted(void);
+void sub_A00EF830(void)
+{
+    static int logged;
+    int32_t count = (int32_t)ARG(0);
+    if (count > 0 && !logged) {
+        logged = 1;
+        void_log("[snd] native cubic kernel active (original scalar PCM parity)");
+    }
+    const float *source = (const float *)GPTR(ARG(1));
+    float *output = (float *)GPTR(ARG(2));
+    uint32_t position_ptr = ARG(3), fraction_ptr = ARG(4);
+    uint32_t position = MEM32(position_ptr), phase = MEM32(fraction_ptr) >> 16;
+    uint32_t step = (ARG(5) << 16) | (ARG(6) >> 16);
+    for (int32_t i = 0; i < count; ++i) {
+        float t = (float)phase * 1.5258e-5f; /* original scalar phase coefficient */
+        const float *at = source + position;
+        float a = 0.5f * (3.0f * (at[0] - at[1]) - at[-1] + at[2]);
+        float b = at[-1] + 2.0f * at[1] - 0.5f * (5.0f * at[0] + at[2]);
+        float c = 0.5f * (at[1] - at[-1]);
+        output[i] = at[0] + t * (c + t * (b + t * a));
+        phase += step;
+        position += phase >> 16;
+        phase &= 0xFFFFu;
+    }
+    MEM32(position_ptr) = position;
+    MEM32(fraction_ptr) = phase << 16;
+    g_esp += 4;                       /* cdecl; the caller removes seven args */
 }
 
 /* dsound.dll #1. Its only caller was SND's PC driver, native above. */

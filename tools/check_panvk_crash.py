@@ -38,7 +38,7 @@ def main():
         return result.returncode
     source = (args.root / 'android/render/s2r_vulkan.c').read_text(encoding='utf-8')
     ndk = Path(os.environ.get('ANDROID_NDK',
-        str(Path(__import__('os').environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'Android/Sdk/ndk/27.2.12479018')))
+        str(Path(os.environ['LOCALAPPDATA']) / 'Android/Sdk/ndk/27.2.12479018')))
     headers = ndk / 'toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include'
     if not (headers / 'vulkan/vulkan.h').is_file():
         raise SystemExit('Set ANDROID_NDK to an NDK containing Vulkan headers')

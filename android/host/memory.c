@@ -2,8 +2,8 @@
  * granularity, reserve/commit, protection) and Win32 heaps built on dlmalloc
  * mspaces. ARM64 reserves one 4 GiB window. ARM32 cannot: size_t holds at most
  * 4 GiB - 1 and the host lives in the same space, so each reservation is its
- * own mapping at the guest VA (VOID_GUEST_SEGMENTED). Image bases are held
- * before this library is loaded (android/unpack/unpack.c, [anon:sims2-guest]). */
+ * own mapping (VOID_GUEST_SEGMENTED): identity except EP9 in a low host window.
+ * Images are held before this library loads (android/unpack/unpack.c). */
 #define _GNU_SOURCE
 #define VOID_MEM_DIAG_IMPL 1
 #include "host.h"
@@ -21,6 +21,11 @@
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
 #define PR_SET_VMA_ANON_NAME 0
+#endif
+
+#if defined(__arm__) && !defined(__aarch64__)
+#include "../runtime/arm32_image_window.h"
+VOID_HIDDEN uint32_t s2_arm32_image_delta;
 #endif
 
 #define PAGES (1u << 20)               /* 4 GiB / 4 KiB */
@@ -117,6 +122,15 @@ static int host_scan_maps(void)
         uint32_t g1 = (uint32_t)((end + GUEST_GRANULARITY - 1) >> 16);
         if (g1 > GRANULES) g1 = GRANULES;
         for (uint32_t g = g0; g < g1; ++g) {
+            /* Android can own the original EP9 host addresses. Their guest
+             * granules instead describe W; never adopt/unmap those host maps. */
+            if (g >= (S2_ARM32_IMAGE_BASE >> 16) &&
+                g < ((S2_ARM32_IMAGE_BASE + S2_ARM32_IMAGE_SIZE + 0xFFFFu) >> 16)) continue;
+            if (s2_arm32_image_alias(g << 16, GUEST_GRANULARITY)) {
+                if (!granule_used[g]) ++owned;
+                granule_used[g] = HOST_OWNED;
+                continue;
+            }
             if (guest) {
                 if (!granule_used[g]) granule_mapped[g] = 1;
             } else if (!granule_used[g] && !granule_mapped[g]) {
@@ -170,9 +184,15 @@ int void_fault_guest(uintptr_t fault, uint32_t *guest_va)
 {
 #if VOID_GUEST_SEGMENTED
     if (fault >= GUEST_USER_TOP) return 0;
-    uint32_t page = (uint32_t)fault >> 12;
+    /* The original image's entire allocation granules belong to Android,
+     * including the final unused page beyond SizeOfImage. */
+    if ((uint32_t)fault - S2_ARM32_IMAGE_BASE <
+        ((S2_ARM32_IMAGE_SIZE + 0xFFFFu) & ~0xFFFFu)) return 0;
+    uint32_t va = GVA((void *)fault);
+    if (ADDR(va) != fault) return 0; /* Original A0 host pages belong to Android. */
+    uint32_t page = va >> 12;
     if (page >= PAGES || (page_state[page] == ST_FREE && !granule_mapped[page >> 4])) return 0;
-    *guest_va = (uint32_t)fault;
+    *guest_va = va;
     return 1;
 #else
     if (fault < (uintptr_t)VOID_GUEST_BASE ||
@@ -201,6 +221,17 @@ int void_guest_reserve(void)
         void_log("[void] segmented guest map needs 4 KiB host pages, got %u", host_page);
         return 0;
     }
+    uint32_t window = s2_arm32_window_reserve();
+    if (!window) {
+        void_log("[void] arm32 image window reservation failed: %s", strerror(errno));
+        return 0;
+    }
+    s2_arm32_image_delta = window - S2_ARM32_IMAGE_BASE;
+    for (uint32_t g = S2_ARM32_IMAGE_BASE >> 16;
+         g < ((S2_ARM32_IMAGE_BASE + S2_ARM32_IMAGE_SIZE + 0xFFFFu) >> 16); ++g)
+        granule_mapped[g] = 1;
+    void_log("[void] arm32 image window: guest %08X+%08X -> host %08X",
+             S2_ARM32_IMAGE_BASE, S2_ARM32_IMAGE_SIZE, window);
     if (host_scan_maps() < 0) {
         void_log("[void] cannot read /proc/self/maps");
         return 0;
@@ -375,6 +406,14 @@ static int reserve_exact(uint32_t address, uint32_t size, uint32_t protect)
 {
     uint32_t g0 = address >> 16, g1 = (uint32_t)(((uint64_t)address + size + GUEST_GRANULARITY - 1) >> 16);
     if ((address & (GUEST_GRANULARITY - 1)) || g1 > (GUEST_USER_TOP >> 16) || g1 <= g0) return 0;
+#if defined(__arm__) && !defined(__aarch64__)
+    if (s2_arm32_image_alias(address, size)) return 0;
+    /* A reservation spanning the translation boundary has no contiguous host
+     * backing. Only the loader may claim the complete, pre-held EP9 image. */
+    if ((uint64_t)address < (uint64_t)S2_ARM32_IMAGE_BASE + S2_ARM32_IMAGE_SIZE &&
+        (uint64_t)address + size > S2_ARM32_IMAGE_BASE &&
+        (address != S2_ARM32_IMAGE_BASE || size != S2_ARM32_IMAGE_SIZE)) return 0;
+#endif
     for (uint32_t g = g0; g < g1; ++g) if (granule_used[g]) return 0;
 #if VOID_GUEST_SEGMENTED
     /* A pre-held image is already mapped. A searched range is not (find_free

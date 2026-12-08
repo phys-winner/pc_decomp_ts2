@@ -988,6 +988,18 @@ static uint64_t file_path_key(const char *path)
     const char *name = strrchr(path, '/');
     if (root && name && !strncmp(path, data_root, root) && path[root] == '/') {
         const char *extension = strrchr(name, '.');
+        /* CAS thumbnails are a regenerable cache, independent of neighborhood
+         * save transactions. Admit only the canonical cache filenames. */
+        if (void_readcache_cas_path(path, data_root)) {
+            static int disabled = -1;
+            if (disabled < 0) {
+                char flag[1200];
+                snprintf(flag, sizeof flag, "%s/nocaswritecache", data_root);
+                disabled = strstr(data_root, "userdata-qa-") && !access(flag, F_OK);
+                void_log("[cas-writeback] enabled=%d limit=1048576", !disabled);
+            }
+            if (!disabled) return void_readcache_key(path);
+        }
         /* DBPF saves and their compaction files go through the descriptor, not block write-back. */
         if ((extension && !strcasecmp(extension, ".package")) ||
             !strncasecmp(name + 1, "TempDBSegmentPackedFile_", sizeof "TempDBSegmentPackedFile_" - 1)) return 0;
@@ -1498,6 +1510,10 @@ WINAPI_EXPORT(K32, WriteFile, 5)
         put = write(f->fd, GPTR(buffer), size);
     }
     VSTAT_END(start, VS_WRITE, put > 0 ? (uint64_t)put : 0);
+    uint64_t elapsed = void_stat_now() - start;
+    if (elapsed >= UINT64_C(50000000) && strstr(void_data_dir(), "userdata-qa-"))
+        void_log("[file-write] size=%u wall_ms=%.1f path=%s", size, elapsed / 1e6,
+            f->host_path ? f->host_path : "<unlinked>");
     if (put > 0 && f->path_key) void_readcache_changed_key(f->path_key);
     if (put < 0) { void_set_last_error(void_errno_to_win32(errno)); return 0; }
     if (written_out) MEM32(written_out) = (uint32_t)put;
@@ -2276,8 +2292,8 @@ WINAPI_EXPORT(K32, CreateFileMappingA, 6)
             void_readcache_flush_key(f->path_key);
             if (!original_game_path(f->host_path) && ((protect & 0xFFu) == 0x04u || (protect & 0xFFu) == 0x40u)) {
                 if (!neighborhood_mutation(f->host_path, f)) return 0;
-                neighborhood = !s2_is_castaway() && (neighborhood_path(f->host_path)
-                    || (path_below(f->host_path, data_root) && neighborhood_scratch(f->host_path)));
+                neighborhood = neighborhood_path(f->host_path)
+                    || (path_below(f->host_path, data_root) && neighborhood_scratch(f->host_path));
                 written_key = f->path_key;
                 if (written_key) void_readcache_changed_key(written_key);
             }

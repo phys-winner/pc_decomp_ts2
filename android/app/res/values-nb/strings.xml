@@ -131,4 +131,8 @@
     <string name="raise_object">Hev gjenstand</string>
     <string name="lower_object">Senk gjenstand</string>
     <string name="object_height_unconfirmed">Høydeendringen er ikke bekreftet. Kontroller gjenstanden før du prøver igjen.</string>
+  <string name="launcher_graphics_effects">Graphics effects</string>
+  <string name="launcher_packs">Expansion and stuff packs</string>
+  <string name="launcher_toggle_all">Toggle all</string>
+  <string name="launcher_enabled_count">%1$d/%2$d on</string>
 </resources>

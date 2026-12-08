@@ -10,6 +10,9 @@
 #endif
 
 static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef VOID_HAS_CASTAWAY
+int s2_cs_movie_escape(void) __attribute__((weak));
+#endif
 static pthread_mutex_t pump_lock = PTHREAD_MUTEX_INITIALIZER;
 static int screen_w = 1280, screen_h = 720;
 static int cursor_x = 640, cursor_y = 360;
@@ -277,6 +280,9 @@ int void_input_text(const uint16_t *text, uint32_t length)
 void void_input_key(uint32_t vk, int down)
 {
     vk &= 0xFF;
+#ifdef VOID_HAS_CASTAWAY
+    if (vk == 0x1B && down && s2_is_castaway() && s2_cs_movie_escape) s2_cs_movie_escape();
+#endif
     if (vk >= 0x10 && vk <= 0x12) vk = 0xA0 + 2 * (vk - 0x10);   /* SHIFT, CONTROL, MENU -> left */
     uint32_t message_vk = vk >= 0xA0 && vk <= 0xA5 ? 0x10 + (vk - 0xA0) / 2 : vk;
     pthread_mutex_lock(&input_lock);
@@ -385,6 +391,16 @@ void void_input_mouse_snapshot(int32_t *dx, int32_t *dy, int32_t *dz, uint8_t bu
 
 int void_input_keyboard_events(void_input_event *out, int max, int peek) { return ring_take(&key_ring, out, max, peek); }
 int void_input_mouse_events(void_input_event *out, int max, int peek) { return ring_take(&mouse_ring, out, max, peek); }
+
+int void_input_active(void)
+{
+    pthread_mutex_lock(&input_lock);
+    int active = pending_count != 0;
+    for (unsigned i = 0; !active && i < sizeof vk_down; ++i) active = vk_down[i] != 0;
+    for (unsigned i = 0; !active && i < sizeof mouse_buttons; ++i) active = mouse_buttons[i] != 0;
+    pthread_mutex_unlock(&input_lock);
+    return active;
+}
 
 void void_input_pump(void)
 {

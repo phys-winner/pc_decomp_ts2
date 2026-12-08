@@ -939,7 +939,7 @@ public final class LauncherActivity extends Activity {
             boolean access = !needsAllFiles(d) || Storage.allFiles(this);
             boolean ready = !initializing && present && access && ready(d);
             boolean running = Launch.running(this, d);
-            boolean chooseFiles = d == selected && present && !ready(d) && !running && !initializing && !scanningFiles
+            boolean chooseFiles = present && !ready(d) && !running && !initializing && !scanningFiles
                 && !spec.downloadArchivePrefix.isEmpty();
             String status;
             if (!present) status = Texts.t(this, Texts.NOT_IN_BUILD);
@@ -953,8 +953,15 @@ public final class LauncherActivity extends Activity {
             card.addView(ui.label(status, 13, ready ? ui.good : ui.muted));
             if (chooseFiles) addGameDataActions(card, d);
             Failure.Explanation failure = running ? null : Failure.game(this, spec, d);
-            if (failure != null)
-                card.addView(ui.label(Texts.t(this, Texts.LAST_CRASH) + " · " + failure.shortCause, 13, ui.error));
+            if (failure != null) {
+                TextView crashLine = ui.label(Texts.t(this, Texts.LAST_CRASH) + " · " + failure.shortCause, 13, ui.error);
+                /* The line is the way back to the report after it was dismissed, and for a game that is
+                   not the selected one (a direct am start of the other edition). */
+                crashLine.setOnClickListener(v -> openGameFailure(d, failure));
+                card.addView(crashLine);
+                if (Failure.unseen(this, "game." + d.id, failure))
+                    handler.post(() -> { if (visible && !failureShowing) failureOffer(); });
+            }
             String refused = failure == null ? null : Launch.refusal(this, d);
             if (refused != null) {
                 card.addView(ui.label(refused, 13, ui.error));
@@ -1310,28 +1317,40 @@ public final class LauncherActivity extends Activity {
             }));
     }
 
-    /** Holds an automatic start while an unseen failure is waiting for the window or its dialog is open. */
+    /** Holds an automatic start while an unseen failure is waiting for the window or its dialog is open.
+     *  A crash of either edition is offered, not only the selected card: a direct start of the other
+     *  game used to leave the report on the card with nothing opening it. */
     private boolean failureOffer() {
         if (failureShowing) return true;
         if (finishAfterLaunch || isFinishing() || isDestroyed()) return false;
-        Spec.Distribution d = selected;
         Failure.Explanation failure = Failure.launcher(this);
         String slot = "launcher";
+        Spec.Distribution owner = selected;
         if (!Failure.unseen(this, slot, failure)) {
-            if (initializing || scanningFiles || Launch.running(this, d)) return false;
-            failure = Failure.game(this, spec, d);
-            slot = "game." + d.id;
-            if (!Failure.unseen(this, slot, failure) || (failure.renderer != null && failure.renderer.answered)) return false;
+            if (initializing) return false;
+            failure = null;
+            for (Spec.Distribution each : spec.distributions) {
+                if (scanningFiles && each == selected) continue;
+                if (Launch.running(this, each)) continue;
+                Failure.Explanation game = Failure.game(this, spec, each);
+                String gameSlot = "game." + each.id;
+                if (!Failure.unseen(this, gameSlot, game) || (game.renderer != null && game.renderer.answered)) continue;
+                failure = game;
+                slot = gameSlot;
+                owner = each;
+                break;
+            }
+            if (failure == null) return false;
         }
         if (!visible || !hasWindowFocus()) return true;
         boolean rendererOffer = Failure.rendererOffer(failure);
         if (rendererOffer && (busy != null || Work.busy()
-                || (gpu == null && needsGpu(d)) || Probe.running(this))) return true;
+                || (gpu == null && needsGpu(owner)) || Probe.running(this))) return true;
 
         failureShowing = true;
         autoLaunchPending = playRequestedPending = false;
         if (rendererOffer) {
-            showRendererFailure(d, failure);
+            showRendererFailure(owner, failure);
         } else {
             android.app.AlertDialog.Builder dialog = Failure.dialog(this, ui, failure, null)
                 .setPositiveButton(Texts.t(this, Texts.OK), null)
@@ -1339,12 +1358,31 @@ public final class LauncherActivity extends Activity {
                     failureShowing = false;
                     handler.post(() -> { if (visible) failureOffer(); });
                 });
-            showFailureDialog(dialog, failure, slot.startsWith("game."));
+            showFailureDialog(dialog, failure, slot.startsWith("game."), owner);
         }
         /* The renderer offer counts as seen once answered (RendererFailure.answered): a window recreated while it is
            up offers it again. */
         if (!rendererOffer) Failure.shown(this, slot, failure);
         return true;
+    }
+
+    /** The crash line on a distribution card: the same report the automatic offer uses. */
+    private void openGameFailure(Spec.Distribution d, Failure.Explanation failure) {
+        if (failureShowing || failure == null || ui == null) return;
+        failureShowing = true;
+        autoLaunchPending = playRequestedPending = false;
+        if (Failure.rendererOffer(failure)) {
+            showRendererFailure(d, failure);
+            return;
+        }
+        android.app.AlertDialog.Builder dialog = Failure.dialog(this, ui, failure, null)
+            .setPositiveButton(Texts.t(this, Texts.OK), null)
+            .setOnDismissListener(dlg -> {
+                failureShowing = false;
+                handler.post(() -> { if (visible) failureOffer(); });
+            });
+        showFailureDialog(dialog, failure, true, d);
+        Failure.shown(this, "game." + d.id, failure);
     }
 
     private void showRendererFailure(Spec.Distribution d, Failure.Explanation failure) {
@@ -1360,13 +1398,15 @@ public final class LauncherActivity extends Activity {
             dialog.setPositiveButton(Failure.start(this), (dlg, w) -> answerRendererFailure(d, id))
                 .setNegativeButton(Texts.t(this, Texts.CANCEL), (dlg, w) -> answerRendererFailure(d, null));
         }
-        showFailureDialog(dialog, failure, false);
+        showFailureDialog(dialog, failure, false, d);
     }
 
-    private void showFailureDialog(android.app.AlertDialog.Builder dialog, Failure.Explanation failure, boolean gameFailure) {
+    private void showFailureDialog(android.app.AlertDialog.Builder dialog, Failure.Explanation failure,
+                                   boolean gameFailure, Spec.Distribution game) {
+        String id = game != null ? game.id : selected.id;
         java.util.function.Consumer<android.app.AlertDialog> actions = gameFailure
-                && "68".equals(State.get(this, State.launch(selected.id), "exit", ""))
-                ? hooks.failureActions(this, selected.id, dialog) : null;
+                && "68".equals(State.get(this, State.launch(id), "exit", ""))
+                ? hooks.failureActions(this, id, dialog) : null;
         android.app.AlertDialog shown = ui.show(dialog);
         if (actions != null) actions.accept(shown);
         else Failure.bindCopy(shown, () -> copyDiagnostics(failure));
@@ -2484,8 +2524,18 @@ public final class LauncherActivity extends Activity {
                 } catch (IOException e) { Work.warn("cannot read pack folders", e); }
             }
         }
+        list.removeIf(o -> o.arm64Only && !android.os.Process.is64Bit());
+        list.removeIf(o -> !o.presentFolder.isEmpty() && !installedFolders.contains(o.presentFolder.toLowerCase(java.util.Locale.ROOT)));
+        List<Spec.Option> packs = new ArrayList<>(), effects = new ArrayList<>();
+        for (Spec.Option o : list) {
+            if (o.key.startsWith("pack_")) packs.add(o);
+            else if (o.key.equals("ui_fsr") || o.key.equals("render_aa") || o.key.equals("render_msaa") || o.key.equals("render_upscaler")) effects.add(o);
+        }
+        addOptionGroup(card, optionText("launcher_graphics_effects"), effects);
+        addOptionGroup(card, optionText("launcher_packs"), packs);
         String previousGroup = "";
         for (Spec.Option o : list) {
+            if (packs.contains(o) || effects.contains(o)) continue;
             if (!o.presentFolder.isEmpty() && !installedFolders.contains(o.presentFolder.toLowerCase(java.util.Locale.ROOT))) continue;
             String group = Texts.of(this, o.groupTitle);
             if (!group.isEmpty() && !group.equals(previousGroup)) {
@@ -2514,7 +2564,12 @@ public final class LauncherActivity extends Activity {
                 android.view.View editor = hooks.optionEditor(this, o.key);
                 if (editor != null) card.addView(editor);
             } else if ("choice".equals(o.type)) {
-                if (o.choices.size() > 4) {
+                if (o.choices.size() == 2 && o.choices.contains("0") && o.choices.contains("1")) {
+                    card.addView(ui.toggle(Texts.of(this, o.title), Texts.of(this, o.hint), "1".equals(value),
+                        on -> selectOption(o, on ? "1" : "0")));
+                    continue;
+                }
+                if (o.choices.size() > 4 || o.key.endsWith("language")) {
                     String[] titles = new String[o.choices.size()];
                     int checked = -1;
                     for (int i = 0; i < titles.length; ++i) {
@@ -2564,6 +2619,96 @@ public final class LauncherActivity extends Activity {
             content.addView(ui.buttons(ui.button(Texts.t(this, Texts.COPY), Ui.SECONDARY,
                 () -> Diagnostics.copy(this, folder.getPath()))));
         }
+    }
+
+    private String optionText(String name, Object... args) {
+        android.content.res.Configuration config = new android.content.res.Configuration(getResources().getConfiguration());
+        config.setLocale(java.util.Locale.forLanguageTag(Texts.language(this)));
+        android.content.Context localized = createConfigurationContext(config);
+        int id = getResources().getIdentifier(name, "string", getPackageName());
+        return localized.getString(id, args);
+    }
+
+    private boolean optionEnabled(Spec.Option option) {
+        String value = Launch.option(this, option);
+        return !"0".equals(value) && !"false".equals(value);
+    }
+
+    private void addOptionGroup(LinearLayout card, String title, List<Spec.Option> group) {
+        if (group.isEmpty()) return;
+        long enabled = group.stream().filter(this::optionEnabled).count();
+        card.addView(ui.choice(title, optionText("launcher_enabled_count", enabled, group.size()),
+            false, true, () -> optionGroupDialog(title, group)));
+    }
+
+    /** Frostpunk pattern: one scroll container, inline controls, fixed dialog actions. */
+    private void optionGroupDialog(String title, List<Spec.Option> group) {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout values = new LinearLayout(this);
+        values.setOrientation(LinearLayout.VERTICAL);
+        values.setPadding(ui.dp(20), ui.dp(8), ui.dp(20), ui.dp(8));
+        scroll.addView(values);
+        Runnable[] populate = {null};
+        populate[0] = () -> {
+            int position = scroll.getScrollY();
+            values.removeAllViews();
+            String previous = "";
+            for (Spec.Option option : group) {
+                String heading = Texts.of(this, option.groupTitle);
+                if (!heading.isEmpty() && !heading.equals(previous)) {
+                    values.addView(ui.heading(heading));
+                    String hint = Texts.of(this, option.groupHint);
+                    if (!hint.isEmpty()) values.addView(ui.label(hint, 13, ui.muted));
+                }
+                previous = heading;
+                values.addView(ui.toggle(Texts.of(this, option.title), Texts.of(this, option.hint), optionEnabled(option), on -> {
+                    String current = Launch.option(this, option);
+                    String value = on ? (optionEnabled(option) ? current : option.choices.isEmpty() ? "1" : option.choices.get(1)) : "0";
+                    if (!State.put(this, State.CHOICES, "option." + option.key, value))
+                        android.widget.Toast.makeText(this, Texts.t(this, Texts.E_SAVE_OPTION), android.widget.Toast.LENGTH_LONG).show();
+                    populate[0].run();
+                }));
+                // Preserve both MSAA quality levels without opening a nested dialog.
+                if (option.choices.size() > 2) {
+                    android.widget.RadioGroup quality = new android.widget.RadioGroup(this);
+                    quality.setOrientation(LinearLayout.HORIZONTAL);
+                    for (int i = 1; i < option.choices.size(); ++i) {
+                        final String value = option.choices.get(i);
+                        android.widget.RadioButton button = new android.widget.RadioButton(this);
+                        button.setId(View.generateViewId());
+                        button.setText(Texts.of(this, option.choiceTitles.get(i)));
+                        button.setTextColor(ui.text);
+                        button.setButtonTintList(android.content.res.ColorStateList.valueOf(ui.accent));
+                        quality.addView(button);
+                        button.setChecked(value.equals(Launch.option(this, option)));
+                        button.setOnClickListener(v -> {
+                            if (!State.put(this, State.CHOICES, "option." + option.key, value))
+                                android.widget.Toast.makeText(this, Texts.t(this, Texts.E_SAVE_OPTION), android.widget.Toast.LENGTH_LONG).show();
+                            populate[0].run();
+                        });
+                    }
+                    values.addView(quality);
+                }
+            }
+            scroll.post(() -> scroll.scrollTo(0, position));
+        };
+        populate[0].run();
+        android.app.AlertDialog dialog = ui.show(ui.dialog().setTitle(title).setView(scroll)
+            .setPositiveButton(Texts.t(this, Texts.OK), null)
+            .setNeutralButton(optionText("launcher_toggle_all"), null));
+        dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            boolean on = !group.stream().allMatch(this::optionEnabled);
+            if (!State.update(this, State.CHOICES, prefs -> {
+                for (Spec.Option option : group) {
+                    String existing = prefs.getProperty("option." + option.key, option.value);
+                    String value = on ? (!"0".equals(existing) && !"false".equals(existing) ? existing
+                        : option.choices.isEmpty() ? "1" : option.choices.get(1)) : "0";
+                    prefs.setProperty("option." + option.key, value);
+                }
+            })) android.widget.Toast.makeText(this, Texts.t(this, Texts.E_SAVE_OPTION), android.widget.Toast.LENGTH_LONG).show();
+            populate[0].run();
+        });
+        dialog.setOnDismissListener(d -> { rescanFiles(); refresh(Texts.OPTIONS); });
     }
 
     android.app.AlertDialog hudSettings(String mode) {
@@ -3325,7 +3470,9 @@ public final class LauncherActivity extends Activity {
             codes.add(code);
             names.add(Texts.languageName(code));
         }
-        ui.show(ui.dialog().setTitle(Texts.t(this, Texts.LANGUAGE)).setItems(names.toArray(new String[0]), (d, which) -> {
+        String current = State.get(this, State.CHOICES, "language", "");
+        ui.show(ui.dialog().setTitle(Texts.t(this, Texts.LANGUAGE)).setSingleChoiceItems(names.toArray(new String[0]), codes.indexOf(current), (d, which) -> {
+            d.dismiss();
             State.put(this, State.CHOICES, "language", codes.get(which));
             Texts.reset();
             recreate();

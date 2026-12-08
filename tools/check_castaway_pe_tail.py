@@ -11,6 +11,7 @@ from pathlib import Path
 import shlex
 import struct
 import subprocess
+import zig_build
 from tempfile import TemporaryDirectory
 import zlib
 
@@ -39,7 +40,7 @@ def check_mapper(scratch, cc, image_path):
     for castaway in (False, True):
         exe = scratch / (('castaway' if castaway else 'legacy') + ('.exe' if os.name == 'nt' else ''))
         flags = ['-DVOID_HAS_CASTAWAY'] if castaway else []
-        subprocess.run([*cc, '-std=c11', '-Wall', '-Werror', *flags, '-I', str(scratch),
+        zig_build.run([*cc, '-std=c11', '-Wall', '-Werror', *flags, '-I', str(scratch),
                         str(ROOT / 'tools/fixtures/castaway_pe_tail.c'), '-o', str(exe)],
                        cwd=scratch, env=env, check=True)
         inputs = [str(image_path)] if castaway and image_path.is_file() else []

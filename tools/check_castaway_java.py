@@ -20,7 +20,8 @@ def main():
     assert legacy['parts'][0]['folder'] == '{storage}/game'
     part, = castaway['parts']
     assert (part['id'], part['folder']) == ('game', '{storage}/castaway')
-    assert part['marker'] == 'TSData/Res/Config/globalProps.xml' and part['marker'] in part['required']
+    assert part['marker'] == 'TSData/Res/Sound/Island.package' and part['marker'] in part['required']
+    assert 'TSData/Res/Config/globalProps.xml' in part['required']
     options = {o['key']: o for o in spec['options']}
     assert options['game_language']['only'] == options['ts2_extender']['only'] == ['legacy']
     assert options['castaway_language']['only'] == ['castaway']
@@ -42,7 +43,7 @@ def main():
     assert 'File settings=castaway?data:base;' in activity
     assert 'String qaExtender = !castaway && qa ?' in activity
     assert 'new NeighborhoodBackup(data, castaway)' in activity
-    assert 'if(started&&ownsInput()&&neighborhoodSession!=null&&!isCastaway())nativeNeighborhoodBackground();' in activity
+    # Both editions' save/background/foreground contracts run in check_castaway_save.py.
     assert 'if(castaway)android.system.Os.setenv("PORT_OPTION_GAME_LANGUAGE",castawayLanguage' in activity
     assert 'NativeLibrary.load(this,"sims2")' in activity
 
@@ -86,14 +87,14 @@ public class CastawayCheck {
             assert a.distributionId().equals(castaway?"castaway":"legacy");
             for(int code=65;code<=68;code++){
                 a.nativeExited(code);assert a.launch.exit==code && a.launch.opened==code-64;
-                assert a.launch.reason.equals(castaway||code<67?"1":code==67?"2":"3");
+                assert a.launch.reason.equals(code==68?"3":castaway||code<67?"1":"2");
             }
             a.launch.reason=null;
             a.nativeExited(77);
             assert a.launch.exit==77 && a.launch.opened==(castaway?5:4);
             assert castaway?a.launch.reason.contains("Castaway Stories engine"):a.launch.reason==null;
         }
-        assert NeighborhoodRecovery.records==1;
+        assert NeighborhoodRecovery.records==2;
         for(GameActivity a:new GameActivity[]{new GameActivity(),new CastawayActivity()}){
             java.nio.file.Path profile=java.nio.file.Files.createTempDirectory("edition-clean-exit-");
             a.neighborhoodSession=new org.sims2.port.launcher.NeighborhoodBackup(profile.toFile(),a instanceof CastawayActivity);
@@ -108,8 +109,8 @@ public class CastawayCheck {
         android.content.Context context=new android.content.Context();
         prefs.migrate(context); assert Launch.choices.get("option.game_language").equals("german");
         assert !Launch.choices.containsKey("option.castaway_language");
-        assert prefs.failureActions(null,"castaway",null)==null && NeighborhoodRecovery.actions==0;
-        assert prefs.failureActions(null,"legacy",null)!=null && NeighborhoodRecovery.actions==1;
+        assert prefs.failureActions(null,"castaway",null)!=null && NeighborhoodRecovery.actions==1;
+        assert prefs.failureActions(null,"legacy",null)!=null && NeighborhoodRecovery.actions==2;
         android.os.Build.SUPPORTED_64_BIT_ABIS=new String[0];
         // Compare both titles on the same eligible device and shared launcher state.
         java.io.File flags=new java.io.File(context.getFilesDir(),"launcher");
@@ -157,7 +158,8 @@ final class NeighborhoodRecovery {
     static int records,actions;
     static void clear(GameActivity a){}
     static void record(android.app.Activity a,java.io.File profile,String info){
-        assert profile.getName().equals("userdata-qa-test") && info.equals("N001");records++;
+        String name=profile.getName();
+        assert (name.equals("userdata-qa-test")||name.equals("castaway-userdata-qa-test")) && info.equals("N001");records++;
     }
     static java.util.function.Consumer<android.app.AlertDialog> addAction(android.app.Activity a,android.app.AlertDialog.Builder d){
         actions++;return ignored->{};

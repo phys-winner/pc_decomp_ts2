@@ -23,7 +23,7 @@
   "note": "Pinned upstream submodule with the port shader patch.",
   "patch": "patches/mojoshader.patch",
   "patched_files": {
-   "profiles/mojoshader_profile_glsl.c": "5d2337c150b6518b33c3c9ff21a51d65c9f2ea16076fd5e387c5dcb3e66d25c2"
+   "profiles/mojoshader_profile_glsl.c": "be3bf22581a3eeb24c8e37c221d34610caa165546e2671f635b570a0c19c24c9"
   },
   "submodule": true
  },

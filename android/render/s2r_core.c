@@ -194,6 +194,9 @@ static int property_override(int launcher)
     return backend;
 }
 
+/* Read once before either backend creates attachments. Restart after changing the property. */
+int s2r_tilesafe;
+
 int s2r_init(d3d_device *mirror)
 {
     if (active) { device.dev = mirror; return 1; }
@@ -201,6 +204,9 @@ int s2r_init(d3d_device *mirror)
     if (tried) return 0;
     tried = 1;
     selected = property_override(selected);
+    char tilesafe[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.sims2.tilesafe", tilesafe);
+    s2r_tilesafe = !strcmp(tilesafe, "1");
     memset(&device, 0, sizeof device);
     device.dev = mirror;
     device.backend_kind = selected;
@@ -289,6 +295,25 @@ static void scale_image(s2r_image *img, float scale, int screen_sized, uint32_t 
 }
 
 static uint32_t stored(uint32_t size, float scale) { return scale > 0.0f ? d3d_scaled_size(size, scale) : size; }
+static int preserve_scaled_contents;
+
+/* Stories retains screen-sized colour targets (notably neighbourhood terrain
+ * caches) between frames. A scale change is not a guest device Reset: keep
+ * those pixels until the game next repaints them instead of presenting black. */
+static s2r_image *scaled_contents(s2r_image *img)
+{
+    return preserve_scaled_contents && img && img->backend && img->screen_sized &&
+        !img->depth_stencil && !img->compressed_dxt && img->kind == S2R_TEX_2D && img->levels == 1 ? img : NULL;
+}
+
+static void restore_scaled_contents(s2r_image *old, s2r_image *img)
+{
+    if (!old) return;
+    s2r_target src = {.img = old}, dst = {.img = img};
+    uint32_t rect[4] = {0, 0, old->d3d_width, old->d3d_height};
+    if (!s2r_dev->be->blit(s2r_dev, &src, rect, &dst, rect, 0))
+        S2R_LOG("could not retain scaled colour target %ux%u", old->d3d_width, old->d3d_height);
+}
 
 /* After a present: a changed render scale (the game's option, Reset) gives every screen-sized
  * target its new storage, as the Direct3D 9 layer's d3d_scaled_follow does. */
@@ -296,16 +321,21 @@ void s2r_scale_follow(s2r_device *d)
 {
     if (!d->dev) return;
     float was = d3d_scaled_applied();
-    int n = d3d_scaled_retarget(d3d_screen_scale(d->dev->pp[0]));
+    float scale = d3d_screen_scale(d->dev->pp[0]);
+    preserve_scaled_contents = scale != was && s2_is_castaway();
+    int n = d3d_scaled_retarget(scale);
+    preserve_scaled_contents = 0;
     if (n) S2R_LOG("render scale %.3f -> %.3f: %d screen-sized targets stored again", (double)was,
         (double)d3d_scaled_applied(), n);
 }
 
 void s2r_texture_storage(d3d_texture *t)
 {
+    s2r_image *previous = scaled_contents((s2r_image *)t->s2r);
+    if (previous) t->s2r = NULL;
     s2r_texture_release(t);
     s2r_image *img = (s2r_image *)calloc(1, sizeof *img);
-    if (!img) return;
+    if (!img) { t->s2r = previous; return; }
     float scale = t->screen_sized ? t->scale : 1.0f;
     uint32_t usage = t->usage;
     /* a DXT texture the launcher's converted textures hold: the cache's blocks (s2r_texcache.c) */
@@ -318,11 +348,17 @@ void s2r_texture_storage(d3d_texture *t)
         if (logged++ < 16) S2R_LOG("texture %ux%u levels %u format %u usage %X has no storage", t->width, t->height,
             t->levels, t->format, t->usage);
         free(img);
+        t->s2r = previous;
         return;
     }
     if (img->depth_stencil) {
         static int depth_logged;
         if (!depth_logged++) S2R_LOG("depth texture %ux%u format %u (sampled as a dummy)", t->width, t->height, t->format);
+    }
+    restore_scaled_contents(previous, img);
+    if (previous) {
+        t->s2r = previous;
+        s2r_texture_release(t);
     }
     t->s2r = img;
     ++stat_textures;
@@ -442,6 +478,7 @@ void s2r_texture_upload(d3d_texture *t, uint32_t face, uint32_t level, uint32_t 
     }
     s2r_dev->upload_bytes += bytes;
     s2r_dev->upload_texture += bytes;
+    ++s2r_dev->upload_texture_calls;
     if (level == 0 && (t->usage & D3DUSAGE_AUTOGENMIPMAP)) t->mips_dirty = 1;
 }
 
@@ -454,10 +491,12 @@ void s2r_texture_generate_mips(d3d_texture *t)
 
 void s2r_surface_storage(d3d_surface *s)
 {
+    s2r_image *previous = scaled_contents((s2r_image *)s->s2r);
+    if (previous) s->s2r = NULL;
     s2r_surface_release(s);
-    if (!s->fmt || !s->fmt->internal) return;
+    if (!s->fmt || !s->fmt->internal) { s->s2r = previous; return; }
     s2r_image *img = (s2r_image *)calloc(1, sizeof *img);
-    if (!img) return;
+    if (!img) { s->s2r = previous; return; }
     float scale = s->screen_sized ? s->scale : 1.0f;
     /* Standalone GPU surfaces are stored like render targets (d3d_surface_new). */
     uint32_t usage = s->usage | (s->fmt->depth ? D3DUSAGE_DEPTHSTENCIL : D3DUSAGE_RENDERTARGET);
@@ -471,9 +510,15 @@ void s2r_surface_storage(d3d_surface *s)
     if (!described || !s2r_dev->be->image_create(s2r_dev, img)) {
         S2R_LOG("surface %ux%u format %u usage %X has no storage", s->width, s->height, s->format, s->usage);
         free(img);
+        s->s2r = previous;
         return;
     }
     if (s2r_dev->dev && s == s2r_dev->dev->backbuffer) img->is_backbuffer = 1;
+    restore_scaled_contents(previous, img);
+    if (previous) {
+        s->s2r = previous;
+        s2r_surface_release(s);
+    }
     s->s2r = img;
     ++stat_surfaces;
     stat_surface_bytes += img->bytes;
@@ -505,6 +550,7 @@ void s2r_surface_upload(d3d_surface *s, uint32_t x0, uint32_t y0, uint32_t x1, u
     put_rows(img, 0, 0, x0, y0, x1 - x0, y1 - y0, 1, gpu, row);
     s2r_dev->upload_bytes += size;
     s2r_dev->upload_texture += size;
+    ++s2r_dev->upload_texture_calls;
     free(owned);
 }
 

@@ -28,7 +28,7 @@ if _CASTAWAY_REPORT.is_file() and "--no-castaway" not in sys.argv:
     MODULES = ("sims2", "ijl15", "castaway")
 CASTAWAY_NATIVE_CPS = frozenset(int(pc, 0) for pc in json.loads(
     (ROOT / "config/Castaway.json").read_bytes()).get("resolver_native_entries", []))
-NDK = Path(os.environ.get("ANDROID_NDK", str(Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "Android/Sdk/ndk/27.2.12479018")))
+NDK = Path(os.environ.get("ANDROID_NDK", str(Path(os.environ["LOCALAPPDATA"]) / "Android/Sdk/ndk/27.2.12479018")))
 TOOLCHAIN = NDK / "toolchains/llvm/prebuilt/windows-x86_64"
 CLANG = TOOLCHAIN / "bin/clang.exe"
 CLANGXX = TOOLCHAIN / "bin/clang++.exe"
@@ -170,6 +170,7 @@ def glslang_build_info():
 # every call and the dispatch table bind to the native version while the host
 # can still run the lifted body for differential checks.
 NATIVE_OVERRIDES = (
+    "sub_A0C0F2B2",   # explicit pack choices filter merged EP9 catalogue definitions (sims2_pack_catalog.c)
     "sub_A0265D0D", "sub_A07DDD90",  # lowered height-enabled objects: anchor room light group (sims2_shims.c)
     "sub_A01B8D75", "sub_A01EA190", "sub_A024FB30", "sub_A02E63A0", "sub_A0362A10",
     "sub_A05F982C", "sub_A05FA6E6", "sub_A05FB453", "sub_A06B1356", "sub_A0BC6360",  # TS2 Extender
@@ -181,11 +182,16 @@ NATIVE_OVERRIDES = (
     "sub_A05C089B",   # launcher intro skip covers the EA clip and main movie
     "sub_A03582A0", "sub_A035A1B0", "sub_A035AB10",  # camera identity before the first touch
     "sub_A0B4C1B0",   # common camera update: refresh touch camera identity after Options reuse
+    "sub_A0A656F0",   # viewer perspective: hor+ (sims2_aspect.c)
+    "sub_A035EC70",   # observe CAS focus before the authored widescreen camera nudge
+    "sub_A035EC55",   # actual notification-interface thunk (lifted handler is inlined)
 
     "sub_A0ACB780",   # UI-only Reset: remove duplicate material parse, retain GPU buffers and later scene rebind (sims2_patches.c)
     "sub_A0039752",   # guarded D3DX RGBX row quantizer; exact lifted fallback (sims2_fast.c)
     "sub_A003AA9F",   # guarded D3DX A8 row quantizer; exact lifted fallback (sims2_fast.c)
     "sub_A00390A6",   # guarded D3DX R8G8B8 row quantizer; exact lifted fallback (sims2_rgb24.c)
+    "sub_A003F972", "sub_A003FA24",  # exact BGRA/BGRX expansion (sims2_pixels.c)
+    "sub_A07445B1",  # exact fixed-point MMX convolution (sims2_pixels.c)
     "sub_A0084173",   # D3DX BC1 (DXT1) block encoder, bit-exact; lifted fallback (sims2_bc1.c)
     "sub_A06815D7",   # hold an owned object's position until explicit touch preview
     "sub_A067D8A4",   # initial object preview uses its undo record's exact WorldLocation
@@ -209,11 +215,14 @@ NATIVE_OVERRIDES = (
     "sub_A08C2670", "sub_A08C2840", "sub_A08C27E0",   # original font Begin/Draw/End with a render-only high-resolution glyph cache
     "sub_A08BB970",   # map high-resolution glyph pixels into their original logical ink rectangle
     "sub_A090A94E",   # release weak-keyed glyph copies before original font destruction
+    "sub_A090C0AF",   # opt-in tracing of the CPU font/cache path (sims2_ui_quality.c)
+    "sub_A08C58C0",   # full-alpha atlas for high-density fonts (sims2_ui_quality.c)
     "sub_A09713BE",   # window-manager UI scale, including pointer coordinates (sims2_settings.c)
     "sub_A0B429B0",   # opt into regular interface layouts without changing the view size
     "sub_A05CA399",   # clamp the pie menu in logical coordinates (sims2_settings.c)
     "sub_A05E01E5",   # original CAS paint keeps the bounded native window pan before child painting
     "sub_A0972F48",   # modal dialogs: temporarily fit fixed layouts (sims2_settings.c)
+    "sub_A07B4096",   # lot-card family bitmap: same idle admission as the family bin
     "sub_A05D8ED0", "sub_A05DBD1C",   # cancel thumbnail requests before window-procedure detach
     "sub_A07588F7",   # CAS thumbnail queue: one counted item per submitted frame
     "sub_A0648ADF",   # options categories: temporarily fit fixed layouts (sims2_settings.c)
@@ -241,6 +250,7 @@ NATIVE_OVERRIDES = (
     "sub_A05C0C89",   # game loading window detach: restore the requested scale (sims2_settings.c)
     "sub_A05BE74D",   # cTSWinProcLotIntro: fit the visible loading window through detach (sims2_settings.c)
     "sub_A0C47EFC", "sub_A0C471DA", "sub_A0C46C58",   # asynchronous town-load fit through original completion/failure
+    "sub_00E82C71",   # Castaway neighborhood step machine: same step-6 failure exit as sub_A0C471DA (sims2_settings.c)
     "sub_A0C44B8C", "sub_A0C42D84", "sub_A0C42483",   # asynchronous lot-load fit through original completion/failure
     "sub_A05BE5B5",   # cTSWinProcLotIntro steps: note how long a step waits for the animation (sims2_loading.c)
     "sub_A05C00B3",   # cTSWinProcLotIntro per frame: post a step held for a short slice of it (sims2_loading.c)
@@ -260,6 +270,7 @@ NATIVE_OVERRIDES = (
     "sub_A01D5B50",   # persistence filename buckets: per-lookup original locale snapshot (sims2_fast.c)
     "sub_A01EC080",   # Russian fallback for shipped University catalog descriptions (sims2_shims.c)
     "sub_A09187BE",   # guarded font-parser substring search with native first-byte skipping (sims2_fast.c)
+    "sub_A0845760", "sub_A0896960",  # exact ASCII compare / compression prefix (sims2_load.c)
     "sub_A0845799",   # CRT _stricmp: ASCII folding, also under the game's locale (sims2_fast.c)
     "sub_A08287A0",   # CRT strchr (SSE2 form): libc strchr (sims2_fast.c)
     "sub_A08318B0", "sub_A0828340", "sub_A08413C0",   # CRT strncmp, memchr, strcspn (crt_native.c)
@@ -274,19 +285,41 @@ NATIVE_OVERRIDES = (
     "sub_A00E9931",   # SND output latency: FIFO and device queue
     "sub_A00E9E0D",   # SND fill: render to the FIFO's high-water mark
     "sub_A00EA0DD",   # SND service thread: mixes on the output's demand
+    "sub_A00EF830",   # SND four-point interpolation: shared scalar-compatible cubic
 )
+NATIVE_OVERRIDES += ("sub_A0931A81",)  # CAS containers: visible-child input shape for picking and message routing
 if "castaway" in MODULES:
+    NATIVE_OVERRIDES += ("sub_00E4FFE3", "sub_0050AF70", "sub_0050AC19")  # CS graphics bindings / persistence
     NATIVE_OVERRIDES += ("sub_01070E5C", "sub_01071024", "sub_01070C5C", "sub_01070CC2",
-                         "sub_01071217", "sub_010714E7")
+                         "sub_01071217", "sub_010714E7", "sub_01077650")
     NATIVE_OVERRIDES += ("sub_00708A93", "sub_00708B5B", "sub_00709813")  # CS manager lifetime / modal messages
+    NATIVE_OVERRIDES += ("sub_006CA77E",)  # CS UI traversal and canvas flush
+    NATIVE_OVERRIDES += ("sub_00593C11",)  # CS full-backbuffer scene/postprocessing inside UI traversal
+    NATIVE_OVERRIDES += ("sub_006CA0FB",)  # CS action-icon painting respects original cinematic camera programs
+    NATIVE_OVERRIDES += ("sub_00DC36F2",)  # CS shares the exact native BC1 encoder (sims2_bc1.c)
     NATIVE_OVERRIDES += ("sub_0092C320", "sub_00708CC1")  # CS canvas and inverse mouse transform
+    NATIVE_OVERRIDES += ("sub_005DC506", "sub_005D1482")  # CS Buy/Build and neighborhood tool points: screen pixels
+    NATIVE_OVERRIDES += ("sub_005DC876", "sub_005DC88C")  # CS Live ray arguments: pixels, pie anchor stays logical
+    NATIVE_OVERRIDES += ("sub_00932F60", "sub_00932B30", "sub_00933420", "sub_009367D0", "sub_00E26408")  # CS font Begin/End/Draw/atlas/dtor
+    NATIVE_OVERRIDES += ("sub_00E25114",)  # opt-in CPU font/cache path tracing
+    NATIVE_OVERRIDES += ("sub_0092F290",)  # full-alpha atlas for high-density fonts
     NATIVE_OVERRIDES += ("sub_004C7274", "sub_004C6B63", "sub_004C6518", "sub_004C62B4")  # CS drag / attachment
     NATIVE_OVERRIDES += ("sub_00E53162", "sub_0040FB70", "sub_00E4AFF0")  # CS service lifetimes through CRT teardown
     NATIVE_OVERRIDES += ("sub_00E50A21", "sub_00779080", "sub_00692ED0", "sub_0062145A")
     NATIVE_OVERRIDES += ("sub_00D89BE1", "sub_00D8AF2E", "sub_00D89535")
+    NATIVE_OVERRIDES += ("sub_00D069A6", "sub_00D00BFA")  # guarded hot CRT thread data / ASCII folding
+    NATIVE_OVERRIDES += ("sub_00D148B0", "sub_00E50BFE")  # exact loading comparisons (sims2_load.c)
     NATIVE_OVERRIDES += ("sub_006CB7EF",)  # CS window tree lookup by ID
+    NATIVE_OVERRIDES += ("sub_006CC0A6",)  # guarded pure timer lookup phase; original helper retained
+    NATIVE_OVERRIDES += ("sub_00F402B0",)  # CS UI-only Reset: retain material definitions, recreate buffers
+    NATIVE_OVERRIDES += ("sub_0058E1C0", "sub_0058E485", "sub_00614B31")  # CS movies / selected-island single tap
+    NATIVE_OVERRIDES += ("sub_009DC970",)  # CS neighbourhood camera constructor
+    NATIVE_OVERRIDES += ("sub_009DE1D0", "sub_009DD5F0")  # CS live and buy/build lot cameras
     NATIVE_OVERRIDES += ("sub_00CFF130", "sub_00D006B0", "sub_00CFFC90", "sub_00CFF0A0", "sub_00D03730",
                          "sub_00D04A80", "sub_00D05190")
+    NATIVE_OVERRIDES += ("sub_00F1A4D0", "sub_009D9640")  # projection and CAS focus observer (sims2_aspect.c)
+    NATIVE_OVERRIDES += ("sub_00566BE1",)  # CAS post-layout child anchoring (sims2_cas_layout.c)
+    NATIVE_OVERRIDES += ("sub_006C886B",)  # CAS containers: visible-child input shape for picking and message routing
 
 
 # With RECOMP_LOCAL_REGS a lifted body works on local copies of the
@@ -505,6 +538,28 @@ def touch_camera_hover_guard(text):
     check = b"    if(s2_touch_camera_hover_active())goto L_A068D4F5;" + newline
     declaration = b"extern int s2_touch_camera_hover_active(void);" + newline
     return declaration + text[:start] + body.replace(anchor, anchor + check, 1) + text[end.end():]
+
+
+def native_cs_blend_rows(text):
+    """Keep the original MMX function/yields, replacing only safe whole rows."""
+    marker = b"void sub_00CE17D0(void) {"
+    if marker not in text: return text
+    if text.count(marker) != 1: raise ValueError("duplicate CS bitmap blend body")
+    start = text.index(marker); end = FUNCTION_END.search(text, start)
+    if end is None: raise ValueError("unterminated CS bitmap blend body")
+    body = text[start:end.end()]
+    newline = b"\r\n" if b"\r\n" in body else b"\n"
+    anchor = b"L_00CE181D:" + newline
+    entry = anchor + b"    _mm[0] = (uint64_t)(uint32_t)(MEM32(ecx + eax)); /* 0x00CE181D: movd mm0, dword ptr [ecx + eax] */"
+    exit_ = b"L_00CE1843:" + newline + b"    _flag_a = (uint32_t)(ecx); _flag_b = (uint32_t)(esi);"
+    if body.count(entry) != 1 or body.count(exit_) != 1:
+        raise ValueError("CS MMX bitmap blend loop layout changed")
+    hook = (b"    if (s2_cs_blend_mode > 0 && (!recomp_yield_hook || (g_backedges < RECOMP_YIELD_EVERY && ((0u-eax)>>2) < RECOMP_YIELD_EVERY-g_backedges))) {" + newline +
+            b"    RECOMP_REGS_OUT();" + newline +
+            b"    if (s2_cs_blend_row()) { RECOMP_REGS_IN(); _flag_k=FK_ADD; _flag_a=0xfffffffcu; _flag_b=4; _cf=1; goto L_00CE1843; }" + newline +
+            b"    RECOMP_REGS_IN(); }" + newline)
+    body = body.replace(anchor, anchor + hook, 1)
+    return b"extern int s2_cs_blend_row(void), s2_cs_blend_mode;" + newline + text[:start] + body + text[end.end():]
 
 
 def native_normal_map_rows(text, castaway=False):
@@ -739,13 +794,20 @@ def direct_jump_tables(text, image):
     return b"".join(parts + [text[pos:]]) if parts else text
 
 
+# (call text, injected return address, lifted callee that executes the ret).
+# The address is a host tag. It is safe when that callee's ret returns natively,
+# or when the host puts 0xDEAD0000 back before the lifted body (Castaway rets
+# dispatch any other value). tools/check_ui_sampling_returns.py enforces this.
+UI_SAMPLING_RETURN_SITES = (
+    (b"    RECOMP_CALL(sub_A08B8390); /* 0xA08B874C: call 0xa08b8390 */", b"0xA08B8751u", "sub_A08B8390"),
+    (b"    RECOMP_ICALL(MEM32(esi + 0x78)); /* 0xA08C2BCC: call dword ptr [esi + 0x78] */", b"0xA08C2BCFu", "sub_A08BB970"),
+    (b"    RECOMP_ICALL(MEM32(edx + 0x78)); /* 0x00933792: call dword ptr [edx + 0x78] */", b"0x00933795u", "sub_009367D0"),
+)
+
+
 def ui_sampling_return_sites(text):
-    """Retain original return addresses at the two guarded UI call sites."""
-    sites = (
-        (b"    RECOMP_CALL(sub_A08B8390); /* 0xA08B874C: call 0xa08b8390 */", b"0xA08B8751u"),
-        (b"    RECOMP_ICALL(MEM32(esi + 0x78)); /* 0xA08C2BCC: call dword ptr [esi + 0x78] */", b"0xA08C2BCFu"),
-    )
-    for call, address in sites:
+    """Retain original return addresses at the guarded UI call sites."""
+    for call, address, _callee in UI_SAMPLING_RETURN_SITES:
         if call not in text:
             continue
         if text.count(call) != 1:
@@ -979,6 +1041,8 @@ def override_source(source, local_xmm):
         if b"goto _ljump; }" in text:
             text = direct_jump_tables(text, module_image(module))
         if module == "castaway":
+            if source.name == "castaway_00CE0000.c":
+                text = native_cs_blend_rows(text)
             if source.name == "castaway_00D38000.c":
                 text = native_normal_map_rows(text, castaway=True)
             if source.name == "castaway_009D0000.c":
@@ -998,6 +1062,7 @@ def override_source(source, local_xmm):
             if patched is not text:
                 text = patched
                 flags.append("-Iandroid/host")
+            text = ui_sampling_return_sites(text)
         if module == "sims2":
             if RELEASE is None:
                 text = ts2_extender_patches.apply(text, source.name)
@@ -1010,6 +1075,12 @@ def override_source(source, local_xmm):
             text = prefetch_particles(text)
             text = skip_startup_intro(text)
             text = default_neighborhood_flythrough_off(text)
+            if RELEASE is None and source.name == "sims2_A07B0000.c":
+                call = b"RECOMP_ICALL(MEM32(esi + 0x18)); /* 0xA07B44F5:"
+                if text.count(call) != 1:
+                    raise ValueError("lot-card family thumbnail call site changed")
+                text = b"void s2_defer_card_family_preview(void);\n" + text.replace(
+                    call, b"RECOMP_CALL(s2_defer_card_family_preview); /* 0xA07B44F5:", 1)
             if RELEASE is None and source.name == "sims2_A05D8000.c":
                 # Leave the title, visibility and selection in the original setter.
                 calls = {
@@ -1271,6 +1342,7 @@ def main():
     # (build/arm64-globalregs, build/arm64-volatilemem, ...) for A/B runs.
     if args.trace:
         GENERATED_FLAGS = GENERATED_FLAGS + ["-DRECOMP_TRACE"]
+        HOST_FLAGS = HOST_FLAGS + ["-DS2_CRT_LIFT_TRACE"]
     GENERATED_FLAGS = (GENERATED_FLAGS + ([] if args.global_regs else ["-DRECOMP_LOCAL_REGS"]) +
                        ([] if args.volatile_memory else ["-DRECOMP_PLAIN_MEMORY"]))
     upstream = [name for name, on in (("globalregs", args.global_regs), ("volatilemem", args.volatile_memory),
@@ -1306,7 +1378,8 @@ def main():
     cache_path = OUT / "objects.json"
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
     compiler_sha = sha_file(CLANG)
-    runtime_headers = [ROOT / "android/runtime/recomp_types.h", ROOT / "android/runtime/recomp_sse_ext.h"]
+    runtime_headers = [ROOT / "android/runtime/recomp_types.h", ROOT / "android/runtime/recomp_sse_ext.h",
+                       ROOT / "android/runtime/arm32_image.h", ROOT / "android/runtime/arm32_image_window.h"]
     # A module's sources see the runtime and their own headers; the merged
     # dispatch table (last module) sees every module's headers.
     # Chunks declare what they use themselves (tools/liftlib.py), so only the

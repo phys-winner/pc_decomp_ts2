@@ -270,6 +270,7 @@ typedef struct d3d_stateblock {
 struct d3d_device {
     void_com_object com;
     int ui_draw;
+    float ui_scale;               /* recorded UI composition scale; scene/offscreen draws use 1 */
     float projection[3];
     uint32_t d3d9;                /* parent IDirect3D9 guest object */
     uint32_t window, behavior;

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import zig_build
 import tempfile
 
 import pefile
@@ -93,7 +94,7 @@ def fixture(folder, native, name):
     source = folder/(name+'.c')
     source.write_text(HARNESS.replace('/* NATIVE */', aliases+native.decode()+'\n'+undefs))
     dll = folder/(name+'.dll')
-    subprocess.run(['zig','cc','-target','x86_64-windows-gnu','-shared','-O2','-fwrapv',
+    zig_build.run(['zig','cc','-target','x86_64-windows-gnu','-shared','-O2','-fwrapv',
         '-Iandroid/runtime',str(source),'-o',str(dll)],cwd=ROOT,check=True,capture_output=True)
     lib=ct.CDLL(str(dll));lib.run.argtypes=(ct.c_void_p,ct.c_uint32,ct.POINTER(ct.c_uint32))
     return lib,source

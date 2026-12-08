@@ -13,13 +13,14 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "org.sims2.port"
+PROCESSES = {"base": PACKAGE, "castaway": PACKAGE + ":castaway"}
 SDK = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
 NDK = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/27.2.12479018"))
 
 
-def validate_target(cmdline, status, uid):
-    if cmdline.split(b"\0", 1)[0] != PACKAGE.encode():
-        raise ValueError("PID is not the The Sims 2 application process")
+def validate_target(cmdline, status, uid, edition="base"):
+    if edition not in PROCESSES or cmdline.split(b"\0", 1)[0] != PROCESSES[edition].encode():
+        raise ValueError("PID is not the selected The Sims 2 edition process")
     ids = next((line.split()[1:] for line in status.splitlines() if line.startswith("Uid:")), [])
     if len(ids) != 4 or any(int(value) != uid for value in ids):
         raise ValueError("PID does not belong to the debuggable application's UID")
@@ -33,6 +34,7 @@ def digest(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pid", type=int, required=True, help="Already running The Sims 2 PID supplied by the caller")
+    parser.add_argument("--edition", choices=PROCESSES, default="base", help="Exact engine process to profile; Base by default")
     parser.add_argument("--serial", required=True, help="Explicit ADB device serial")
     parser.add_argument("--duration", type=float, default=15)
     parser.add_argument("--event", default="cpu-cycles:u", help="Simpleperf event; cpu-cycles also samples kernel time")
@@ -60,7 +62,7 @@ def main():
 
     uid = int(device("run-as", PACKAGE, "id", "-u").strip())
     validate_target(device("run-as", PACKAGE, "cat", f"/proc/{args.pid}/cmdline", binary=True),
-                    device("run-as", PACKAGE, "cat", f"/proc/{args.pid}/status"), uid)
+                    device("run-as", PACKAGE, "cat", f"/proc/{args.pid}/status"), uid, args.edition)
     # Local symbol tables must belong to the APK actually installed, including builds without ELF build IDs.
     receipt = json.loads(args.receipt.read_text())
     if "artifacts" in receipt:
@@ -91,7 +93,7 @@ def main():
     record = adb + ["shell", "run-as", PACKAGE, recorder, "record", "--in-app",
                     "-p", str(args.pid), "-e", args.event, "-f", "1000",
                     "--call-graph", "fp", "--duration", str(args.duration), "-o", remote]
-    metadata = {"status": "RECORDING", "pid": args.pid, "uid": uid,
+    metadata = {"status": "RECORDING", "pid": args.pid, "uid": uid, "edition": args.edition,
                 "event": args.event, "frequency": 1000, "callgraph": "fp",
                 "duration_seconds": args.duration, "record_command": ["adb", "-s", "SERIAL"] + record[3:],
                 "installed_apk_sha256": installed_sha,

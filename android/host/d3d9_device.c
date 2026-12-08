@@ -1,5 +1,6 @@
 /* IDirect3D9 and IDirect3DDevice9. */
 #include "d3d9_internal.h"
+#include "sims2_pie_timing.h"
 #include "input.h"
 #include "sims2_settings.h"
 #include <unistd.h>
@@ -493,8 +494,10 @@ static void run_present(void *args)
 {
     present_args *a = (present_args *)args;
     d3d_device *m = d3d_rt_device();
+    S2_PIE_TIMING("render_present_in", m->frame);
     if (s2r_on()) s2r_present(m, a->game_cpu_ns, a->game_wait_ns, a->syncs, a->rt_wait_ns);
     else d3d_gl_present(m, a->game_cpu_ns, a->game_wait_ns, a->syncs, a->rt_wait_ns);
+    S2_PIE_TIMING("render_present_out", m->frame);
     ++m->frame;
     d3d_rt_frame_done();
 }
@@ -510,8 +513,26 @@ static int64_t frame_budget_ns(void)
 void s2_preview_frame_submitted(void);
 #include "sims2_window_search.h"
 
+/* A logical UI resize uses the original reset/rebind route. Its internal
+ * clear-only Presents are not completed game frames: leave the last Android
+ * buffer on screen until the owner draws the resized scene. GPU commands
+ * still run in order, and the next ordinary Present keeps normal pacing. */
+static int defer_ui_resize_present(d3d_device *d)
+{
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway() && s2_ui_only_resize()) {
+        d3d_rt_sync_state(d);
+        d3d_rt_flush();
+        void_log("[resize] Castaway retained displayed frame during UI reset");
+        return 1;
+    }
+#endif
+    return 0;
+}
+
 void d3d_present(d3d_device *d)
 {
+    if (defer_ui_resize_present(d)) return;
     static uint64_t frame_start;
     uint64_t now = void_monotonic_ns();
     if (frame_start) s2_load_present(now - frame_start);
@@ -539,6 +560,7 @@ void d3d_present(d3d_device *d)
             bytes0 = d3d_buffer_bytes; spare0 = d3d_buffer_spare_bytes; uploads0 = d3d_buffer_uploads; frame0 = d->frame;
         }
     }
+    S2_PIE_TIMING("frame_queue", d->frame);
     d3d_rt_frame_queued();
     d3d_rt_call(run_present, &a, sizeof a);
     d3d_rt_flush();
@@ -551,6 +573,7 @@ void d3d_present(d3d_device *d)
         s2_window_present(&s2_base_window_binding, &s2_base_window_state, d->frame);
     d3d_rt_frame_wait(1);
     s2_preview_frame_submitted();
+    S2_PIE_TIMING("game_resume", d->frame);
     frame_start = void_monotonic_ns();   /* the next frame's work starts here */
 }
 
@@ -809,13 +832,33 @@ COM_METHOD(dev, GetDepthStencilSurface, 2)
 COM_METHOD(dev, BeginScene, 1) { DEV->in_scene = 1; return D3D_OK; }
 COM_METHOD(dev, EndScene, 1) { DEV->in_scene = 0; return D3D_OK; }
 
-typedef struct { uint32_t count, flags, color, stencil; float z; } clear_args;   /* then count rects */
+typedef struct { uint32_t count, flags, color, stencil; float z, ui_scale; } clear_args;   /* then count rects */
 static void run_clear(void *args)
 {
     clear_args *a = (clear_args *)args;
     const uint32_t *rects = a->count ? (const uint32_t *)(a + 1) : NULL;
-    if (s2r_on()) s2r_clear(d3d_rt_device(), a->count, rects, a->flags, a->color, a->z, a->stencil);
-    else d3d_gl_clear(d3d_rt_device(), a->count, rects, a->flags, a->color, a->z, a->stencil);
+    d3d_device *d = d3d_rt_device();
+    uint32_t viewport[4], scissor[4];
+    if (a->ui_scale > 1.0f) {
+        memcpy(viewport, d->st.viewport, sizeof viewport);
+        memcpy(scissor, d->st.scissor, sizeof scissor);
+        /* Clear uses the same raster edges as the following UI draws. The
+         * pie's 3D head otherwise tests against uncleared terrain depth. */
+        for (unsigned axis = 0; axis < 2; ++axis) {
+            int32_t vl = (int32_t)viewport[axis], vr = vl + (int32_t)viewport[axis + 2];
+            int32_t sl = (int32_t)scissor[axis], sr = sl + (int32_t)scissor[axis + 2];
+            d->st.viewport[axis] = (uint32_t)(int32_t)(vl * a->ui_scale + .5f);
+            d->st.viewport[axis + 2] = (uint32_t)(int32_t)(vr * a->ui_scale + .5f) - d->st.viewport[axis];
+            d->st.scissor[axis] = (uint32_t)(int32_t)(sl * a->ui_scale + .5f);
+            d->st.scissor[axis + 2] = (uint32_t)(int32_t)(sr * a->ui_scale + .5f) - d->st.scissor[axis];
+        }
+    }
+    if (s2r_on()) s2r_clear(d, a->count, rects, a->flags, a->color, a->z, a->stencil);
+    else d3d_gl_clear(d, a->count, rects, a->flags, a->color, a->z, a->stencil);
+    if (a->ui_scale > 1.0f) {
+        memcpy(d->st.viewport, viewport, sizeof viewport);
+        memcpy(d->st.scissor, scissor, sizeof scissor);
+    }
 }
 
 COM_METHOD(dev, Clear, 7)
@@ -827,7 +870,13 @@ COM_METHOD(dev, Clear, 7)
     d3d_rt_sync_state(d);
     clear_args *a = (clear_args *)d3d_rt_begin(run_clear, (uint32_t)sizeof *a + 16u * count);
     a->count = count; a->flags = ARG(3); a->color = ARG(4); a->z = z; a->stencil = ARG(6);
-    if (count) memcpy(a + 1, GPTR(ARG(2)), 16u * count);
+    a->ui_scale = s2_is_castaway() && s2_ui_drawing() && d->rt[0] == d->backbuffer ? (float)s2_ui_factor() : 1.0f;
+    if (count) {
+        uint32_t *rects = (uint32_t *)(a + 1);
+        memcpy(rects, GPTR(ARG(2)), 16u * count);
+        if (a->ui_scale > 1.0f) for (uint32_t i = 0; i < count * 4; ++i)
+            rects[i] = (uint32_t)(int32_t)((int32_t)rects[i] * a->ui_scale + .5f);
+    }
     d3d_rt_commit();
     return D3D_OK;
 }
@@ -1141,6 +1190,7 @@ typedef struct {
     uint32_t primitive, start_vertex, vertex_count, prim_count, indexed, base_vertex, start_index, min_index;
     uint32_t up_stride, up_index32, up_vertex_bytes, up_index_bytes;
     uint32_t ui;
+    float ui_scale;
     float projection[3];
 } draw_args;
 #define ALIGN16(n) (((n) + 15u) & ~15u)
@@ -1148,7 +1198,28 @@ typedef struct {
 static void run_draw(void *args)
 {
     draw_args *a = (draw_args *)args;
+    d3d_device *ui_device=d3d_rt_device();
+    uint32_t ui_filters[16][2],ui_stages=0;
+    const char *quality=getenv("PORT_OPTION_FONT_QUALITY");
+    /* Native bitmap/text caches choose point sampling at logical scale 1.
+     * Castaway's physical UI scale is applied later by the host renderer. */
+    if(a->ui&&a->ui_scale>1.0f&&ui_device->rt[0]==ui_device->backbuffer&&(!quality||*quality!='0')){
+        for(unsigned n=0;n<16;++n){
+            if(!ui_device->st.textures[n])continue;
+            ui_stages|=1u<<n;
+            ui_filters[n][0]=ui_device->st.ss[n][5];
+            ui_filters[n][1]=ui_device->st.ss[n][6];
+            if(ui_device->st.ss[n][5]<2)ui_device->st.ss[n][5]=2;
+            if(ui_device->st.ss[n][6]<2)ui_device->st.ss[n][6]=2;
+            static int logged;
+            if(!logged&&(ui_filters[n][0]<2||ui_filters[n][1]<2)){
+                logged=1;void_log("[ui-font] scaled UI bitmap sampling %.4f stage=%u mag/min %u/%u -> %u/%u",
+                    a->ui_scale,n,ui_filters[n][0],ui_filters[n][1],ui_device->st.ss[n][5],ui_device->st.ss[n][6]);
+            }
+        }
+    }
     d3d_rt_device()->ui_draw=a->ui;
+    d3d_rt_device()->ui_scale=a->ui_scale;
     memcpy(d3d_rt_device()->projection,a->projection,sizeof a->projection);
     const uint8_t *data = (const uint8_t *)args + ALIGN16((uint32_t)sizeof *a);
     if (s2r_on())
@@ -1159,6 +1230,10 @@ static void run_draw(void *args)
         d3d_gl_draw(d3d_rt_device(), a->primitive, a->start_vertex, a->vertex_count, a->prim_count, a->indexed, a->base_vertex,
             a->start_index, a->min_index, a->up_vertex_bytes ? data : NULL, a->up_stride,
             a->up_index_bytes ? data + ALIGN16(a->up_vertex_bytes) : NULL, (int)a->up_index32);
+    for(unsigned n=0;n<16;++n)if(ui_stages&(1u<<n)){
+        ui_device->st.ss[n][5]=ui_filters[n][0];
+        ui_device->st.ss[n][6]=ui_filters[n][1];
+    }
 }
 
 void d3d_buffer_flush(d3d_buffer *b);
@@ -1187,7 +1262,8 @@ static void record_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex
     uint32_t head = ALIGN16((uint32_t)sizeof(draw_args));
     uint8_t *p = (uint8_t *)d3d_rt_begin(run_draw, head + ALIGN16(vertex_bytes) + index_bytes);
     draw_args a = { primitive, start_vertex, vertex_count, prim_count, (uint32_t)indexed, base_vertex, start_index, min_index,
-                    up_stride, (uint32_t)up_index32, vertex_bytes, index_bytes, (uint32_t)s2_ui_drawing(), {0,0,0} };
+                    up_stride, (uint32_t)up_index32, vertex_bytes, index_bytes, (uint32_t)s2_ui_drawing(), 1.0f, {0,0,0} };
+    if (s2_is_castaway() && a.ui && d->rt[0] == d->backbuffer) a.ui_scale = (float)s2_ui_factor();
     s2_touch_camera_projection(a.projection);
     memcpy(p, &a, sizeof a);
     if (vertex_bytes) memcpy(p + head, up_vertices, vertex_bytes);

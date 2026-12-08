@@ -58,6 +58,7 @@ static bool castaway_popped_return(uint32_t call_sp)
 }
 
 static void castaway_run(uint32_t pc);
+void s2_cs_options_bind(void) __attribute__((weak));
 
 static __attribute__((noinline)) void castaway_enter(uint32_t pc)
 {
@@ -121,23 +122,89 @@ static const struct castaway_entry {
 #undef CASTAWAY_ENTRY
 };
 
+/* Every protected basic-block transition resolves here. A fixed immutable
+ * index avoids a binary search over the entire verified graph on each edge.
+ * Slots store entries[] indexes plus one; zero is the empty/miss sentinel.
+ * The verified graph fits in 16 bits, halving the hot index cache footprint. */
+enum { CASTAWAY_LOOKUP_BITS = 17, CASTAWAY_LOOKUP_SIZE = 1u << CASTAWAY_LOOKUP_BITS };
+_Static_assert(sizeof entries / sizeof entries[0] <= CASTAWAY_LOOKUP_SIZE / 2,
+               "Castaway resolver index needs more slots");
+_Static_assert(sizeof entries / sizeof entries[0] <= UINT16_MAX,
+               "Castaway resolver indexes need wider slots");
+static uint16_t castaway_lookup_slots[CASTAWAY_LOOKUP_SIZE];
+
+static uint32_t castaway_lookup_hash(uint32_t pc)
+{
+    return (pc * 2654435761u) >> (32 - CASTAWAY_LOOKUP_BITS);
+}
+
+/* The loader runs this before publishing the engine handle or invoking JNI.
+ * Only host storage and relocated const entries are touched; guest memory and
+ * the threading runtime need not exist yet. The table is immutable afterward. */
+static __attribute__((constructor)) void castaway_lookup_init(void)
+{
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0]; ++i) {
+        uint32_t slot = castaway_lookup_hash(entries[i].pc);
+        while (castaway_lookup_slots[slot]) slot = (slot + 1u) & (CASTAWAY_LOOKUP_SIZE - 1u);
+        castaway_lookup_slots[slot] = (uint16_t)(i + 1u);
+    }
+}
+
 static const struct castaway_entry *castaway_find(uint32_t pc)
 {
-    size_t lo = 0, hi = sizeof entries / sizeof entries[0];
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (entries[mid].pc == pc) return &entries[mid];
-        if (entries[mid].pc < pc) lo = mid + 1;
-        else hi = mid;
+    uint32_t slot = castaway_lookup_hash(pc);
+    for (;;) {
+        uint32_t index = castaway_lookup_slots[slot];
+        if (!index) return NULL;
+        if (entries[index - 1u].pc == pc) return &entries[index - 1u];
+        slot = (slot + 1u) & (CASTAWAY_LOOKUP_SIZE - 1u);
     }
-    return NULL;
 }
+
 
 recomp_func_t void_castaway_resolve(uint32_t pc)
 {
     const struct castaway_entry *entry = castaway_find(pc);
     return entry ? entry->entry : NULL;
 }
+
+/* The hot interpreter edge needs the block and its budget classification,
+ * rather than the public entry trampoline. Keep those fields on the same
+ * cache line as the exact PC, avoiding an index-to-entries dependent load.
+ * The original entry index remains the resolver's pointer-identity API.
+ * Both tables are immutable after the loader's constructors finish. */
+static struct castaway_dispatch_entry {
+    uint32_t pc, budget_cost;
+    uint32_t (*block)(int *df);
+} castaway_dispatch_slots[CASTAWAY_LOOKUP_SIZE];
+
+static __attribute__((constructor)) void castaway_dispatch_init(void)
+{
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0]; ++i) {
+        uint32_t slot = castaway_lookup_hash(entries[i].pc);
+        while (castaway_dispatch_slots[slot].pc)
+            slot = (slot + 1u) & (CASTAWAY_LOOKUP_SIZE - 1u);
+        castaway_dispatch_slots[slot].pc = entries[i].pc;
+        castaway_dispatch_slots[slot].budget_cost = !castaway_native_loop_block(entries[i].pc);
+        castaway_dispatch_slots[slot].block = entries[i].block;
+    }
+}
+
+static const struct castaway_dispatch_entry *castaway_dispatch_find(uint32_t pc)
+{
+    uint32_t slot = castaway_lookup_hash(pc);
+    for (;;) {
+        const struct castaway_dispatch_entry *entry = &castaway_dispatch_slots[slot];
+        if (!entry->pc) return NULL;
+        if (entry->pc == pc) return entry;
+        slot = (slot + 1u) & (CASTAWAY_LOOKUP_SIZE - 1u);
+    }
+}
+
+/* QA comparison of an otherwise unused native-return classification.
+ * Lookup is pure; only an unknown C-return continuation consumes its result. */
+static int castaway_prune_returns = 1;
+void void_castaway_return_pruning(int enabled) { castaway_prune_returns = enabled != 0; }
 
 #ifndef CASTAWAY_BLOCK_BUDGET
 #define CASTAWAY_BLOCK_BUDGET 30000u
@@ -157,9 +224,13 @@ static void castaway_run(uint32_t pc)
             pending->resumed = true;
             return;
         }
-        const struct castaway_entry *entry = castaway_find(pc);
+        /* Source-verified radio-controller SetWindow (11A8FA0). Supply the
+         * native display inventory before the original parser binds values;
+         * retain this entry's protected control flow and computed RET. */
+        if (pc == 0x00501017u && s2_cs_options_bind) s2_cs_options_bind();
+        const struct castaway_dispatch_entry *entry = castaway_dispatch_find(pc);
         if (entry) {
-            if (!castaway_native_loop_block(pc) && !budget--) {
+            if (entry->budget_cost && !budget--) {
                 void_lift_trap(pc, "Castaway resolver exhausted its static block budget");
                 return;
             }
@@ -174,7 +245,8 @@ static void castaway_run(uint32_t pc)
         uint32_t call_sp = g_esp;
         uint32_t ret_pc = (native || c_return) && void_vm_readable(call_sp, 4) ? MEM32(call_sp) : 0;
         bool known_return = ret_pc && ret_pc != RECOMP_RETADDR && castaway_find(ret_pc);
-        bool native_return = ret_pc >= CASTAWAY_TEXT_LO && ret_pc < CASTAWAY_TEXT_HI && recomp_lookup(ret_pc);
+        bool native_return = (!castaway_prune_returns || (c_return && !known_return)) &&
+                             ret_pc >= CASTAWAY_TEXT_LO && ret_pc < CASTAWAY_TEXT_HI && recomp_lookup(ret_pc);
         if (!native && !c_return) {
             /* Never dispatch guessed lifts in uncovered protection code. */
             void_unresolved_target(pc);

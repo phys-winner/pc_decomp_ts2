@@ -1,11 +1,6 @@
 """Exercise the production Legacy Save post wrapper without either edition's assets."""
 from audio_probe import CLANG, compile_probe
-from build_android import ROOT
-
-def c_function(text, signature):
-    start = text.index(signature + "\n{")
-    end = text.index("\n}", start) + 2
-    return text[start:end]
+from check_castaway_save import ROOT, c_function
 
 
 def main():
@@ -18,40 +13,7 @@ def main():
         'void void_files_neighborhood_save_result(int success)',
     ))
     # Share the durability dependencies, but replace the CS hook and main entirely.
-    fixture = r"""#include <assert.h>
-#include <fcntl.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-#define strncasecmp _strnicmp
-#ifndef O_ACCMODE
-#define O_ACCMODE 3
-#endif
-typedef struct file_t {
-    const char *host_path;
-    int fd, is_dir, lazy_flags, werr, wlen;
-    struct file_t *file_next;
-} file_t;
-typedef struct { unsigned word; } void_regs;
-static const char *data_root = "/qa/profile";
-static file_t *live_files;
-static int castaway, neighborhood_saved, neighborhood_inflight;
-static uint64_t neighborhood_last_save, neighborhood_save_sequence, neighborhood_sequence;
-static unsigned word, flush_calls, sync_calls, out_calls, in_calls;
-static int flush_ok, mappings, sync_error;
-static unsigned char bytes[128];
-#define MEM8(p) bytes[(uint32_t)(p)]
-#define RECOMP_REGS_OUT() (++out_calls)
-#define RECOMP_REGS_IN() (++in_calls)
-static int s2_is_castaway(void) { return castaway; }
-static void void_regs_save(void_regs *r) { r->word = word; }
-static void void_regs_load(const void_regs *r) { word = r->word; }
-static void void_log(const char *format, ...) { (void)format; }
-static int files_flush_writes(void) { ++flush_calls; word = 99; return flush_ok; }
-static int neighborhood_mapping_count(void) { return mappings; }
-static int sync_file_data(int fd, uint64_t *ns) { (void)fd; (void)ns; ++sync_calls; word = 88; return sync_error; }
-static uint64_t neighborhood_millis(void) { return 1234; }
-"""
+    fixture = (ROOT / 'tools/fixtures/castaway_save.c').read_text(encoding='utf-8')
     prefix = fixture.split('/* PRODUCTION */')[0]
     prefix = prefix.replace('typedef struct { unsigned word; } void_regs;',
                             'typedef struct { unsigned word; uint32_t guest[32]; } void_regs;\n'

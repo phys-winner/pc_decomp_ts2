@@ -43,6 +43,7 @@ final class SessionLog {
         StringBuilder header = new StringBuilder(header(context));
         if (exit != null) header.append("[session] ").append(exit.substring(0, exit.indexOf('\n'))).append('\n');
         append(log, header.toString());
+        noteLog(context, log);
         Thread.UncaughtExceptionHandler fallback = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
             append(log, "[java] uncaught exception on thread \"" + thread.getName() + "\": "
@@ -50,6 +51,35 @@ final class SessionLog {
             if (fallback != null) fallback.uncaughtException(thread, error);
             else System.exit(10);
         });
+    }
+
+    /** The profile actually used, including a QA userdata extra, so the launcher opens that log.
+     *  State.launch and State.put are called by reflection (this check compiles without the launcher).
+     *  They are public: getMethod cannot see a package-private method, and that miss used to leave
+     *  the launch "log" property unset so the report read the default profile. */
+    private static void noteLog(Context context, File log) {
+        try {
+            String id = distributionId(context);
+            if (id == null || id.isEmpty()) return;
+            Class<?> state = Class.forName("org.sims2.port.launcher.State");
+            String slot = (String) state.getMethod("launch", String.class).invoke(null, id);
+            state.getMethod("put", Context.class, String.class, String.class, String.class)
+                .invoke(null, context, slot, "log", log.getAbsolutePath());
+        } catch (Throwable failure) {
+            android.util.Log.w("Sims2", "session log path not recorded: " + failure);
+        }
+    }
+
+    /** launcher.distribution on the intent, else the edition Launch.attach recorded for this process. */
+    private static String distributionId(Context context) throws ReflectiveOperationException {
+        Object intent = context.getClass().getMethod("getIntent").invoke(context);
+        if (intent != null) {
+            String id = (String) intent.getClass().getMethod("getStringExtra", String.class)
+                .invoke(intent, "launcher.distribution");
+            if (id != null && !id.isEmpty()) return id;
+        }
+        Class<?> launch = Class.forName("org.sims2.port.launcher.Launch");
+        return (String) launch.getMethod("currentEdition").invoke(null);
     }
 
     private static void rename(File from, File to) {

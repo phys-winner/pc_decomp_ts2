@@ -49,6 +49,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     static native void nativeMouseMove(float x,float y,boolean relative);
     static native void nativeMouseWarp(float x,float y);
     static native void nativeMouseWheel(int delta);
+    private static native void nativePreviewContact(boolean active);
     static native int nativeTouchContext();
     private static native int nativeUiLayoutSet();
     static native boolean nativeTouchRewards();
@@ -70,6 +71,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static native long nativeFrameTimes(int[] intervalsUs);
     static native String nativeGpuStrings();
     static native int nativeFpsLimit();
+    private static native void nativeDisplayMode(int mode,float hz,int fps,int divisor);
     static native String nativeNeighborhoodFailure();
     static native int nativeRendererActive();
     private static native long nativeCheatsRequest(String command);
@@ -77,6 +79,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static native String[] nativeCheatsRows(int serial);
     private static native void nativeCheatsCancel();
     static native boolean nativeTestingCheats();
+    private static native void nativeTestingCheatsShift(boolean on);
     static native long nativeTouchGameSize();
     static native long nativeTouchLayoutEpoch();
     static native long nativeTouchRotateObject(float x,float y,long tool,int context,long gameSize,long layoutEpoch,int direction);
@@ -120,6 +123,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private TouchLayer touch;
     private GamepadLayer gamepad;
     private float preferredRefreshRate;
+    private SurfaceView graphicsView;
     private static GameActivity active;
     // Retained across activity destruction: the native engine and its JNI owner live until process exit.
     private static GameActivity engineOwner;
@@ -172,6 +176,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
         touch.syncContext(nativeTouchContext());touch.syncToolToken(nativeTouchToolToken());
         touch.pollCommands();
+        applyDisplayRate(nativeFpsLimit());
         if(toolMenu!=null&&!toolMenuValid())closeToolMenu();
         if(targetMenu!=null&&!targetMenu.isCurrent())closeTargetMenu();
         refreshObjectControls();
@@ -429,7 +434,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         testingCheats.setMinHeight(Math.round(48*density));
         testingCheats.setPadding(Math.round(6*density),0,Math.round(12*density),0);
         testingCheats.setVisibility(View.GONE);
-        testingCheats.setOnCheckedChangeListener((view,checked)->touch.testingCheats(checked));
+        testingCheats.setOnCheckedChangeListener((view,checked)->{touch.testingCheats(checked);nativeTestingCheatsShift(checked);});
         FrameLayout.LayoutParams cheatsLayout=new FrameLayout.LayoutParams(-2,-2,helpLayout.gravity);
         cheatsLayout.rightMargin=helpLayout.rightMargin;cheatsLayout.topMargin=helpLayout.topMargin;
         root.addView(testingCheats,cheatsLayout);
@@ -645,7 +650,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         boolean controlsAllowed=active==this&&started&&!inputOverlayOpen();
         boolean visible=controlsAllowed&&touch.objectControlsVisible(),townLot=controlsAllowed&&touch.townLotControlsVisible();
         objectControls.setVisibility(visible||townLot?View.VISIBLE:View.GONE);
-        boolean height=visible&&GamePreferences.objectHeightButtons()&&nativeTouchObjectHeightCapable(nativeTouchToolToken());
+        boolean height=visible&&!isCastaway()&&GamePreferences.objectHeightButtons()&&nativeTouchObjectHeightCapable(nativeTouchToolToken());
         heightControls.setVisibility(height?View.VISIBLE:View.GONE);
         if(!height)stopHeightRepeat();
         raiseButton.setEnabled(height);lowerButton.setEnabled(height);
@@ -654,6 +659,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         boolean developerCheats=nativeTestingCheats();
         if(!developerCheats&&testingCheats.isChecked())testingCheats.setChecked(false);
         boolean cheatToggle=controlsAllowed&&firstFrame&&developerCheats&&mode==TouchLayer.LIVE;
+        if(isCastaway()){
+            int blocked=mode&(TouchLayer.MODAL|TouchLayer.OPTIONS|TouchLayer.CHOOSER|TouchLayer.TEXT_FOCUS|TouchLayer.CAS);
+            cheatToggle=controlsAllowed&&firstFrame&&developerCheats&&(mode&TouchLayer.LIVE)!=0&&blocked==0;
+        }
         testingCheats.setVisibility(cheatToggle?View.VISIBLE:View.GONE);
         if(cheatToggle&&hasWindowFocus()&&GamePreferences.takeTestingCheatsHint(getIntent().hasExtra("userdata")))
             touchNotice(text(R.string.testing_cheats_hint));
@@ -670,7 +679,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             GamePreferences.markTargetRadiusHintShown();
         }
         touch.showTargetArea(targetArea?GamePreferences.targetRadius():0);
-        boolean tools=active==this&&started&&!inputOverlayOpen()&&GamePreferences.showGameTools()&&
+        boolean tools=active==this&&started&&!inputOverlayOpen()&&!isCastaway()&&GamePreferences.showGameTools()&&
                 (mode==TouchLayer.BUY||mode==TouchLayer.BUILD);
         toolsButton.setVisibility(tools?View.VISIBLE:View.GONE);
         int cost=visible?nativeTouchObjectCost():-1;
@@ -752,6 +761,54 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         return list.toString();
     }
 
+    // Lowest divisor wins; ties choose the lower panel rate, then the lower mode ID.
+    // Thus native 60/1 beats 120/2; 120/2 is used only without native 60 Hz.
+    static android.view.Display.Mode displayMode(android.view.Display display,int fps){
+        android.view.Display.Mode current=display.getMode(),best=null;
+        int bestDivisor=4;
+        for(android.view.Display.Mode mode:display.getSupportedModes()){
+            if(mode.getPhysicalWidth()!=current.getPhysicalWidth()||mode.getPhysicalHeight()!=current.getPhysicalHeight())continue;
+            float hz=mode.getRefreshRate();
+            int divisor=fps>0?Math.round(hz/fps):1;
+            if(fps>0&&(divisor<1||divisor>3||Math.abs(hz/divisor-fps)>0.51f))continue;
+            if(best==null||(fps==0?hz>best.getRefreshRate():divisor<bestDivisor||divisor==bestDivisor&&hz<best.getRefreshRate())
+                    ||divisor==bestDivisor&&hz==best.getRefreshRate()&&mode.getModeId()<best.getModeId()){
+                best=mode;bestDivisor=divisor;
+            }
+        }
+        return best==null?current:best;
+    }
+    static String frameRates(android.view.Display display){
+        java.util.TreeSet<Integer> rates=new java.util.TreeSet<>();
+        for(String rate:displayRates(display).split(",")){
+            if(rate.isEmpty())continue;
+            int hz=Integer.parseInt(rate);
+            for(int divisor=1;divisor<=3;divisor++){
+                int fps=Math.round((float)hz/divisor);
+                if(fps>=15&&fps<=240)rates.add(fps);
+            }
+        }
+        StringBuilder list=new StringBuilder();
+        for(int fps:rates){if(list.length()>0)list.append(',');list.append(fps);}
+        return list.toString();
+    }
+    private int appliedDisplayFps=-1;
+    private void applyDisplayRate(int fps){
+        if(appliedDisplayFps==fps)return;
+        android.view.Display display=getWindowManager().getDefaultDisplay();
+        android.view.Display.Mode mode=displayMode(display,fps);
+        WindowManager.LayoutParams attributes=getWindow().getAttributes();
+        attributes.preferredDisplayModeId=mode.getModeId();
+        getWindow().setAttributes(attributes);
+        preferredRefreshRate=mode.getRefreshRate();appliedDisplayFps=fps;
+        if(android.os.Build.VERSION.SDK_INT>=30&&graphicsView!=null&&graphicsView.getHolder().getSurface().isValid())
+            graphicsView.getHolder().getSurface().setFrameRate(preferredRefreshRate,Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        nativeDisplayMode(mode.getModeId(),preferredRefreshRate,fps,fps>0?Math.round(preferredRefreshRate/fps):1);
+        // Request the selected panel mode; native renderers pace the effective FPS with FIFO/vsync.
+        android.util.Log.i("Sims2","[settings] display mode="+mode.getModeId()+" panel="+preferredRefreshRate+
+                " fps="+fps+" divisor="+(fps>0?Math.round(preferredRefreshRate/fps):1)+" swap interval=1 (native pacing)");
+    }
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         if(returnToEngineOwner())return;
@@ -799,7 +856,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                         && m.getRefreshRate() > best.getRefreshRate()) best = m;
             attributes.preferredDisplayModeId = best.getModeId();
             preferredRefreshRate = best.getRefreshRate();
-            try{android.system.Os.setenv("S2_DISPLAY_RATES",displayRates(display),true);}
+            try{android.system.Os.setenv("S2_DISPLAY_RATES",displayRates(display),true);
+                android.system.Os.setenv("S2_FRAME_RATES",frameRates(display),true);}
             catch(android.system.ErrnoException failure){android.util.Log.w("Sims2","Display rates: "+failure);}
         }
         getWindow().setAttributes(attributes);
@@ -835,6 +893,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void startGame(File game, File data, boolean castaway, boolean qa) {
+        touch.qaTapTiming=qa&&new File(data,"pie-timing").isFile();
+        File pieDelay=new File(data,"pie-delay-ms");
+        touch.qaPieDelayFile=qa&&pieDelay.isFile()?pieDelay:null;
         try {
             /* A development library pushed into the app's own files (run-as) replaces the packaged
              * one, so Java changes do not need it rebuilt (NativeLibrary.prepare). */
@@ -854,7 +915,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         if(android.os.Build.VERSION.SDK_INT>=29)root.setForceDarkAllowed(false);
-        SurfaceView surface = new SurfaceView(this);
+        SurfaceView surface = new SurfaceView(this);graphicsView=surface;
         surface.getHolder().addCallback(this);
         root.addView(surface, new FrameLayout.LayoutParams(-1, -1));
         root.addView(touch, new FrameLayout.LayoutParams(-1, -1));
@@ -875,7 +936,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if ("0".equals(qaExtender) || "1".equals(qaExtender)) extenderChoice = qaExtender;
         boolean useExtender = "1".equals(extenderChoice) || "true".equals(extenderChoice);
         if(qa){
-            try{android.system.Os.setenv("PORT_SKIP_INTRO","1",true);}
+            // Explicit QA opt-in verifies the real launcher choice without using player saves.
+            if(getIntent().getBooleanExtra("qa_launcher_intro",false))
+                android.util.Log.i("Sims2","QA intro uses launcher choice: "+launch.skipIntro());
+            else try{android.system.Os.setenv("PORT_SKIP_INTRO",getIntent().getBooleanExtra("qa_skip_intro",true)?"1":"0",true);}
             catch(android.system.ErrnoException failure){android.util.Log.w("Sims2","QA skip intro: "+failure);}
             if("0".equals(qaExtender)||"1".equals(qaExtender))try{android.system.Os.setenv("PORT_OPTION_TS2_EXTENDER",qaExtender,true);}
             catch(android.system.ErrnoException failure){android.util.Log.w("Sims2","QA TS2 Extender: "+failure);}
@@ -1068,10 +1132,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
         boolean castaway=isCastaway();
         if(castaway&&code==77)launch.failed("This build does not include the Castaway Stories engine.");
-        else if(code==65||code==66||(castaway&&(code==67||code==68)))launch.failed(text(R.string.engine_start_failed));
+        else if(code==65||code==66||(castaway&&code==67))launch.failed(text(R.string.engine_start_failed));
         else if(code==67)launch.failed(text(R.string.image_mismatch));
         else if(code==68){
-            NeighborhoodRecovery.record(this,new File(base,userdataName(getIntent().getStringExtra("userdata"))),nativeNeighborhoodFailure());
+            NeighborhoodRecovery.record(this,new File(base,(castaway?"castaway-":"")+userdataName(getIntent().getStringExtra("userdata"))),nativeNeighborhoodFailure());
             launch.failed(text(R.string.neighborhood_load_failed));
         }
         launch.exiting(code,null);
@@ -1308,6 +1372,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     @Override public void surfaceChanged(SurfaceHolder holder,int format,int w,int h){if(started&&ownsInput()&&touch!=null){closeTargetMenu();touch.releaseAll();}}
     @Override public void surfaceDestroyed(SurfaceHolder holder){if(started&&ownsInput()){closeTargetMenu();cancelTextSession();if(touch!=null)touch.releaseAll();nativeSurface(null);}}
     @Override protected void onPause(){
+        if(started&&!isCastaway())nativePreviewContact(false);
         stopHeightRepeat();
         controlHandler.removeCallbacks(updateControls);
         stopFpsOverlay();
@@ -1373,12 +1438,27 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }finally{neighborhoodFrameworkEvent=previous;}
     }
     @Override public boolean dispatchGenericMotionEvent(android.view.MotionEvent event){
+        // A touchpad can finish its mouse contact with hover-exit and no final UP.
+        // Clear its preview gate too, while an actual finger stream keeps ownership.
+        if(started&&active==this&&!isCastaway()&&touch!=null&&!touch.fingerOwnsCursor()
+                &&event.getActionMasked()==android.view.MotionEvent.ACTION_HOVER_EXIT
+                &&event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
+                &&!event.isFromSource(android.view.InputDevice.SOURCE_STYLUS)
+                &&(event.getButtonState()&7)==0)nativePreviewContact(false);
         String previous=neighborhoodFrameworkEvent;
         neighborhoodFrameworkEvent="generic action="+event.getActionMasked()+" source="+event.getSource()+" device="+event.getDeviceId();
         try{return started&&active==this&&hasWindowFocus()&&gamepad!=null&&gamepad.motion(event)||super.dispatchGenericMotionEvent(event);}
         finally{neighborhoodFrameworkEvent=previous;}
     }
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent event){
+        // Observe contact before gesture recognition; leave event delivery unchanged.
+        if(started&&!isCastaway()){
+            int action=event.getActionMasked();
+            if(action==android.view.MotionEvent.ACTION_DOWN||action==android.view.MotionEvent.ACTION_POINTER_DOWN)
+                nativePreviewContact(true);
+            else if(action==android.view.MotionEvent.ACTION_UP||action==android.view.MotionEvent.ACTION_CANCEL)
+                nativePreviewContact(false);
+        }
         String previous=neighborhoodFrameworkEvent;
         neighborhoodFrameworkEvent="touch action="+event.getActionMasked()+" source="+event.getSource()+" device="+event.getDeviceId();
         try{

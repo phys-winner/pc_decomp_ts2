@@ -1,16 +1,52 @@
 """Execute the production logical-canvas and GLES target-size formulas on the host."""
 import ctypes
+import json
 from pathlib import Path
 import subprocess
 import tempfile
 
 from build_android import CLANG, ROOT
+from audio_probe import compile_probe
 from check_virtual_query import function
 
 
+def check_castaway_backbuffer(settings, renderer):
+    device = (ROOT / 'android/host/d3d9_device.c').read_text(encoding='utf-8')
+    presenter = (ROOT / 'android/render/s2r_present.c').read_text(encoding='utf-8')
+    functions = [function(settings, signature) for signature in (
+        'static double ui_bounded_factor(', 'void s2_game_resolution(',
+        'static char *read_text(', 'static const char *xml_property_value(', 'static char *xml_set(')]
+    functions += [line for line in settings.splitlines() if line.startswith(
+        ('int s2_render_scale(', 'void s2_physical_size('))]
+    functions += [function(renderer, signature) for signature in (
+        'float d3d_screen_scale(', 'uint32_t d3d_scaled_size(')]
+    functions += [function(presenter, 'void s2r_fit(')]
+    functions += [function(device, signature) for signature in (
+        'static void set_default_viewport(', 'static int bind_surface(',
+        'static void make_backbuffer(', 'COM_METHOD(dev, Reset, 2)',
+        'uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, uint32_t pp, uint32_t *out)\n{')]
+    fixture = (ROOT / 'tools/fixtures/castaway_backbuffer.c').read_text(encoding='utf-8')
+    fixture = fixture.replace('/* INSERT PRODUCTION FUNCTIONS */', '\n'.join(functions))
+    with tempfile.TemporaryDirectory(prefix='sims2-cs-profile-') as directory:
+        base = Path(directory)
+        suffix = 'Documents/Electronic Arts/The Sims Castaway Stories/Config/userProps.xml'
+        fresh, existing = base / 'fresh' / suffix, base / 'existing' / suffix
+        existing.parent.mkdir(parents=True)
+        existing.write_text('<cGZPropertySetString><AnyString key="activeDeviceDisplayMode" '
+                            'type="0x0b8bea18">800x600x32x60</AnyString>'
+                            '<AnyBoolean key="keepMe" type="0xcba908e1">true</AnyBoolean>'
+                            '</cGZPropertySetString>', encoding='utf-8')
+        paths = ('#define FRESH_PROPS ' + json.dumps(str(fresh)) + '\n'
+                 '#define EXISTING_PROPS ' + json.dumps(str(existing)) + '\n')
+        for enabled in (False, True):
+            flags = ['/DVOID_HAS_CASTAWAY'] if enabled else []
+            compile_probe('render-castaway' if enabled else 'render-legacy', paths + fixture, {}, flags)
+        assert not fresh.exists(), 'Device normalization must not synthesize a user profile'
+
+
 def main():
-    settings = (ROOT / 'android/host/sims2_settings.c').read_text()
-    renderer = (ROOT / 'android/host/d3d9_gl.c').read_text()
+    settings = (ROOT / 'android/host/sims2_settings.c').read_text(encoding='utf-8')
+    renderer = (ROOT / 'android/host/d3d9_gl.c').read_text(encoding='utf-8')
     prelude = '''
 typedef unsigned int uint32_t;
 int _fltused;
@@ -68,6 +104,7 @@ __declspec(dllexport) unsigned check(void){
         finally:
             ctypes.windll.kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
             ctypes.windll.kernel32.FreeLibrary(loaded._handle)
+    check_castaway_backbuffer(settings, renderer)
     print('PASS production logical/UI and GLES pixel formulas: render 25..200%, UI 100..300%, stable minimum, small-screen floor regression, GL limit')
 
 

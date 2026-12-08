@@ -17,8 +17,9 @@ final class State {
     static final String CHOICES = "choices";
     /** Updates: the last check and what it found. */
     static final String UPDATE = "update";
-    /** A distribution's starts ("launch-<id>"): build, renderer, whether the first frame came. */
-    static String launch(String distribution) { return "launch-" + distribution; }
+    /** A distribution's starts ("launch-<id>"): build, renderer, whether the first frame came.
+     *  Public: SessionLog.noteLog calls it by reflection from the game process. */
+    public static String launch(String distribution) { return "launch-" + distribution; }
 
     interface Change { void apply(Properties values); }
 
@@ -68,7 +69,8 @@ final class State {
         }
     }
 
-    static boolean put(Context context, String name, String key, String value) {
+    /** Public: SessionLog.noteLog records the session log path through this method. */
+    public static boolean put(Context context, String name, String key, String value) {
         return update(context, name, values -> {
             if (value == null) values.remove(key); else values.setProperty(key, value);
         });

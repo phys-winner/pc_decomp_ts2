@@ -40,6 +40,8 @@ static int clock_gettime(int clock, struct timespec *out) {
     *out = (struct timespec){ .tv_nsec = elapsed_ns };
     return 0;
 }
+static uint64_t void_monotonic_ns(void) { struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000000ull+t.tv_nsec; }
+static void void_log(const char *format, ...) { (void)format; }
 unsigned s2_touch_context(void) { return context; }
 unsigned s2_touch_layout_epoch(void) { return 1; }
 static const char *tool_type = "";
@@ -352,6 +354,8 @@ if __name__ == "__main__":
         "static void touch_world_bounds(", "static void touch_world_anchor(",
         "static int touch_world_scan(",
     ))
-    compile_probe("small-targets", PRELUDE + actual + CHECK, {
+    state = "\n".join(line for line in source.splitlines() if line.startswith((
+        "static unsigned target_logs;", "static int target_scan_sparse =")))
+    compile_probe("small-targets", PRELUDE + state + actual + CHECK, {
         "sims2_settings.h": (root / "android/host/sims2_settings.h").read_text(encoding="utf-8"),
     }, compiler_override=CLANG)

@@ -142,7 +142,7 @@ int main(int argc, char **argv) {
 }
 '''.replace('/* TYPES */', '\n'.join(types)).replace('/* PRODUCTION */', bodies)
     ndk = Path(os.environ.get('ANDROID_NDK',
-        str(Path(__import__('os').environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'Android/Sdk/ndk/27.2.12479018')))
+        str(Path(os.environ['LOCALAPPDATA']) / 'Android/Sdk/ndk/27.2.12479018')))
     headers = ndk / 'toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include'
     with tempfile.TemporaryDirectory(prefix='sims2-memory-check-') as name:
         scratch = Path(name)

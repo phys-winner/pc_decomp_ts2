@@ -178,7 +178,7 @@ final class Ui {
         b.setGravity(Gravity.CENTER);
         b.setTextSize(kind == PRIMARY ? 19 : 15);
         b.setTypeface(bold);
-        b.setTextColor(kind == PRIMARY ? accent : kind == SECONDARY ? text : muted);
+        b.setTextColor(kind == PRIMARY ? colour(theme, "accent", accent) : kind == SECONDARY ? text : muted);
         b.setMinHeight(dp(kind == PRIMARY ? 54 : 46));
         b.setPadding(dp(14), dp(8), dp(14), dp(8));
         GradientDrawable shape = new GradientDrawable();
@@ -504,57 +504,35 @@ final class Ui {
         return row;
     }
 
-    /** A label (and hint) with a drawn switch; the whole row toggles. */
+    /** Compact native checkbox; retains a full touch target and optional explanation. */
     View toggle(String title, String hint, boolean value, BoolSink sink) {
-        LinearLayout row = new LinearLayout(activity);
-        row.setTag(title);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(6), 0, dp(6));
-        row.setMinimumHeight(dp(48));
-        LinearLayout words = new LinearLayout(activity);
-        words.setOrientation(LinearLayout.VERTICAL);
-        words.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        words.addView(label(title, 15, text));
-        if (hint != null && !hint.isEmpty()) words.addView(label(hint, 12, muted));
-        row.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
-        final boolean[] on = {value};
-        View pill = new View(activity) {
-            private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-
-            @Override protected void onDraw(Canvas c) {
-                float w = getWidth(), h = getHeight(), r = h / 2f;
-                p.setColor(on[0] ? accentDark : 0xFF555A63);
-                c.drawRoundRect(0, 0, w, h, r, r, p);
-                p.setColor(on[0] ? accent : 0xFFD7DAE0);
-                c.drawCircle(on[0] ? w - r : r, r, r * 0.78f, p);
+        LinearLayout row = new LinearLayout(activity) {
+            @Override public void setEnabled(boolean enabled) {
+                super.setEnabled(enabled);
+                for (int i = 0; i < getChildCount(); ++i) getChildAt(i).setEnabled(enabled);
             }
         };
-        pill.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(52), dp(30));
-        lp.leftMargin = dp(12);
-        row.addView(pill, lp);
-        row.setFocusable(true);
-        row.setContentDescription(hint == null || hint.isEmpty() ? title : title + "\n" + hint);
-        row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
-            @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
-                super.onInitializeAccessibilityNodeInfo(host, info);
-                info.setClassName(android.widget.Switch.class.getName());
-                info.setCheckable(true);
-                info.setChecked(on[0]);
-            }
-
-            @Override public void onInitializeAccessibilityEvent(View host, AccessibilityEvent event) {
-                super.onInitializeAccessibilityEvent(host, event);
-                event.setClassName(android.widget.Switch.class.getName());
-                event.setChecked(on[0]);
-            }
-        });
-        row.setOnClickListener(v -> {
-            on[0] = !on[0];
-            sink.set(on[0]);
-            pill.invalidate();
-            row.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
-        });
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setTag(title);
+        android.widget.CheckBox check = new android.widget.CheckBox(activity);
+        if (hint == null || hint.isEmpty()) check.setText(title);
+        else {
+            android.text.SpannableString words = new android.text.SpannableString(title + "\n" + hint);
+            words.setSpan(new android.text.style.RelativeSizeSpan(0.8f), title.length() + 1, words.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            words.setSpan(new android.text.style.ForegroundColorSpan(muted), title.length() + 1, words.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            check.setText(words);
+        }
+        check.setContentDescription(hint == null || hint.isEmpty() ? title : title + "\n" + hint);
+        check.setTextColor(text);
+        check.setTextSize(15);
+        check.setTypeface(regular);
+        check.setMinHeight(dp(48));
+        check.setPadding(0, 0, 0, 0);
+        check.setButtonTintList(new ColorStateList(new int[][] {
+            new int[] {android.R.attr.state_checked}, new int[] {}}, new int[] {accent, muted}));
+        check.setChecked(value);
+        check.setOnCheckedChangeListener((button, on) -> sink.set(on));
+        row.addView(check, new LinearLayout.LayoutParams(-1, -2));
         return row;
     }
 

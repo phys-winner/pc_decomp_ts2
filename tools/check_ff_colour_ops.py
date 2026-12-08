@@ -4,6 +4,7 @@ Reads android/render/shaders/ff.frag ff_op returns and the op_expr generator in
 android/host/d3d9_ff.c. The C function is compiled and executed. Numbers are the
 D3D9 formulas (RGB only; ALPHAOP stays separate, then clamp 0..1 as ff_stage).
 """
+import os
 import re
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FRAG = ROOT / "android/render/shaders/ff.frag"
 FFC = ROOT / "android/host/d3d9_ff.c"
-NDK = Path(str(Path(__import__("os").environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "Android/Sdk/ndk/27.2.12479018"))
+NDK = Path(os.environ.get("ANDROID_NDK", str(Path(os.environ["LOCALAPPDATA"]) / "Android/Sdk/ndk/27.2.12479018")))
 CLANG = NDK / "toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe"
 GLSLC = NDK / "shader-tools/windows-x86_64/glslc.exe"
 

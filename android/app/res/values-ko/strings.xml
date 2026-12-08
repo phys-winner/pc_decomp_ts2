@@ -131,4 +131,8 @@
     <string name="raise_object">물체 올리기</string>
     <string name="lower_object">물체 내리기</string>
     <string name="object_height_unconfirmed">높이 변경이 확인되지 않았습니다. 다시 시도하기 전에 물체를 확인하세요.</string>
+  <string name="launcher_graphics_effects">Graphics effects</string>
+  <string name="launcher_packs">Expansion and stuff packs</string>
+  <string name="launcher_toggle_all">Toggle all</string>
+  <string name="launcher_enabled_count">%1$d/%2$d on</string>
 </resources>

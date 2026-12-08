@@ -282,6 +282,7 @@ public class GameActivity extends ActivityBase {
  static void nativeTouchCancelText(){cancels++;}
  static int cheatRequests;static void touchCheatsRequested(){cheatRequests++;}static void nativeCheatsCancel(){}
  static boolean testingCheatsEnabled;static boolean nativeTestingCheats(){return testingCheatsEnabled;}
+ static void nativeTestingCheatsShift(boolean on){}
  boolean cheatUi(){return toolMenu!=null;}
  static String lastNotice;static void touchNotice(String s){notices++;lastNotice=s;}
  static String text(int id,Object...args){return String.format(java.util.Locale.ROOT,R.values[id],args);}
@@ -289,6 +290,7 @@ public class GameActivity extends ActivityBase {
  static Runnable onTextRequest;static void touchTextRequested(float x,float y){textRequests++;if(onTextRequest!=null){Runnable r=onTextRequest;onTextRequest=null;r.run();}}
  static Object currentSurface;static int surfaceCalls,pauseCalls;static boolean paused;
  static void nativeSurface(Object s){currentSurface=s;surfaceCalls++;layoutEpoch++;}static void nativePause(boolean b){contactEvents.add("pause:"+b+":"+cameraContact);paused=b;pauseCalls++;if(b)layoutEpoch++;}
+ static void nativePreviewContact(boolean active){}
  static GameActivity active;boolean started=true,firstFrame;float preferredRefreshRate=120;
  GamepadLayer gamepad;TouchLayer touch=new TouchLayer(this,false);android.os.Handler controlHandler=new android.os.Handler(android.os.Looper.getMainLooper());Runnable updateControls=()->{};
  AlertDialog settingsDialog,textDialog,languageDialog,cheatDialog;EditText textEditor;TextView scaleStatus;int textSerial,desiredScale,lastSubmittedScale,cheatSerial;boolean scaleRequested;String textDraft="";
@@ -321,36 +323,43 @@ public class TouchCheck {
   assert GameActivity.csClicks==1&&GameActivity.csX==1000f/2400&&GameActivity.csY==500f/1080;
   // Castaway drag offers never call Legacy camera or send ordinary host RMB.
   int contacts=GameActivity.contactEvents.size(),moves=GameActivity.moves;
+  float panDx=GameActivity.cameraDx;
   for(int end:new int[]{1,3}){
    t.onTouchEvent(one(0,1000,500));t.onTouchEvent(one(2,1020,500));t.onTouchEvent(one(end,1020,500));Handler.advance(50);
    assert GameActivity.csClicks==1&&!GameActivity.rightMouse;
   }
+  // One-finger CS camera is nativeTouchPan (two pans). No nativeCsDragBegin.
   t.onTouchEvent(one(0,1000,500));t.onTouchEvent(two(5,1,1000,500,1200,500));
-  assert GameActivity.csPan==2&&GameActivity.csEnd==1&&GameActivity.csAbort==1&&GameActivity.csMoves==2;
-  // Constant-span pitch and twist share a native MMB gesture, not wheel
-  // detents. The remaining finger starts a new pan after its own slop.
-  t.onTouchEvent(two(2,0,1100,400,1100,600)); // twist first selects orbit
+  assert GameActivity.cameraCommands==legacyCamera+2&&Math.abs(GameActivity.cameraDx-(panDx+40f/2400))<1e-4;
+  assert GameActivity.csPan==0&&GameActivity.csOrbit==0&&GameActivity.csDragKey==0&&GameActivity.csMoves==0;
+  // Two fingers call nativeTouchCamera (yaw, then pitch). Not a CS key-2/key-4 drag.
+  int pairCam=GameActivity.cameraCommands;float pairTurn=GameActivity.cameraTurn,pairPitch=GameActivity.cameraPitch;
+  t.onTouchEvent(two(2,0,1100,400,1100,600));assert GameActivity.cameraTurn>pairTurn;
   t.onTouchEvent(two(2,0,1100,450,1100,650));
   t.onTouchEvent(two(2,0,1000,500,1200,500));assert GameActivity.csWheel==0;
   t.onTouchEvent(two(6,1,1000,500,1200,500));
   t.onTouchEvent(one(2,1030,510));t.onTouchEvent(one(1,1030,510));Handler.advance(50);
-  assert GameActivity.csOrbit==1&&GameActivity.csPan==3&&GameActivity.csEnd==3;
-  assert GameActivity.csYaw>0&&GameActivity.csPitch>0&&GameActivity.csDragKey==0;
+  assert GameActivity.cameraCommands==pairCam+4&&Math.abs(GameActivity.cameraTurn-pairTurn)<1e-3;
+  assert GameActivity.csOrbit==0&&GameActivity.csPan==0&&GameActivity.csYaw==0&&GameActivity.csPitch==0&&GameActivity.csDragKey==0;
   for(int dx:new int[]{0,50}){
-   int pans=GameActivity.csPan;
+   int cams=GameActivity.cameraCommands;float pitched=GameActivity.cameraPitch;
    t.onTouchEvent(one(0,1000,500));t.onTouchEvent(two(5,1,1000,500,1200,500));
    t.onTouchEvent(two(2,0,1000+dx,540,1200+dx,540));
-   assert GameActivity.csPan==pans+1&&GameActivity.csDragKey==2&&GameActivity.csWheel==0;
+   assert GameActivity.cameraCommands==cams+1&&GameActivity.csPan==0&&GameActivity.csOrbit==0&&GameActivity.csDragKey==0;
+   if(dx==0)assert GameActivity.cameraPitch>pitched;else assert GameActivity.cameraPitch==pitched;
+   assert GameActivity.csWheel==0;
    t.onTouchEvent(one(3,1050,540));
   }
+  float zoomed=GameActivity.cameraZoom;
   t.onTouchEvent(one(0,1000,500));t.onTouchEvent(two(5,1,1000,500,1200,500));
-  t.onTouchEvent(two(2,0,990,500,1210,500));assert GameActivity.csWheel==0;
-  t.onTouchEvent(two(2,0,980,500,1220,500));assert GameActivity.csWheel==1;
-  assert GameActivity.csX==1100f/2400&&GameActivity.csY==500f/1080;
-  t.onTouchEvent(two(2,0,1010,500,1190,500));assert GameActivity.csWheel<1; // reverse pinch
+  t.onTouchEvent(two(2,0,990,500,1210,500));assert GameActivity.csWheel==0&&GameActivity.cameraZoom>zoomed;
+  t.onTouchEvent(two(2,0,980,500,1220,500));assert GameActivity.csWheel==0&&GameActivity.cameraZoom>zoomed;
+  assert GameActivity.csX==1000f/2400&&GameActivity.csY==500f/1080;
+  float pinched=GameActivity.cameraZoom;
+  t.onTouchEvent(two(2,0,1010,500,1190,500));assert GameActivity.cameraZoom<pinched&&GameActivity.csWheel==0;
   int cancels=GameActivity.csCancels;t.onTouchEvent(one(3,980,500));assert GameActivity.csCancels==cancels+1;
   for(String e:GameActivity.contactEvents.subList(contacts,GameActivity.contactEvents.size()))assert !e.startsWith("button:"):e;
-  assert GameActivity.moves==moves&&GameActivity.targetQueries==legacyTargets&&GameActivity.cameraCommands==legacyCamera&&GameActivity.clicks==mouse;
+  assert GameActivity.moves==moves&&GameActivity.targetQueries==legacyTargets+1&&GameActivity.cameraCommands>legacyCamera&&GameActivity.clicks==mouse;
   GameActivity.kind=1;tap(t,900,500);Handler.advance(150);
   assert GameActivity.clicks==mouse+1&&GameActivity.csClicks==1;
   noExtra(t);
@@ -362,7 +371,7 @@ public class TouchCheck {
   GameActivity.onTextRequest=()->{assert !GameActivity.mouse;editor.setBlocked(true);};
   tap(editor,600,400);Handler.advance(139);assert GameActivity.textRequests==edits;
   Handler.advance(1);assert GameActivity.textRequests==edits+1&&GameActivity.clicks==mouse+2;
-  assert GameActivity.csClicks==points&&GameActivity.targetQueries==legacyTargets&&GameActivity.cameraCommands==legacyCamera;
+  assert GameActivity.csClicks==points&&GameActivity.targetQueries==legacyTargets+1&&GameActivity.cameraCommands==legacyCamera+11;
   noExtra(editor);
   GameActivity.context=TouchLayer.LIVE;GameActivity.kind=2;
   TouchLayer live=new TouchLayer(new android.content.Context(),true);
@@ -370,9 +379,29 @@ public class TouchCheck {
   live.onTouchEvent(one(2,1680,480));Handler.advance(500);
   live.onTouchEvent(one(2,1100,480));Handler.advance(350);
   live.onTouchEvent(one(1,850,480));
-  assert GameActivity.csAnchorX==1700f/2400&&GameActivity.csMoveX==850f/2400;
-  assert GameActivity.csDragKey==0&&GameActivity.csClicks==points;
+  // Live one-finger travel is nativeTouchPan across 1700 -> 850, not a CS drag.
+  assert Math.abs(GameActivity.cameraDx-(panDx+(70f-850f)/2400))<1e-3;
+  assert GameActivity.csAnchorX==0&&GameActivity.csDragKey==0&&GameActivity.csClicks==points;
   noExtra(live);
+  // CS shares area size and chooser UI, then submits an original fenced
+  // point packet. Choosing an object must never emit a raw mouse click/move.
+  TouchLayer area=new TouchLayer(new android.content.Context(),true);area.syncContext(TouchLayer.LIVE);
+  GameActivity.WorldTarget first=new GameActivity.WorldTarget(800,450,800,450,42,new byte[0]);
+  GameActivity.WorldTarget second=new GameActivity.WorldTarget(850,450,850,450,43,new byte[0]);
+  GameActivity.worldTargets=new GameActivity.WorldTarget[]{first,second};
+  int before=GameActivity.csClicks,rawMoves=GameActivity.moves;
+  tap(area,820,450);Handler.advance(50);
+  assert GameActivity.csClicks==before&&GameActivity.shownTargets==GameActivity.worldTargets;
+  assert GameActivity.pickedRadius==GamePreferences.targetRadius();
+  GameActivity.chooseTarget.accept(first);
+  assert GameActivity.csClicks==before+1&&GameActivity.csX==800f/2400&&GameActivity.csY==450f/1080;
+  assert GameActivity.moves==rawMoves&&GameActivity.clicks==mouse+2;
+  tap(area,820,450);Handler.advance(50);GameActivity.confirmTarget=false;
+  GameActivity.chooseTarget.accept(second);assert GameActivity.csClicks==before+1;
+  GameActivity.confirmTarget=true;
+  tap(area,820,450);Handler.advance(50);GameActivity.layoutEpoch++;
+  GameActivity.chooseTarget.accept(second);assert GameActivity.csClicks==before+1;
+  GameActivity.worldTargets=null;GameActivity.layoutEpoch=0;noExtra(area);
  }
  static void touchUx(){
   TouchLayer t=layer(128,1,0);GameActivity.events.clear();GameActivity.pickX=.5f;GameActivity.pickY=.5f;
@@ -563,6 +592,8 @@ public class TouchCheck {
   GameActivity.events.clear();tap(cheat,600,500);Handler.advance(50);
   assert GameActivity.mouse&&GameActivity.keys[0xA0];
   assert GameActivity.events.indexOf("key:160:true")<GameActivity.events.indexOf("button:true:600:500");
+  Handler.advance(90);
+  assert !GameActivity.mouse&&GameActivity.keys[0xA0]:"shift must still be down after the click";
   clean();assert GameActivity.events.indexOf("button:false:600:500")<GameActivity.events.indexOf("key:160:false");
   tap(cheat,600,500);Handler.advance(50);cheat.releaseAll();assert !GameActivity.mouse&&!GameActivity.keys[0xA0];
   GameActivity.testingCheatsEnabled=false;tap(cheat,600,500);Handler.advance(50);
@@ -1296,8 +1327,9 @@ public class TouchCheck {
   }
  }
  static void floorGestures(){
-  for(int mode:new int[]{128,256,512})for(int direction:new int[]{-1,1})for(int lift=0;lift<3;lift++){
-   TouchLayer t=layer(mode,2,1);GameActivity.events.clear();int clicks=GameActivity.clicks;
+  for(boolean cs:new boolean[]{false,true})for(int mode:new int[]{128,256,512})for(int direction:new int[]{-1,1})for(int lift=0;lift<3;lift++){
+   TouchLayer t=layer(mode,2,1);if(cs){t=new TouchLayer(new android.content.Context(),true);t.syncContext(mode);}
+   GameActivity.events.clear();int clicks=GameActivity.clicks;
    t.onTouchEvent(one(0,400,400));Handler.block(40);t.onTouchEvent(two(5,1,400,400,700,400));
    Handler.block(40);t.onTouchEvent(three(5,2));
    MotionEvent move=event(2,0,new int[]{7,19,31},new float[]{400,700,1000},new float[]{400+direction*90,400+direction*100,400+direction*110});
@@ -1310,8 +1342,9 @@ public class TouchCheck {
    t.onTouchEvent(event(1,0,new int[]{rest[0]},new float[]{600},new float[]{600}));clean();
    assert GameActivity.clicks==clicks&&GameActivity.events.stream().noneMatch(s->s.startsWith("button:"));noExtra(t);
   }
-  for(int reject=0;reject<8;reject++){
-   TouchLayer t=layer(reject==0?64:128,2,1);GameActivity.events.clear();
+  for(boolean cs:new boolean[]{false,true})for(int reject=0;reject<8;reject++){
+   TouchLayer t=layer(reject==0?64:128,2,1);if(cs){t=new TouchLayer(new android.content.Context(),true);t.syncContext(reject==0?64:128);}
+   GameActivity.events.clear();
    t.onTouchEvent(one(0,400,400));if(reject==1)Handler.block(251);
    t.onTouchEvent(two(5,1,400,400,700,400));if(reject==2)t.onTouchEvent(two(2,0,400,420,700,420));
    t.onTouchEvent(three(5,2));

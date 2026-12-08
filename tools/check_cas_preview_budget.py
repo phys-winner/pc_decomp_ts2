@@ -75,6 +75,45 @@ def check_original_loop(root):
         assert read32(owner+0x64) == cap
     print('PASS original x86 CAS budget: unsigned cap, CMOVE count, rejected heads, back-edge')
 
+def check_cs_loop(root):
+    import pefile
+    from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_HOOK_CODE
+    from unicorn import x86_const as x86
+
+    pe = pefile.PE(str(root / 'generated/input/SimsCS.exe'), fast_load=True)
+    for cap, kinds, expected in ((0, [1], []), (1, [0, 0, 1, 1], [0, 0, 1]),
+                                 (2, [1, 0, 1, 1], [1, 0, 1]), (0xffffffff, [0, 1], [0, 1]),
+                                 (1, [], [])):
+        uc = Uc(UC_ARCH_X86, UC_MODE_32)
+        uc.mem_map(0x621000, 0x1000)
+        uc.mem_write(0x621000, pe.get_data(0x621000 - pe.OPTIONAL_HEADER.ImageBase, 0x1000))
+        owner, frame, head = 0x20000, 0x21000, 0x22000
+        uc.mem_map(owner, 0x4000)
+        def put(at, value):
+            uc.mem_write(at, struct.pack('<I', value))
+        put(owner + 0x4c, cap)
+        put(owner + 0x18, head)
+        put(head, head + 8 if kinds else head)
+        put(frame - 0x1c, owner)
+        uc.reg_write(x86.UC_X86_REG_EDI, owner)
+        uc.reg_write(x86.UC_X86_REG_EBP, frame)
+        seen = []
+        def hook(machine, address, size, data):
+            if address == 0x621505:
+                seen.append(kinds[len(seen)])
+                machine.mem_write(frame - 0xe, bytes([seen[-1]]))
+                machine.reg_write(x86.UC_X86_REG_EIP, 0x621911)
+            elif address == 0x621921:
+                if len(seen) == len(kinds):
+                    put(head, head)
+                machine.reg_write(x86.UC_X86_REG_EIP, 0x621973)
+        uc.hook_add(UC_HOOK_CODE, hook)
+        uc.emu_start(0x6214e6, 0x62199f, count=1000)
+        assert uc.reg_read(x86.UC_X86_REG_EIP) == 0x62199f and seen == expected
+        assert bytes(uc.mem_read(frame - 0x2c, 4)) == struct.pack('<I', sum(seen))
+    print('PASS CS original x86 CAS sentinel, counted/rejected heads and unsigned cap')
+
+
 HOST = r"""
 #include <stdint.h>
 #include <assert.h>
@@ -234,3 +273,58 @@ if __name__ == "__main__":
         assert generated.count(site) == 2  # entry A07588F7 and the unhooked overlap A07588FB
     assert "call 0xa07588fb" not in generated.lower()
     compile_probe("cas-preview-budget", HOST + source + CASES, {})
+
+    check_cs_loop(root)
+    cs_host = HOST.split('static int expensive')[0] + r"""
+#define VOID_HAS_CASTAWAY 1
+#define RECOMP_RETADDR 0xdead0000u
+void sub_A07588F7_lifted(void) {}
+static uint32_t seen, nested;
+static int recurse, enqueue;
+void sub_0062145A(void);
+void sub_0062145A_lifted(void) {
+ if (enqueue) {
+  uint32_t head = MEM32(g_ecx + 0x18);
+  MEM32(head) = head + 8;
+  enqueue = 0;
+ }
+ seen = MEM32(g_ecx + 0x4c);
+ if (recurse) {
+  recurse = 0;
+  sub_0062145A();
+  nested = seen;
+  seen = MEM32(g_ecx + 0x4c);
+ }
+ g_esp += 8;
+}
+"""
+    cs_cases = r"""
+int main(void) {
+ const uint32_t owner = 0x400, head = 0x800;
+ g_ecx = owner; (void)g_esi; (void)g_ebx;
+ MEM32(owner + 0x4c) = 9;
+ MEM32(owner + 0x18) = head;
+ MEM32(head) = head;
+ g_esp = 64;
+ for (unsigned i = 64; i < 256; i += 8) MEM32(i) = RECOMP_RETADDR;
+ enqueue = 1; sub_0062145A(); assert(seen == 0 && MEM32(head) == head + 8);
+ MEM32(owner + 0x18) = 0xffffffffu;
+ sub_0062145A(); assert(seen == 9);
+ MEM32(owner + 0x18) = head;
+ MEM32(head) = head + 8;
+ recurse = 1;
+ sub_0062145A(); assert(seen == 1 && nested == 0 && MEM32(owner + 0x4c) == 9);
+ sub_0062145A(); assert(seen == 0);
+ s2_preview_frame_submitted();
+ main_thread = 0; sub_0062145A(); assert(seen == 9);
+ main_thread = 1; MEM32(g_esp) = 0; sub_0062145A(); assert(seen == 9);
+ MEM32(owner + 0x4c) = 0; sub_0062145A(); assert(seen == 0);
+ MEM32(owner + 0x4c) = 0xffffffffu;
+ sub_0062145A(); assert(seen == 1 && MEM32(owner + 0x4c) == 0xffffffffu);
+ puts("PASS CS CAS frame, empty/invalid head, reentry, saved cap and continuation");
+ return 0;
+}
+"""
+    trace = root.joinpath("android/host/sims2_cs_native_trace.h").read_text(encoding="utf-8")
+    compile_probe("cs-cas-preview-budget", cs_host + source + cs_cases,
+                  {"sims2_cs_native_trace.h": trace}, compiler_override=CLANG)

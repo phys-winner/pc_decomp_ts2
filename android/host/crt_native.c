@@ -100,3 +100,170 @@ void sub_A08212F0(void)
     g_eax = result;
     g_esp += 16;
 }
+
+#ifdef VOID_HAS_CASTAWAY
+#include "sims2_cs_native_trace.h"
+
+/* CS cdecl call sites also observe scratch registers and arithmetic flags.
+ * Guest continuations with a real return PC stay in the original body. */
+static int cs_crt_span(uint32_t address, uint32_t size, uint32_t frame)
+{
+    uint64_t end = (uint64_t)address + size;
+    return end <= UINT32_MAX && g_esp >= frame &&
+           (end <= g_esp - frame || address >= (uint64_t)g_esp + 16);
+}
+
+/* A scheduler callback must never observe temporarily shortened arguments. */
+static int cs_crt_may_yield(uint32_t edges)
+{
+    return recomp_yield_hook && (edges >= RECOMP_YIELD_EVERY ||
+                                 g_backedges >= RECOMP_YIELD_EVERY - edges);
+}
+
+void sub_00CFF130_lifted(void);
+void sub_00D006B0_lifted(void);
+
+static void cs_copy(void (*lifted)(void), unsigned *hits, const char *name)
+{
+    uint32_t dst = MEM32(g_esp + 4), src = MEM32(g_esp + 8), n = MEM32(g_esp + 12);
+    if (MEM32(g_esp) != RECOMP_RETADDR || n < 4 || !cs_crt_span(src, n, 12) ||
+        !cs_crt_span(dst, n, 12) || !void_vm_readable(src,n) || !void_vm_writable(dst,n)) {
+        lifted();
+        return;
+    }
+    int backward = dst > src && dst - src < n;
+    uint32_t peel = backward ? ((dst + n) & 3u) : ((0u - dst) & 3u);
+    uint32_t words = (n - peel) / 4;
+    MEM32(g_esp - 4) = g_ebp;
+    MEM32(g_esp - 8) = g_edi;
+    MEM32(g_esp - 12) = g_esi;
+    sub_A08264A0();
+    g_edx = (n - peel) & 3u;
+    g_ecx = 0;
+    g_flag_k = FK_CMP; g_flag_a = words; g_flag_b = 8; g_flag_cf = words < 8;
+    if (words < 8) {
+        /* The unrolled word tail leaves its signed word index in ECX.
+         * Its final ADD advances (or retreats) EDI before the byte tail. */
+        g_ecx = backward ? 0u - words : words;
+        if (words) {
+            g_flag_k = FK_ADD;
+            g_flag_a = backward ? dst + n - 4u - peel : dst + peel;
+            g_flag_b = g_ecx * 4u;
+            g_flag_cf = g_flag_a + g_flag_b < g_flag_a;
+        } else if (backward) {
+            g_flag_k = FK_TEST; g_flag_a = g_flag_b = g_flag_cf = 0;
+        }
+    }
+    cs_native_active(hits, name);
+}
+
+void sub_00CFF130(void)
+{
+    static unsigned hits;
+    cs_copy(sub_00CFF130_lifted, &hits, "memcpy");
+}
+
+void sub_00D006B0(void)
+{
+    static unsigned hits;
+    cs_copy(sub_00D006B0_lifted, &hits, "memmove");
+}
+
+void sub_00CFFC90_lifted(void);
+void sub_00CFFC90(void)
+{
+    static unsigned hits;
+    uint32_t dst = MEM32(g_esp + 4), n = MEM32(g_esp + 12);
+    if (MEM32(g_esp) != RECOMP_RETADDR || !cs_crt_span(dst, n, 4) ||
+        (n && !void_vm_writable(dst, n))) { sub_00CFFC90_lifted(); return; }
+    if (n) MEM32(g_esp - 4) = g_edi;
+    sub_A08281E0();
+    g_ecx = n < 4 ? dst : 0;
+    g_edx = 0;
+    g_flag_k = FK_TEST; g_flag_a = g_flag_b = g_flag_cf = 0;
+    cs_native_active(&hits, "memset");
+}
+
+void sub_00CFF0A0_lifted(void);
+void sub_00CFF0A0(void)
+{
+    static unsigned hits;
+    if (MEM32(g_esp) != RECOMP_RETADDR) { sub_00CFF0A0_lifted(); return; }
+    uint32_t start = MEM32(g_esp + 4);
+    sub_A0831280();
+    uint32_t end = start + g_eax;
+    if ((start >> 2) != (end >> 2) || !(start & 3))
+        g_edx = 0x7efefeffu + MEM32(end & ~3u);
+    g_ecx = start;
+    g_flag_k = FK_CMP; g_flag_a = end; g_flag_b = start; g_flag_cf = end < start;
+    cs_native_active(&hits, "strlen");
+}
+
+/* Admit only complete aligned word hits. Replay the terminal word with the
+ * original code so byte-lane tests and scratch state stay edition-specific. */
+void sub_00D03730_lifted(void);
+void sub_00D03730(void)
+{
+    static unsigned hits;
+    uint32_t sp = g_esp, src = MEM32(sp + 4), n = MEM32(sp + 12);
+    if (MEM32(sp) != RECOMP_RETADDR || (src & 3) || n < 8 ||
+        cs_crt_may_yield(n) || !cs_crt_span(src,n,8) || !void_vm_readable(src,n)) { sub_00D03730_lifted(); return; }
+    uint32_t eax = g_eax;
+    sub_A0828340();
+    uint32_t word = g_eax ? (g_eax & ~3u) : src + ((n - 4u) & ~3u);
+    g_esp = sp; g_eax = eax;
+    if (word <= src || word - src > n - 4) { sub_00D03730_lifted(); return; }
+    MEM32(sp + 4) = word; MEM32(sp + 12) = n - (word - src);
+    sub_00D03730_lifted();
+    MEM32(sp + 4) = src; MEM32(sp + 12) = n;
+    cs_native_active(&hits, "memchr");
+}
+/* Keep the temporary argument and pushed registers disjoint from both
+ * strings. A cross-page string remains eligible for the original path. */
+static int cs_page_string(uint32_t src)
+{
+    uint32_t limit = 4096u - (src & 4095u);
+    return cs_crt_span(src, limit, 40) && void_vm_readable(src, limit) &&
+           memchr(GPTR(src), 0, limit) != NULL;
+}
+
+void sub_A08287A0(void);
+void sub_00D04A80_lifted(void);
+void sub_00D04A80(void)
+{
+    static unsigned hits;
+    uint32_t sp = g_esp, src = MEM32(sp + 4);
+    if (MEM32(sp) != RECOMP_RETADDR || (src & 3) || cs_crt_may_yield(4096) || !cs_page_string(src)) {
+        sub_00D04A80_lifted();
+        return;
+    }
+    uint32_t eax = g_eax;
+    sub_A08287A0();
+    uint32_t word = g_eax & ~3u;
+    g_esp = sp; g_eax = eax;
+    if (word <= src) { sub_00D04A80_lifted(); return; }
+    MEM32(sp + 4) = word;
+    sub_00D04A80_lifted();
+    MEM32(sp + 4) = src;
+    cs_native_active(&hits, "strchr");
+}
+
+void sub_00D05190_lifted(void);
+void sub_00D05190(void)
+{
+    static unsigned hits;
+    uint32_t sp = g_esp, src = MEM32(sp + 4), reject = MEM32(sp + 8);
+    if (MEM32(sp) != RECOMP_RETADDR || cs_crt_may_yield(8192) || !cs_page_string(src) || !cs_page_string(reject)) {
+        sub_00D05190_lifted();
+        return;
+    }
+    sub_A08413C0();
+    uint32_t length = g_eax;
+    g_esp = sp;
+    MEM32(sp + 4) = src + length;
+    sub_00D05190_lifted();  /* build the original stack bitmap and final flags */
+    MEM32(sp + 4) = src;
+    g_ecx = g_eax = length;
+    cs_native_active(&hits, "strcspn");
+}
+#endif

@@ -38,6 +38,10 @@ def apply(text, filename):
         }[group]
         call(pc, instruction, b'{ uint32_t _cs; if (' + cond + b') { @CALL@ }\n'
              b'    else { esp += 4; SET_LO8(eax, 0); } s2_cs_drag_restore(%d, _cs); }' % scope)
+    elif group == '00530000':
+        call('00533473', b'MEM32(esi + 0x3C) = ebx;',
+             b'{ uint32_t _cs_old = MEM32(esi + 0x3C);\n    @CALL@\n'
+             b'    s2_cs_controls_mode_changed(esi, _cs_old, ebx); }')
     elif group == '00708000':
         # After the real retained key-focus assignment, including away/back
         # inside one pump slice. Preserve the CALL and its flag import.
@@ -53,7 +57,11 @@ def apply(text, filename):
         call('0060B14D', b'RECOMP_CALL(sub_00609E2C);', b's2_cs_drag_replace(ecx);\n    @CALL@')
         call('0060A726', b'RECOMP_CALL(sub_00609E40);', b'unsigned _cs_phase = s2_cs_drag_pop(ecx);\n    @CALL@')
         call('0060A738', b'RECOMP_CALL(sub_0060A36F);',
-             b'{ unsigned _cs_previous;\n    if (s2_cs_drag_route(_cs_phase, ecx, esp - 4, &_cs_previous)) { @CALL@ }\n'
+             # Route revalidation calls original map lookup: synchronize the
+             # caller's localized bank, including flags, before that guest call.
+             b'{ unsigned _cs_previous;\n    RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT();\n'
+             b'    int _cs_ok = s2_cs_drag_route(_cs_phase, ecx, esp - 4, &_cs_previous);\n'
+             b'    RECOMP_REGS_IN(); RECOMP_FLAGS_IN();\n    if (_cs_ok) { @CALL@ }\n'
              b'    else { esp += 12; SET_LO8(eax, 0); }\n    s2_cs_drag_route_done(_cs_phase, _cs_previous); }')
         for pc, high in [('0060A3C9', 0), ('0060A445', 1)]:
             call(pc, b'RECOMP_ICALL(MEM32(eax + 0x20));',
@@ -94,4 +102,5 @@ def apply(text, filename):
         if n != 1:
             raise ValueError(f'{filename}: expected one Castaway touch site at {pc}, found {n}')
     decl = b'void s2_cs_text_native_changed(void);\n' if group == '00708000' else b''
+    if group == '00530000': decl = b'void s2_cs_controls_mode_changed(uint32_t,uint32_t,uint32_t);\n'
     return b'#include "sims2_cs_drag.h"\n' + decl + text

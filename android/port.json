@@ -125,6 +125,14 @@
     },
     {
       "id": "castaway",
+      "theme": {
+        "primaryFill": "#103E43",
+        "accent": "#50E0CE",
+        "accentDark": "#239B91",
+        "playGlow": "#50E0CE",
+        "playParticles": "#D6FFF0",
+        "playParticleStyle": "water"
+      },
       "title": "The Sims Castaway Stories",
       "version": "2008",
       "activity": "org.sims2.port.CastawayActivity",
@@ -159,8 +167,9 @@
             "hu": "Beépített játék"
           },
           "folder": "{storage}/castaway",
-          "marker": "TSData/Res/Config/globalProps.xml",
+          "marker": "TSData/Res/Sound/Island.package",
           "required": [
+            "TSData/Res/Sound/Island.package",
             "TSData/Res/Config/globalProps.xml"
           ]
         }
@@ -1138,7 +1147,26 @@
           }
         },
         {"value": "english", "title": "English"},
-        {"value": "russian", "title": "Русский"}
+        {"value": "french", "title": "Français"},
+        {"value": "german", "title": "Deutsch"},
+        {"value": "italian", "title": "Italiano"},
+        {"value": "spanish", "title": "Español"},
+        {"value": "swedish", "title": "Svenska"},
+        {"value": "finnish", "title": "Suomi"},
+        {"value": "dutch", "title": "Nederlands"},
+        {"value": "danish", "title": "Dansk"},
+        {"value": "brazilian", "title": "Português (Brasil)"},
+        {"value": "czech", "title": "Čeština"},
+        {"value": "japanese", "title": "日本語"},
+        {"value": "koreana", "title": "한국어"},
+        {"value": "russian", "title": "Русский"},
+        {"value": "schinese", "title": "简体中文"},
+        {"value": "tchinese", "title": "繁體中文"},
+        {"value": "polish", "title": "Polski"},
+        {"value": "thai", "title": "ไทย"},
+        {"value": "norwegian", "title": "Norsk"},
+        {"value": "portuguese", "title": "Português"},
+        {"value": "hungarian", "title": "Magyar"}
       ]
     },
     {

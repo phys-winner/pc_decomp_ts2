@@ -11,6 +11,7 @@ from itertools import product
 import json
 from pathlib import Path
 import subprocess
+import zig_build
 import tempfile
 
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_32
@@ -120,7 +121,7 @@ def main():
         (out / 'blocks.inc').write_text(body + f'\nstatic uint32_t (*const blocks[])(int *) = {{{entries}}};\n',
                                         encoding='ascii')
         dll = out / 'castaway-branches.dll'
-        subprocess.run(['zig', 'cc', '-target', 'x86_64-windows-gnu', '-shared', '-O2',
+        zig_build.run(['zig', 'cc', '-target', 'x86_64-windows-gnu', '-shared', '-O2',
                         '-I', str(out), '-Iandroid/runtime', 'tools/fixtures/castaway_branches.c', '-o', str(dll)],
                        cwd=resolver.ROOT, check=True)
         lib = ct.CDLL(str(dll))

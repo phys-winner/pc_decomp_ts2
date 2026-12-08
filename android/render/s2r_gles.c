@@ -11,6 +11,7 @@
  * lacks is translated on the device by the same translator. */
 #include "s2r_internal.h"
 #include "s2r_spec.h"
+#include "../host/sims2_edition.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <android/native_window.h>
@@ -188,7 +189,7 @@ typedef struct gl_state {
     /* scene MSAA (EXT_multisampled_render_to_texture) */
     s2r_msaa_texture_fn msaa_texture;
     s2r_msaa_storage_fn msaa_storage;
-    uint32_t msaa_samples;
+    uint32_t msaa_samples, msaa_limit;
     /* the present's filters (s2r_filter.c): programs, two output-size images used in turn */
     GLuint filter_prog[S2R_FILTER_COUNT];
     GLint filter_image_loc[S2R_FILTER_COUNT], filter_param_loc[S2R_FILTER_COUNT];
@@ -480,6 +481,8 @@ static int gl_init(s2r_device *d)
     /* The first window's surface: without it nothing can be shown (a window gone again meanwhile is no failure). */
     if (!make_surface() && window_still_current()) return 0;
     LOGGL("%s / %s / %s", glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION));
+    LOGGL("tile-safety gpu=%s renderer=GLES vendor=%s driverVersion=%s tilesafe=%d preserve-attachments=1 full-barriers=%d no-invalidate=1 msaa-disabled=%d",
+        glGetString(GL_RENDERER), glGetString(GL_VENDOR), glGetString(GL_VERSION), s2r_tilesafe, s2r_tilesafe, s2r_tilesafe);
     G.has_aniso = has_ext("GL_EXT_texture_filter_anisotropic");
     G.max_aniso = 1;
     if (G.has_aniso) glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &G.max_aniso);
@@ -514,8 +517,8 @@ static int gl_init(s2r_device *d)
     GLint draw_buffers = 1;
     glGetIntegerv(GL_MAX_DRAW_BUFFERS, &draw_buffers);
     d3d_gl_limits.max_draw_buffers = draw_buffers >= 4 ? 4 : draw_buffers > 0 ? (uint32_t)draw_buffers : 1;
-    /* The launcher's scene MSAA (d3d9_gl.c init_msaa): multisampled-to-texture, resolved per tile */
-    uint32_t want = (uint32_t)s2r_msaa_samples();
+    /* Probe capacity independently of the current in-game MSAA choice; resolve per tile. */
+    uint32_t want = 4;
     if (want && has_ext("GL_EXT_multisampled_render_to_texture")) {
         G.msaa_texture = (s2r_msaa_texture_fn)eglGetProcAddress("glFramebufferTexture2DMultisampleEXT");
         G.msaa_storage = (s2r_msaa_storage_fn)eglGetProcAddress("glRenderbufferStorageMultisampleEXT");
@@ -523,7 +526,10 @@ static int gl_init(s2r_device *d)
         glGetIntegerv(GL_MAX_SAMPLES_EXT, &limit);
         if (G.msaa_texture && G.msaa_storage && limit >= 2) G.msaa_samples = want <= (uint32_t)limit ? want : 2;
     }
-    if (want) LOGGL("scene MSAA requested %ux, using %ux", want, G.msaa_samples);
+    G.msaa_limit = G.msaa_samples;
+    G.msaa_samples = (uint32_t)s2r_msaa_samples();
+    if (G.msaa_samples > G.msaa_limit) G.msaa_samples = G.msaa_limit;
+    LOGGL("scene MSAA supported %ux, selected %ux", G.msaa_limit, G.msaa_samples);
     G.buffer_storage = has_ext("GL_EXT_buffer_storage") ? (s2r_buffer_storage_fn)eglGetProcAddress("glBufferStorageEXT") : NULL;
     {
         /* PowerVR D-Series (Pixel 10): plain buffers took the render thread to 55-150 ms a frame on a lot,
@@ -708,6 +714,43 @@ static void bind_scratch(const gl_tex *t)
     set_active_unit(31);
 }
 
+/* New storage has undefined contents. The diagnostic initializes it once; rebinding an
+ * existing FBO must preserve it (clearing at every bind would destroy screen copies). */
+static void tilesafe_initialize(const s2r_image *img, const gl_tex *t)
+{
+    if (!s2r_tilesafe || (!img->render_target && !img->depth_stencil)) return;
+    glFinish();
+    GLuint fb;
+    glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE); glStencilMask(0xFF);
+    glClearColor(0, 0, 0, 0); glClearDepthf(1.0f); glClearStencil(0);
+    if (t->depth) {
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, img->has_stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
+            GL_RENDERBUFFER, t->rb);
+        GLenum none = GL_NONE;
+        glDrawBuffers(1, &none);
+        glReadBuffer(GL_NONE);
+        glClear(GL_DEPTH_BUFFER_BIT | (img->has_stencil ? GL_STENCIL_BUFFER_BIT : 0));
+    } else if (t->target != GL_TEXTURE_3D) {
+        uint32_t faces = t->target == GL_TEXTURE_CUBE_MAP ? 6 : 1;
+        for (uint32_t f = 0; f < faces; ++f) for (uint32_t l = 0; l < t->levels; ++l) {
+            GLenum target = faces == 6 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : GL_TEXTURE_2D;
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->name, (GLint)l);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+    }
+    glFinish();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fb);
+    G.cur_fbo = (GLuint)-1;
+    G.raster_valid = 0;
+}
+
+static void forget_texture(GLuint name, GLuint rb);
+
 static int gl_image_create(s2r_device *d, s2r_image *img)
 {
     (void)d;
@@ -720,6 +763,7 @@ static int gl_image_create(s2r_device *d, s2r_image *img)
         glGenRenderbuffers(1, &t->rb);
         glBindRenderbuffer(GL_RENDERBUFFER, t->rb);
         glRenderbufferStorage(GL_RENDERBUFFER, t->internal, (GLsizei)img->width, (GLsizei)img->height);
+        tilesafe_initialize(img, t);
         gl_check("depth surface");
         img->backend = t;
         return 1;
@@ -739,10 +783,13 @@ static int gl_image_create(s2r_device *d, s2r_image *img)
     GLenum e = glGetError();
     if (e) {
         LOGGL("texture %ux%u levels %u %s: GL error %04X", img->width, img->height, img->levels, s2r_gpu_name(img->gpu), e);
+        /* Deletion unbinds unit 31; a reused name must bind again on the next create. */
+        forget_texture(t->name, 0);
         glDeleteTextures(1, &t->name);
         free(t);
         return 0;
     }
+    tilesafe_initialize(img, t);
     img->backend = t;
     return 1;
 }
@@ -763,16 +810,24 @@ static void forget_texture(GLuint name, GLuint rb)
     for (int u = 0; u < 32; ++u) if (name && G.tex_unit[u] == name) G.tex_unit[u] = 0;
 }
 
+/* Last depth the game bound. A NULL depth surface keeps it attached when it covers the colour
+ * target (d3d9_gl.c): detaching splits the MSAA pass and the ocean blend resolves black.
+ * The depth test still follows the game's binding (apply_raster's has_depth). */
+static gl_tex *held_z;
+static s2r_image *held_img;
+
 static void gl_image_destroy(s2r_device *d, s2r_image *img)
 {
     (void)d;
     gl_tex *t = (gl_tex *)img->backend;
     if (!t) return;
     own_thread();
+    if (s2r_tilesafe) glFinish();
     forget_texture(t->name, t->rb);
     if (t->ms_rb) { forget_texture(0, t->ms_rb); glDeleteRenderbuffers(1, &t->ms_rb); }
     if (t->name) glDeleteTextures(1, &t->name);
     if (t->rb) glDeleteRenderbuffers(1, &t->rb);
+    if (held_z == t) { held_z = NULL; held_img = NULL; }
     free(t);
     img->backend = NULL;
 }
@@ -784,6 +839,7 @@ static void gl_image_upload(s2r_device *d, s2r_image *img, uint32_t face, uint32
     gl_tex *t = (gl_tex *)img->backend;
     if (!t || !t->name) return;
     own_thread();
+    if (s2r_tilesafe) glFinish();
     bind_scratch(t);
     GLenum target = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : t->target;
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -798,6 +854,7 @@ static void gl_image_upload(s2r_device *d, s2r_image *img, uint32_t face, uint32
         else glTexSubImage2D(target, (GLint)level, (GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, t->format, t->type, data);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     }
+    if (s2r_tilesafe) glFinish();
     GLenum e = glGetError();
     if (e) {
         static int logged;
@@ -815,7 +872,9 @@ static void gl_image_mips(s2r_device *d, s2r_image *img)
     if (!t || !t->name || t->compressed) return;
     own_thread();
     bind_scratch(t);
+    if (s2r_tilesafe) glFinish();
     glGenerateMipmap(t->target);
+    if (s2r_tilesafe) glFinish();
     gl_check("mipmap");
 }
 
@@ -902,8 +961,50 @@ static GLuint depth_ms(gl_tex *t, uint32_t samples)
 static void gpu_timer_begin(s2r_device *d);
 
 /* The device's targets: render targets 0-3 of the first one's size (Direct3D requires equal
- * sizes), the depth surface, and the scene MSAA when render target 0 alone is screen-sized and
- * the depth surface too (d3d9_gl.c d3d_gl_bind_targets). */
+ * sizes), the depth surface, and the scene MSAA for one 2D colour target (no mip, no cube face).
+ * A depth whose samples live in the multisampled renderbuffer is not attached to a 1x pass. */
+/* Check the key before fbo_for: a cache miss binds the new FBO and changes cur_fbo,
+ * so checking only after lookup misses exactly that pass boundary (or a reused GLuint). */
+static void tilesafe_target(const gl_fbo_key *key)
+{
+    if (!s2r_tilesafe) return;
+    for (int i = 0; i < G.fbo_count; ++i)
+        if (G.fbos[i].fbo == G.cur_fbo && !memcmp(&G.fbos[i].key, key, sizeof *key)) return;
+    glFinish();
+}
+
+/* Same switch as Vulkan msaa_cs_fallback_on: debug.s2.options="msaa_cs_fallback=0". */
+static int msaa_cs_fallback_on(void)
+{
+    const char *v = getenv("PORT_OPTION_MSAA_CS_FALLBACK");
+    int on = !(v && v[0] == '0' && v[1] == 0);
+    static int logged = -1;
+    if (logged != on) {
+        logged = on;
+        LOGGL("msaa castaway fallback %s", on ? "on" : "off");
+    }
+    return on;
+}
+
+/* Unbind so EXT_multisampled_render_to_texture stores the resolved texture, then bind the pass again. */
+static void finish_ms_target(void)
+{
+    if (!G.cur_fbo) return;
+    static GLuint breaker;
+    if (!breaker) glGenFramebuffers(1, &breaker);
+    GLuint back = G.cur_fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, breaker ? breaker : 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, back);
+    G.cur_fbo = back;
+}
+
+static uint32_t current_pass_samples(void)
+{
+    for (int i = 0; i < G.fbo_count; ++i)
+        if (G.fbos[i].fbo == G.cur_fbo) return G.fbos[i].key.samples;
+    return 0;
+}
+
 static void bind_targets(s2r_device *d)
 {
     if (G.gpu_arm) { G.gpu_arm = 0; gpu_timer_begin(d); }
@@ -935,19 +1036,73 @@ static void bind_targets(s2r_device *d)
             zt = NULL;
         }
     }
+    int depth_held = 0;
+    if (!zt && have && held_z && held_img && held_z->width >= tw && held_z->height >= th && held_z->rb) {
+        zt = held_z;
+        depth_held = 1;
+        static int logged;
+        if (!logged++) LOGGL("msaa colour pass keeps depth %ux%u samples %u while the game binds none",
+            held_z->width, held_z->height, held_z->ms_samples);
+    }
+    if (zt && !depth_held) { held_z = zt; held_img = z.img; }
+    s2r_image *zimg = depth_held ? held_img : z.img;
     uint32_t samples = 0;
-    if (G.msaa_samples && colors == 1 && k.color[0] && !k.level[0] && k.ctarget[0] == GL_TEXTURE_2D && c[0].img->screen_sized &&
-        (!zt || z.img->screen_sized)) samples = G.msaa_samples;
+    uint32_t requested = s2r_tilesafe ? 0 : (uint32_t)s2r_msaa_samples();
+    uint32_t selected = requested <= G.msaa_limit ? requested : G.msaa_limit;
+    if (selected != G.msaa_samples) {
+        LOGGL("scene MSAA requested %ux, using %ux", requested, selected);
+        G.msaa_samples = selected;
+    }
+    /* Same rule as Vulkan target_of: one 2D colour, matching the depth's live sample count. */
+    int depth_live = zt && zt->ms_rb && zt->ms_samples > 1;
+    uint32_t want = depth_live ? zt->ms_samples : G.msaa_samples;
+    int one_color = colors == 1 && k.color[0] && !k.level[0] && !k.face[0] && k.ctarget[0] == GL_TEXTURE_2D;
+    int depth_join = !zt || (zimg && zimg->screen_sized) || depth_live;
+    int scene = one_color && c[0].img->screen_sized && (!zt || (zimg && zimg->screen_sized));
+    /* Same Castaway neighbourhood fallback as Vulkan target_of. The screen depth stays 1x so a
+     * later pass cannot omit it as a live multisample depth. */
+    int cs_fallback = s2_is_castaway() && msaa_cs_fallback_on() &&
+        ((one_color && c[0].img && c[0].img->screen_sized && !c[0].img->is_backbuffer) ||
+        (zimg && zimg->screen_sized));
+    if (cs_fallback) {
+        if (want) {
+            static int logged;
+            if (!logged++) LOGGL("msaa fallback: castaway %ux%u bb %d color_screen %d stays 1x (scene msaa %u)",
+                tw, th, one_color && c[0].img ? c[0].img->is_backbuffer : 0,
+                one_color && c[0].img ? c[0].img->screen_sized : 0, want);
+        }
+        samples = 0;
+    } else if (want && one_color && depth_join && (scene || depth_live)) samples = want;
+    else if (depth_live) {
+        static int logged;
+        if (!logged++) LOGGL("depth samples live in the %u-sample buffer: 1x pass omits that depth", zt->ms_samples);
+        zt = NULL;
+    }
     k.samples = samples;
     if (zt) k.depth_rb = samples ? depth_ms(zt, samples) : zt->rb;
     GLenum status = GL_FRAMEBUFFER_COMPLETE;
+    tilesafe_target(&k);
     GLuint fbo = fbo_for(&k, &status);
     if (samples && status != GL_FRAMEBUFFER_COMPLETE) {
         LOGGL("MSAA framebuffer unsupported (status %04X): single-sample from now on", status);
-        G.msaa_samples = 0;
+        G.msaa_limit = G.msaa_samples = 0;
         k.samples = 0;
-        if (zt) k.depth_rb = zt->rb;
+        samples = 0;
+        /* The old multisampled depth is not a 1x attachment. Leave it for a later matching pass. */
+        if (zt && zt->ms_samples > 1) { k.depth_rb = 0; zt = NULL; }
+        else if (zt) k.depth_rb = zt->rb;
         fbo = fbo_for(&k, NULL);
+    }
+    {
+        int bb = one_color && c[0].img ? c[0].img->is_backbuffer : 0;
+        int cs = one_color && c[0].img ? c[0].img->screen_sized : 0;
+        uint32_t dm = zt ? zt->ms_samples : 0;
+        static uint32_t lw, lh, ls, ld;
+        static int lb, lc, seen;
+        if (!seen || lw != tw || lh != th || ls != samples || lb != bb || lc != cs || ld != dm) {
+            seen = 1; lw = tw; lh = th; ls = samples; lb = bb; lc = cs; ld = dm;
+            LOGGL("msaa pass %ux%u samples %u bb %d color_screen %d depth_ms %u", tw, th, samples, bb, cs, dm);
+        }
     }
     if (G.cur_fbo != fbo) {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -1624,6 +1779,7 @@ static void bind_textures(s2r_device *d, const s2r_draw *draw, const s2r_target 
     /* a texture bound as a render target reads as black (Direct3D: undefined) */
     uint32_t ps_mask = draw->ps ? draw->ps->samplers : 0xFFu;
     uint32_t vs_mask = draw->vs ? draw->vs->samplers & 15u : 0;
+    int ms_finished = 0;
     for (uint32_t i = 0; i < 20; ++i) {
         uint32_t stage = i < 16 ? i : 16 + (i - 16);
         int pixel = i < 16;
@@ -1638,6 +1794,36 @@ static void bind_textures(s2r_device *d, const s2r_draw *draw, const s2r_target 
         GLenum want = want_kind == 1 ? GL_TEXTURE_CUBE_MAP : want_kind == 2 ? GL_TEXTURE_3D : GL_TEXTURE_2D;
         int bound = 0;
         for (int c = 0; color && c < 4; ++c) if (color[c].img && color[c].img == img) bound = 1;
+        s2r_image *depth_img = NULL;
+        {
+            s2r_target dc[4], dz;
+            s2r_targets(d, dc, &dz);
+            depth_img = dz.img ? dz.img : held_img;
+            if (depth_img && img == depth_img) bound = 1;
+        }
+        uint32_t pass_samples = current_pass_samples();
+        int attachment = img && (img == depth_img || (color && color[0].img == img));
+        int sample_resolved = attachment && bound && pass_samples > 1 && g && g->name && g->target == want;
+        if (pass_samples > 1 && img && (sample_resolved || (img->screen_sized && g))) {
+            static GLuint seen[8];
+            static int nseen;
+            GLuint key = g && g->name ? g->name : (GLuint)(uintptr_t)img;
+            int known = 0;
+            for (int s = 0; s < nseen; ++s) if (seen[s] == key) known = 1;
+            if (!known && nseen < 8) {
+                seen[nseen++] = key;
+                LOGGL("sample-while-bound stage %u %ux%u bb %d screen %d bound %d ms %u layout %d pass_samples %u",
+                    stage, img->width, img->height, img->is_backbuffer, img->screen_sized, sample_resolved ? 1 : 0,
+                    pass_samples, 0, pass_samples);
+            }
+        }
+        if (sample_resolved) {
+            if (!ms_finished) { finish_ms_target(); ms_finished = 1; }
+            bind_unit_texture(unit, g->target, g->name);
+            GLuint sampler = sampler_for(d->dev->st.ss[stage], img->levels, s2r_stage_first_level(d, stage, img->levels));
+            if (G.sampler_unit[unit] != sampler) { glBindSampler(unit, sampler); G.sampler_unit[unit] = sampler; }
+            continue;
+        }
         if (!g || !g->name || g->target != want || bound) {
             bind_unit_texture(unit, want, G.dummy[want_kind > 2 ? 0 : want_kind]);
             continue;
@@ -1688,7 +1874,8 @@ static void apply_raster(s2r_device *d, int has_depth)
     memcpy(&key[n++], &d->dev->st.viewport_z[0], 4); memcpy(&key[n++], &d->dev->st.viewport_z[1], 4);
     memcpy(&key[n], scissor, 16); n += 4;
     key[n++] = G.cur_fbo;
-    memcpy(&key[n++], &G.target_scale, 4);
+    float raster_scale = G.target_scale * (d->dev->ui_scale > 0.0f ? d->dev->ui_scale : 1.0f);
+    memcpy(&key[n++], &raster_scale, 4);
     key[n++] = G.target_colors;
     if (G.raster_valid && !memcmp(key, G.raster_cache, n * 4)) return;
     memcpy(G.raster_cache, key, n * 4);
@@ -1742,7 +1929,7 @@ static void apply_raster(s2r_device *d, int has_depth)
         glPolygonOffset(slope, bias * 16777215.0f);
     } else glDisable(GL_POLYGON_OFFSET_FILL);
     /* Direct3D pixels in the target's stored pixels (the render scale), edges scaled alike */
-    float k = G.target_scale;
+    float k = raster_scale;
     int32_t vx = s2r_scaled((int32_t)viewport[0], k), vy = s2r_scaled((int32_t)viewport[1], k);
     glViewport(vx, vy, s2r_scaled((int32_t)(viewport[0] + viewport[2]), k) - vx,
         s2r_scaled((int32_t)(viewport[1] + viewport[3]), k) - vy);
@@ -1821,6 +2008,7 @@ static void gl_fill(s2r_device *d, const s2r_target *dst, const uint32_t *rect, 
 {
     (void)d;
     own_thread();
+    if (s2r_tilesafe) glFinish();
     uint32_t w, h;
     GLuint fbo = target_fbo(dst, &w, &h);
     if (G.cur_fbo != fbo) { glBindFramebuffer(GL_FRAMEBUFFER, fbo); G.cur_fbo = fbo; }
@@ -1830,6 +2018,7 @@ static void gl_fill(s2r_device *d, const s2r_target *dst, const uint32_t *rect, 
     int32_t r[4] = { s2r_scaled((int32_t)rect[0], k), s2r_scaled((int32_t)rect[1], k), s2r_scaled((int32_t)rect[2], k),
                      s2r_scaled((int32_t)rect[3], k) };
     clear_rects(1, r, 1, color, 1.0f, 0, 1, 0);
+    if (s2r_tilesafe) glFinish();
     G.raster_valid = 0;
 }
 
@@ -1993,19 +2182,69 @@ static void gl_draw(s2r_device *d, const s2r_draw *draw)
 }
 
 /* ------------------------------------------------------------- copies */
+/* Keep writes to a bound target in its framebuffer. Some tilers defer a framebuffer's
+ * clear until its pass is resolved, overwriting newer writes through an alias FBO (the
+ * legacy d3d9_gl.c StretchRect workaround for Mali-G76). Return 0 for an unbound target. */
+static GLuint blit_bound_target(s2r_device *d, const s2r_target *dst, int *slot, gl_fbo_key *restore)
+{
+    s2r_target colors[4], depth;
+    int count = s2r_targets(d, colors, &depth);
+    gl_tex *t = (gl_tex *)dst->img->backend;
+    *slot = -1;
+    if (t->depth) {
+        if (depth.img != dst->img) return 0;
+        *slot = 4;
+    } else for (int i = 0; i < count; ++i) {
+        if (colors[i].img == dst->img && colors[i].level == dst->level && colors[i].face == dst->face) {
+            *slot = i;
+            break;
+        }
+    }
+    if (*slot < 0) return 0;
+    bind_targets(d);
+    for (int i = 0; i < G.fbo_count; ++i) {
+        if (G.fbos[i].fbo != G.cur_fbo) continue;
+        const gl_fbo_key *k = &G.fbos[i].key;
+        if (k->samples) {
+            /* A single-sample copy cannot write a multisample framebuffer. End/resolve
+             * the old pass before writing through its single-sample alias. */
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            G.cur_fbo = (GLuint)-1;
+            glFinish();
+            return 0;
+        }
+        if ((*slot == 4 && k->depth_rb != t->rb) || (*slot < 4 && k->color[*slot] != t->name)) return 0;
+        *restore = *k;
+        /* Protect this name against the following source lookup's one possible eviction. */
+        return fbo_for(restore, NULL);
+    }
+    return 0;
+}
+
 static int gl_blit(s2r_device *d, const s2r_target *src, const uint32_t *sr, const s2r_target *dst, const uint32_t *dr, int linear)
 {
-    (void)d;
     own_thread();
     gl_tex *s = (gl_tex *)src->img->backend, *t = (gl_tex *)dst->img->backend;
     if (!s || !t || s->compressed || t->compressed || s->depth != t->depth) return 0;
+    /* Same-surface stretching is unsupported by D3D9; overlapping GL blits are undefined.
+     * Preserve legal non-overlapping copies, and make an exact self-copy a no-op. */
+    if (s == t && src->level == dst->level && src->face == dst->face) {
+        if (!memcmp(sr, dr, 4 * sizeof *sr)) return 1;
+        int stretch = sr[2] - sr[0] != dr[2] - dr[0] || sr[3] - sr[1] != dr[3] - dr[1];
+        int overlap = sr[0] < dr[2] && dr[0] < sr[2] && sr[1] < dr[3] && dr[1] < sr[3];
+        if (stretch || overlap) return 0;
+    }
     uint32_t w, h;
+    int bound_slot;
+    gl_fbo_key restore;
+    GLuint bound = blit_bound_target(d, dst, &bound_slot, &restore);
     gl_fbo_key zk;
     memset(&zk, 0, sizeof zk);
     zk.depth_rb = s->rb;
     GLuint sf = s->depth ? fbo_for(&zk, NULL) : target_fbo(src, &w, &h);
     zk.depth_rb = t->rb;
-    GLuint tf = t->depth ? fbo_for(&zk, NULL) : target_fbo(dst, &w, &h);
+    GLuint tf = bound ? bound : t->depth ? fbo_for(&zk, NULL) : target_fbo(dst, &w, &h);
+    if (s2r_tilesafe) glFinish();
     glBindFramebuffer(GL_READ_FRAMEBUFFER, sf);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, tf);
     GLenum ss = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
@@ -2024,6 +2263,14 @@ static int gl_blit(s2r_device *d, const s2r_target *src, const uint32_t *sr, con
         return 0;
     }
     glDisable(GL_SCISSOR_TEST);
+    /* StretchRect ignores write masks; keep that true on drivers applying them to blits. */
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE); glStencilMask(0xFF);
+    if (bound && !t->depth) {
+        GLenum draws[4] = { GL_NONE, GL_NONE, GL_NONE, GL_NONE };
+        draws[bound_slot] = GL_COLOR_ATTACHMENT0 + (GLenum)bound_slot;
+        glDrawBuffers(bound_slot + 1, draws);
+    }
     /* rects in each image's stored pixels (the render scale) */
     float ks = s2r_scale_of(src->img), kd = s2r_scale_of(dst->img);
     GLint a[4], b[4];
@@ -2032,9 +2279,19 @@ static int gl_blit(s2r_device *d, const s2r_target *src, const uint32_t *sr, con
     glBlitFramebuffer(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
         s->depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_COLOR_BUFFER_BIT,
         s->depth || same || !linear ? GL_NEAREST : GL_LINEAR);
+    if (bound && !t->depth) {
+        GLenum draws[4] = { GL_NONE, GL_NONE, GL_NONE, GL_NONE };
+        GLsizei count = 1;
+        for (int i = 0; i < 4; ++i) if (restore.color[i]) {
+            draws[i] = GL_COLOR_ATTACHMENT0 + (GLenum)i;
+            count = i + 1;
+        }
+        glDrawBuffers(count, draws);
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     G.cur_fbo = (GLuint)-1;
     G.raster_valid = 0;
+    if (s2r_tilesafe) glFinish();
     gl_check("StretchRect");
     return 1;
 }
@@ -2047,6 +2304,7 @@ static int gl_image_read(s2r_device *d, s2r_image *img, uint32_t face, uint32_t 
     own_thread();
     GLenum target = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D;
     if (t->target == GL_TEXTURE_3D) return 0;
+    if (s2r_tilesafe) glFinish();
     glBindFramebuffer(GL_FRAMEBUFFER, G.read_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->name, (GLint)level);
     int ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
@@ -2222,6 +2480,7 @@ static GLuint filter_program(int which)
 
 static GLuint run_filters(GLuint input, const int *passes, int count, uint32_t w, uint32_t h)
 {
+    int initialize = 0;
     if (G.filter_w != w || G.filter_h != h || !G.filter_tex[0]) {
         for (int i = 0; i < 2; ++i) {
             if (G.filter_tex[i]) { forget_texture(G.filter_tex[i], 0); glDeleteTextures(1, &G.filter_tex[i]); }
@@ -2231,6 +2490,7 @@ static GLuint run_filters(GLuint input, const int *passes, int count, uint32_t w
             glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, (GLsizei)w, (GLsizei)h);
         }
         G.filter_w = w; G.filter_h = h;
+        initialize = 1;
         LOGGL("present filters at %ux%u", w, h);
     }
     if (!G.filter_fbo) glGenFramebuffers(1, &G.filter_fbo);
@@ -2255,6 +2515,10 @@ static GLuint run_filters(GLuint input, const int *passes, int count, uint32_t w
         GLuint out = G.filter_tex[i & 1];
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out, 0);
         glViewport(0, 0, (GLsizei)w, (GLsizei)h);
+        if (s2r_tilesafe && initialize && i < 2) {
+            glClearColor(0, 0, 0, 0);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
         bind_unit_texture(31, GL_TEXTURE_2D, source);
         glBindSampler(31, G.filter_sampler);
         G.sampler_unit[31] = G.filter_sampler;
@@ -2263,6 +2527,7 @@ static GLuint run_filters(GLuint input, const int *passes, int count, uint32_t w
         glUniform1i(G.filter_image_loc[passes[i]], 31);
         glUniform4f(G.filter_param_loc[passes[i]], (float)w, (float)h, fsr1_rcas_sharpness(), 0.0f);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (s2r_tilesafe) glFinish();
         source = result = out;
     }
     glBindVertexArray(G.vao);
@@ -2307,18 +2572,9 @@ static void gl_present(s2r_device *d)
     memset(&fk, 0, sizeof fk);
     fk.color[0] = bb->name; fk.ctarget[0] = GL_TEXTURE_2D;
     GLuint src = fbo_for(&fk, NULL);
-    /* depth is not needed after the frame: tilers skip writing it back */
-    s2r_image *zimg = d->dev->auto_depth ? s2r_surface_image(d->dev->auto_depth) : NULL;
-    gl_tex *zt = zimg ? (gl_tex *)zimg->backend : NULL;
-    if (zt && zt->rb) {
-        fk.depth_rb = zt->ms_rb && G.msaa_samples ? zt->ms_rb : zt->rb;
-        fk.samples = zt->ms_rb && G.msaa_samples && shown->screen_sized ? G.msaa_samples : 0;
-        if (fk.depth_rb == zt->ms_rb && !fk.samples) fk.depth_rb = zt->rb;
-        GLuint with_depth = fbo_for(&fk, NULL);
-        glBindFramebuffer(GL_FRAMEBUFFER, with_depth);
-        const GLenum discard = GL_DEPTH_STENCIL_ATTACHMENT;
-        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &discard);
-    }
+    /* Present does not end a D3D depth surface's lifetime. In particular a paused frame
+     * or a later target switch can reuse it without a Clear: preserve its tile contents. */
+    if (s2r_tilesafe) glFinish();
     /* The frame's GPU time covers the game's passes: the query begins at the frame's first pass
        (bind_targets) and ends here, before the window's. Begun right after eglSwapBuffers and
        ended after the window pass (d3d9_gl.c's placement, fine in that layer), it made the
@@ -2353,6 +2609,7 @@ static void gl_present(s2r_device *d)
     if (!shader_present(image, image_w, image_h, x, y, w, h))
         glBlitFramebuffer(0, 0, (GLint)image_w, (GLint)image_h, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT,
             (uint32_t)w == image_w && (uint32_t)h == image_h ? GL_NEAREST : GL_LINEAR);
+    if (s2r_tilesafe) glFinish();
     if (G.swap_applied != 1) { eglSwapInterval(G.display, 1); G.swap_applied = 1; }
     frames_close();
     s2r_pace();

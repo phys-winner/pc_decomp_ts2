@@ -169,10 +169,10 @@ static uint32_t dimensions[2], original_width, original_height;
 static int void_vm_readable(uint32_t addr, unsigned size){return addr==0xA10FB340u && size==8;}
 static void sub_A0B429B0_lifted(void){dimensions[0]=original_width;dimensions[1]=original_height;}
 ''' + function(settings, 'int s2_ui_layout_set(void)') + '\n' + function(settings, 'void sub_A0B429B0(void)\n') + '''
-''' + next(line for line in settings.splitlines() if line.startswith('static int clamp(')) + '''
-static int parse(void){int render_msaa;
+''' + function(settings, 'static const char *xml_property_value(') + '\n' + function(settings, 'static int xml_value(') + '\n' + next(line for line in settings.splitlines() if line.startswith('static int clamp(')) + '''
+static int parse(void){const char *text=NULL;int render_msaa=0;
 ''' + msaa + '''return render_msaa;}
-static int parse_cap(int initial,int *saved){int fps_limit=initial,saved_fps=initial;
+static int parse_cap(int initial,int *saved){const char *text=NULL;int fps_limit=initial,saved_fps=initial;
 const char *fps_override=getenv("S2_FPS_LIMIT");
 ''' + cap + override + '''
 *saved=saved_fps;return fps_limit;}

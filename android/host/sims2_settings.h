@@ -25,7 +25,7 @@ void s2_load_present(uint64_t work_ns);
 const char *s2_neighborhood_failure_info(void);
 int s2_loading_animations(void);
 void s2_fit_scene_attached(void);
-enum { S2_UI_SCALE = 1, S2_UI_CAS_PAN = 2, S2_UI_TEXT_READ = 3, S2_UI_TEXT_WRITE = 4, S2_UI_CAMERA = 5, S2_UI_CATALOG = 6, S2_UI_CHEAT = 7, S2_UI_CLEAR_CATALOG = 8 };
+enum { S2_UI_SCALE = 1, S2_UI_CAS_PAN = 2, S2_UI_TEXT_READ = 3, S2_UI_TEXT_WRITE = 4, S2_UI_CAMERA = 5, S2_UI_CATALOG = 6, S2_UI_CHEAT = 7, S2_UI_CLEAR_CATALOG = 8, S2_UI_CS_TARGETS = 9 };
 /* Explicit gesture settings; queued on the existing owner-thread input fence. */
 int s2_touch_ui_command(unsigned kind, uint32_t value);
 int s2_touch_camera(float dx, float dy, float radians, float zoom, float pitch);
@@ -50,6 +50,9 @@ uint32_t s2_catalog_clear_request(void);
 int s2_catalog_clear_owner(uint32_t serial);
 int s2_ui_scale_apply(int scale);
 void s2_touch_reset_cas_pan(void);
+int s2_cas_view_center(int cs, float *fraction, int *width, int *height);
+uint32_t s2_cas_view_editor(int cs);
+void s2_cas_center_enable(int enabled);
 int s2_touch_text_editable(uint32_t window);
 int s2_touch_text_read(int x, int y, uint8_t value[513], unsigned *length);
 uint64_t s2_touch_text_replace(const uint8_t *value, unsigned length);
@@ -58,12 +61,15 @@ void s2_touch_cancel_text(void);
 void s2_touch_text_pump(uint32_t manager);
 void s2_touch_text_owner(unsigned kind, unsigned serial, uint32_t manager);
 uint32_t s2_touch_owner_manager(void); /* Legacy offsets only */
+uint32_t s2_touch_cs_owner_manager(void); /* CS owner, no capture or modal */
+int s2_touch_time_index(void); /* owner only; edition-specific original simulator */
 #ifdef VOID_HAS_CASTAWAY
 typedef struct {
     uint32_t root, modal, depth, hwnd, userdata, lifetime, layout, width, height;
     struct { uint32_t window, origin[2], rect[4]; } path[32];
 } s2_cs_text_scope;
 int s2_touch_cs_text_editable(uint32_t window);
+int s2_touch_cs_ui_pick(int x, int y, uint64_t *point);
 uint32_t s2_touch_cs_text_field(uint32_t manager, int x, int y, s2_cs_text_scope *scope, int read);
 uint32_t void_cs_text_window(uint32_t *userdata, int idle);
 unsigned s2_touch_cs_text_click(uint32_t hwnd, uint32_t msg, uint32_t point);
@@ -93,6 +99,10 @@ void s2_touch_input_context(unsigned flags);
 int s2_touch_tool(void);
 /* Opaque observed identity in the high word, category in the low word; 0 unavailable. */
 uint64_t s2_touch_tool_token(void);
+/* Shared sample: a new tool pointer or vtable bumps the generation, and a new
+ * held object bumps it again. kind 0 clears. Height 0, cost -1 and fill 0 are
+ * the Castaway values (no height, price or fill painter). */
+void s2_touch_publish_sample(uint32_t tool, uint32_t vt, uint32_t object, int kind, int height, int cost, int fill);
 void s2_touch_reset_camera(void);
 void s2_touch_request_pick(int x, int y);
 /* Low two bits: 2 scene, 1 UI, 0 unavailable;4 slider,8 scrollable,16 text,
@@ -125,6 +135,7 @@ uint64_t s2_touch_slider_status(unsigned serial);
 /* Explicit object rotation shares the existing command receipt; no purchase/save assertion. */
 unsigned s2_touch_layout_epoch(void);
 uint64_t s2_touch_swipe_feedback(void);
+void s2_touch_swipe_publish(uint32_t id, unsigned family, unsigned position, unsigned count, unsigned epoch);
 void s2_touch_note_floor_button(void);
 int s2_touch_floor_button_used(void);
 uint64_t s2_touch_rotate_object(int x, int y, uint64_t tool, unsigned context, uint64_t size, unsigned epoch, int direction);

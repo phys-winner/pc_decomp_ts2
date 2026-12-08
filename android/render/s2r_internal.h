@@ -257,6 +257,7 @@ struct s2r_device {
     uint64_t gpu_ns, gpu_frames;           /* GPU time the backend measured (GL timer queries, Vulkan timestamps) */
     uint64_t upload_bytes;            /* all of them; and of those: */
     uint64_t upload_texture, upload_stream;   /* texture levels, draws' vertices and indices */
+    uint64_t upload_texture_calls;            /* writes, separately from their byte volume */
     uint64_t program_links, program_link_ns;  /* programs the backend compiled and linked (not from a cache) */
     uint64_t async_links, async_link_ns;      /* of them, by background linkers (totals, read at present) */
     uint32_t frame_skipped;                   /* draws left out of this frame: their program was still linking */
@@ -351,6 +352,7 @@ char *s2r_ui_filter_source(const char *src);
 /* The launcher's UI FSR 1 and MSAA (sims2_settings.c), for the backends. */
 int s2r_ui_fsr(void);
 int s2r_msaa_samples(void);
+extern int s2r_tilesafe; /* debug.sims2.tilesafe=1, fixed for the renderer's lifetime */
 /* The render scale's targets: the stored size changed (contents lost, as after a reset). */
 void s2r_scale_follow(s2r_device *d);
 

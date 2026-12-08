@@ -5,6 +5,32 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+/* Only this regenerable cache may use package write-back. Saved games,
+ * arbitrary user packages and DBPF compaction files keep direct I/O. */
+static inline int void_readcache_cas_path(const char *path, const char *root)
+{
+    if (!path || !root || !*root) return 0;
+    while (*root && *path == *root) { ++path; ++root; }
+    if (*root || *path != '/') return 0;
+    ++path;
+    static const char *const relative[] = {
+        "Documents/EA Games/The Sims 2 Legacy/Thumbnails/CASThumbnails.package",
+        "Documents/EA Games/The Sims 2/Thumbnails/CASThumbnails.package",
+        "Documents/Electronic Arts/The Sims Castaway Stories/Thumbnails/CASThumbnails.package"
+    };
+    for (unsigned n = 0; n < sizeof relative / sizeof relative[0]; ++n) {
+        const char *a = path, *b = relative[n];
+        for (;;) {
+            unsigned x = (unsigned char)*a++, y = (unsigned char)*b++;
+            if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
+            if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
+            if (x != y) break;
+            if (!x) return 1;
+        }
+    }
+    return 0;
+}
+
 uint64_t void_readcache_key(const char *host_path);
 /* Bytes read at `offset`, -1 with errno, -2 when the cache does not take
  * this read (the caller reads the file itself), or -3 when `fd` is -1 (a

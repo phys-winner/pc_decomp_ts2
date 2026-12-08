@@ -3,6 +3,7 @@
  * Android layer feeds (cursor position, key states). */
 #define _GNU_SOURCE
 #include "host.h"
+#include "sims2_pie_timing.h"
 #include <wctype.h>
 #include "input.h"
 #ifdef VOID_HAS_CASTAWAY
@@ -11,6 +12,7 @@
 #include "sims2_settings.h"
 #include <strings.h>
 #include <time.h>
+#include <stdatomic.h>
 
 #define U32 "user32.dll"
 
@@ -349,6 +351,10 @@ void void_cs_drag_clear(unsigned id, unsigned mk)
     pthread_mutex_unlock(&user_lock);
 }
 
+/* Owner-thread serial for actual fenced point packets, not guest replays. */
+static _Atomic uint64_t cs_point_sequence;
+uint64_t void_cs_point_sequence(void) { return atomic_load(&cs_point_sequence); }
+
 int void_cs_queue_point(unsigned serial, int x, int y, int detents)
 {
     if (!void_cs_input_window()) return 0;
@@ -356,23 +362,34 @@ int void_cs_queue_point(unsigned serial, int x, int y, int detents)
     int sx = x + w->x, sy = y + w->y;
     int px = detents ? sx : x, py = detents ? sy : y;
     if (x < 0 || y < 0 || x >= w->w || y >= w->h || px != (int16_t)px || py != (int16_t)py) return 0;
+    extern int s2_touch_cs_point_shift(unsigned serial);
+    int shift = !detents && s2_touch_cs_point_shift(serial) ? 4 : 0;
+    qmsg_t move = {.hwnd = w->hwnd, .msg = 0x0200u, .wparam = (uint32_t)shift,
+        .lparam = (uint32_t)(uint16_t)py << 16 | (uint16_t)px,
+        .time = void_tick_ms(), .x = sx, .y = sy, .host_mouse = 1};
     qmsg_t first = {.hwnd = w->hwnd, .msg = detents ? 0x020Au : 0x0201u,
-        .wparam = detents ? (uint32_t)(uint16_t)(120 * detents) << 16 : 1u,
+        .wparam = detents ? (uint32_t)(uint16_t)(120 * detents) << 16 : 1u | (uint32_t)shift,
         .lparam = (uint32_t)(uint16_t)py << 16 | (uint16_t)px,
         .time = void_tick_ms(), .x = sx, .y = sy, .point_serial = serial};
     qmsg_t up = first;
     up.msg = 0x0202u;
-    up.wparam = 0;
+    up.wparam = (uint32_t)shift;
     pthread_mutex_lock(&user_lock);
     queue_t *q = queue_for(w->thread);
-    int count = detents ? 1 : 2;
+    /* A click with no preceding move leaves the hand tool on the old hover,
+     * so a Sim mesh answers "no actions". Wheel ticks are not clicks. */
+    int count = detents ? 1 : 3;
     int ok = q && !q->mouse_keys && q->count <= 1023 - count;
     if (ok) {
+        atomic_fetch_add(&cs_point_sequence, 1);
         /* Expand the just-dispatched FIFO marker, not the tail of a later
-         * producer batch. Reserve both click packets before exposing down. */
+         * producer batch. Reserve the click packets before exposing them. */
         q->head = (q->head + 1024 - count) % 1024;
-        q->items[q->head] = first;
-        if (!detents) q->items[(q->head + 1) % 1024] = up;
+        if (!detents) {
+            q->items[q->head] = move;
+            q->items[(q->head + 1) % 1024] = first;
+            q->items[(q->head + 2) % 1024] = up;
+        } else q->items[q->head] = first;
         q->count += count;
     }
     pthread_mutex_unlock(&user_lock);
@@ -509,6 +526,8 @@ static void store_msg(uint32_t va, const qmsg_t *m)
  * thread's also ends a closed fit's linger (sims2_settings.c). */
 int void_is_main_guest_thread(void);
 void s2_preview_tick(void);
+void s2_preview_input_pending(void);
+int s2_preview_pending(void);
 static void pump_host_input(void)
 {
 #ifdef VOID_HAS_CASTAWAY
@@ -533,7 +552,23 @@ static void pump_host_input(void)
 #endif
     if (void_is_main_guest_thread()) {
         s2_fit_tick();
-        s2_preview_tick();
+        if (!s2_preview_pending()) return;
+        /* Input has been posted above, but has not reached DispatchMessage
+         * yet. Never put a synchronous thumbnail ahead of those messages. */
+        pthread_mutex_lock(&user_lock);
+        queue_t *q = queue_for(void_thread_id());
+        int input_pending = 0;
+        if (q) for (int i = 0; i < q->count; ++i) {
+            uint32_t msg = q->items[(q->head + i) % 1024].msg;
+            if ((msg >= 0x100 && msg <= 0x109) || (msg >= 0x200 && msg <= 0x20E) ||
+                msg == VOID_TOUCH_QUERY_MESSAGE) {
+                input_pending = 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&user_lock);
+        if (input_pending || void_input_active()) s2_preview_input_pending();
+        else s2_preview_tick();
     }
 }
 
@@ -696,6 +731,14 @@ static uint32_t send_message_owned(uint32_t hwnd, uint32_t msg, uint32_t wparam,
     s2_cs_drag_wnd(previous_drag);
     if (click) s2_touch_cs_text_clicked(click);
 #endif
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway() && ui_scale_resize_active) {
+        /* Windows invalidates the client area after a size change. Run the
+         * paint only after the reset callback has unwound to its owner pump. */
+        void_post_message(hwnd, WM_PAINT, 0, 0);
+        void_log("[resize] Castaway live UI resize queued repaint");
+    }
+#endif
     ui_scale_resize_active = previous_resize;
     if (hwnd == main_window && msg == WM_SIZE) {
         void_log("[resize] %ux%u handled in %.0f ms", lparam & 0xFFFFu, lparam >> 16,
@@ -719,8 +762,22 @@ uint32_t void_send_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_
 WINAPI_EXPORT(U32, SendMessageA, 4) { return send_message(ARG(0), ARG(1), ARG(2), ARG(3)); }
 WINAPI_EXPORT(U32, SendMessageW, 4) { return send_message(ARG(0), ARG(1), ARG(2), ARG(3)); }
 
+/* CS point packets stay idle (no vk_down). Shift is visible only while the
+ * queued click is inside the guest window procedure. */
+static int cs_shift_depth;
+
 static uint32_t dispatch_message(uint32_t m)
 {
+    /* CAS is not in the deferred family queue: track its dispatched input too,
+     * so its first updated UI frame precedes optional thumbnail work. */
+    uint32_t input_msg = MEM32(m + 4);
+#ifdef VOID_HAS_CASTAWAY
+    if (input_msg == 0x0201u || input_msg == 0x0202u || input_msg == VOID_TOUCH_QUERY_MESSAGE)
+        S2_PIE_TIMING("dispatch", input_msg);
+#endif
+    if ((input_msg >= 0x100u && input_msg <= 0x109u) ||
+        (input_msg >= 0x200u && input_msg <= 0x20Eu) || input_msg == VOID_TOUCH_QUERY_MESSAGE)
+        s2_preview_input_pending();
 #ifdef VOID_HAS_CASTAWAY
     if (s2_is_castaway()) {
         if (drag_receipt.address == m) {
@@ -766,8 +823,14 @@ static uint32_t dispatch_message(uint32_t m)
     }
     if (!MEM32(m)) return 0;
 #ifdef VOID_HAS_CASTAWAY
-    if (s2_is_castaway() && message_depth == modal_message_depth)
-        return send_message_owned(MEM32(m), MEM32(m + 4), MEM32(m + 8), MEM32(m + 12), 0, 1);
+    if (s2_is_castaway() && message_depth == modal_message_depth) {
+        uint32_t msg = MEM32(m + 4), wp = MEM32(m + 8);
+        int shift = (msg == 0x0201u || msg == 0x0202u) && (wp & 4u);
+        if (shift) ++cs_shift_depth;
+        uint32_t result = send_message_owned(MEM32(m), msg, wp, MEM32(m + 12), 0, 1);
+        if (shift) --cs_shift_depth;
+        return result;
+    }
 #endif
     return send_message(MEM32(m), MEM32(m + 4), MEM32(m + 8), MEM32(m + 12));
 }
@@ -1191,6 +1254,7 @@ WINAPI_EXPORT(U32, SetCursor, 1) { return 0x00020001u; }
 WINAPI_EXPORT(U32, GetKeyState, 1)
 {
     uint32_t vk = ARG(0) & 0xFFu;
+    if ((vk == 0x10 || vk == 0xA0 || vk == 0xA1) && cs_shift_depth) return 0xFFFF8000u;
 #ifdef VOID_HAS_CASTAWAY
     uint32_t mk = vk == 1 ? 1u : vk == 2 ? 2u : vk == 4 ? 0x10u : 0;
     if (mk && s2_is_castaway()) {
@@ -1203,7 +1267,12 @@ WINAPI_EXPORT(U32, GetKeyState, 1)
 #endif
     return (uint32_t)(int32_t)void_input_key_state(vk);
 }
-WINAPI_EXPORT(U32, GetAsyncKeyState, 1) { return (uint32_t)(int32_t)void_input_key_state(ARG(0) & 0xFF); }
+WINAPI_EXPORT(U32, GetAsyncKeyState, 1)
+{
+    uint32_t vk = ARG(0) & 0xFFu;
+    if ((vk == 0x10 || vk == 0xA0 || vk == 0xA1) && cs_shift_depth) return 0xFFFF8000u;
+    return (uint32_t)(int32_t)void_input_key_state(vk);
+}
 WINAPI_EXPORT(U32, LoadCursorA, 2) { return 0x00020001u + (ARG(1) & 0xFFu); }
 WINAPI_EXPORT(U32, LoadCursorW, 2) { return 0x00020001u + (ARG(1) & 0xFFu); }
 WINAPI_EXPORT(U32, LoadIconW, 2) { return 0x00030001u + (ARG(1) & 0xFFu); }

@@ -57,6 +57,7 @@ static uint32_t void_call_guest_this(uint32_t va,uint32_t self,int n,const uint3
 static const char *touch_type(uint32_t w){return MEM32(w)==0xA0E53EECu?".?AVcGZWinBtn@@":"";}
 static unsigned touch_widget(uint32_t w){return w==0x2800?fixture_flags:0;}
 static int fixture_world_x;
+static int fixture_release_scene;
 static uint32_t fixture_mouse_pick;
 static uint32_t s2_ui_mouse_pick(uint32_t root,int x,int y){assert(root==0x1000);(void)x;(void)y;return fixture_mouse_pick;}
 static uint32_t s2_ui_pick(uint32_t root,int x,int y){
@@ -74,6 +75,11 @@ static void void_input_mouse_wheel(int delta){wheels+=delta;}
 static int touch_catalog_apply(int x,int y,int amount,int info,unsigned c,uint64_t s,unsigned e){
  assert(x==400&&y==500&&amount==2&&!info&&touch_layout_matches(c,s,e));++pages;return 1;
 }
+/* Original guest picking stays at the existing fixture boundary. */
+static uint32_t touch_guest_pick(uint32_t root,int x,int y,unsigned slot,int logical){
+ if(root==scene_window){assert(slot==0xC0&&!logical);return fixture_release_scene&&x>=fixture_world_x?scene_window:0;}
+ (void)logical;return slot==0xC0?s2_ui_mouse_pick(root,x,y):s2_ui_pick(root,x,y);
+}
 '''
 CHECK = r'''
 static void window(uint32_t w,uint32_t parent,int l,int t,int r,int b){
@@ -88,6 +94,13 @@ static void reset(void){
  MEM32(0x1054)=0x4000;MEM32(0x4000)=0x4010;MEM32(0x4010)=0x4020;
  MEM32(0x4020)=0x4030;MEM32(0x4028)=0x2000;MEM32(0x4030)=0x4010;MEM32(0x4038)=0x2400;
  MEM32(0x1000)=0x5000;
+}
+static void release_scene(void){
+ window(scene_window,0x1000,0,0,1300,600);
+ MEM32(0x1054)=0x4C00;MEM32(0x4C00)=0x4C10;MEM32(0x4C10)=0x4C20;
+ MEM32(0x4C20)=0x4C30;MEM32(0x4C28)=0x3000;
+ MEM32(0x4C30)=0x4C10;MEM32(0x4C38)=scene_window;
+ fixture_release_scene=1;fixture_world_x=0;
 }
 static void pie(void){
  window(0x3000,0x1000,0,0,500,500);MEM32(0x3000)=0xA0DDA24Cu;
@@ -179,16 +192,21 @@ int main(void){
  MEM32(0x3004)=0x900;assert(!touch_open_pie(0x800,0x1000));MEM32(0x3004)=0x800;
  MEM32(0x10E8)=0;assert(!touch_open_pie(0x800,0x1000));MEM32(0x10E8)=3;
  /* The dismissing click lands outside the menu grown by kCancelBoundary, nearest the finger, on screen. */
- reset();pie();MEM32(0x3100)=30;{int px=300,py=300;assert(touch_pie_outside(0x3000,0x1000,&px,&py)&&px==1069&&py==300&&px/2.0>530);
+ reset();pie();release_scene();MEM32(0x3100)=30;{int px=300,py=300;assert(touch_pie_outside(0x3000,0x1000,&px,&py)&&px==1069&&py==300&&px/2.0>530);
  px=1200;py=300;assert(touch_pie_outside(0x3000,0x1000,&px,&py)&&px==1200&&py==300);
  window(0x3000,0x1000,0,0,1300,600);MEM32(0x3000)=0xA0DDA24Cu;MEM32(0x3100)=30;px=300;py=300;assert(!touch_pie_outside(0x3000,0x1000,&px,&py));
  window(0x3000,0x1000,400,0,1300,600);MEM32(0x3000)=0xA0DDA24Cu;MEM32(0x3100)=30;px=900;py=300;assert(touch_pie_outside(0x3000,0x1000,&px,&py)&&px<=2*366&&py==300);
  MEM32(0x3100)=9999;px=900;assert(!touch_pie_outside(0x3000,0x1000,&px,&py));
  /* The release lands under the cursor: prefer the nearest point over the lot to HUD controls. */
- reset();pie();MEM32(0x3100)=30;fixture_world_x=1100;px=300;py=300;assert(touch_pie_outside(0x3000,0x1000,&px,&py)&&px==1149&&py==300);
+ reset();pie();release_scene();MEM32(0x3100)=30;fixture_world_x=1100;px=300;py=300;assert(touch_pie_outside(0x3000,0x1000,&px,&py)&&px==1149&&py==300);
  px=1200;py=300;assert(touch_pie_outside(0x3000,0x1000,&px,&py)&&px==1200&&py==300);
- fixture_world_x=2000;px=1200;py=300;assert(touch_pie_outside(0x3000,0x1000,&px,&py)&&px==1200&&py==300);
- px=300;py=300;assert(touch_pie_outside(0x3000,0x1000,&px,&py)&&px==1069&&py==300);fixture_world_x=0;}
+ fixture_world_x=2000;px=1200;py=300;assert(touch_pie_outside(0x3000,0x1000,&px,&py)&&px>=2000&&px<2340&&py>=269&&py<=300);
+ fixture_release_scene=0;px=300;py=300;
+ assert(!touch_pie_outside(0x3000,0x1000,&px,&py)&&px==300&&py==300);
+ fixture_release_scene=1;MEM32(scene_window+0xE8)|=0x200000;
+ assert(!touch_pie_outside(0x3000,0x1000,&px,&py)&&px==300&&py==300);
+ MEM32(scene_window+0xE8)=3;MEM32(scene_window+4)=0x900;
+ assert(!touch_pie_outside(0x3000,0x1000,&px,&py));fixture_world_x=0;}
  uint64_t size=(uint64_t)1080<<32|2340,owner=(uint64_t)0x1000<<32|0x2800;
  reset();fixture_pick=0x2800;assert(touch_fling_apply(400,500,2,128,size,3,owner)&&wheels==240&&warps==1);
  reset();fixture_pick=0x2400;MEM32(0x24E8)|=0x200000;fixture_mouse_pick=0x2800;
@@ -204,7 +222,7 @@ int main(void){
   assert(!touch_fling_apply(400,500,2,128,size,3,owner)&&!wheels&&!pages);
  }
  for(unsigned n=1;n<=3;++n){reset();fixture_pick=0x2800;reenter=n;assert(!touch_fling_apply(400,500,2,128,size,3,owner)&&!wheels);}
- puts("PASS production touch UX: expanded 48dp geometry, nearest/direct priority, scale/visibility/occlusion/tree bounds; open-pie item hits by the menu's own A05C929E test (part, row, near miss, overlapping rows, unhittable labels, parent conversion) and dismissal outside the cancel rectangle, over the lot when possible; pinned inertia rejects replacement windows, tabs, sliders, captures and stale/reentrant owners");
+ puts("PASS production touch UX: expanded 48dp geometry, nearest/direct priority, scale/visibility/occlusion/tree bounds; open-pie item hits by the menu's own A05C929E test (part, row, near miss, overlapping rows, unhittable labels, parent conversion) and dismissal outside the cancel rectangle, over a qualified scene, refusing UI fallback; pinned inertia rejects replacement windows, tabs, sliders, captures and stale/reentrant owners");
  return 0;
 }
 '''
@@ -212,6 +230,6 @@ int main(void){
 if __name__ == '__main__':
     source=Path(__file__).resolve().parents[1].joinpath('android/host/sims2_touch.c').read_text(encoding='utf-8')
     actual='\n'.join(function(source,name) for name in ['static int touch_ui_button(', 'static int touch_live_hud_background(', 'static uint32_t touch_pie_owner(',
-        'static int touch_pie_item(', 'static uint32_t touch_pie_label(', 'static uint32_t touch_open_pie(', 'static int touch_pie_rect(', 'static int touch_pie_direct(', 'static int touch_pie_hits(', 'static void touch_window_center(', 'static int touch_pie_pick(', 'static int touch_pie_outside(',
-        'static uint32_t touch_input_pick(', 'static uint32_t touch_ui_target(', 'static int touch_fling_apply('])
+        'static int touch_pie_item(', 'static uint32_t touch_pie_label(', 'static uint32_t touch_open_pie(', 'static int touch_pie_rect(', 'static int touch_pie_direct(', 'static int touch_pie_hits(', 'static void touch_window_center(', 'static int touch_pie_pick(', 'static uint32_t touch_pie_release_hit(', 'static int touch_pie_outside(',
+        'static int touch_overlay_widget(', 'static uint32_t touch_pick_under_overlay(', 'static uint32_t touch_input_pick(', 'static uint32_t touch_ui_target(', 'int s2_touch_wheel_send(', 'static int touch_fling_apply('])
     compile_probe('touch-ux',PRELUDE+actual+CHECK,{})

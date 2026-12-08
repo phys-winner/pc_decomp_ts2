@@ -78,6 +78,17 @@ def load_catalog(module, image):
         rows = [{"address": f["address"], "size": f["size"]} for f in data["functions"]
                 if any(a <= f["address"] < b for a, b in code)]
         rows.sort(key=lambda r: r["address"])
+        # IDA's export is incomplete (analysis_complete is false). Entries added
+        # to the catalog for targets IDA never named — SecuROM ret-stubs and
+        # CAS vtable slots — must survive this rewrite.
+        if config.is_file():
+            have = {r["address"] for r in rows}
+            extra = [r for r in json.loads(config.read_text())
+                     if r["address"] not in have and any(a <= r["address"] < b for a, b in code)]
+            if extra:
+                rows.extend(extra)
+                rows.sort(key=lambda r: r["address"])
+                print(f"{module['name']}: kept {len(extra)} catalog entries absent from IDA", flush=True)
         config.write_text(json.dumps(rows, indent=0) + "\n")
         print(f"{module['name']}: catalog {len(rows)} IDA functions ({data['function_count']} total)", flush=True)
         return rows

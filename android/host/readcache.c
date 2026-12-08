@@ -456,7 +456,16 @@ static uint32_t loaded_len(rc_slot *s)
  * with the machine released (the caller holds it). */
 ssize_t void_readcache_pread(int fd, uint64_t key, void *out, size_t size, off_t offset)
 {
-    if (!key || size > 2 * RC_BLOCK || offset < 0 || !active()) return -2;
+    size_t limit = 2 * RC_BLOCK;
+    if (key && offset >= 0 && size > limit && size <= (1u << 20) && active()) {
+        pthread_mutex_lock(&rc_lock);
+        rc_file *pending = file_entry(key);
+        /* A freshly generated preview may be read before its async flush.
+         * Serve those bytes coherently instead of forcing the slow write here. */
+        if (pending && void_readcache_cas_path(pending->path, void_data_dir())) limit = 1u << 20;
+        pthread_mutex_unlock(&rc_lock);
+    }
+    if (!key || size > limit || offset < 0 || !active()) return -2;
     uint8_t *dst = (uint8_t *)out;
     size_t done = 0;
     uint8_t *buffer = NULL;
@@ -543,7 +552,10 @@ ssize_t void_readcache_pread(int fd, uint64_t key, void *out, size_t size, off_t
  * void_readcache_flush_key). */
 ssize_t void_readcache_pwrite(int fd, uint64_t key, const char *path, const void *in, size_t size, off_t offset)
 {
-    if (!key || !size || size > 2 * RC_BLOCK || offset < 0 || fd < 0 || !active()) return -2;
+    /* One serialized CAS preview exceeds the ordinary 64 KiB write limit.
+     * Keep its bounded payload in the same coherent cache as its index/header. */
+    size_t limit = void_readcache_cas_path(path, void_data_dir()) ? (1u << 20) : 2 * RC_BLOCK;
+    if (!key || !size || size > limit || offset < 0 || fd < 0 || !active()) return -2;
     const uint8_t *src = (const uint8_t *)in;
     size_t done = 0;
     pthread_mutex_lock(&rc_lock);

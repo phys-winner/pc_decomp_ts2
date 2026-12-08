@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 void void_files_std_init(void);
+int s2_cs_overlay_prepare(const char *images, const char *game);
 /* The activity's display size (android_main.c); the shell build has none. */
 __attribute__((weak)) void void_android_screen_size(int *w, int *h) { *w = 0; *h = 0; }
 extern const char *void_command_line;
@@ -135,7 +136,14 @@ int void_game_main(const char *game, const char *data, const char *images, int s
     char log_path[1024];
     snprintf(log_path, sizeof log_path, "%s/sims2.log", data);
     void_log_open(log_path);
-    void_log("[void] The Sims 2 ARM64 host: game=%s data=%s images=%s", game, data, images);
+#if defined(__aarch64__)
+    const char *host_abi = "ARM64";
+#elif defined(__arm__)
+    const char *host_abi = "ARMv7";
+#else
+    const char *host_abi = "unknown";
+#endif
+    void_log("[void] The Sims 2 %s host: game=%s data=%s images=%s", host_abi, game, data, images);
     void_log("[void] command line: %s", void_command_line);
     if (!s2_is_castaway()) s2_extender_init(data);
     void_stat_start();
@@ -144,6 +152,7 @@ int void_game_main(const char *game, const char *data, const char *images, int s
     void_dispatch_init();
     if (!void_files_init(game, data)) return 66;
     void_files_std_init();
+    if (s2_is_castaway() && !s2_cs_overlay_prepare(images, game)) return 66;
     char overlay[1100];
     snprintf(overlay, sizeof overlay, "%s/overlay", images);
     void_files_overlay(overlay);

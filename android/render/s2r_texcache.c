@@ -41,6 +41,7 @@ static void put_blocks(s2r_image *img, uint32_t level, uint32_t x, uint32_t y, u
     s2r_dev->be->image_upload(s2r_dev, img, 0, level, x, y, w, h, 1, blocks, pitch, pitch * s2r_gpu_rows(img, h));
     s2r_dev->upload_bytes += bytes;
     s2r_dev->upload_texture += bytes;
+    ++s2r_dev->upload_texture_calls;
 }
 
 int s2r_texcache_upload(d3d_texture *t, uint32_t face, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,

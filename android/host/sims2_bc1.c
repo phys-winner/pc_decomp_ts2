@@ -58,8 +58,9 @@ static inline float gf(uint32_t va) { float f; memcpy(&f, (const void *)ADDR(va)
  * stores the integer indefinite. */
 static inline int32_t chop_i32(double v)
 {
-    double t = trunc(v);
-    return t >= -2147483648.0 && t <= 2147483647.0 ? (int32_t)t : INT32_MIN;
+    /* The cast already truncates. Values just below INT_MIN would truncate
+     * to INT_MIN too, so rejecting that interval preserves the same bits. */
+    return v >= -2147483648.0 && v < 2147483648.0 ? (int32_t)v : INT32_MIN;
 }
 
 /* fild dword of an unsigned count: the original adds 2^32 to a negative one. */
@@ -283,7 +284,8 @@ static void diffuse_final(float err[16][4], int i, const diff_t *d)
 }
 
 /* EncodeBC1 (sub_A0084173) into out[8]. 0, or -1: encode with the lifted body. */
-static int encode_bc1(uint8_t out[8], const float px[16][4], int color_key, int dither)
+static int encode_bc1_luminance(uint8_t out[8], const float px[16][4], int color_key, int dither,
+                                const float lum[3], const float lum_inv[3])
 {
     uint32_t steps = 4;
     if (color_key) {
@@ -297,8 +299,6 @@ static int encode_bc1(uint8_t out[8], const float px[16][4], int color_key, int 
         }
         steps = keyed ? 3 : 4;
     }
-    const float lum[3] = { gf(LUM_VA), gf(LUM_VA + 4), gf(LUM_VA + 8) };
-    const float lum_inv[3] = { gf(LUM_INV_VA), gf(LUM_INV_VA + 4), gf(LUM_INV_VA + 8) };
     float err[16][4];
     memset(err, 0, sizeof err);
     float color[16][4];
@@ -426,7 +426,16 @@ static int encode_bc1(uint8_t out[8], const float px[16][4], int color_key, int 
     return 0;
 }
 
+/* Keep Base's direct encoder entry for the standalone speed probe. */
+static int encode_bc1(uint8_t out[8], const float px[16][4], int color_key, int dither)
+{
+    const float lum[3] = { gf(LUM_VA), gf(LUM_VA + 4), gf(LUM_VA + 8) };
+    const float lum_inv[3] = { gf(LUM_INV_VA), gf(LUM_INV_VA + 4), gf(LUM_INV_VA + 8) };
+    return encode_bc1_luminance(out, px, color_key, dither, lum, lum_inv);
+}
+
 static uint64_t bc1_native, bc1_lifted;
+#include "sims2_bc1_cache.h"
 static struct {
     float pixels[16][4], luminance[6];
     uint8_t block[8];
@@ -442,7 +451,7 @@ static int spans_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t bn)
 }
 
 void sub_A0084173_lifted(void);
-void sub_A0084173(void)
+static void bc1_encode_block(uint32_t encoder_va, void (*fallback)(void), uint32_t lum_va, uint32_t lum_inv_va)
 {
     uint32_t sp = g_esp, colors = g_eax;
     /* The original's frame: 0x2DC bytes of locals, three saved registers and
@@ -459,24 +468,44 @@ void sub_A0084173(void)
             if (!isfinite(px[i][k])) goto lifted;
     uint8_t block[8];
     float luminance[6];
-    memcpy(luminance,GPTR(LUM_VA),12);memcpy(luminance+3,GPTR(LUM_INV_VA),12);
+    memcpy(luminance,GPTR(lum_va),12);memcpy(luminance+3,GPTR(lum_inv_va),12);
     uint64_t fpcr = void_host_fpcr();
     /* Adjacent portrait blocks repeat the same background; reuse only an exact input. */
     if(bc1_last.valid && bc1_last.color_key==color_key && bc1_last.dither==dither && bc1_last.fpcr==fpcr &&
         !memcmp(px,bc1_last.pixels,sizeof px) && !memcmp(luminance,bc1_last.luminance,sizeof luminance)) {
         memcpy(block,bc1_last.block,8);++bc1_reused;
     } else {
-        if (encode_bc1(block, (const float (*)[4])px, color_key != 0, dither != 0)) goto lifted;
+        uint64_t status = bc1_memo_status();
+        bc1_memo_entry *entry = bc1_memo_slot((const float (*)[4])px);
+        if (bc1_memo_equal(entry, (const float (*)[4])px, luminance, color_key, dither, fpcr, status)) {
+            memcpy(block, entry->block, 8);
+            bc1_memo_status_set(entry->status_out);
+            ++bc1_memo_hits; ++bc1_reused;
+        } else {
+            ++bc1_memo_misses;
+            int result = encoder_va == 0xA0084173u
+                ? encode_bc1(block, (const float (*)[4])px, color_key != 0, dither != 0)
+                : encode_bc1_luminance(block, (const float (*)[4])px, color_key != 0, dither != 0,
+                                       luminance, luminance + 3);
+            if (result) goto lifted;
+            bc1_memo_store(entry, (const float (*)[4])px, luminance, block,
+                           color_key, dither, fpcr, status, bc1_memo_status());
+        }
         memcpy(bc1_last.pixels,px,sizeof px);memcpy(bc1_last.luminance,luminance,sizeof luminance);
         memcpy(bc1_last.block,block,8);bc1_last.color_key=color_key;bc1_last.dither=dither;bc1_last.fpcr=fpcr;bc1_last.valid=1;
     }
     uint32_t _flag_k, _flag_a, _flag_b, _cf;
-    RECOMP_ENTER(0xA0084173u);
+    RECOMP_ENTER(encoder_va);
     (void)_flag_k; (void)_flag_a; (void)_flag_b; (void)_cf;
     memcpy((void *)ADDR(out), block, 8);
     if (!bc1_native++) void_log("[bc1] D3DX BC1 blocks are encoded natively");
     g_eax = 0;                                    /* S_OK, after xor eax, eax */
-    g_ecx = out;
+    /* The two original early-outs bypass the final mov ecx,[ebp+8]. */
+    unsigned keyed = 0;
+    if (color_key) for (int i = 0; i < 16; ++i) keyed += px[i][3] < 0.5f;
+    g_ecx = keyed == 16 ? colors + 0x10Cu :
+        !keyed && block[0] == block[2] && block[1] == block[3]
+        ? (((uint32_t)block[0] | (uint32_t)block[1] << 8) >> 5) & 63u : out;
     g_flag_k = FK_TEST; g_flag_a = 0; g_flag_b = 0; g_flag_cf = 0;
     g_esp = sp + 16;                              /* ret 0Ch */
     return;
@@ -485,10 +514,48 @@ lifted:
     if (!(bc1_lifted & (bc1_lifted - 1)))
         void_log("[bc1] %llu blocks through the lifted encoder, %llu native", (unsigned long long)bc1_lifted,
                  (unsigned long long)bc1_native);
-    sub_A0084173_lifted();
+    fallback();
 }
 
+void sub_A0084173(void)
+{
+    bc1_encode_block(0xA0084173u, sub_A0084173_lifted, LUM_VA, LUM_INV_VA);
+}
+
+#ifdef VOID_HAS_CASTAWAY
+static int cs_bc1_enabled = 1;
+void s2_cs_bc1_enable(int enabled)
+{
+    cs_bc1_enabled = enabled != 0;
+    void_log("[cas-bc1] native=%d", cs_bc1_enabled);
+}
+
+void sub_00DC36F2_lifted(void);
+void sub_00DC36F2(void)
+{
+    /* CS's four x86 BC1 routines are instruction-identical to Base, with
+     * matching constants and this edition's own mutable luminance arrays.
+     * A non-sentinel return belongs to the CS continuation dispatcher. */
+    if (!cs_bc1_enabled || !void_vm_readable(g_esp, 4) || MEM32(g_esp) != RECOMP_RETADDR) {
+        if (!cs_bc1_enabled) ++bc1_lifted;
+        sub_00DC36F2_lifted();
+        return;
+    }
+    bc1_encode_block(0x00DC36F2u, sub_00DC36F2_lifted, 0x01407AB0u, 0x01407AC0u);
+}
+#endif
+
 void s2_bc1_stats(uint64_t *native, uint64_t *lifted)
+{
+    void_log("[bc1-cache] native=%llu adjacent=%llu memo=%llu miss=%llu",
+             (unsigned long long)bc1_native, (unsigned long long)(bc1_reused-bc1_memo_hits),
+             (unsigned long long)bc1_memo_hits, (unsigned long long)bc1_memo_misses);
+    *native = bc1_native;
+    *lifted = bc1_lifted;
+}
+
+/* Timing probes need counters without adding per-block diagnostic I/O. */
+void s2_bc1_counts(uint64_t *native, uint64_t *lifted)
 {
     *native = bc1_native;
     *lifted = bc1_lifted;

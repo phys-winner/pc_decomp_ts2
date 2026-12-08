@@ -138,6 +138,16 @@ public static void main(String[] args)throws Exception{
  NeighborhoodRecovery.save(state,base,profile,"N001");NeighborhoodRecovery.clear(activity);blocked(()->NeighborhoodRecovery.load(state,base));
  AlertDialog.Builder unavailable=new AlertDialog.Builder(activity,0);assert NeighborhoodRecovery.addAction(activity,unavailable)==null;++cases;
  assert read(other).equals("other town")&&read(sentinel).equals("player save");++cases;
+ File csState=new File(work,"cs-state");csState.mkdirs();
+ File csProfile=new File(base,"castaway-userdata-qa-recovery");
+ File csData=new File(csProfile,"Documents/Electronic Arts/The Sims Castaway Stories/Neighborhoods/N001/N001_Neighborhood.package");
+ write(csData,"cs town");
+ NeighborhoodRecovery.save(csState,base,csProfile,"N001");
+ NeighborhoodRecovery.Entry cs=NeighborhoodRecovery.load(csState,base);assert cs.file.equals(csData);++cases;
+ File csBackup=NeighborhoodRecovery.destination(cs,false);
+ NeighborhoodRecovery.move(csState,base,cs,false,csBackup);assert read(csBackup).equals("cs town");++cases;
+ blocked(()->NeighborhoodRecovery.save(csState,base,new File(base,"castaway-not-a-profile"),"N001"));
+ blocked(()->NeighborhoodRecovery.save(csState,base,new File(base,"userdata"),"N001"));
  try{
   File link=new File(root,"N003");Files.createSymbolicLink(link.toPath(),folder.toPath());
   blocked(()->NeighborhoodRecovery.save(state,base,profile,"N003"));

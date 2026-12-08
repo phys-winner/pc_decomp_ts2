@@ -13,7 +13,7 @@ devices saw, and everything after the bytecode happens here on the PC:
         `adb shell setprop debug.s2.shaderdump 1` fills with what the library
         lacks: <hash>.vs|ps (bytecode) and <hash>.ps.<types>.types (a ps_1_x
         sampler-type map the device needed), into generated/shaders/capture
-        (hashes are checked);
+        (hashes are checked). Castaway profiles use castaway-userdata[-qa-NAME];
     python -X utf8 -B tools/build_shaderlib.py build [--force]
         translates every shader once with tools/shaderlib/s2_shaderc.c
         (MojoShader plus android/render/s2r_translate.c, the code the
@@ -99,8 +99,8 @@ def dump_check(name, data):
 # ------------------------------------------------------------------ capture
 def capture(serial, profile):
     """<profile>/shaderdump of a device into generated/shaders/capture."""
-    if not re.fullmatch(r"userdata(-qa-[A-Za-z0-9_-]{1,64})?", profile):
-        raise SystemExit("PROFILE: userdata or userdata-qa-NAME")
+    if not re.fullmatch(r"(?:castaway-)?userdata(-qa-[A-Za-z0-9_-]{1,64})?", profile):
+        raise SystemExit("PROFILE: [castaway-]userdata or [castaway-]userdata-qa-NAME")
     remote = f"/sdcard/Sims2/{profile}/shaderdump"
     listing = subprocess.run([str(ADB), "-s", serial, "shell", f"ls {remote}"], capture_output=True, text=True)
     names = [n.strip() for n in listing.stdout.split() if DUMP_NAME.fullmatch(n.strip())]

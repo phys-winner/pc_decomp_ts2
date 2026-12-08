@@ -63,6 +63,7 @@ struct timespec { long long tv_sec,tv_nsec; };
 #define CLOCK_REALTIME 0
 #define CLOCK_MONOTONIC 1
 static int clock_gettime(int c,struct timespec *t) { (void)c;t->tv_sec=1;t->tv_nsec=990000000;return 0; }
+static uint64_t void_monotonic_ns(void) { struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000000ull+t.tv_nsec; }
 static unsigned lock_depth;
 static void pthread_mutex_lock(pthread_mutex_t *p) { (void)p; ++lock_depth; }
 static void pthread_mutex_unlock(pthread_mutex_t *p) { (void)p; --lock_depth; }
@@ -419,8 +420,8 @@ __declspec(dllexport) int tools(void) {
         ".?AVcTSUserToolNHoodEyedropper@@",".?AVcTSUserToolUnknown@@","",
         ".?AVcTSUserToolFireplace@@",".?AVcTSUserToolElevator@@",".?AVcTSUserToolAutoRoof@@",
         ".?AVcTSUserToolPlaceNewLot@@",".?AVcTSUserToolPlaceLotFromInventory@@",".?AVcTSUserToolMoveLot@@",
-        ".?AVcTSUserToolInventoryObject@@"};
-    int expected[]={1,0,3,4,5,6,6,0,0,0,0,0,3,3,3,7,7,7,8}; /* Object needs the actual retained wrapper, tested separately. */
+        ".?AVcTSUserToolInventoryObject@@", ".?AVcTSUserToolObjectForSale@@"};
+    int expected[]={1,0,3,4,5,6,6,0,0,0,0,0,3,3,3,7,7,7,8,6}; /* Object needs the actual retained wrapper, tested separately. */
     win_manager=0x100;win_manager_thread=thread_id=1;
     g_ecx=0x2000;g_esp=0x800;sub_A076C5EB();MEM32(0x2020)=0x2100;
     for(unsigned i=0;i<sizeof expected/sizeof expected[0];++i) {

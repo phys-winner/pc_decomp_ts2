@@ -103,11 +103,13 @@ static uint32_t void_thread_id(void) { return thread_id; }
 #ifndef FIXTURE_PACKET
 static void void_input_screen_size(int *w, int *h) { *w = width; *h = height; }
 static int16_t void_input_key_state(uint32_t vk) { (void)vk; return 0; }
+void void_input_key(uint32_t vk, int down) { (void)vk; (void)down; }
 #endif
 static uint64_t ns = 500000000, paused;
 static uint64_t void_monotonic_ns(void) { return ns; }
 static uint64_t void_audio_pause_state(void) { return paused; }
 #ifdef FIXTURE_PACKET
+static int cs_shift_depth;
 static uint32_t packet_service, packet_view;
 static uint32_t void_call_guest(uint32_t va, int n, const uint32_t *args, int pops)
 {

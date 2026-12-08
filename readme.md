@@ -1,6 +1,6 @@
 # The Sims 2 Legacy for Android
 
-Development build: **0.3-dev**.
+Development build: **0.5-dev**.
 
 An unofficial Android port of the PC version of **The Sims 2 Legacy Collection**.
 The original x86 executable is statically recompiled to C and built for ARM64 and ARMv7,
@@ -31,23 +31,34 @@ and embedded in the APK.
 
 ### Castaway Stories (work in progress)
 
-The `0.4-dev` release APK contains Legacy Collection only. Build it with both
-ABIs and the bundled launcher; `--no-castaway` excludes the optional native
-module, launcher entry, activity and runtime assets even in a Castaway checkout:
+The `0.5-dev` APK includes Legacy Collection and the experimental Castaway Stories
+module. Build it with both ABIs and the bundled launcher:
 
 ```powershell
 $env:PORT_LAUNCHER = 'android/launcher'
-python tools/build_game_apk.py --abi both --no-castaway
+python tools/build_game_apk.py --abi both
 ```
 
-The optional Castaway Stories module is under development. Earlier device builds
-loaded the main menu, N001 on ARM64, N002 on both ABIs, and Buy mode. An N001
-purchase survived saving and a cold reload; N002 household funds saved on ARMv7
-survived loading on ARM64. The current service-lifetime fixes have passed native
-Linux N002 save and normal game-menu exit; Android confirmation, full campaign
-and advanced touch controls still require acceptance. The published Legacy APK
-is separate from this work; see `STATE.md` for exact tested builds and remaining
-issues.
+The optional Castaway Stories module is under development. The private R19
+dual-ABI APK passed N002 gameplay, Buy mode, native saving and normal game-menu
+exit on both ARM64 and ARMv7 on a Redmi Note 8 Pro with OpenGL ES. Both exits
+returned code 0 and marked the Android session clean. A distinctive bar stool
+bought on ARM64 survived a cold ARMv7 load with its 1727 household balance; the
+Sim then used that stool. A fresh ARM64 run restored the seated Sim saved on
+ARMv7, and the stool could be vacated and used again. The N002 startup backups
+matched all 108 saved package hashes in both directions.
+The private R20 APK also passed native system Vulkan on both ABIs on that phone:
+N002 gameplay, original Save, HOME and return to the same process, and the
+unsaved-input guard. ARMv7 additionally passed Buy category/item information and
+native Quit with exit 0. The startup backup on ARMv7 matched all 108 packages
+saved by R20 ARM64 before a clean background restart. Castaway now shares the
+Base port's durable-save/background handling with the correct edition paths.
+Both engines used SND with native AAudio at 48 kHz and nonzero PCM; their guest
+DirectSound buffer pointers stayed zero.
+Earlier builds also loaded N001 on ARM64 and retained an N001 purchase after a
+cold reload. The full campaign and advanced touch controls still require
+acceptance. See `STATE.md`
+for exact tested builds and remaining issues.
 
 The supported analysis input is `TSBin/SimsCS.exe`, SHA-256
 `cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081`.
@@ -73,10 +84,10 @@ Native builds can use separate output directories. Rebuild both engines before
 packaging their explicit paths; the APK builder checks the ELF architecture:
 
 ```powershell
-python tools/build_android.py --abi arm64 --shared --output build/castaway/native-arm64 --jobs 6
-python tools/build_android.py --abi arm32 --shared --output build/castaway/native-arm32 --jobs 4
+python tools/build_android.py --abi arm64 --shared --output build/castaway/native-arm64 --jobs 1
+python tools/build_android.py --abi arm32 --shared --output build/castaway/native-arm32 --jobs 1
 $env:PORT_LAUNCHER = 'android/launcher'
-python tools/build_game_apk.py --abi both --skip-native --library-arm64 build/castaway/native-arm64/libsims2.so --library-arm32 build/castaway/native-arm32/libsims2.so
+python tools/build_game_apk.py --abi both --skip-native --low-memory --library-arm64 build/castaway/native-arm64/libsims2.so --library-arm32 build/castaway/native-arm32/libsims2.so
 ```
 
 `--jobs 1` also limits the native linker to one thread. The APK builder's

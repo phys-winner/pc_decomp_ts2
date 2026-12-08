@@ -235,6 +235,27 @@ void sub_A0ACB780(void)
     g_esp = sp + 8;
 }
 
+#ifdef VOID_HAS_CASTAWAY
+/* Stories' CA7CCBBC reset listener has the same two-stage contract as
+ * Legacy's A0ACB780: rebuild device buffers, then parse every material.
+ * Only the tagged dimensions-only UI reset can retain those definitions;
+ * the subsequent original scene rebind and graphics-option resets still run. */
+void sub_00F402B0_lifted(void);
+void sub_00F402B0(void)
+{
+    uint32_t self = g_ecx, sp = g_esp;
+    uint32_t event = void_vm_readable(sp, 8) ? MEM32(sp + 4) : 0;
+    if (!void_vm_readable(self, 0x111) || MEM32(self) != 0x0128BA40u ||
+        !event || !void_vm_readable(event, 8) || MEM32(event + 4) != 1 || !s2_ui_take_material_resize()) {
+        sub_00F402B0_lifted();
+        return;
+    }
+    g_eax = void_call_guest_this(0x00F3F740u, self, 0, NULL);
+    void_log("[settings] Castaway UI resize: retained material definitions");
+    g_esp = sp + 8;
+}
+#endif
+
 /* Preserve the preview's orientation instead of facing the camera at purchase. */
 void sub_A0680D8B_lifted(void);
 void sub_A0680D8B(void)

@@ -16,10 +16,24 @@
  *   shot                  dump the next presented frame to <data>/frames
  *   trace                 trace the next frame (see VOID_TRACE_FRAME in d3d9_gl.c)
  *   resourceskip 0|1      compare original/native DBPF group enumeration
+ *   casnative 0|1         compare original/native CS CAS BC1 in one process
+ *   cascenter 0|1         compare original/pane-centred CAS projection
+ *   casquiet 0|1          compare immediate/quiet CAS thumbnail admission
  *   camerahover 0|1       compare original/touch-camera interaction preflight
  *   timescale <x>         run the game clock at x times real time (0.1 = slow motion)
  *   hud                   log what the last frame showed for the touch layer (hud.h)
  *   affinity big|next|union  A/B only this process's main guest CPU mask
+ *   windowcheck batch|scalar|off|verify  A/B the host snapshot validator in place
+ *   targetscan 0|1        compare dense/coarse Live tap area sampling
+ *   windowprobe 0|1       compare per-probe anonymous-backing page reuse
+ *   windowplan 0|1        compare eight-search/single-walk CS timer plans
+ *   pieptd 0|1            compare guarded CS CRT thread-data hot path
+ *   piefold 0|1           compare exact CS CRT ASCII case folding
+ *   piedelay 0|1          compare original 50ms/immediate live world dispatch
+ *   csdispatch 0|1        compare unused CS return-classification lookup
+ *   clockbatch off|on|verify  guarded CS timer search sharing
+ *   clockstats             report timer sharing counters
+ *   windowcounts 0|1       report per-frame window search IDs/nodes
  *   camget                log the town/lot camera's pose as a camset line (benchmarks)
  *   camset x y z yaw dist pitch  put the camera at that pose (benchmarks: the same view each run)
  *   profile               write the PGO profile (instrumented builds; LLVM_PROFILE_FILE)
@@ -35,6 +49,26 @@
 #include "hud.h"
 #include "input.h"
 #include "sims2_settings.h"
+#include "sims2_window_search.h"
+#include "sims2_pie_timing.h"
+#include <unistd.h>
+
+_Atomic int s2_pie_timing_enabled;
+static _Atomic uint64_t pie_timing_until;
+
+void s2_pie_timing_begin(void)
+{
+    if (atomic_load_explicit(&s2_pie_timing_enabled, memory_order_relaxed))
+        atomic_store(&pie_timing_until, void_monotonic_ns() + UINT64_C(1000000000));
+}
+
+void s2_pie_timing_stage(const char *stage, uint32_t token)
+{
+    uint64_t now = void_monotonic_ns();
+    if (now < atomic_load(&pie_timing_until))
+        void_log("[pie-stage] %s token=%u mono=%llu tid=%d", stage, token,
+                 (unsigned long long)now, (int)gettid());
+}
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
@@ -42,6 +76,8 @@
 void d3d_request_frame_dump(void);
 void d3d_request_trace(int frames);
 void s2_resource_skip_enable(int enabled) __attribute__((weak));
+void s2_cs_bc1_enable(int enabled) __attribute__((weak));
+void s2_cas_input_quiet_enable(int enabled) __attribute__((weak));
 void s2_touch_camera_hover_enable(int enabled) __attribute__((weak));
 void s2_touch_camera_pointer_intent(void) __attribute__((weak));
 /* Present in a build instrumented for PGO (tools/build_android.py --pgo-generate). */
@@ -148,6 +184,22 @@ static void run_event(const script_event *e)
             s2_resource_skip_enable(e->a);
             void_machine_leave();
         }
+    } else if (!strcmp(e->action, "casnative")) {
+        if (s2_cs_bc1_enable) {
+            void_machine_enter();
+            s2_cs_bc1_enable(e->a);
+            void_machine_leave();
+        }
+    } else if (!strcmp(e->action, "cascenter")) {
+        void_machine_enter();
+        s2_cas_center_enable(e->a != 0);
+        void_machine_leave();
+    } else if (!strcmp(e->action, "casquiet")) {
+        if (s2_cas_input_quiet_enable) {
+            void_machine_enter();
+            s2_cas_input_quiet_enable(e->a);
+            void_machine_leave();
+        }
     } else if (!strcmp(e->action, "camerahover")) {
         if (s2_touch_camera_hover_enable) {
             void_machine_enter();
@@ -159,6 +211,126 @@ static void run_event(const script_event *e)
     } else if (!strcmp(e->action, "affinity")) {
         int mode = !strcmp(e->text, "big") ? 0 : !strcmp(e->text, "next") ? 1 : !strcmp(e->text, "union") ? 2 : -1;
         if (mode < 0 || !void_guest_affinity(mode)) void_log("[script] affinity '%s' rejected", e->text);
+    } else if (!strcmp(e->action, "targetscan")) {
+        extern void s2_touch_target_sampling(int enabled);
+        void_machine_enter();
+        s2_touch_target_sampling(e->a != 0);
+        void_log("[script] Live target sampling %s", e->a ? "coarse" : "dense");
+        void_machine_leave();
+    } else if (!strcmp(e->action, "piehandoff")) {
+#ifdef VOID_HAS_CASTAWAY
+        extern void s2_cs_pie_handoff_enable(int enabled);
+        void_machine_enter();
+        s2_cs_pie_handoff_enable(e->a != 0);
+        void_machine_leave();
+#endif
+    } else if (!strcmp(e->action, "pietrace")) {
+        atomic_store(&s2_pie_timing_enabled, e->a != 0);
+        void_log("[script] pie timing stages %s", e->a ? "on" : "off");
+    } else if (!strcmp(e->action, "piedelay")) {
+        char path[1200];
+        int delay = e->a ? 0 : 50;
+        if (snprintf(path, sizeof path, "%s/pie-delay-ms", void_data_dir()) < (int)sizeof path) {
+            FILE *config = fopen(path, "w");
+            if (config) {
+                int wrote = fprintf(config, "%d\n", delay);
+                int closed = fclose(config);
+                if (wrote > 0 && !closed) void_log("[script] live pie dispatch delay %d ms", delay);
+            }
+        }
+    } else if (!strcmp(e->action, "pieinspect")) {
+        extern void s2_pie_inspect(void);
+        void_machine_enter();
+        s2_pie_inspect();
+        void_machine_leave();
+    } else if (!strcmp(e->action, "pieptd") || !strcmp(e->action, "piefold")) {
+#ifdef VOID_HAS_CASTAWAY
+        extern void s2_pie_ptd_enable(int enabled);
+        extern void s2_pie_fold_enable(int enabled);
+        void_machine_enter();
+        if (!strcmp(e->action, "pieptd")) s2_pie_ptd_enable(e->a != 0);
+        else s2_pie_fold_enable(e->a != 0);
+        void_machine_leave();
+#endif
+    } else if (!strcmp(e->action, "csdispatch")) {
+#ifdef VOID_HAS_CASTAWAY
+        extern void void_castaway_return_pruning(int enabled);
+        void_machine_enter();
+        void_castaway_return_pruning(e->a != 0);
+        void_log("[script] CS return classification pruning %s", e->a ? "on" : "off");
+        void_machine_leave();
+#endif
+    } else if (!strcmp(e->action, "windowplan")) {
+        extern void s2_window_timer_plan(int enabled);
+        void_machine_enter();
+        s2_window_timer_plan(e->a != 0);
+        void_log("[script] timer plan builder %s", e->a ? "single walk" : "eight searches");
+        void_machine_leave();
+    } else if (!strcmp(e->action, "windowprobe")) {
+        extern void s2_window_probe_cache(int enabled);
+        void_machine_enter();
+        s2_window_probe_cache(e->a != 0);
+        void_log("[script] window probe backing cache %s", e->a ? "on" : "off");
+        void_machine_leave();
+    } else if (!strcmp(e->action, "windowcheck")) {
+        int mode = !strcmp(e->text, "batch") ? 1 : !strcmp(e->text, "verify") ? 2 : !strcmp(e->text, "scalar") ? 3 :
+                   !strcmp(e->text, "off") ? -1 : 0;
+        void_machine_enter();
+        s2_window_state *state = &s2_base_window_state;
+#ifdef VOID_HAS_CASTAWAY
+        if (s2_is_castaway()) state = &s2_cs_window_state;
+#endif
+        if (mode && state->count_mode) {
+            state->snapshot_mode = mode;
+            void_log("[script] window validator %s", e->text);
+        } else void_log("[script] window validator '%s' rejected (not initialized or unknown mode)", e->text);
+        void_machine_leave();
+    } else if (!strcmp(e->action, "clockbatch")) {
+        int mode = !strcmp(e->text, "on") ? 1 : !strcmp(e->text, "verify") ? 2 : !strcmp(e->text, "off") ? -1 : 0;
+        void_machine_enter();
+#ifdef VOID_HAS_CASTAWAY
+        if (mode && s2_is_castaway()) {
+            s2_cs_window_state.clock_mode = mode;
+            void_log("[script] timer batch %s", e->text);
+        } else
+#endif
+            void_log("[script] timer batch '%s' rejected", e->text);
+        void_machine_leave();
+    } else if (!strcmp(e->action, "blendrow")) {
+        void_machine_enter();
+#ifdef VOID_HAS_CASTAWAY
+        extern int s2_cs_blend_mode;
+        extern unsigned s2_cs_blend_segments, s2_cs_blend_pixels;
+        if (s2_is_castaway()) {
+            if (!strcmp(e->text,"on")) s2_cs_blend_mode=1;
+            if (!strcmp(e->text,"off")) s2_cs_blend_mode=-1;
+            void_log("[script] CS blend row mode=%d segments=%u pixels=%u",s2_cs_blend_mode,s2_cs_blend_segments,s2_cs_blend_pixels);
+        }
+#endif
+        void_machine_leave();
+    } else if (!strcmp(e->action, "clockstats")) {
+        void_machine_enter();
+#ifdef VOID_HAS_CASTAWAY
+        if (s2_is_castaway())
+            void_log("[script] timer stats mode=%d hits=%u phases=%u fills=%u mismatches=%u",
+                s2_cs_window_state.clock_mode, s2_cs_window_state.clock_counts[0], s2_cs_window_state.clock_counts[1],
+                s2_cs_window_state.clock_counts[2], s2_cs_window_state.clock_counts[3]);
+        if (s2_is_castaway()) void_log("[script] timer rejects context=%u methods=%u budget=%u visible=%u build=%u eligible=%u",
+            s2_cs_window_state.clock_reject[0], s2_cs_window_state.clock_reject[1], s2_cs_window_state.clock_reject[2],
+            s2_cs_window_state.clock_reject[3], s2_cs_window_state.clock_reject[4], s2_cs_window_state.clock_reject[7]);
+#endif
+        void_machine_leave();
+    } else if (!strcmp(e->action, "windowcounts")) {
+        void_machine_enter();
+        s2_window_state *state = &s2_base_window_state;
+#ifdef VOID_HAS_CASTAWAY
+        if (s2_is_castaway()) state = &s2_cs_window_state;
+#endif
+        if (state->count_mode) {
+            state->count_mode = e->a ? 1 : -1;
+            void_log("[script] window counts %s", e->a ? "on" : "off");
+        }
+        void_machine_leave();
     } else if (!strcmp(e->action, "camget")) {
         s2_touch_camera_log();
     } else if (!strcmp(e->action, "camset")) {

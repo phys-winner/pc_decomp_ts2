@@ -131,4 +131,8 @@
     <string name="raise_object">Monter l’objet</string>
     <string name="lower_object">Descendre l’objet</string>
     <string name="object_height_unconfirmed">Le changement de hauteur est incertain. Vérifiez l’objet avant de réessayer.</string>
+  <string name="launcher_graphics_effects">Graphics effects</string>
+  <string name="launcher_packs">Expansion and stuff packs</string>
+  <string name="launcher_toggle_all">Toggle all</string>
+  <string name="launcher_enabled_count">%1$d/%2$d on</string>
 </resources>

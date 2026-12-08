@@ -22,6 +22,7 @@
 #if defined(__arm__) && !defined(__aarch64__)
 #include <android/log.h>
 #include <sys/prctl.h>
+#include "../runtime/arm32_image_window.h"
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
 #define PR_SET_VMA_ANON_NAME 0
@@ -46,7 +47,9 @@ static void hold_guest_image(uint32_t address, uint32_t size)
 
 __attribute__((constructor)) static void hold_guest_images(void)
 {
-    hold_guest_image(0xA0000000u, 0x0120F000u);
+    uint32_t window = s2_arm32_window_reserve();
+    if (!window)
+        __android_log_print(ANDROID_LOG_ERROR, "s2xz", "arm32 image window hold failed: %d", errno);
     hold_guest_image(0x60000000u, 0x00058000u);
     hold_guest_image(0x00400000u, 0x01F9C000u);
 }

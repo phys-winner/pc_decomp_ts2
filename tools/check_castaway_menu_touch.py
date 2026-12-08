@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import zig_build
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
@@ -86,7 +87,7 @@ def fixture(source, input_source, user_source, temp, cc, env, review=False, gran
     src = temp / 'fixture.c'
     src.write_text(test.replace('/* INSERT PROPOSED CODE HERE */', inserted), encoding='utf-8')
     exe = temp / ('fixture.exe' if os.name == 'nt' else 'fixture')
-    subprocess.run([*cc, '-std=c11', '-Wall', '-Wextra', '-Werror', *flags,
+    zig_build.run([*cc, '-std=c11', '-Wall', '-Wextra', '-Werror', *flags,
                     '-I' + str(HERE), '-I' + str(ROOT / 'android/host'), str(src), '-o', str(exe), *(['-lm'] if os.name != 'nt' else [])],
                    cwd=temp, env=env, check=True)
     subprocess.run([str(exe)], cwd=temp, env=env, check=True)

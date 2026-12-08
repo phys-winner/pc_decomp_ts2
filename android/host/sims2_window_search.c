@@ -262,11 +262,41 @@ typedef struct {
     uint64_t generation, age;
     snapshot_word words[SNAPSHOT_READS];
 } window_snapshot;
+/* CS 005FE7E9 updates eight timer fills through the original 006CC0A6.
+ * Sharing is allowed only for that exact caller/stack/ID sequence, the pure
+ * E5D705 root getter, the pure 6C889D visibility getter, and already-correct
+ * visibility bits (so no setters/callbacks execute). Validate the FULL union
+ * of all search dependencies before a segment, refuse searches that may
+ * yield, and revalidate after any yield/sequence boundary. Each original
+ * helper/getter still executes; only redundant host validation is shared. */
+enum { TIMER_FIRST_ID = 0xb1e1e100u, TIMER_KEYS = 8, TIMER_GROUPS = 4, TIMER_HASH = 65536 };
+typedef struct {
+    uint32_t result, root_id, final_ecx, final_getter;
+    unsigned nodes, edges;
+} timer_result;
+typedef struct {
+    uint32_t root, helper_sp, actor, dispatch;
+    uint64_t generation, age;
+    unsigned complete, failed, failed_frame;
+    timer_result entries[TIMER_KEYS];
+    window_snapshot plan;
+} timer_group;
+typedef struct {
+    timer_group *group;
+    unsigned active, inside, replay, index, clock_index, captured;
+    uint32_t expected, after_search;
+} timer_phase;
+
 struct window_snapshots {
     uint64_t clock;
     snapshot_word recording[SNAPSHOT_READS];
     window_snapshot slots[SNAPSHOT_SLOTS];
+    timer_group timers[TIMER_GROUPS];
+    timer_phase timer;
+    uint64_t timer_seen[TIMER_HASH];
+    unsigned timer_seen_epoch;
 };
+_Static_assert(sizeof(window_snapshots) <= 0xa00000, "bounded window snapshot pool");
 /* C TLS destroys the pointer, not the pool it owns. App threads can exit
  * after any search, including one unwound by a guest exception. */
 #if defined(VOID_ANDROID_APP)
@@ -290,6 +320,22 @@ static window_snapshots *snapshot_pool_alloc(void)
     return pool;
 }
 
+/* A probe executes no callback or cooperative yield. Its anonymous-backing
+ * check can therefore share the last page until this one probe returns.
+ * Persistent snapshots keep their existing VM epoch and permission guards. */
+static int probe_cache_enabled = 1;
+void s2_window_probe_cache(int enabled) { probe_cache_enabled = enabled != 0; }
+static int timer_plan_enabled = 1;
+void s2_window_timer_plan(int enabled)
+{
+    timer_plan_enabled = enabled != 0;
+    window_snapshots *pool = active_games[0].snapshots;
+    if (pool) {
+        pool->timer.active = pool->timer.inside = 0;
+        for (unsigned i = 0; i < TIMER_GROUPS; ++i)
+            pool->timers[i].complete = pool->timers[i].failed = 0;
+    }
+}
 typedef struct {
     const s2_window_binding *binding;
     unsigned stack_bytes;
@@ -299,22 +345,39 @@ typedef struct {
     unsigned nodes, links, edges, budget;
     uint32_t final_ecx, final_getter;
     snapshot_word *recording;
-    unsigned reads;
+    unsigned reads, safe_only, unsafe;
+    uint32_t backing_page;
+    timer_result *timer_entries;
+    unsigned timer_found;
 } probe;
 
+static inline int probe_backing_safe(probe *p, uint32_t address)
+{
+#if defined(VOID_ANDROID_APP)
+    uint32_t page = (address >> 12) + 1;
+    if (probe_cache_enabled && p->backing_page == page) return 1;
+    if (!void_vm_snapshot_safe(address)) return 0;
+    if (probe_cache_enabled) p->backing_page = page;
+#else
+    (void)p; (void)address;
+#endif
+    return 1;
+}
 static inline uint32_t probe_read(probe *p, uint32_t address)
 {
+    if (p->safe_only) {
+        if (!probe_backing_safe(p, address)) { p->unsafe = 1; return 0; }
+        if (!p->recording || p->reads == SNAPSHOT_READS) { p->unsafe = 1; return 0; }
+    }
     uint32_t value = MEM32(address);
     if (p->recording) {
-#if defined(VOID_ANDROID_APP)
         /* File truncation can revoke backing without changing the page map.
          * Never retain such addresses for the independent validation loads. */
-        if (!void_vm_snapshot_safe(address)) {
+        if (!(probe_cache_enabled && p->safe_only) && !probe_backing_safe(p, address)) {
             p->recording = NULL;
             p->reads = SNAPSHOT_READS + 1;
             return value;
         }
-#endif
         if (p->reads < SNAPSHOT_READS)
             p->recording[p->reads++] = (snapshot_word){address, value};
         else { p->recording = NULL; p->reads = SNAPSHOT_READS + 1; }
@@ -323,11 +386,28 @@ static inline uint32_t probe_read(probe *p, uint32_t address)
 }
 
 /* No dependent guest pointer chase: each address comes from host storage.
- * Complete the reduction before branching, allowing independent guest loads. */
-static uint32_t snapshot_diff(const window_snapshot *slot)
+ * Eight independent loads share one mismatch branch. A changed batch rejects
+ * the snapshot immediately; every recorded word must still match for replay.
+ * The scalar QA mode retains the previous full reduction for device A/B. */
+static uint32_t snapshot_diff(const window_snapshot *slot, int scalar)
 {
     uint32_t diff = 0;
-    for (unsigned i = 0; i < slot->used; ++i)
+    unsigned i = 0;
+    if (!scalar) {
+        for (; slot->used - i >= 8; i += 8) {
+            uint32_t a = MEM32(slot->words[i].address) ^ slot->words[i].value;
+            uint32_t b = MEM32(slot->words[i + 1].address) ^ slot->words[i + 1].value;
+            uint32_t c = MEM32(slot->words[i + 2].address) ^ slot->words[i + 2].value;
+            uint32_t d = MEM32(slot->words[i + 3].address) ^ slot->words[i + 3].value;
+            uint32_t e = MEM32(slot->words[i + 4].address) ^ slot->words[i + 4].value;
+            uint32_t f = MEM32(slot->words[i + 5].address) ^ slot->words[i + 5].value;
+            uint32_t g = MEM32(slot->words[i + 6].address) ^ slot->words[i + 6].value;
+            uint32_t h = MEM32(slot->words[i + 7].address) ^ slot->words[i + 7].value;
+            diff = ((a | b) | (c | d)) | ((e | f) | (g | h));
+            if (diff) return diff;
+        }
+    }
+    for (; i < slot->used; ++i)
         diff |= MEM32(slot->words[i].address) ^ slot->words[i].value;
     return diff;
 }
@@ -349,6 +429,7 @@ static inline int accessible(probe *p, uint32_t a, unsigned bytes, int write)
 
 static enum fast_status probe_window(probe *p, unsigned depth, uint32_t obj)
 {
+    if (p->unsafe) return FAST_MEMORY;
     if (depth == FAST_LEVELS) return FAST_DEPTH;
     if (++p->nodes > FAST_LIMIT_N) return FAST_LIMIT;
     if (p->binding->entry_backedge && ++p->edges > p->budget) return FAST_YIELD;
@@ -372,6 +453,7 @@ static enum fast_status probe_window(probe *p, unsigned depth, uint32_t obj)
 
     uint32_t prev = head, node = probe_read(p, head);
     while (node != head) {
+        if (p->unsafe) return FAST_MEMORY;
         if (++p->links > FAST_LIMIT_N) return FAST_LIMIT;
         if (!accessible(p, node, 12, 0)) return FAST_MEMORY;
         if (probe_read(p, node + 4) != prev) return FAST_RING;
@@ -391,9 +473,281 @@ static enum fast_status probe_window(probe *p, unsigned depth, uint32_t obj)
                 if (p->counters[i] == obj + 0x10) return FAST_ALIAS;
         }
         if (!depth) p->root_id = id;
-        if (id == p->key) p->result = obj;
+        if (p->timer_entries) {
+            /* All eight timer IDs are large positive integers: none can
+             * alias an admissible unpinned reader count. A single full
+             * postorder walk has the same prefix at each first match as
+             * the independent searches, including node/backedge counts.
+             * After the last match, keep the ordinary ancestor ring checks
+             * but skip unrelated later subtrees, just as all eight searches
+             * would. Missing IDs still require the complete walk. */
+            unsigned index = id - TIMER_FIRST_ID;
+            if (index < TIMER_KEYS && !p->timer_entries[index].result) {
+                p->timer_entries[index] = (timer_result){obj, depth ? 0 : id, 0, 0, p->nodes, p->edges};
+                p->timer_found |= 1u << index;
+                if (p->timer_found == (1u << TIMER_KEYS) - 1) p->result = obj;
+            }
+        } else if (id == p->key) p->result = obj;
     }
     return FAST_OK;
+}
+
+#ifdef VOID_HAS_CASTAWAY
+void sub_00E5D705(void), sub_006C889D(void);
+#endif
+static int timer_outside_stack(uint32_t address, unsigned bytes, uint32_t sp)
+{
+    return address >= 0x10000 && address <= UINT32_MAX - bytes &&
+           !(address < sp + 64 && address + bytes > sp - 4096);
+}
+static void timer_abort(window_snapshots *pool, s2_window_state *state, int backoff)
+{
+    timer_phase *phase = &pool->timer;
+    if (backoff) ++state->clock_reject[4];
+    if (backoff && phase->group && !phase->replay) {
+        phase->group->complete = 0;
+        phase->group->failed = 1;
+        phase->group->failed_frame = state->frame;
+    }
+    phase->active = phase->inside = 0;
+}
+#ifdef VOID_HAS_CASTAWAY
+static int timer_methods_valid(void)
+{
+    recomp_func_t method;
+    RECOMP_RESOLVE_CACHED(0x00e5d705u, method);
+    if (method != sub_00E5D705) return 0;
+    RECOMP_RESOLVE_CACHED(0x006c889du, method);
+    if (method != sub_006C889D) return 0;
+    const s2_window_binding *b = &s2_cs_window_binding;
+    RECOMP_RESOLVE_CACHED(b->entry, method); if (method != b->search_fn) return 0;
+    RECOMP_RESOLVE_CACHED(b->getter, method); if (method != b->getter_fn) return 0;
+    RECOMP_RESOLVE_CACHED(b->thunk, method); if (method != b->thunk_fn) return 0;
+    RECOMP_RESOLVE_CACHED(b->adjust, method); return method == b->adjust_fn;
+}
+/* Cold plans do not consume guest backedges or execute guest callbacks.
+ * Populate all IDs independently, so a regular cooperative yield cannot
+ * prevent the large HUD tree from ever reaching a complete cache state. */
+static int timer_build_group(window_snapshots *pool, timer_group *group, uint32_t sp)
+{
+    const s2_window_binding *binding = &s2_cs_window_binding;
+    unsigned stack_bytes = binding->frame_stride * FAST_LEVELS + 16;
+    uint32_t search_sp = sp - 16;
+    if (search_sp < stack_bytes || (search_sp & 3) ||
+        !void_vm_writable(search_sp - stack_bytes, stack_bytes) ||
+        !void_vm_readable(search_sp, 8)) return 0;
+    group->plan.used = 0;
+    if (!++pool->timer_seen_epoch) {
+        volatile uint64_t *seen = pool->timer_seen;
+        for (unsigned i = 0; i < TIMER_HASH; ++i) seen[i] = 0;
+        ++pool->timer_seen_epoch;
+    }
+    group->generation = snapshot_generation(); group->dispatch = g_dispatch_gen;
+    if (timer_plan_enabled) memset(group->entries, 0, sizeof group->entries);
+    for (unsigned index = 0; index < TIMER_KEYS; ++index) {
+        probe p = {0};
+        p.binding = binding; p.stack_bytes = stack_bytes; p.stack_lo = search_sp - stack_bytes;
+        p.key = TIMER_FIRST_ID + index; p.budget = UINT32_MAX;
+        p.recording = pool->recording; p.safe_only = 1;
+        if (timer_plan_enabled) p.timer_entries = group->entries;
+        if (probe_window(&p, 0, group->root) != FAST_OK || p.unsafe) return 0;
+        uint32_t vt = probe_read(&p, p.result ? p.result : group->root);
+        p.final_getter = probe_read(&p, vt + 0x138); p.final_ecx = group->root;
+        if (p.unsafe || !p.recording) return 0;
+        if (timer_plan_enabled) {
+            for (unsigned i = 0; i < TIMER_KEYS; ++i) {
+                timer_result *entry = &group->entries[i];
+                if (!entry->result)
+                    *entry = (timer_result){0,p.root_id,0,0,p.nodes,p.edges};
+                uint32_t table = probe_read(&p, entry->result ? entry->result : group->root);
+                entry->final_getter = probe_read(&p, table + 0x138);
+                entry->final_ecx = group->root;
+            }
+            if (p.unsafe || !p.recording) return 0;
+        } else group->entries[index] = (timer_result){p.result,p.root_id,p.final_ecx,p.final_getter,p.nodes,p.edges};
+        for (unsigned i = 0; i < p.reads; ++i) {
+            snapshot_word word = p.recording[i];
+            unsigned bucket = ((word.address >> 2) * 0x9e3779b1u) >> 16;
+            unsigned duplicate = 0, insert = UINT32_MAX;
+            for (unsigned n = 0; n < 32; ++n, bucket = (bucket + 1) & (TIMER_HASH - 1)) {
+                uint64_t seen = pool->timer_seen[bucket];
+                if ((unsigned)(seen >> 32) != pool->timer_seen_epoch) { insert = bucket; break; }
+                snapshot_word previous = group->plan.words[(unsigned)seen - 1];
+                if (previous.address == word.address && previous.value == word.value) { duplicate = 1; break; }
+            }
+            if (duplicate) continue;
+            if (group->plan.used == SNAPSHOT_READS) return 0;
+            group->plan.words[group->plan.used++] = word;
+            if (insert != UINT32_MAX) pool->timer_seen[insert] = ((uint64_t)pool->timer_seen_epoch << 32) | group->plan.used;
+        }
+        if (timer_plan_enabled) break;
+    }
+    if (group->generation != snapshot_generation() || group->dispatch != g_dispatch_gen ||
+        snapshot_diff(&group->plan, 0)) return 0;
+    group->complete = 1; group->failed = 0;
+    return 1;
+}
+static int timer_visible(uint32_t window, unsigned wanted, uint32_t sp)
+{
+    if (!window) return 1;
+    if (window > UINT32_MAX - 0xdc || !void_vm_readable(window, 4) ||
+        !timer_outside_stack(window + 0xd8, 4, sp) || !void_vm_readable(window + 0xd8, 4)) return 0;
+#if defined(VOID_ANDROID_APP)
+    if (!void_vm_snapshot_safe(window + 0xd8)) return 0;
+#endif
+    uint32_t table = MEM32(window);
+    if (table > UINT32_MAX - 0x14c || !timer_outside_stack(table + 0x148, 4, sp) ||
+        !void_vm_readable(table + 0x148, 4) || MEM32(table + 0x148) != 0x006c889du) return 0;
+#if defined(VOID_ANDROID_APP)
+    if (!void_vm_snapshot_safe(table + 0x148)) return 0;
+#endif
+    return (MEM32(window + 0xd8) & 1u) == wanted;
+}
+#endif
+void s2_window_clock_enter(void)
+{
+#ifdef VOID_HAS_CASTAWAY
+    window_snapshots *pool = active_games[0].snapshots;
+    if (!pool) return;
+    timer_phase *phase = &pool->timer;
+    s2_window_state *state = &s2_cs_window_state;
+    phase->inside = 0;
+    if (!state->clock_mode) {
+        const char *mode = getenv("PORT_WINDOW_CLOCK_BATCH");
+        state->clock_mode = mode && !strcmp(mode, "off") ? -1 : mode && !strcmp(mode, "verify") ? 2 : 1;
+    }
+    if (state->clock_mode < 1) { timer_abort(pool, state, 0); return; }
+    uint32_t sp = g_esp, actor = g_ebx, index = g_edi;
+    if (state->clock_mode < 1 || !state->fast_enabled || state->snapshot_mode < 1 ||
+        g_cur_func != 0x005fe7e9u || sp < 8192 || sp > UINT32_MAX - 64 ||
+        index >= TIMER_KEYS || g_ebp >= TIMER_KEYS || g_ecx != actor ||
+        !void_vm_readable(sp, 20) || MEM32(sp) != RECOMP_RETADDR ||
+        MEM32(sp + 8) != TIMER_FIRST_ID + index || MEM32(sp + 16) != 0 ||
+        MEM8(sp + 12) != (index <= g_ebp) ||
+        !timer_outside_stack(actor, 12, sp) || !void_vm_readable(actor, 12)) {
+        ++state->clock_reject[0]; timer_abort(pool, state, 0); return;
+    }
+    uint32_t root = MEM32(sp + 4), table = MEM32(actor);
+    if (MEM32(actor + 8) != root || table > UINT32_MAX - 0x40 ||
+        !timer_outside_stack(table + 0x3c, 4, sp) || !void_vm_readable(table + 0x3c, 4) ||
+        MEM32(table + 0x3c) != 0x00e5d705u || !timer_methods_valid()) {
+        ++state->clock_reject[1]; timer_abort(pool, state, 0); return;
+    }
+#if defined(VOID_ANDROID_APP)
+    if (!void_vm_snapshot_safe(actor) || !void_vm_snapshot_safe(actor + 8) ||
+        !void_vm_snapshot_safe(table + 0x3c)) { timer_abort(pool, state, 0); return; }
+#endif
+    ++state->clock_reject[7];
+    /* A changed edge count marks a cooperative yield boundary. Revalidate
+     * the entire group before resuming at any later timer ID. */
+    int continuing = index && phase->active && phase->index == index && phase->expected == g_backedges &&
+        phase->clock_index == g_ebp && phase->group->root == root && phase->group->helper_sp == sp &&
+        phase->group->actor == actor && phase->group->dispatch == g_dispatch_gen &&
+        phase->group->generation == snapshot_generation();
+    if (!continuing) {
+        phase->active = 0;
+        timer_group *group = NULL;
+        for (unsigned i = 0; i < TIMER_GROUPS; ++i) {
+            timer_group *candidate = &pool->timers[i];
+            if (candidate->root == root && candidate->helper_sp == sp && candidate->actor == actor) { group = candidate; break; }
+        }
+        if (!group) {
+            if (index) return;
+            group = &pool->timers[0];
+            for (unsigned i = 0; i < TIMER_GROUPS; ++i) {
+                if (!pool->timers[i].root) { group = &pool->timers[i]; break; }
+                if (pool->timers[i].age < group->age) group = &pool->timers[i];
+            }
+            group->complete = group->failed = 0;
+            group->root = root; group->helper_sp = sp; group->actor = actor;
+        }
+        uint64_t generation = snapshot_generation();
+        if (group->generation != generation || group->dispatch != g_dispatch_gen) group->complete = group->failed = 0;
+        if (group->complete && (snapshot_diff(&group->plan, 0) || generation != snapshot_generation())) {
+            group->complete = 0; group->failed = 1; group->failed_frame = state->frame; return;
+        }
+        if (!group->complete) {
+            if (index || (group->failed && state->frame - group->failed_frame < 8)) return;
+            if (!timer_build_group(pool, group, sp)) {
+                group->failed = 1; group->failed_frame = state->frame; ++state->clock_reject[4]; return;
+            }
+            ++state->clock_counts[2];
+        }
+        /* A search that may yield keeps its ordinary path. The next helper
+         * revalidates the full union before sharing a new read-only segment. */
+        if (recomp_yield_hook && (g_backedges >= RECOMP_YIELD_EVERY ||
+            group->entries[index].edges > RECOMP_YIELD_EVERY - 1 - g_backedges)) { ++state->clock_reject[2]; return; }
+        for (unsigned i = 0; i < TIMER_KEYS; ++i)
+            if (!timer_visible(group->entries[i].result, i <= g_ebp, sp)) { ++state->clock_reject[3]; return; }
+        int replay = 1;
+        ++state->clock_counts[1];
+        group->age = ++pool->clock;
+        phase->group = group; phase->clock_index = g_ebp; phase->replay = replay;
+        phase->index = index; phase->expected = g_backedges; phase->active = 1;
+    }
+    phase->inside = 1; phase->captured = 0;
+#endif
+}
+void s2_window_clock_leave(void)
+{
+#ifdef VOID_HAS_CASTAWAY
+    window_snapshots *pool = active_games[0].snapshots;
+    if (!pool || !pool->timer.inside) return;
+    timer_phase *phase = &pool->timer;
+    s2_window_state *state = &s2_cs_window_state;
+    if (!phase->active || !phase->captured || g_backedges != phase->after_search ||
+        g_esp != phase->group->helper_sp + 4 || g_ebp != phase->clock_index ||
+        g_ebx != phase->group->actor || g_edi != phase->index) {
+        timer_abort(pool, state, 1); return;
+    }
+    phase->inside = 0; phase->expected = g_backedges + 1;
+    if (++phase->index == TIMER_KEYS) phase->active = 0;
+#endif
+}
+static int timer_search_matches(window_snapshots *pool, const s2_window_binding *binding, const probe *p)
+{
+    timer_phase *phase = &pool->timer;
+    return !binding->base_frame && phase->active && phase->inside && phase->index < TIMER_KEYS &&
+           g_cur_func == 0x006cc0a6u && g_esp == phase->group->helper_sp - 16 &&
+           g_ebp == phase->group->helper_sp - 4 && g_ecx == phase->group->root &&
+           p->key == TIMER_FIRST_ID + phase->index && g_backedges == phase->expected &&
+           phase->group->generation == snapshot_generation() && phase->group->dispatch == g_dispatch_gen;
+}
+static int timer_search_try(window_snapshots *pool, const s2_window_binding *binding, s2_window_state *state, probe *p)
+{
+    if (!pool->timer.inside || !pool->timer.replay || state->clock_mode != 1) return 0;
+    if (!timer_search_matches(pool, binding, p)) { timer_abort(pool, state, 0); return 0; }
+    timer_result *entry = &pool->timer.group->entries[pool->timer.index];
+    if (entry->edges > p->budget) { timer_abort(pool, state, 0); return 0; }
+    p->result = entry->result; p->root_id = entry->root_id; p->nodes = entry->nodes; p->edges = entry->edges;
+    p->final_ecx = entry->final_ecx; p->final_getter = entry->final_getter;
+    pool->timer.after_search = g_backedges + p->edges; pool->timer.captured = 1;
+    ++state->clock_counts[0];
+    if (!state->clock_reported) {
+        state->clock_reported = 1;
+        void_log("[native] cs timer group active root=%08x dependencies=%u", pool->timer.group->root, pool->timer.group->plan.used);
+    }
+    return 1;
+}
+static void timer_search_observe(window_snapshots *pool, const s2_window_binding *binding,
+                                 s2_window_state *state, const probe *p, const window_snapshot *slot)
+{
+    (void)slot;
+    if (!pool || !pool->timer.inside) return;
+    if (!timer_search_matches(pool, binding, p)) { timer_abort(pool, state, 0); return; }
+    timer_phase *phase = &pool->timer;
+    timer_group *group = phase->group;
+    timer_result actual = {p->result,p->root_id,p->final_ecx,p->final_getter,p->nodes,p->edges};
+    if (phase->replay) {
+        timer_result *entry = &group->entries[phase->index];
+        if (actual.result != entry->result || actual.root_id != entry->root_id || actual.nodes != entry->nodes ||
+            actual.edges != entry->edges || actual.final_ecx != entry->final_ecx || actual.final_getter != entry->final_getter) {
+            void_log("[native] cs timer group MISMATCH root=%08x id=%08x", group->root,p->key);
+            ++state->clock_counts[3]; state->clock_mode = -1; timer_abort(pool,state,0); return;
+        }
+    }
+
+    phase->after_search = g_backedges + p->edges; phase->captured = 1;
 }
 
 static enum fast_status try_fast_impl(const s2_window_binding *binding, unsigned *nodes, s2_window_state *state)
@@ -425,6 +779,7 @@ static enum fast_status try_fast_impl(const s2_window_binding *binding, unsigned
     window_snapshot *slot = NULL;
     uint64_t generation = 0;
     int replay = 0;
+    int verify = state && (state->snapshot_mode == 2 || state->clock_mode == 2);
     if (state && state->snapshot_mode > 0 && SNAPSHOT_VM_AVAILABLE) {
         /* One pool per thread, shared by editions; binding is part of the key. */
         pool = active_games[0].snapshots;
@@ -435,6 +790,10 @@ static enum fast_status try_fast_impl(const s2_window_binding *binding, unsigned
         }
         if (pool) {
             generation = snapshot_generation();
+            if (timer_search_try(pool, binding, state, &p)) {
+                ++state->snapshot_counts[0];
+                goto fast_return;
+            }
             for (unsigned i = 0; i < SNAPSHOT_SLOTS; ++i) {
                 window_snapshot *candidate = &pool->slots[i];
                 if (candidate->binding == binding && candidate->root == g_ecx &&
@@ -446,7 +805,7 @@ static enum fast_status try_fast_impl(const s2_window_binding *binding, unsigned
             if (slot) {
                 if (slot->generation != generation || slot->edges > p.budget)
                     ++state->snapshot_counts[2];
-                else if (snapshot_diff(slot)) ++state->snapshot_counts[1];
+                else if (snapshot_diff(slot, state->snapshot_mode == 3)) ++state->snapshot_counts[1];
                 else if (generation != snapshot_generation()) ++state->snapshot_counts[2];
                 else {
                     replay = 1;
@@ -457,10 +816,10 @@ static enum fast_status try_fast_impl(const s2_window_binding *binding, unsigned
                     p.final_ecx = slot->final_ecx; p.final_getter = slot->final_getter;
                 }
             }
-            if (!replay || state->snapshot_mode == 2) p.recording = pool->recording;
+            if (!replay || verify) p.recording = pool->recording;
         }
     }
-    if (!replay || state->snapshot_mode == 2) {
+    if (!replay || verify) {
         if (replay) {
             p.result = p.root_id = p.nodes = p.edges = 0;
         }
@@ -499,6 +858,8 @@ static enum fast_status try_fast_impl(const s2_window_binding *binding, unsigned
             ++state->snapshot_counts[3];
         }
     }
+    timer_search_observe(pool, binding, state, &p, slot);
+fast_return:
     if (pool && !__atomic_exchange_n(&state->snapshot_reported, 1u, __ATOMIC_RELAXED))
         void_log("[native] %s window snapshot active", binding->edition);
     int child = p.result && p.result != g_ecx;
@@ -536,7 +897,8 @@ void s2_window_search(const s2_window_binding *binding, s2_window_state *state)
         state->fast_enabled = !mode || strcmp(mode, "off");
         mode = getenv("PORT_WINDOW_SNAPSHOT");
         state->snapshot_mode = mode && !strcmp(mode, "off") ? -1 :
-                               mode && !strcmp(mode, "verify") ? 2 : 1;
+                               mode && !strcmp(mode, "verify") ? 2 :
+                               mode && !strcmp(mode, "scalar") ? 3 : 1;
     }
     int opaque = MEM32(g_esp) != RECOMP_RETADDR;
     if (!opaque) native_active(binding, &state->reported, "window ID search");

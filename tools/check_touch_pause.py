@@ -48,6 +48,10 @@ static uint32_t s2_ui_mouse_pick(uint32_t root,int x,int y){
  if(contains(0x2400,(int)(x/fixture_factor),(int)(y/fixture_factor)))return 0x2400;
  return s2_ui_pick(root,x,y);
 }
+/* Original guest picking stays at the existing fixture boundary. */
+static uint32_t touch_guest_pick(uint32_t root,int x,int y,unsigned slot,int logical){
+ (void)logical;return slot==0xC0?s2_ui_mouse_pick(root,x,y):s2_ui_pick(root,x,y);
+}
 '''
 CHECK = r'''
 static void window(uint32_t w,uint32_t id,int l,int t,int r,int b,int button){
@@ -111,5 +115,5 @@ int main(void){
 if __name__ == '__main__':
     source=Path(__file__).resolve().parents[1].joinpath('android/host/sims2_touch.c').read_text(encoding='utf-8')
     actual='\n'.join(function(source,name) for name in (
-        'static int touch_ui_button(', 'static uint32_t touch_input_pick(', 'static uint32_t touch_ui_target('))
+        'static int touch_ui_button(', 'static int touch_overlay_widget(', 'static uint32_t touch_pick_under_overlay(', 'static uint32_t touch_input_pick(', 'static uint32_t touch_ui_target('))
     compile_probe('touch-pause',PRELUDE+actual+CHECK,{})

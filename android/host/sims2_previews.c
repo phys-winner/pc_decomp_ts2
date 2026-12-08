@@ -4,6 +4,36 @@
 #include "host.h"
 #include <stdint.h>
 #include <stdlib.h>
+#ifdef __ANDROID__
+#include <time.h>
+void s2_bc1_counts(uint64_t *native, uint64_t *lifted);
+void d3d_rt_wait_stats(uint64_t *syncs, uint64_t *waited_ns);
+typedef struct { uint64_t cpu, native, lifted, syncs, wait; } preview_cost;
+static preview_cost preview_cost_now(void)
+{
+    preview_cost cost;
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    cost.cpu = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    s2_bc1_counts(&cost.native, &cost.lifted);
+    d3d_rt_wait_stats(&cost.syncs, &cost.wait);
+    return cost;
+}
+
+static int cas_cost_verbose(void)
+{
+    const char *profile = void_data_dir();
+    return profile && strstr(profile, "userdata-qa-") != NULL;
+}
+#endif
+
+int void_is_main_guest_thread(void);
+#ifdef VOID_ANDROID_APP
+uint64_t void_android_preview_idle_ns(void);
+/* Cold family rendering is indivisible. Keep it outside a touch interaction,
+ * including the gaps between repeated taps, and admit one per quiet interval. */
+#define PREVIEW_TOUCH_QUIET_NS UINT64_C(2000000000)
+#endif
 
 enum { FAMILY_THUMBNAIL, LOT_THUMBNAIL };
 typedef struct {
@@ -16,12 +46,65 @@ static unsigned job_count, job_cap;
 static uint32_t submitted_frame, processed_frame, active_owner;
 static uint32_t cas_budget_frame;
 static unsigned cas_budget_seen;
+/* Guest scene rendering cannot safely run concurrently with the live scene.
+ * Start queued work only after input has drained, and give the game a useful
+ * interactive interval after a slow callback instead of consuming every frame. */
+static uint64_t preview_input_ns, preview_resume_ns;
+static uint32_t cas_input_frame;
+static unsigned cas_input_seen;
+static int cas_input_quiet = 1;
+
+void s2_cas_input_quiet_enable(int enabled)
+{
+    cas_input_quiet = enabled != 0;
+    void_log("[cas-input] quiet=%d", cas_input_quiet);
+}
+
+/* A tab click must paint before an indivisible cold CAS render can run.
+ * Counted work is optional in the original queue, so retain its preamble
+ * and postpone only thumbnail admission until the touch has settled. */
+static int cas_input_ready(void)
+{
+    if (!cas_input_quiet) return 1;
+    if (cas_input_seen && cas_input_frame == submitted_frame) return 0;
+#ifdef VOID_ANDROID_APP
+    if (!void_android_preview_idle_ns()) return 0;
+#endif
+    return 1;
+}
+
+/* A lot-card bitmap has its own interface owner, rather than a family-bin
+ * setter. It uses this same admission gate and submitted-frame budget. */
+static void (*preview_idle_job)(void);
+static uint32_t preview_idle_frame;
+
+void s2_preview_idle_callback(void (*callback)(void))
+{
+    preview_idle_job = callback;
+    if (callback) {
+        preview_idle_frame = submitted_frame;
+        preview_input_ns = void_monotonic_ns();
+    }
+}
+
+
+int s2_preview_pending(void)
+{
+    return (job_count != 0 || preview_idle_job) && !active_owner;
+}
+
+void s2_preview_input_pending(void)
+{
+    if (void_is_main_guest_thread()) {
+        preview_input_ns = void_monotonic_ns();
+        cas_input_frame = submitted_frame;
+        cas_input_seen = 1;
+    }
+}
 
 #ifndef S2_PREVIEW_REALLOC
 #define S2_PREVIEW_REALLOC realloc
 #endif
-
-int void_is_main_guest_thread(void);
 
 static uint32_t preview_key_offset(unsigned kind)
 {
@@ -72,6 +155,9 @@ static int queue_preview(uint32_t owner, unsigned kind)
     }
     /* Slot +0x10 is SetImage. Leave the previous bitmap in place until replay. */
     jobs[index] = (preview_job){owner, key, bitmap, submitted_frame, kind};
+    /* The opening click may already have been dispatched before these jobs
+     * exist. Give that first visible frame the same input grace period. */
+    preview_input_ns = void_monotonic_ns();
     void_regs_load(&saved);
     return 1;
 }
@@ -132,8 +218,53 @@ void s2_preview_frame_submitted(void)
 void s2_preview_tick(void)
 {
     if (!void_is_main_guest_thread()) return;
-    if (!job_count || active_owner || submitted_frame == processed_frame ||
+    if ((!job_count && !preview_idle_job) || active_owner || submitted_frame == processed_frame) return;
+    if (preview_idle_job ? submitted_frame == preview_idle_frame :
         submitted_frame == jobs[0].posted_frame) return;
+    uint64_t now = void_monotonic_ns();
+    if ((preview_input_ns && now - preview_input_ns < 300000000ull) ||
+        now < preview_resume_ns) return;
+#ifdef VOID_ANDROID_APP
+    uint64_t touch_idle = void_android_preview_idle_ns();
+    if (touch_idle < PREVIEW_TOUCH_QUIET_NS) return;
+#endif
+
+    if (preview_idle_job) {
+        void (*callback)(void) = preview_idle_job;
+        preview_idle_job = NULL;
+        processed_frame = submitted_frame;
+        active_owner = UINT32_MAX;
+        void_regs saved;
+        void_regs_save(&saved);
+        uint64_t start = void_monotonic_ns();
+#ifdef VOID_ANDROID_APP
+        void_log("[preview-idle-admit] mono=%llu touch_idle_ms=%llu",
+            (unsigned long long)start, (unsigned long long)(touch_idle / 1000000ull));
+#endif
+#ifdef __ANDROID__
+        preview_cost before = preview_cost_now();
+#endif
+        callback();
+        uint64_t end = void_monotonic_ns();
+        if (end - start >= 12000000ull) {
+            preview_resume_ns = end + 100000000ull;
+#ifdef VOID_ANDROID_APP
+            if (touch_idle != UINT64_MAX) preview_resume_ns = end + PREVIEW_TOUCH_QUIET_NS;
+#endif
+#ifdef __ANDROID__
+            preview_cost after = preview_cost_now();
+            void_log("[preview-idle-cost] wall_us=%llu cpu_us=%llu rt_wait_us=%llu syncs=%llu bc1=%llu",
+                (unsigned long long)((end - start) / 1000),
+                (unsigned long long)((after.cpu - before.cpu) / 1000),
+                (unsigned long long)((after.wait - before.wait) / 1000),
+                (unsigned long long)(after.syncs - before.syncs),
+                (unsigned long long)(after.native - before.native));
+#endif
+        }
+        void_regs_load(&saved);
+        active_owner = 0;
+        return;
+    }
 
     preview_job job = jobs[0];
     remove_preview(0);
@@ -144,13 +275,42 @@ void s2_preview_tick(void)
     if (MEM32(job.owner + 12) && MEM32(job.owner + 20) == job.bitmap &&
         MEM32(job.owner + preview_key_offset(job.kind)) == job.key) {
         uint64_t start = void_monotonic_ns();
+#ifdef VOID_ANDROID_APP
+        void_log("[preview-admit] key=%08X mono=%llu touch_idle_ms=%llu", job.key,
+            (unsigned long long)start, (unsigned long long)(touch_idle / 1000000ull));
+#endif
+#ifdef __ANDROID__
+        preview_cost before = preview_cost_now();
+#endif
         if (job.kind == FAMILY_THUMBNAIL) {
             void_call_guest_this(0xA05D8015u, job.owner, 1, &job.key);
         } else {
             void_call_guest_this(0xA05DA671u, job.owner, 0, NULL);
         }
-        double ms = (void_monotonic_ns() - start) / 1e6;
-        if (ms >= 12) void_log("[preview] %s took %.1f ms", job.kind == FAMILY_THUMBNAIL ? "family" : "lot", ms);
+        uint64_t end = void_monotonic_ns();
+        double ms = (end - start) / 1e6;
+        if (ms >= 12) {
+#ifdef __ANDROID__
+            preview_cost after = preview_cost_now();
+#endif
+            /* At least 100 ms of guest frames/input between expensive jobs.
+             * This bounds queue duty, not the indivisible render callback. */
+            preview_resume_ns = end + 100000000ull;
+#ifdef VOID_ANDROID_APP
+            if (touch_idle != UINT64_MAX)
+                preview_resume_ns = end + PREVIEW_TOUCH_QUIET_NS;
+#endif
+            void_log("[preview] %s took %.1f ms (key=%08X, queued=%u frames, remaining=%u)",
+                job.kind == FAMILY_THUMBNAIL ? "family" : "lot", ms, job.key,
+                submitted_frame - job.posted_frame, job_count);
+#ifdef __ANDROID__
+            void_log("[preview-cost] key=%08X cpu=%.1f ms rt_wait=%.1f ms syncs=%llu bc1=%llu lifted=%llu",
+                job.key, (after.cpu - before.cpu) / 1e6, (after.wait - before.wait) / 1e6,
+                (unsigned long long)(after.syncs - before.syncs),
+                (unsigned long long)(after.native - before.native),
+                (unsigned long long)(after.lifted - before.lifted));
+#endif
+        }
     }
     void_call_guest_this(0xA05BDFC7u, job.owner, 0, NULL);
     void_regs_load(&saved);
@@ -168,7 +328,7 @@ void sub_A07588F7(void)
     if (clamp) {
         saved = MEM32(owner + 0x64);
         uint32_t pending = MEM32(owner + 0x24);
-        unsigned allow = !cas_budget_seen || cas_budget_frame != submitted_frame;
+        unsigned allow = (!cas_budget_seen || cas_budget_frame != submitted_frame) && cas_input_ready();
         if (saved != 0 && pending != 0) {
             uint32_t cap = allow ? 1u : 0u;
             if (allow) {
@@ -178,7 +338,23 @@ void sub_A07588F7(void)
             if (saved > cap) MEM32(owner + 0x64) = cap;
         }
     }
+#ifdef __ANDROID__
+    uint64_t start = void_monotonic_ns();
+    int measure = clamp && MEM32(owner + 0x24) && MEM32(owner + 0x64);
+    preview_cost before = {0};
+    if (measure) before = preview_cost_now();
+#endif
     sub_A07588F7_lifted();
+#ifdef __ANDROID__
+    uint64_t elapsed = void_monotonic_ns() - start;
+    if (measure && (elapsed >= 12000000ull || cas_cost_verbose())) {
+        preview_cost after = preview_cost_now();
+        void_log("[cas-cost] Base frame=%u mono=%llu wall=%.1f cpu=%.1f wait=%.1f sync=%llu bc1=%llu/%llu pending=%u",
+            submitted_frame, (unsigned long long)start, elapsed / 1e6, (after.cpu-before.cpu) / 1e6, (after.wait-before.wait) / 1e6,
+            (unsigned long long)(after.syncs-before.syncs), (unsigned long long)(after.native-before.native),
+            (unsigned long long)(after.lifted-before.lifted), clamp ? MEM32(owner+0x24) : 0);
+    }
+#endif
     if (clamp) MEM32(owner + 0x64) = saved;
 }
 
@@ -198,14 +374,29 @@ void sub_0062145A(void)
     if (!saved) goto original;
     /* Preamble callbacks can populate an initially empty list. Defer those
      * new heads without reserving the frame for this owner. */
-    unsigned allow = MEM32(head) != head && (!cas_budget_seen || cas_budget_frame != submitted_frame);
+    unsigned allow = MEM32(head) != head && (!cas_budget_seen || cas_budget_frame != submitted_frame) && cas_input_ready();
     if (allow) {
         cas_budget_seen = 1;
         cas_budget_frame = submitted_frame;
         cs_native_active(&hits, "cas preview budget");
     }
     MEM32(owner + 0x4C) = allow ? 1u : 0u;
+#ifdef __ANDROID__
+    uint64_t start = void_monotonic_ns();
+    preview_cost before = {0};
+    if (allow) before = preview_cost_now();
+#endif
     sub_0062145A_lifted();
+#ifdef __ANDROID__
+    uint64_t elapsed = void_monotonic_ns() - start;
+    if (allow && (elapsed >= 12000000ull || cas_cost_verbose())) {
+        preview_cost after = preview_cost_now();
+        void_log("[cas-cost] CS frame=%u mono=%llu wall=%.1f cpu=%.1f wait=%.1f sync=%llu bc1=%llu/%llu pending=%u",
+            submitted_frame, (unsigned long long)start, elapsed / 1e6, (after.cpu-before.cpu) / 1e6, (after.wait-before.wait) / 1e6,
+            (unsigned long long)(after.syncs-before.syncs), (unsigned long long)(after.native-before.native),
+            (unsigned long long)(after.lifted-before.lifted), MEM32(head) != head);
+    }
+#endif
     MEM32(owner + 0x4C) = saved;
     return;
 original:

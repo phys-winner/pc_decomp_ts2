@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import zig_build
 import sys
 import tempfile
 
@@ -82,7 +83,7 @@ def compile_fixture(out, fixture=None, opt=2):
     (out / 'eh_state.inc').write_text(eh[eh.index('VOID_HIDDEN recomp_ehframe_t *g_eh_frames;'):
                                          eh.index('/* The FuncInfo')], encoding='ascii')
     dll = out / 'castaway-resolver.dll'
-    subprocess.run(['zig', 'cc', '-target', 'x86_64-windows-gnu', '-shared', f'-O{opt}', '-fwrapv',
+    zig_build.run(['zig', 'cc', '-target', 'x86_64-windows-gnu', '-shared', f'-O{opt}', '-fwrapv',
                     '-I', str(out), '-Iandroid/runtime', '-Iandroid/host',
                     str(fixture or ROOT/'tools/fixtures/castaway_resolver.c'), '-o', str(dll)],
                    cwd=ROOT, check=True)
@@ -262,6 +263,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix='castaway-resolver-') as tmp:
         out = Path(tmp)
         graph = json.loads((ROOT / module['resolver_graph']).read_text())
+        # Both keyboard traps returned through the CLC/SBB thunk at 004132B2.
+        pe = resolver.pefile.PE(str(image_path), fast_load=True)
+        def image_word(va):
+            return pe.get_dword_at_rva(va - pe.OPTIONAL_HEADER.ImageBase)
+        continuation = (image_word(0x01D8B3AC) - image_word(0x0044C191)) & 0xFFFFFFFF
+        assert continuation == 0x005324FB and continuation in graph['device_missing_continuations']
+        assert graph['sites'][str(continuation)] == '85c0'  # TEST EAX,EAX
         with open(ROOT / 'config/SimsCS.seeds.json', encoding='utf-8') as f:
             assert set(graph['observed_native_exits']) <= {int(x, 0) for x in json.load(f)}
         pc = str(CTOR_THUNK)

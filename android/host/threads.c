@@ -1142,8 +1142,12 @@ WINAPI_EXPORT(K32, TlsGetValue, 1)
 {
     uint32_t i = ARG(0);
     if (i >= TLS_SLOTS) { void_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
-    void_set_last_error(0);
-    return void_thread_self()->tls[i];
+    /* Resolve host TLS once: clearing LastError and reading the slot belong
+     * to the same guest thread, with no callback or blocking handoff here. */
+    void_thread *t = void_thread_self();
+    t->last_error = 0;
+    MEM32(t->tib + 0x34) = 0;
+    return t->tls[i];
 }
 
 WINAPI_EXPORT(K32, TlsSetValue, 2)
@@ -1155,6 +1159,8 @@ WINAPI_EXPORT(K32, TlsSetValue, 2)
     if (i < 64) MEM32(t->tib + 0xE10 + 4 * i) = ARG(1);
     return 1;
 }
+
+#include "sims2_pie_crt.h"
 
 /* Critical sections live in guest memory; contention waits on a generation
  * counter so an unlock between the owner check and the wait is never lost.

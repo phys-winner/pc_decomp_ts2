@@ -23,9 +23,10 @@ final class DesktopInput {
         this.touch=touch;
         this.stylus=stylus;
         touch.cancelStylus=()->{stylus.cancel();release();};
-        touch.setOnHoverListener((view,e)->mouse(e)?pointer(e):stylus.onHover(view,e));
-        touch.setOnGenericMotionListener((view,e)->mouse(e)&&pointer(e));
+        touch.setOnHoverListener((view,e)->rawTouchpad(e)||(mouse(e)?pointer(e):stylus.onHover(view,e)));
+        touch.setOnGenericMotionListener((view,e)->rawTouchpad(e)||mouse(e)&&pointer(e));
         touch.setOnTouchListener((view,e)->{
+            if(rawTouchpad(e))return true;
             if(mouse(e))return pointer(e);
             int action=e.getActionMasked();
             if(action==MotionEvent.ACTION_DOWN){
@@ -45,8 +46,14 @@ final class DesktopInput {
             return false; // View dispatch continues to TouchLayer.onTouchEvent.
         });
     }
+    // A controller's raw pad uses its own coordinate range, not view pixels. Android also
+    // emits translated SOURCE_MOUSE events for it; only those may own the game cursor.
+    private static boolean rawTouchpad(MotionEvent e){
+        return e.isFromSource(InputDevice.SOURCE_TOUCHPAD)&&!mouse(e);
+    }
     private static boolean mouse(MotionEvent e){
-        return e.isFromSource(InputDevice.SOURCE_MOUSE)&&!e.isFromSource(InputDevice.SOURCE_STYLUS);
+        return (e.isFromSource(InputDevice.SOURCE_MOUSE)||e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE))
+                &&!e.isFromSource(InputDevice.SOURCE_STYLUS);
     }
     private void updateButtons(int state){
         for(int i=0;i<3;i++){
@@ -58,8 +65,25 @@ final class DesktopInput {
     private boolean pointer(MotionEvent e){
         int action=e.getActionMasked();
         if(action==MotionEvent.ACTION_CANCEL){worldTap=implicitLeft=false;updateButtons(0);return true;}
+        if(action==MotionEvent.ACTION_HOVER_EXIT){
+            // Some touchpads end a contact with hover-exit instead of an UP delivered
+            // to this view. A zero mask is authoritative; a real held drag keeps it.
+            if((e.getButtonState()&7)==0){worldTap=implicitLeft=false;updateButtons(0);}
+            return true;
+        }
         if(!touch.acceptsStylus()||touch.getWidth()==0||touch.getHeight()==0)return true;
-        if(action==MotionEvent.ACTION_HOVER_EXIT)return true;
+        if(e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)){
+            // Captured mouse X/Y are deltas. Treating them as absolute positions would
+            // teleport the cursor to a screen edge and can leave camera drags active.
+            float dx=e.getX(),dy=e.getY();
+            if(!Float.isFinite(dx)||!Float.isFinite(dy)){worldTap=implicitLeft=false;updateButtons(0);return true;}
+            if(touch.fingerOwnsCursor())touch.releaseFingerInput();
+            stylus.cancel();worldTap=implicitLeft=false;
+            if(action!=MotionEvent.ACTION_SCROLL)GameActivity.nativeMouseMove(dx,dy,true);
+            updateButtons(action==MotionEvent.ACTION_UP?0:e.getButtonState()&7);
+            scroll(e);
+            return true;
+        }
         float x=e.getX()/touch.getWidth(),y=e.getY()/touch.getHeight();
         int state=e.getButtonState()&7;
         if(action==MotionEvent.ACTION_DOWN){
@@ -88,12 +112,17 @@ final class DesktopInput {
         if(action==MotionEvent.ACTION_UP){state=0;implicitLeft=false;}
         if(implicitLeft)state|=1;
         updateButtons(state);
-        if(action==MotionEvent.ACTION_SCROLL){
-            wheelRest+=e.getAxisValue(MotionEvent.AXIS_VSCROLL)*120;
+        scroll(e);
+        return true;
+    }
+    private void scroll(MotionEvent e){
+        if(e.getActionMasked()==MotionEvent.ACTION_SCROLL){
+            float amount=e.getAxisValue(MotionEvent.AXIS_VSCROLL)*120;
+            if(!Float.isFinite(amount))return;
+            wheelRest+=amount;
             int units=(int)Math.max(-32767,Math.min(32767,wheelRest));
             if(units!=0){GameActivity.nativeMouseWheel(units);wheelRest-=units;}
         }
-        return true;
     }
     void release(){
         for(int vk:new java.util.HashSet<>(keys.values()))GameActivity.nativeKey(vk,false);

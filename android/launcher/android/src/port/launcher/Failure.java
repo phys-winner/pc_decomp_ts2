@@ -13,9 +13,15 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
+import java.util.ArrayDeque;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -174,8 +180,14 @@ final class Failure extends IOException {
         Throwable root = rootCause(error);
         StackTraceElement[] trace = root.getStackTrace();
         String site = trace.length == 0 ? "" : " at " + trace[0];
+        StringBuilder stack = new StringBuilder();
+        for (int i = 0; i < Math.min(trace.length, 15); i++) {
+            if (i != 0) stack.append('\n');
+            stack.append(RendererFailure.line(trace[i].toString(), 200));
+        }
         State.update(context, State.launch(edition), values -> {
             values.setProperty("javaCrash", root.getClass().getName() + site);
+            if (stack.length() != 0) values.setProperty("javaStack", stack.toString());
             values.setProperty("javaMessage", RendererFailure.line(root.getMessage(), 512));
             if (root != error)
                 values.setProperty("javaWrapper", RendererFailure.line(error.getClass().getName() + ": " + error.getMessage(), 300));
@@ -185,6 +197,7 @@ final class Failure extends IOException {
     }
 
     static Explanation launcher(Context context) {
+        logContext = null;
         Properties record = State.read(context, LAUNCHER_CRASH);
         String timestamp = record.getProperty("time", "");
         if (timestamp.isEmpty() || !record.containsKey("exception")) return null;
@@ -206,6 +219,7 @@ final class Failure extends IOException {
     }
 
     static Explanation game(Context context, Spec spec, Spec.Distribution d) {
+        logContext = null;
         Properties launch = State.read(context, State.launch(d.id));
         String build = Launch.build(context);
         if (!build.equals(launch.getProperty("build")) || !"1".equals(launch.getProperty("started"))) return null;
@@ -257,12 +271,17 @@ final class Failure extends IOException {
         Exit exit = Build.VERSION.SDK_INT >= 30 && started > 0 && process != null
             ? Exit.find(context, started, (int) pid, process) : null;
         if (exit != null && exit.normal()) return null;
+        /* A fatal trap is exit 70 (REASON_EXIT_SELF). Any later dialog is a crash report. */
+        logContext = context;
+        logDistribution = d;
+        logLaunch = launch;
         if (code != null) add(details, "Game exit code", code);
         if (javaCrash != null) {
             addTime(details, "Java failure", State.getLong(launch, "javaTime", 0));
             add(details, "Exception", javaCrash);
             add(details, "Message", launch.getProperty("javaMessage"));
             add(details, "Wrapped in", launch.getProperty("javaWrapper"));
+            add(details, "Stack", launch.getProperty("javaStack"));
         }
         if (exit != null) {
             exit.addDetails(details);
@@ -297,6 +316,7 @@ final class Failure extends IOException {
         boolean starting = pid <= 0 && System.currentTimeMillis() - started < 60_000;
         if (code != null || exit != null || (!presented && !starting && !stillRunning(context, pid, process)))
             return unexpected(context, details, key, presented);
+        logContext = null;
         return null;
     }
 
@@ -386,6 +406,106 @@ final class Failure extends IOException {
         }
     }
 
+    /** Set only while game() is building a crash explanation. Cleared once the log is attached. */
+    private static Context logContext;
+    private static Spec.Distribution logDistribution;
+    private static Properties logLaunch;
+    private static final int LOG_EXCERPT_BYTES = 24 * 1024;
+
+    private static void ensureLog(StringBuilder details) {
+        Context context = logContext;
+        if (context == null) return;
+        logContext = null;
+        String path = logLaunch.getProperty("log", "");
+        if (path.isEmpty()) {
+            try {
+                String hooked = PortHooks.of(context).logFile(context, logDistribution.id);
+                if (hooked != null) path = hooked;
+            } catch (RuntimeException e) {
+                android.util.Log.w("Launcher", "log path", e);
+            }
+        }
+        String excerpt = path.isEmpty() ? "" : logExcerpt(new File(path));
+        int bytes = excerpt.getBytes(StandardCharsets.UTF_8).length;
+        android.util.Log.i("Launcher", "[report] log tail bytes=" + bytes + " path=" + path);
+        if (excerpt.isEmpty()) return;
+        if (details.length() != 0) details.append('\n');
+        details.append("Log excerpt:\n").append(excerpt);
+    }
+
+    /** Marker lines from the engine log plus the last 80 lines, capped at about 24 KiB. */
+    static String logExcerpt(File file) {
+        if (file == null || !file.isFile()) return "";
+        StringBuilder marked = new StringBuilder();
+        ArrayDeque<String> tail = new ArrayDeque<>();
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = in.readLine()) != null) {
+                if (line.length() > 2000) line = line.substring(0, 2000);
+                if (reportLine(line)) {
+                    if (marked.length() != 0) marked.append('\n');
+                    marked.append(line);
+                }
+                tail.addLast(line);
+                if (tail.size() > 80) tail.removeFirst();
+            }
+        } catch (IOException e) {
+            android.util.Log.w("Launcher", "log excerpt " + file, e);
+            return "";
+        }
+        StringBuilder tailText = new StringBuilder();
+        boolean first = true;
+        for (String line : tail) {
+            if (!first) tailText.append('\n');
+            first = false;
+            tailText.append(line);
+        }
+        /* The cap used to keep the end of the excerpt, which dropped [void] FATAL / [bt] whenever the
+           last 80 lines were long. Those lines stay whole at the front; only the tail is shortened. */
+        return fitExcerpt(marked.toString(), tailText.toString());
+    }
+
+    /** Marker block first, then as much of the log tail as fits in {@link #LOG_EXCERPT_BYTES}. */
+    private static String fitExcerpt(String markers, String tail) {
+        if (markers.isEmpty()) return suffixWithin(tail, LOG_EXCERPT_BYTES);
+        byte[] markerBytes = markers.getBytes(StandardCharsets.UTF_8);
+        if (markerBytes.length >= LOG_EXCERPT_BYTES) return prefixWithin(markers, LOG_EXCERPT_BYTES);
+        if (tail.isEmpty()) return markers;
+        int budget = LOG_EXCERPT_BYTES - markerBytes.length - 1;
+        String rest = suffixWithin(tail, budget);
+        return rest.isEmpty() ? markers : markers + "\n" + rest;
+    }
+
+    /** The end of {@code text}, on a line boundary, within {@code budget} UTF-8 bytes. */
+    private static String suffixWithin(String text, int budget) {
+        if (text.isEmpty() || budget <= 0) return "";
+        byte[] utf = text.getBytes(StandardCharsets.UTF_8);
+        if (utf.length <= budget) return text;
+        int start = utf.length - budget;
+        while (start < utf.length && (utf[start] & 0xC0) == 0x80) start++;
+        String cut = new String(utf, start, utf.length - start, StandardCharsets.UTF_8);
+        int newline = cut.indexOf('\n');
+        return newline >= 0 && newline + 1 < cut.length() ? cut.substring(newline + 1) : cut;
+    }
+
+    /** The start of {@code text}, on a line boundary, within {@code budget} UTF-8 bytes. */
+    private static String prefixWithin(String text, int budget) {
+        byte[] utf = text.getBytes(StandardCharsets.UTF_8);
+        if (utf.length <= budget) return text;
+        int end = budget;
+        while (end > 0 && (utf[end] & 0xC0) == 0x80) end--;
+        String cut = new String(utf, 0, end, StandardCharsets.UTF_8);
+        int newline = cut.lastIndexOf('\n');
+        return newline > 0 ? cut.substring(0, newline) : cut;
+    }
+
+    private static boolean reportLine(String line) {
+        return line.startsWith("[void] FATAL") || line.contains("===== state dump") || line.startsWith("[void] cur=")
+            || line.startsWith("[void] x87") || line.startsWith("[void] stack") || line.startsWith("[void] last entries")
+            || line.startsWith("[void] last icalls") || line.startsWith("[bt]")
+            || line.startsWith("[java] uncaught");
+    }
+
     private static Explanation javaCrash(Context context, boolean presented, StringBuilder details, String key) {
         return explain(context, Text.GAME_TITLE, Text.JAVA_SHORT, Text.JAVA_CAUSE.get(context, phase(context, presented)),
             details, key, null, Text.REPORT);
@@ -401,6 +521,7 @@ final class Failure extends IOException {
         else if (signal == OsConstants.SIGFPE) { cause = Text.FPE; name = "SIGFPE"; }
         else { cause = signal > 0 ? Text.SIGNAL : Text.NATIVE_UNSPECIFIED; name = signal > 0 ? Text.SIGNAL.get(context, signal) : ""; }
         if (signal > 0) add(details, "Signal", signal);
+        ensureLog(details);
         String shortCause = Text.NATIVE_SHORT.get(context) + (name.isEmpty() ? "" : " (" + name + ")");
         Text[] advice = signal == OsConstants.SIGBUS ? new Text[] {Text.BUS_ADVICE, Text.REPORT} : new Text[] {Text.REPORT};
         return new Explanation(Text.GAME_TITLE.get(context), Text.NATIVE_CAUSE.get(context, phase(context, presented),
@@ -485,6 +606,7 @@ final class Failure extends IOException {
 
     private static Explanation explain(Context context, Text title, Text shortCause, String cause, StringBuilder details,
                                        String key, RendererFailure renderer, Text... advice) {
+        ensureLog(details);
         return new Explanation(title.get(context), cause, shortCause.get(context), advice(context, advice),
             details.toString(), key, renderer);
     }
@@ -547,7 +669,9 @@ final class Failure extends IOException {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(ui.dp(24), ui.dp(12), ui.dp(24), ui.dp(12));
         scroll.addView(body);
-        body.addView(ui.label(failure.cause, 16, ui.text));
+        TextView cause = ui.label(failure.cause, 16, ui.text);
+        cause.setTextIsSelectable(true);
+        body.addView(cause);
         if (failure.advice.length != 0) {
             addLabel(body, ui, Text.ADVICE.get(context), 14, ui.text);
             for (String line : failure.advice) body.addView(ui.label("• " + line, 14, ui.text));

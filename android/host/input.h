@@ -15,6 +15,8 @@ int16_t void_input_key_state(uint32_t vk);
 uint32_t void_input_vk_char(uint32_t vk);
 /* Called from message APIs: moves queued host events into guest queues. */
 void void_input_pump(void);
+/* Read-only: pending events or a held key/button; never consumes DI state. */
+int void_input_active(void);
 /* Private read-only query marker, consumed by host DispatchMessage only. */
 #define VOID_TOUCH_QUERY_MESSAGE 0x7FFF0001u
 #define VOID_TOUCH_QUERY_COOKIE 0x53325451u
@@ -26,6 +28,8 @@ int void_input_touch_barrier(uint32_t serial);
 int void_input_cs_point_barrier(unsigned serial);
 void s2_touch_cs_point_barrier(unsigned serial);
 unsigned s2_touch_cs_world_context(void);
+unsigned s2_touch_cs_ui_context(void); /* Java options affordance only */
+unsigned s2_touch_cs_lot_context(void); /* Live/Buy/Build/Town from the lot owner */
 void s2_touch_cs_observe(void);
 void s2_touch_cs_ui_layout(int width, int height);
 int s2_touch_cs_packet(int x, int y, int detents, unsigned epoch);

@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -41,7 +42,15 @@ static uint32_t void_tick_ms(void) { return (uint32_t)(ns / 1000000u); }
 static uint64_t void_monotonic_ns(void) { return ns; }
 static uint32_t void_thread_id(void) { return 7; }
 static int s2_is_castaway(void) { return 1; }
-static void void_log(const char *fmt, ...) { (void)fmt; }
+static char rejection[1024];
+static unsigned rejection_count;
+static void void_log(const char *fmt, ...)
+{
+    if (!strstr(fmt, "rejected native")) return;
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(rejection, sizeof rejection, fmt, ap); va_end(ap);
+    ++rejection_count;
+}
 #define VLOG(...) ((void)0)
 #define WINAPI_EXPORT(lib, name, count) static uint32_t name##_impl(void)
 #define ARG(n) MEM32(g_esp+4+4*(n))
@@ -59,6 +68,10 @@ static int void_utf8_encode(uint32_t ch, char *p) { *p = (char)ch; return 1; }
 uint32_t void_window_main(void);
 void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 #define WM_QUIT 0x12u
+#define WM_PAINT 0x0Fu
+#define S2_PIE_TIMING(stage, token) ((void)0)
+static void s2_preview_input_pending(void) {}
+int s2_touch_cs_point_shift(unsigned serial) { (void)serial; return 0; }
 #define WM_SIZE 5u
 #define WM_DESTROY 2u
 #define WM_SHOWWINDOW 0x18u
@@ -120,11 +133,14 @@ enum { M = 0x2000, W = 0x4000, S = W+0xE8, R = 0x6000, T = 0x8000,
        V = 0x9000, VVT = 0x9200, C = 0xA000, CVT = 0xA200,
        Q = 0xB000, N = 0xB100, BLOCK = 0xC000, MAP = 0xC100,
        RAW = 0xD000, OBJECT = 0xD080, EVENT = 0xD100, MSG = 0xD200,
+       X = 0xE000, XN = 0xB180, HIT = 0xE100, HITVT = 0xE200,
        STK = 0x1F000, TLS = 0x1F800, HWND = 0x10010 };
 static struct cs_packet_world world;
 static unsigned epoch, key, raw_block, modal_msg, bad_root, bad_view, frames;
+static unsigned warm_hover_calls,warm_hover_queue;
 static unsigned picks, stops, pans, rotates, rotate_end, starts, show, warp;
-static int addrefs[5];
+static int addrefs[5], exact_refs;
+static unsigned plain_hit, plain_picks, plain_calls[7], prior_result;
 static int fixtures_quiet(void) { return !bad_root; }
 int s2_cs_drag_world(struct cs_packet_world *out, unsigned e)
 {
@@ -145,15 +161,17 @@ static void ret(unsigned n) { assert(MEM32(g_esp) == RECOMP_RETADDR); g_esp += 4
 static void stub_false(void) { SET_LO8(g_eax, 0); ret(0); }
 static void do_add(void)
 {
+    if (g_ecx == X) { ++exact_refs; ret(0); return; }
     int i = g_ecx == M ? 0 : g_ecx == R+8 ? 1 : g_ecx == S ? 2 : g_ecx == V ? 4 : 3;
     assert(i != 3 || g_ecx == T); ++addrefs[i]; ret(0);
 }
 static void do_release(void)
 {
+    if (g_ecx == X) { assert(exact_refs > 0); --exact_refs; ret(0); return; }
     int i = g_ecx == M ? 0 : g_ecx == R+8 ? 1 : g_ecx == S ? 2 : g_ecx == V ? 4 : 3;
     assert(i != 3 || g_ecx == T); assert(addrefs[i] > 0); --addrefs[i]; ret(0);
 }
-void sub_004526A9(void) { uint32_t o = MEM32(arg(0)); MEM32(g_ecx) = o; assert(o == T); ++addrefs[3]; ret(1); }
+void sub_004526A9(void) { uint32_t o = MEM32(arg(0)); MEM32(g_ecx) = o; assert(o == T || o == X); if (o == X) ++exact_refs; else ++addrefs[3]; ret(1); }
 void sub_0060A2D4(void) { ret(0); } /* no widget selection change unless the test requests it */
 void sub_00609BE9(void) { g_eax = 0; ret(0); }
 void sub_00E12170(void) { memcpy(GPTR(arg(0)), GPTR(arg(1)), 16); ret(0); }
@@ -221,7 +239,7 @@ void sub_004C6B63_lifted(void)
 {
     uint32_t sp = g_esp;
     int type = arg(1), point = arg(2);
-    if (type == 3 && !point) { assert(MEM8(T+0x34) == 1); ++feedback_callbacks; }
+    if (type == 3 && !point) { assert(MEM8(T+0x34)); ++feedback_callbacks; }
     sub_004C6B63_fixture_body();
     if (type == 3 && point && drag.warp) {
         assert(MEM8(T+0x34) == 1);
@@ -233,6 +251,8 @@ void sub_004C6B63_lifted(void)
 /* Wrapper entry/exit as actually reached from RECOMP_ICALL in 0060A36F. */
 static void tool_entry(void)
 {
+    if (arg(1) == 4) prior_result = arg(3) & 255u;
+    if (drag.exact && drag.route) assert(plain_calls[arg(1)] > 0);
     uint32_t sp = g_esp, bp = g_ebp, bx = g_ebx, si = g_esi, di = g_edi;
     uint32_t type = arg(1), p = arg(2), x = MEM32(p), y = MEM32(p+4);
     int tagged = drag.callback == sp;
@@ -240,7 +260,7 @@ static void tool_entry(void)
     ++frames;
     if (key == 2) sub_004C7274(); else sub_004C6B63();
     assert(g_esp == sp+20 && g_ebp == bp && g_ebx == bx && g_esi == si && g_edi == di);
-    assert((g_eax & 255u) == 1 && MEM32(p) == x && MEM32(p+4) == y);
+    assert((g_eax & 255u) == !(plain_hit && type == 4) && MEM32(p) == x && MEM32(p+4) == y);
     if (type == 3 && key == 4 && tagged) {
         void_regs after;
         void_regs_save(&after);
@@ -249,10 +269,34 @@ static void tool_entry(void)
                !memcmp(&work_result.fpu, &after.fpu, sizeof g_x87) && work_result.bias == after.bias);
     }
 }
+/* Only world picking and entity interfaces are boundaries; the selection
+ * callback and its inherited point/argument adapter execute lifted code. */
+static void plain_pick(void)
+{
+    assert(g_ecx == S && arg(0) == 100 && arg(1) == 90 && !arg(2) && !arg(4));
+    ++plain_picks; g_eax = plain_hit ? HIT : 0; ret(5);
+}
+static void plain_query(void)
+{
+    assert(g_ecx == HIT && arg(0) == 0x1A34F3F4u);
+    MEM32(arg(1)) = HIT; SET_LO8(g_eax, 1); ret(2);
+}
+static void plain_entity(void) { assert(g_ecx == HIT); g_eax = 0; ret(0); }
+static void plain_entry(void)
+{
+    assert(g_ecx == X && arg(0) == 2 && arg(1) >= 3 && arg(1) <= 5 && !arg(3));
+    ++plain_calls[arg(1)]; sub_005DC6D8();
+}
 static void (*void_dispatch_find(uint32_t va))(void)
 {
     switch(va) {
     case 0x004C7274: case 0x004C6B63: return tool_entry;
+    case 0x005DC6D8: return plain_entry;
+    case 0x004BFE90: return sub_004BFE90;
+    case 0x005DC876: return sub_005DC876;
+    case 0x010000D0: return plain_pick;
+    case 0x010000E0: return plain_query;
+    case 0x010000F0: return plain_entity;
     case 0x0060A25C: return sub_0060A25C;
     case 0x00609E40: return sub_00609E40;
     case 0x0060B452: return sub_0060B452;
@@ -288,7 +332,11 @@ static void reset(unsigned k)
     g_cur_func = 0x00E71973; g_fs_base = TLS; MEM32(TLS) = 0xFFFFFFFF;
     g_esp = STK; g_stp = g_stbuf+X87_CENTRE; g_fpu_cw = 0x27F;
     ++epoch; ns += 1000000; key = k;
+    rejection[0] = 0; rejection_count = 0;
+    assert(!exact_refs);
+    plain_hit = plain_picks = prior_result = 0; memset(plain_calls, 0, sizeof plain_calls);
     raw_block = modal_msg = bad_root = bad_view = frames = picks = stops = pans = 0;
+    warm_hover_calls=warm_hover_queue=0;
     rotates = rotate_end = starts = show = warp = feedback_callbacks = 0;
     for (unsigned i = 0; i < 5; ++i) assert(!addrefs[i]);
     world = (struct cs_packet_world){.manager=M, .scene=W, .router=R+8, .root=0x1100, .hwnd=HWND, .view=V};
@@ -321,6 +369,17 @@ static void reset(unsigned k)
     MEM32(0x011A53FC) = 0x3E800000; /* pinned pan displacement coefficient */
 }
 
+static void with_exact(void)
+{
+    MEM32(N+8) = XN; MEM32(XN+0x10) = 2; MEM32(XN+0x14) = X;
+    MEM32(X) = CS_EXACT_VT; MEM32(X+4) = S;
+    MEM32(CS_EXACT_VT+4) = 0x005DC767; MEM32(CS_EXACT_VT+8) = 0x005DC77E;
+    MEM32(CS_EXACT_VT+0x20) = CS_EXACT_PROC; MEM32(CS_EXACT_VT+0x38) = 0x00BD95E8;
+    MEM32(CS_EXACT_VT+0x44) = 0x004BFE90; MEM32(CS_EXACT_VT+0x74) = 0x005DC876;
+    MEM32(MEM32(S)+0x5C) = 0x010000D0;
+    MEM32(HIT) = HITVT; MEM32(HITVT) = 0x010000E0; MEM32(HITVT+0x1E0) = 0x010000F0;
+}
+
 static void native_router(int phase, int x, int y)
 {
     MEM32(EVENT+4) = x; MEM32(EVENT+8) = y;
@@ -338,6 +397,13 @@ static void native_router(int phase, int x, int y)
 static uint32_t void_call_guest(uint32_t va, int n, const uint32_t *p, int pops)
 {
     assert(va == 0x0066FD40 && n == 4 && pops && p[0] == HWND);
+    if(p[1]==0x200 && !p[2] && drag.phase==CS_DRAG_DOWN && !drag.sent && !drag.accepted){
+        assert(drag.busy && retained==5 && !drag.wnd && !drag.translator && !drag.event);
+        assert(!capture_window && !MEM32(M+0x30) && !MEM32(R+0x34));
+        ++warm_hover_calls;
+        if(warm_hover_queue)native_router(3,p[3]&0xFFFF,p[3]>>16);
+        return 0;
+    }
     unsigned msg = p[1], phase = msg == 0x200 ? 3 : (msg == 0x204 || msg == 0x207 ? 4 : 5);
     unsigned trans = s2_cs_drag_translator(msg);
     if (msg == modal_msg) {
@@ -394,6 +460,7 @@ static qmsg_t take(unsigned phase)
 }
 static unsigned begin(void)
 {
+    if (key == 2) MEM8(T+0x28) = 0xC1; /* observed inactive native history */
     unsigned id = s2_cs_drag_begin(key, 100, 90, epoch);
     assert(id);
     dispatch_win32(take(4));
@@ -408,11 +475,151 @@ static void clear_check(uint32_t captured)
     assert(!s2_cs_drag_busy() && !capture_window && !drag_capture && !queue_for(7)->drag_owed && !queue_for(7)->mouse_keys);
     assert(!MEM8(T+0x29) && (key != 2 || !MEM32(T+0x30)) && MEM32(M+0x30) == captured && !MEM32(R+0x34));
     for (unsigned i = 0; i < 5; ++i) assert(!addrefs[i]);
+    assert(!exact_refs);
     if (key == 4) assert(!MEM32(T+0x3C) && !MEM32(T+0x38) && !MEM8(S+0x88) && show == 0);
 }
 int main(void)
 {
+    /* Exercise every tool/ref gate independently, before guest ownership.
+     * The old happy-path fixture could not distinguish any of these failures. */
+    for (unsigned k = 2; k <= 4; k += 2) for (int cause = 0; cause < 12; ++cause) {
+        reset(k);
+        const char *reason;
+        if (cause == 0) { MEM32(N+0x10) = k; reason = "exact-binding"; }
+        else if (cause == 1) { MEM32(N+0x14) = 0; reason = "missing-high-binding"; }
+        else if (cause == 2) { MEM32(N+0x14) = sizeof memory - 4; reason = "tool-readable"; }
+        else if (cause == 3) { MEM32(T) = 0; reason = "tool-vtable"; }
+        else if (cause == 4) { MEM32(T+4) = 0; reason = "attachment"; }
+        else if (cause == 5) { MEM8(T+0x29) = 1; reason = "active"; }
+        else if (cause == 6) { MEM32(T+0x1C) = 0; reason = "view"; }
+        else if (cause == 7) { if (k == 2) MEM32(T+0x30) = W; else MEM32(T+0x3C) = 1; reason = "tool-state"; }
+        else if (cause == 8) { MEM32(MEM32(M)+4) = 0; reason = "reference"; }
+        else if (cause == 9) { MEM32(S) = 0; reason = "reference"; }
+        else if (cause == 10) { MEM32(V) = 0; reason = "reference"; }
+        else { MEM32(MEM32(T)+8) = 0; reason = "reference"; }
+        assert(s2_cs_drag_begin(k,100,90,epoch));
+        s2_cs_drag_tick(1);
+        assert(!s2_cs_drag_busy() && rejection_count == 1 && strstr(rejection, reason));
+        assert(!retained && !frames && !capture_window && !MEM32(M+0x30));
+        for (unsigned i = 0; i < 5; ++i) assert(!addrefs[i]);
+        s2_cs_drag_tick(1); assert(rejection_count == 1);
+    }
+    /* CS ctor leaves +34 untouched; +38 caches a resource across gestures.
+     * Neither is active ownership. Retain the +3C negative case above. */
+    reset(4); MEM8(T+0x34) = 32; MEM32(T+0x38) = W;
+    unsigned cached_orbit = s2_cs_drag_begin(4,100,90,epoch);
+    s2_cs_drag_tick(1);
+    assert(cached_orbit && !rejection_count && retained == 5 && drag.sent);
+    s2_cs_drag_sample(cached_orbit, CS_DRAG_CANCEL,0,0,0,0);
+    s2_cs_drag_tick(0);
+    assert(!s2_cs_drag_busy() && !retained && !MEM8(T+0x29));
+    assert(MEM8(T+0x34) == 32 && MEM32(T+0x38) == W);
+    for (unsigned i = 0; i < 5; ++i) assert(!addrefs[i]);
+    /* Dirty ctor bytes must survive DOWN, then the original skip branch
+     * consumes them before the first actual orbit MOVE. */
+    for (unsigned latch = 1; latch <= 184; latch += 183) {
+        reset(4); MEM8(T+0x34) = (uint8_t)latch;
+        unsigned dirty_orbit = begin();
+        assert(MEM8(T+0x34) == latch && drag.owned);
+        s2_cs_drag_sample(dirty_orbit, 3, 100,90,12,9);
+        dispatch_win32(take(3)); drain();
+        assert(rotates == 1 && warp == 1 && feedback_callbacks == 2 && !MEM8(T+0x34));
+        s2_cs_drag_sample(dirty_orbit,5,0,0,0,0);
+        dispatch_win32(take(5)); drain(); clear_check(0);
+        assert(starts == 1 && rotate_end == 1);
+    }
+    /* A cold scene's ordinary MOVE must drain before any owned press. */
+    reset(2);warm_hover_queue=1;
+    unsigned cold=s2_cs_drag_begin(2,100,90,epoch);s2_cs_drag_tick(1);
+    assert(cold && warm_hover_calls==1 && retained==5 && !drag.sent && !empty());
+    s2_cs_drag_tick(1);assert(warm_hover_calls==1 && !drag.sent);
+    drain();dispatch_win32(take(4));drain();
+    assert(drag.owned && !drag.phase && warm_hover_calls==1);
+    s2_cs_drag_sample(cold,CS_DRAG_UP,0,0,0,0);dispatch_win32(take(5));drain();clear_check(0);
+    /* Warm-up never replays a press after cancellation, release or stale state. */
+    for(int cause=0;cause<6;++cause){
+        reset(2);warm_hover_queue=1;
+        unsigned pending_down=s2_cs_drag_begin(2,100,90,epoch);s2_cs_drag_tick(1);
+        assert(pending_down && retained==5 && !drag.sent && !empty());
+        if(cause==0)s2_cs_drag_sample(pending_down,CS_DRAG_CANCEL,0,0,0,0);
+        else if(cause==1)s2_cs_drag_sample(pending_down,CS_DRAG_UP,0,0,0,0);
+        else if(cause==2)++epoch;
+        else if(cause==3)ns+=CS_DRAG_NS;
+        else if(cause==4)void_input_mouse_button(1,1);
+        else MEM32(M+0x30)=Q;
+        s2_cs_drag_tick(0);
+        assert(!s2_cs_drag_busy() && !retained && !frames && !capture_window && !MEM8(T+0x29));
+        for(unsigned i=0;i<5;++i)assert(!addrefs[i]);
+        if(cause==4){void_input_pump();qmsg_t physical_press;assert(queue_read(queue_for(7),0,0,0,1,&physical_press)&&physical_press.host_mouse&&physical_press.msg==0x204);}
+        else {s2_cs_drag_tick(1);assert(!queue_for(7)->count);}
+        drain();assert(!frames);
+    }
+    /* Both map entries: actual plain DOWN returns false on ground, then
+     * actual pan owns the press; MOVE and UP reach both in router order. */
+    reset(2); with_exact(); unsigned both = begin();
+    assert(!prior_result && plain_calls[4] == 1 && plain_picks == 1 && !exact_refs);
+    assert(MEM32(X+0x14) == 100 && MEM32(X+0x18) == 90);
+    s2_cs_drag_sample(both, 3, 125, 90, 0, 0); dispatch_win32(take(3)); drain();
+    assert(pans == 1 && plain_calls[3] == 1 && plain_picks == 1 && !exact_refs);
+    s2_cs_drag_sample(both, 5, 0, 0, 0, 0); dispatch_win32(take(5)); drain();
+    assert(drag.sent == 1 && drag.accepted == 1 && drag.appended == 1 && drag.ack == 1);
+    clear_check(0);
+    assert(plain_calls[5] == 1 && plain_picks == 1 && stops == 1 && !picks);
+    /* Original consumed-press result is forwarded unchanged: high pan never
+     * arms or captures. Non-DOWN plain callback does not pick or capture. */
+    reset(2); with_exact(); plain_hit = 1;
+    assert(s2_cs_drag_begin(2, 100, 90, epoch)); dispatch_win32(take(4)); drain();
+    assert(prior_result == 1 && plain_calls[4] == 1 && plain_picks == 1 && !drag.owned && !MEM8(T+0x29));
+    clear_check(0); assert(!pans && !picks && !exact_refs);
+    /* Unknown class, shared base callback with foreign derived body, stale
+     * attachment, active plain tool, missing high entry; orbit is key 4. */
+    for (unsigned k = 2; k <= 4; k += 2) for (int cause = 0; cause < 6; ++cause) {
+        reset(k); with_exact(); MEM32(XN+0x10) = k;
+        if (cause == 0) MEM32(X) = 0;
+        if (cause == 1) MEM32(CS_EXACT_VT+0x44) = 0;
+        if (cause == 2) MEM32(X+4) = 0;
+        if (cause == 3) MEM8(X+0x10) = 1;
+        if (cause == 4) MEM32(N+0x14) = 0;
+        if (cause == 5 && k == 2) continue; /* known pair tested above */
+        assert(s2_cs_drag_begin(k, 100, 90, epoch)); s2_cs_drag_tick(1);
+        assert(!s2_cs_drag_busy() && rejection_count == 1 && !frames && !retained && !exact_refs);
+        assert(strstr(rejection, "exactvt=") && strstr(rejection, "exactproc="));
+        if (cause == 4 && k == 2) assert(strstr(rejection, "exactvt=011A48F0 exactproc=005DC6D8"));
+        assert(strstr(rejection, cause == 4 && k == 2 ? "missing-high-binding" : "exact-binding"));
+        assert(!plain_picks && !plain_calls[4] && !capture_window && !MEM32(M+0x30));
+    }
+    /* A replacement after preflight must reject before any router ref/call.
+     * Also cover a replacement after native DOWN, settling only owned pan. */
+    for (int held = 0; held <= 1; ++held) for (int changed = 0; changed < 4; ++changed) {
+        reset(2); with_exact(); unsigned id;
+        if (held) { id = begin(); s2_cs_drag_sample(id, 3, 125, 90, 0, 0); dispatch_win32(take(3)); }
+        else { id = s2_cs_drag_begin(2, 100, 90, epoch); dispatch_win32(take(4)); }
+        if (changed == 0) MEM32(X) = 0;
+        if (changed == 1) MEM32(XN+0x14) = T;
+        if (changed == 2) MEM32(N+0x14) = HIT;
+        if (changed == 3) MEM32(N+8) = 0;
+        drain(); clear_check(0);
+        assert(!pans && !exact_refs && plain_calls[4] == (unsigned)held && !plain_calls[3]);
+    }
     (void)keep_unused;
+    /* A native hover may still be queued when the Android drag crosses slop.
+     * The owner drains it normally. The producer's handle stays valid. */
+    reset(2);
+    native_router(3, 100, 90);
+    assert(MEM32(R+0x3C) != MEM32(R+0x4C));
+    unsigned delayed = s2_cs_drag_begin(2, 100, 90, epoch);
+    assert(delayed);
+    s2_cs_drag_tick(1);
+    assert(s2_cs_drag_busy() && !drag.sent && !retained);
+    drain();
+    dispatch_win32(take(4)); drain();
+    assert(drag.owned);
+    s2_cs_drag_sample(delayed, CS_DRAG_MOVE, 120, 90, 0, 0);
+    s2_cs_drag_sample(delayed, CS_DRAG_UP, 0, 0, 0, 0);
+    dispatch_win32(take(3)); drain();
+    assert(pans == 1 && !picks);
+    dispatch_win32(take(5)); drain(); clear_check(0);
+    assert(!picks && stops == 1);
     for (int dx = 8; dx <= 9; ++dx) {
         reset(2); unsigned id = begin();
         s2_cs_drag_sample(id, 3, 100+dx, 90, 0, 0);
@@ -432,7 +639,7 @@ int main(void)
     s2_cs_drag_sample(id, 5, 0, 0, 0, 0); dispatch_win32(take(5)); drain(); clear_check(0);
     assert(starts == 1 && rotate_end == 1 && frames == 4);
     for (unsigned k = 2; k <= 4; k += 2) for (int cause = 0; cause < 10; ++cause) {
-        reset(k); id = begin();
+        reset(k); if (k == 2) with_exact(); id = begin();
         if (cause == 0) { /* raw up veto */
             raw_block = k == 2 ? 0x205 : 0x208;
             s2_cs_drag_sample(id, 5, 0, 0, 0, 0); dispatch_win32(take(5));
@@ -492,5 +699,5 @@ int main(void)
     id = s2_cs_drag_begin(2,100,90,epoch); assert(id);
     queue_for(7)->count = 1023; s2_cs_drag_tick(1);
     assert(!drag.sent && !MEM8(T+0x29)); ns += CS_DRAG_NS; s2_cs_drag_tick(0); clear_check(0);
-    puts("Castaway native drag: production ledger/transport and lifted pan/orbit bodies PASS");
+    puts("Castaway native drag: production ledger/transport and lifted selection/pan/orbit bodies PASS");
 }

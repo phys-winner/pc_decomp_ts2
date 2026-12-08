@@ -3,6 +3,9 @@
  * overhead rather than on work. Each keeps what the guest observes: the
  * memory it writes, its result and the registers its callers rely on. */
 #include "host.h"
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 /* Material parameter names: a vector of nullable entries, each holding an
  * MSVC small string. Keep the original short-circuit loads and scratch GPRs. */
@@ -114,6 +117,52 @@ static void qfs_copy(uint32_t to, uint32_t from, uint32_t count)
 {
     uint8_t *dst = GPTR(to);
     const uint8_t *src = GPTR(from);
+#ifdef __ARM_NEON
+    /* A forward recurrence can be copied a vector at a time when no byte in
+     * that vector depends on a store within the same vector. Distance one
+     * instead repeats its first byte; long short-period recurrences use a
+     * table expansion. Small remaining commands stay scalar.
+     * No guest yield occurs inside either version; the caller accounts for
+     * the same backedges after the entire command, including aliased scratch. */
+    if (count >= 16 && (uint64_t)to + count <= 0x100000000ull &&
+        (uint64_t)from + count <= 0x100000000ull) {
+        if (to > from && to - from == 1) {
+            uint8x16_t repeated = vdupq_n_u8(src[0]);
+            do {
+                vst1q_u8(dst, repeated);
+                /* Prevent loop-idiom lowering to an out-of-line memset. */
+                __asm__ __volatile__("" ::: "memory");
+                dst += 16; src += 16; count -= 16;
+            } while (count >= 16);
+        } else if (to > from && to - from < 16 && count >= 64) {
+            /* Expand a short repeating seed with table lookups. Only the
+             * first distance bytes are selected; later loaded lanes are not
+             * consulted. The output capacity makes the full load readable. */
+            static const uint8_t sequence[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+            uint32_t distance = to - from;
+            uint8x16_t seed = vld1q_u8(src), index = vld1q_u8(sequence);
+            uint8x8x2_t table = {{vget_low_u8(seed), vget_high_u8(seed)}};
+            uint8x16_t period = vdupq_n_u8((uint8_t)distance);
+            for (unsigned span = 16; span > distance; span -= distance)
+                index = vsubq_u8(index, vandq_u8(vcgeq_u8(index, period), period));
+            uint8x16_t advance = vdupq_n_u8((uint8_t)(16 % distance));
+            do {
+                vst1q_u8(dst, vcombine_u8(vtbl2_u8(table, vget_low_u8(index)),
+                                        vtbl2_u8(table, vget_high_u8(index))));
+                __asm__ __volatile__("" ::: "memory");
+                index = vaddq_u8(index, advance);
+                index = vsubq_u8(index, vandq_u8(vcgeq_u8(index, period), period));
+                dst += 16; src += 16; count -= 16;
+            } while (count >= 16);
+        } else if (to <= from || to - from >= 16) {
+            do {
+                vst1q_u8(dst, vld1q_u8(src));
+                __asm__ __volatile__("" ::: "memory");
+                dst += 16; src += 16; count -= 16;
+            } while (count >= 16);
+        }
+    }
+#endif
     for (uint32_t i = 0; i < count; ++i) dst[i] = src[i];
 }
 

@@ -22,6 +22,7 @@
 #define VK_NO_PROTOTYPES 1
 #include "s2r_internal.h"
 #include "s2r_spec.h"
+#include "../host/sims2_edition.h"
 #include <vulkan/vulkan.h>
 #include "s2r_vkdriver.h"
 #include <android/native_window.h>
@@ -75,6 +76,8 @@ void void_android_gpu_strings(const char *renderer, const char *version) __attri
     X(vkCmdBindVertexBuffers) \
     X(vkCmdBlitImage) \
     X(vkCmdClearAttachments) \
+    X(vkCmdClearColorImage) \
+    X(vkCmdClearDepthStencilImage) \
     X(vkCmdCopyBufferToImage) \
     X(vkCmdCopyImage) \
     X(vkCmdCopyImageToBuffer) \
@@ -85,6 +88,7 @@ void void_android_gpu_strings(const char *renderer, const char *version) __attri
     X(vkCmdPipelineBarrier) \
     X(vkCmdPushConstants) \
     X(vkCmdResetQueryPool) \
+    X(vkCmdResolveImage) \
     X(vkCmdSetBlendConstants) \
     X(vkCmdSetDepthBias) \
     X(vkCmdSetScissor) \
@@ -116,6 +120,7 @@ void void_android_gpu_strings(const char *renderer, const char *version) __attri
     X(vkDestroyImageView) \
     X(vkDestroyPipeline) \
     X(vkDestroyRenderPass) \
+    X(vkDestroySampler) \
     X(vkDestroySemaphore) \
     X(vkDestroyShaderModule) \
     X(vkDestroySwapchainKHR) \
@@ -171,12 +176,14 @@ typedef struct vk_tex {
     uint32_t width, height, layers, levels, depth3d, samples;
     VkImageLayout layout;         /* of every subresource, after everything recorded so far */
     uint32_t used;                /* serial of the main command buffer that last used it */
-    /* Scene MSAA: a screen-sized target's multisampled twin, transient (lazily allocated memory
-       where the driver has it: tile memory only), resolved into `image` as a pass ends. */
+    /* Scene MSAA: colour samples live in `ms_image` and are resolved into `image` with
+       vkCmdResolveImage at pass end (the image shaders and StretchRect sample). Depth is
+       device-backed: its samples must survive splits for copies, overlays and readbacks. */
     VkImage ms_image;
     vk_mem ms_mem;
     VkImageView ms_view;
     uint32_t ms_samples;
+    VkImageLayout ms_layout;      /* persistent MS depth survives pass splits */
     int screen_sized, ms_failed;
 } vk_tex;
 
@@ -225,8 +232,8 @@ typedef struct vk_pipe { vk_pipe_key key; uint32_t hash; VkPipeline pipe; struct
 
 typedef struct vk_rp_key {
     VkFormat cfmt, dfmt;
-    uint32_t samples;             /* > 1: multisampled colour and depth, colour resolved into the target */
-    uint8_t cload, dload, xcount, pad;
+    uint32_t samples;             /* > 1: multisampled colour and depth; colour is resolved after the pass */
+    uint8_t cload, dload, xcount, rload; /* rload kept so older keys stay the same size; resolve is not an attachment */
     VkImageLayout cinit, cfinal, dinit, dfinal;
     VkFormat xfmt[3];             /* render targets 1-3 (MRT): loaded like 0, in and out as colour/sampled */
 } vk_rp_key;
@@ -235,7 +242,7 @@ typedef struct vk_query { uint32_t type, index, serial; int active, split, in_pa
 
 typedef struct vk_deferred {
     uint32_t serial;
-    VkImage image; VkImageView views[7]; VkBuffer buffer; VkFramebuffer fb;
+    VkImage image; VkImageView views[7]; VkBuffer buffer; VkFramebuffer fb; VkSampler sampler; VkRenderPass rp;
     vk_mem mem;
 } vk_deferred;
 
@@ -270,6 +277,7 @@ typedef struct vk_target {
     uint32_t xcount;
     float scale;                  /* stored pixels per Direct3D pixel (the render scale) */
     uint32_t samples;             /* scene MSAA of this pass (1: none) */
+    uint8_t depth_held;           /* depth kept from the previous bind: not tested, not cleared */
 } vk_target;
 
 typedef struct vk_state {
@@ -296,6 +304,7 @@ typedef struct vk_state {
     VkSurfaceTransformFlagBitsKHR sc_transform;
     uint32_t sc_count;
     VkImage sc_images[MAX_IMAGES];
+    uint8_t sc_initialized[MAX_IMAGES];
     VkImageView sc_views[MAX_IMAGES];
     VkFramebuffer sc_fbs[MAX_IMAGES];
     VkSemaphore sc_done[MAX_IMAGES];
@@ -574,6 +583,8 @@ static void deferred_run(int all)
         if (e->fb) vkDestroyFramebuffer(V.dev, e->fb, NULL);
         if (e->image) vkDestroyImage(V.dev, e->image, NULL);
         if (e->buffer) vkDestroyBuffer(V.dev, e->buffer, NULL);
+        if (e->sampler) vkDestroySampler(V.dev, e->sampler, NULL);
+        if (e->rp) vkDestroyRenderPass(V.dev, e->rp, NULL);
         mem_free_now(&e->mem);
     }
     V.deferred_count = w;
@@ -841,6 +852,18 @@ static void layout_info(VkImageLayout l, VkPipelineStageFlags *stage, VkAccessFl
     }
 }
 
+/* Diagnostic only: a device-wide memory dependency at every pass boundary. No BY_REGION:
+ * screen copies and vertex texture fetches can cross tiles and framebuffer coordinates. */
+static void tilesafe_barrier(VkCommandBuffer cb)
+{
+    if (!s2r_tilesafe) return;
+    VkMemoryBarrier b = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    b.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        0, 1, &b, 0, NULL, 0, NULL);
+}
+
 static void barrier(VkCommandBuffer cb, vk_tex *t, VkImageLayout to)
 {
     VkImageLayout from = t->layout;
@@ -848,6 +871,11 @@ static void barrier(VkCommandBuffer cb, vk_tex *t, VkImageLayout to)
     VkPipelineStageFlags ss, ds;
     layout_info(from, &ss, &b.srcAccessMask);
     layout_info(to, &ds, &b.dstAccessMask);
+    if (s2r_tilesafe) {
+        ss = ds = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        b.srcAccessMask = from == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    }
     b.oldLayout = from; b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = t->image;
@@ -860,8 +888,24 @@ static void barrier(VkCommandBuffer cb, vk_tex *t, VkImageLayout to)
 
 static void transition(VkCommandBuffer cb, vk_tex *t, VkImageLayout to)
 {
-    if (t->layout == to) return;
+    if (t->layout == to && !s2r_tilesafe) return;
     barrier(cb, t, to);
+}
+
+static void tilesafe_initialize(vk_tex *t)
+{
+    if (!s2r_tilesafe || !t || t->layout != VK_IMAGE_LAYOUT_UNDEFINED) return;
+    VkCommandBuffer cb = main_cb();
+    transition(cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageSubresourceRange range = { aspect_of(t), 0, t->levels, 0, t->layers };
+    if (t->depth) {
+        VkClearDepthStencilValue far = { 1.0f, 0 };
+        vkCmdClearDepthStencilImage(cb, t->image, t->layout, &far, 1, &range);
+    } else {
+        VkClearColorValue black = { { 0, 0, 0, 0 } };
+        vkCmdClearColorImage(cb, t->image, t->layout, &black, 1, &range);
+    }
+    t->used = V.serial;
 }
 
 /* The command buffer for work on `t`: `pre` while the frame has not used it,
@@ -947,10 +991,18 @@ static void ms_release(vk_tex *t)
     t->ms_view = VK_NULL_HANDLE;
     memset(&t->ms_mem, 0, sizeof t->ms_mem);
     t->ms_samples = 0;
+    t->ms_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 }
+
+/* Last depth the game bound. The neighbourhood view sets the depth surface to NULL between
+ * passes (~10 times a frame, d3d9_gl.c). Dropping it ends the MSAA pass; the next one reloads
+ * colour into a new multisample buffer and the ocean blend resolves black. The attachment stays
+ * so the pass does not split. Tests and clears still follow the game's binding. */
+static vk_tex *held_depth;
 
 static void tex_release(vk_tex *t)
 {
+    if (held_depth == t) held_depth = NULL;
     if (!t->image) return;
     int in_pass = V.pass.color == t || V.pass.depth == t;
     for (uint32_t i = 0; i < V.pass.xcount; ++i) if (V.pass.extra[i] == t) in_pass = 1;
@@ -965,12 +1017,14 @@ static void tex_release(vk_tex *t)
     memset(t, 0, sizeof *t);
 }
 
-/* The multisampled twin of a screen-sized colour or depth target: transient, so a tiler keeps it in
- * tile memory (no RAM where lazily allocated memory exists); passes clear or reload it. */
+/* Colour is device-backed so pass_end can vkCmdResolveImage into the sampled 1x image.
+ * A transient colour cannot be resolved outside the pass. Depth/stencil has no reload:
+ * keep it in device memory and STORE/LOAD across pass splits. */
 static int ms_attachment(vk_tex *t, uint32_t samples)
 {
     if (t->ms_image && t->ms_samples == samples) return 1;
     if (t->ms_failed) return 0;
+    forget_framebuffers(t);
     ms_release(t);
     VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ci.imageType = VK_IMAGE_TYPE_2D;
@@ -979,8 +1033,8 @@ static int ms_attachment(vk_tex *t, uint32_t samples)
     ci.mipLevels = 1; ci.arrayLayers = 1;
     ci.samples = (VkSampleCountFlagBits)samples;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ci.usage = VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
-        (t->depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    ci.usage = t->depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                        : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(V.dev, &ci, NULL, &t->ms_image) != VK_SUCCESS) {
@@ -991,8 +1045,8 @@ static int ms_attachment(vk_tex *t, uint32_t samples)
     }
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(V.dev, t->ms_image, &req);
-    int lazy = V.lazy_memory && find_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) >= 0;
-    if (!mem_alloc(&req, lazy ? VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &t->ms_mem)) {
+    /* Lazy memory is only legal for a transient attachment. Colour is resolved after the pass. */
+    if (!mem_alloc(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &t->ms_mem)) {
         vkDestroyImage(V.dev, t->ms_image, NULL);
         t->ms_image = VK_NULL_HANDLE;
         t->ms_failed = 1;
@@ -1006,8 +1060,8 @@ static int ms_attachment(vk_tex *t, uint32_t samples)
     check(vkCreateImageView(V.dev, &vi, NULL, &t->ms_view), "vkCreateImageView (multisampled)");
     t->ms_samples = samples;
     static int logged;
-    if (logged++ < 4) LOGVK("multisampled %s %ux%u, %u samples, %s memory", t->depth ? "depth" : "colour", t->width, t->height,
-        samples, lazy ? "lazily allocated" : "device");
+    if (logged++ < 4) LOGVK("multisampled %s %ux%u, %u samples, device memory", t->depth ? "depth" : "colour", t->width, t->height,
+        samples);
     return 1;
 }
 
@@ -1317,21 +1371,28 @@ static void vk_buffer_destroy(s2r_device *d, s2r_buffer *hb)
 }
 
 /* ======================================================== render passes */
-/* Attachments in order: colours 0-3 (MRT), then depth; with scene MSAA (samples > 1, colour 0
- * alone): the multisampled colour, the multisampled depth, then colour 0 itself as the resolve. */
+/* Attachments in order: colours 0-3 (MRT), then depth. Scene MSAA (samples > 1, colour 0 alone)
+ * attaches the multisampled colour and depth only. pass_end copies that colour into the 1x image
+ * with vkCmdResolveImage. A resolve attachment cleared to black (the previous path) made Castaway's
+ * offscreen ocean sample (0,0,0): the 1x image is what the water shader and StretchRect read. */
 static VkRenderPass render_pass(const vk_rp_key *k)
 {
-    for (int i = 0; i < V.rp_count; ++i) if (!memcmp(&V.rps[i].key, k, sizeof *k)) return V.rps[i].rp;
+    for (int i = 0; i < V.rp_count; ++i) if (!memcmp(&V.rps[i].key, k, sizeof *k)) {
+        VkRenderPass hit = V.rps[i].rp;
+        memmove(&V.rps[i], &V.rps[i + 1], (size_t)(V.rp_count - i - 1) * sizeof V.rps[0]);
+        V.rps[V.rp_count - 1].key = *k;
+        V.rps[V.rp_count - 1].rp = hit;
+        return hit;
+    }
     VkAttachmentDescription at[6];
     VkAttachmentReference cref[4], dref = { 0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
-    VkAttachmentReference rref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     uint32_t n = 0, colors = 0;
     int ms = k->samples > 1 && k->cfmt;
     memset(at, 0, sizeof at);
     if (k->cfmt) {
         at[n].format = k->cfmt; at[n].samples = ms ? (VkSampleCountFlagBits)k->samples : VK_SAMPLE_COUNT_1_BIT;
         at[n].loadOp = (VkAttachmentLoadOp)k->cload;
-        at[n].storeOp = ms ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        at[n].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         at[n].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[n].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         at[n].initialLayout = ms ? VK_IMAGE_LAYOUT_UNDEFINED : k->cinit;
         at[n].finalLayout = ms ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : k->cfinal;
@@ -1349,42 +1410,34 @@ static VkRenderPass render_pass(const vk_rp_key *k)
         int stencil = format_has_stencil(k->dfmt);
         at[n].format = k->dfmt; at[n].samples = ms ? (VkSampleCountFlagBits)k->samples : VK_SAMPLE_COUNT_1_BIT;
         at[n].loadOp = (VkAttachmentLoadOp)k->dload;
-        at[n].storeOp = ms ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        at[n].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         at[n].stencilLoadOp = stencil ? (VkAttachmentLoadOp)k->dload : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        at[n].stencilStoreOp = stencil && !ms ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        at[n].initialLayout = ms ? VK_IMAGE_LAYOUT_UNDEFINED : k->dinit;
+        at[n].stencilStoreOp = stencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        at[n].initialLayout = k->dinit;
         at[n].finalLayout = k->dfinal;
         dref.attachment = n++;
-    }
-    if (ms) {
-        /* colour 0 itself: every pixel of the render area is the resolve's, so nothing loads */
-        at[n].format = k->cfmt; at[n].samples = VK_SAMPLE_COUNT_1_BIT;
-        at[n].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[n].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        at[n].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[n].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        at[n].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; at[n].finalLayout = k->cfinal;
-        rref.attachment = n++;
     }
     VkSubpassDescription sp = { 0 };
     sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     sp.colorAttachmentCount = colors;
     sp.pColorAttachments = colors ? cref : NULL;
-    sp.pResolveAttachments = ms ? &rref : NULL;
     sp.pDepthStencilAttachment = k->dfmt ? &dref : NULL;
     VkSubpassDependency dep[2];
     memset(dep, 0, sizeof dep);
     dep[0].srcSubpass = VK_SUBPASS_EXTERNAL; dep[0].dstSubpass = 0;
-    dep[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    dep[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    dep[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+    dep[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
     dep[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
     dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
     dep[1].srcSubpass = 0; dep[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
     dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    dep[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+    dep[1].dstStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
     dep[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -1394,7 +1447,14 @@ static VkRenderPass render_pass(const vk_rp_key *k)
     ci.dependencyCount = 2; ci.pDependencies = dep;
     VkRenderPass rp = VK_NULL_HANDLE;
     check(vkCreateRenderPass(V.dev, &ci, NULL, &rp), "vkCreateRenderPass");
-    if (V.rp_count < 64) { V.rps[V.rp_count].key = *k; V.rps[V.rp_count].rp = rp; ++V.rp_count; }
+    if (!rp) return VK_NULL_HANDLE;
+    if (V.rp_count == 64) {
+        // A full cache must retain new states too; otherwise every pass leaks a handle.
+        defer_new()->rp = V.rps[0].rp;
+        memmove(&V.rps[0], &V.rps[1], 63 * sizeof V.rps[0]);
+        --V.rp_count;
+    }
+    V.rps[V.rp_count].key = *k; V.rps[V.rp_count].rp = rp; ++V.rp_count;
     return rp;
 }
 
@@ -1406,6 +1466,7 @@ static VkRenderPass compat_pass(VkFormat cfmt, VkFormat dfmt, uint32_t samples, 
     k.cfmt = cfmt; k.dfmt = dfmt; k.samples = samples > 1 ? samples : 1;
     k.cload = samples > 1 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
     k.dload = samples > 1 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+    k.rload = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     k.cinit = k.cfinal = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     k.dinit = k.dfinal = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     k.xcount = (uint8_t)(samples > 1 ? 0 : xcount);
@@ -1452,9 +1513,28 @@ static void forget_framebuffers(const vk_tex *t)
     }
 }
 
+/* debug.s2.options="msaa_cs_fallback=1" (PORT_OPTION_MSAA_CS_FALLBACK, set at startup by
+ * option_overrides). Default off: Castaway takes the shared multisample path, which resolves
+ * before a draw samples the bound target (ocean verified on device, I12 2026-12-06). On: Castaway
+ * screen-sized passes stay 1x (the earlier workaround). */
+static int msaa_cs_fallback_on(void)
+{
+    const char *v = getenv("PORT_OPTION_MSAA_CS_FALLBACK");
+    int on = v && v[0] == '1' && v[1] == 0;
+    static int logged = -1;
+    if (logged != on) {
+        logged = on;
+        LOGVK("msaa castaway fallback %s", on ? "on" : "off");
+    }
+    return on;
+}
+
 /* The attachments of explicit targets (colours 0-3, NULL entries skipped), or of the device's bound
- * ones; the scene MSAA when colour 0 alone is screen-sized and the depth too (d3d9_gl.c), unless
- * `single` (StretchRect, ColorFill: the target itself). */
+ * ones. Scene MSAA applies to one 2D colour target (no mip, no cube face, no MRT), not only a
+ * screen-sized one: Castaway's water and map targets share the screen depth, whose live samples
+ * sit in the MS image. A pass that cannot be multisampled must not attach that stale 1x depth
+ * (the MS copy stays for the next matching pass). `single` (StretchRect, ColorFill) is the target
+ * itself. */
 static void target_of(const s2r_target *color, uint32_t colors, const s2r_target *depth, int single, vk_target *t)
 {
     memset(t, 0, sizeof *t);
@@ -1495,10 +1575,52 @@ static void target_of(const s2r_target *color, uint32_t colors, const s2r_target
         } else { w = t->depth->width; h = t->depth->height; }
     }
     t->w = w; t->h = h;
-    if (!single && V.msaa_samples > 1 && t->color && !t->xcount && t->color->screen_sized && t->color->kind == S2R_TEX_2D &&
-        !t->face && (!t->depth || t->depth->screen_sized) && t->color->width == w && t->color->height == h &&
-        ms_attachment(t->color, V.msaa_samples) && (!t->depth || ms_attachment(t->depth, V.msaa_samples)))
-        t->samples = V.msaa_samples;
+    /* NULL depth that still covers this colour: keep it attached (see held_depth). */
+    if (!single && !t->depth && t->color && held_depth && held_depth->width >= w && held_depth->height >= h && held_depth->att[0]) {
+        t->depth = held_depth;
+        t->depth_held = 1;
+        static int logged;
+        if (!logged++) LOGVK("msaa colour pass keeps depth %ux%u samples %u while the game binds none",
+            held_depth->width, held_depth->height, held_depth->ms_samples);
+    }
+    if (t->depth && !t->depth_held) held_depth = t->depth;
+    uint32_t requested = s2r_tilesafe ? 0 : (uint32_t)s2r_msaa_samples();
+    VkSampleCountFlags supported = V.props.limits.framebufferColorSampleCounts & V.props.limits.framebufferDepthSampleCounts;
+    uint32_t selected = requested && (supported & requested) ? requested : requested && (supported & VK_SAMPLE_COUNT_2_BIT) ? 2 : 0;
+    if (V.msaa_samples != selected) LOGVK("scene MSAA requested %ux, using %ux", requested, selected);
+    V.msaa_samples = selected;
+    /* Live depth samples live only in the MS image (pass_end). Match that count; creating the twin
+     * again at a different count would drop them. */
+    int depth_live = t->depth && t->depth->ms_samples > 1 && t->depth->ms_layout != VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t want = depth_live ? t->depth->ms_samples : V.msaa_samples;
+    int one_color = t->color && !t->xcount && !t->face && t->color->kind == S2R_TEX_2D &&
+        t->color->width == w && t->color->height == h;
+    int depth_join = !t->depth || t->depth->screen_sized || t->depth->ms_samples == want;
+    /* Screen-sized colour keeps the previous scene rule. Any other single target is multisampled
+     * only when the bound depth's live samples are already in the MS image. */
+    int scene = one_color && t->color->screen_sized && (!t->depth || t->depth->screen_sized);
+    /* I7: vkCmdResolveImage runs (msaa resolve … image 1..7) and the inland pond in the same
+     * 2400x1080 target stays painted, so the ocean texels are already black in the multisample
+     * colour. Castaway samples those screen-sized offscreen caches (and reflection targets that
+     * share the screen depth). Drawing them at 1 sample is the path whose ocean is blue.
+     * Base never sets this, so its scene MSAA stays. AA off leaves `want` at 0 and does not log. */
+    int cs_fallback = s2_is_castaway() && msaa_cs_fallback_on() &&
+        ((t->color && t->color->screen_sized && !t->color->is_bb) ||
+        (t->depth && t->depth->screen_sized));
+    if (cs_fallback) {
+        if (want > 1) {
+            static int logged;
+            if (!logged++) LOGVK("msaa fallback: castaway %ux%u bb %d color_screen %d stays 1x (scene msaa %u)",
+                w, h, t->color ? t->color->is_bb : 0, t->color ? t->color->screen_sized : 0, want);
+        }
+    } else if (!single && want > 1 && one_color && depth_join && (scene || depth_live) &&
+        ms_attachment(t->color, want) && (!t->depth || ms_attachment(t->depth, want)))
+        t->samples = want;
+    else if (depth_live) {
+        static int logged;
+        if (!logged++) LOGVK("depth samples live in the %u-sample image: 1x pass omits that depth", t->depth->ms_samples);
+        t->depth = NULL;
+    }
 }
 
 static void wanted_target(s2r_device *d, vk_target *t)
@@ -1516,6 +1638,43 @@ static int same_target(const vk_target *a, const vk_target *b)
     return 1;
 }
 
+/* Copy the multisampled colour into the 1x image shaders and StretchRect sample. Once per image,
+ * so the neighbourhood target (the second 2400x1080 colour) logs as well as the first. */
+static void resolve_ms_color(vk_tex *c)
+{
+    if (!c->ms_image) return;
+    static VkImage seen[8];
+    static int nseen;
+    int known = 0;
+    for (int i = 0; i < nseen; ++i) if (seen[i] == c->image) known = 1;
+    if (!known && nseen < 8) {
+        seen[nseen++] = c->image;
+        LOGVK("msaa resolve %ux%u samples %u bb %d color_screen %d image %d",
+            c->width, c->height, c->ms_samples, c->is_bb, c->screen_sized, nseen);
+    }
+    VkCommandBuffer cb = main_cb();
+    VkImageMemoryBarrier mb = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    mb.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    mb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    mb.srcQueueFamilyIndex = mb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    mb.image = c->ms_image;
+    mb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    mb.subresourceRange.levelCount = 1;
+    mb.subresourceRange.layerCount = 1;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, NULL, 0, NULL, 1, &mb);
+    transition(cb, c, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageResolve region = { 0 };
+    region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.srcSubresource.layerCount = region.dstSubresource.layerCount = 1;
+    region.extent.width = c->width; region.extent.height = c->height; region.extent.depth = 1;
+    vkCmdResolveImage(cb, c->ms_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c->image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    transition(cb, c, c->is_bb ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
 static void pass_end(void)
 {
     if (!V.pass_active) return;
@@ -1526,10 +1685,17 @@ static void pass_end(void)
         open_query = NULL;
     }
     vkCmdEndRenderPass(main_cb());
-    if (V.pass.color) V.pass.color->layout = V.pass.color->is_bb ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (V.pass.samples > 1 && V.pass.color) resolve_ms_color(V.pass.color);
+    else if (V.pass.color) V.pass.color->layout = V.pass.color->is_bb ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     for (uint32_t i = 0; i < V.pass.xcount; ++i) V.pass.extra[i]->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    /* a multisampled pass used the depth's twin: the depth image itself was not touched */
-    if (V.pass.depth && V.pass.samples <= 1) V.pass.depth->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (V.pass.depth) {
+        if (V.pass.samples > 1) V.pass.depth->ms_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        else {
+            V.pass.depth->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            V.pass.depth->ms_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        }
+    }
+    tilesafe_barrier(main_cb());
     V.pass_active = 0;
     V.dyn_valid = 0;
 }
@@ -1537,9 +1703,9 @@ static void pass_end(void)
 static VkPipeline reload_pipeline(VkFormat cfmt, VkFormat dfmt, uint32_t samples);
 static VkDescriptorSet filter_set(const vk_tex *source);
 
-/* A multisampled pass that loads: its target is copied aside first (the target is the pass's resolve
- * attachment and cannot be read in it), and the pass's first draw fills every sample from the copy.
- * Depth starts cleared to far, like the multisampled-to-texture depth of OpenGL ES. */
+/* A multisampled pass that loads: the 1x image is copied aside (the pass will resolve over it),
+ * and the pass's first draw fills every sample from the copy. Existing multisample depth/stencil
+ * is loaded; only a new twin starts cleared to far. */
 static int reload_copy(vk_tex *c)
 {
     vk_tex *r = &V.reload_img;
@@ -1558,6 +1724,9 @@ static int reload_copy(vk_tex *c)
     region.extent.width = c->width; region.extent.height = c->height; region.extent.depth = 1;
     vkCmdCopyImage(cb, c->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     transition(cb, r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    /* The pass samples this 1x image when a draw reads the target it is writing. Leave it readable
+     * before the render pass starts (a barrier inside the pass cannot move a non-attachment). */
+    transition(cb, c, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     r->used = V.serial;
     return 1;
 }
@@ -1566,6 +1735,15 @@ static int reload_copy(vk_tex *c)
  * attachments cleared to the values given. */
 static void pass_begin(const vk_target *t, uint32_t clear, const VkClearValue *cc, const VkClearValue *dc)
 {
+    uint32_t explicit_clear = 0;
+    if (s2r_tilesafe) {
+        tilesafe_barrier(main_cb());
+        tilesafe_initialize(t->color);
+        tilesafe_initialize(t->depth);
+        for (uint32_t i = 0; i < t->xcount; ++i) tilesafe_initialize(t->extra[i]);
+        explicit_clear = clear;
+        clear = 0;
+    }
     vk_rp_key k;
     memset(&k, 0, sizeof k);
     k.samples = t->samples > 1 ? t->samples : 1;
@@ -1578,7 +1756,10 @@ static void pass_begin(const vk_target *t, uint32_t clear, const VkClearValue *c
         k.cload = (clear & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         k.cfinal = t->color->is_bb ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         if (ms) {
-            reload = !(clear & 1) && t->color->layout != VK_IMAGE_LAYOUT_UNDEFINED && reload_copy(t->color);
+            /* The 1x image is not an attachment. A pass that loads copies it aside and the first
+             * draw fills every sample, so the resolve keeps texels this pass does not shade. */
+            int keep = !(clear & 1) && t->color->layout != VK_IMAGE_LAYOUT_UNDEFINED;
+            reload = keep && reload_copy(t->color);
             k.cload = (clear & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             k.cinit = VK_IMAGE_LAYOUT_UNDEFINED;
             views[nv++] = t->color->ms_view;
@@ -1606,8 +1787,9 @@ static void pass_begin(const vk_target *t, uint32_t clear, const VkClearValue *c
         k.dload = (clear & 6) == 6 || ((clear & 2) && !format_has_stencil(k.dfmt)) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         k.dfinal = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         if (ms) {
-            if (k.dload == VK_ATTACHMENT_LOAD_OP_LOAD) k.dload = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            k.dinit = VK_IMAGE_LAYOUT_UNDEFINED;
+            k.dinit = t->depth->ms_layout;
+            if (k.dinit == VK_IMAGE_LAYOUT_UNDEFINED && k.dload == VK_ATTACHMENT_LOAD_OP_LOAD)
+                k.dload = VK_ATTACHMENT_LOAD_OP_CLEAR;
             views[nv++] = t->depth->ms_view;
         } else {
             k.dinit = t->depth->layout;
@@ -1619,7 +1801,6 @@ static void pass_begin(const vk_target *t, uint32_t clear, const VkClearValue *c
             views[nv++] = t->depth->att[0];
         }
     }
-    if (ms) views[nv++] = t->color->att[0];
     VkRenderPass rp = render_pass(&k);
     uint32_t xfmt[3] = { k.xfmt[0], k.xfmt[1], k.xfmt[2] };
     VkRenderPass compat = compat_pass(k.cfmt, k.dfmt, k.samples, k.xcount, xfmt);
@@ -1635,7 +1816,6 @@ static void pass_begin(const vk_target *t, uint32_t clear, const VkClearValue *c
         far.depthStencil.depth = 1.0f;
         values[n++] = dc ? *dc : far;
     }
-    if (ms) values[n++] = (VkClearValue){ 0 };
     VkRenderPassBeginInfo bi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
     bi.renderPass = rp; bi.framebuffer = fb;
     bi.renderArea.extent.width = t->w; bi.renderArea.extent.height = t->h;
@@ -1669,6 +1849,21 @@ static void pass_begin(const vk_target *t, uint32_t clear, const VkClearValue *c
             V.cur_set = VK_NULL_HANDLE;
         }
     }
+    if (explicit_clear) {
+        VkClearAttachment ca[5];
+        uint32_t count = 0;
+        if ((explicit_clear & 1) && t->color) {
+            for (uint32_t i = 0; i <= t->xcount; ++i) {
+                ca[count] = (VkClearAttachment){ VK_IMAGE_ASPECT_COLOR_BIT, i, *cc };
+                ++count;
+            }
+        }
+        VkImageAspectFlags aspect = ((explicit_clear & 2) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+            ((explicit_clear & 4) && t->depth && t->depth->stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+        if (aspect && t->depth) ca[count++] = (VkClearAttachment){ aspect, 0, *dc };
+        VkClearRect rect = { { { 0, 0 }, { t->w, t->h } }, 0, 1 };
+        if (count) vkCmdClearAttachments(main_cb(), count, ca, 1, &rect);
+    }
     /* a clear of only depth or only stencil of a combined format runs inside the pass */
     if (t->depth && (clear & 6) && k.dload != VK_ATTACHMENT_LOAD_OP_CLEAR) {
         VkClearAttachment ca = { 0 };
@@ -1679,9 +1874,32 @@ static void pass_begin(const vk_target *t, uint32_t clear, const VkClearValue *c
     }
 }
 
+static void log_msaa_pass(const vk_target *t)
+{
+    int bb = t->color ? t->color->is_bb : 0;
+    int cs = t->color ? t->color->screen_sized : 0;
+    uint32_t dm = t->depth ? t->depth->ms_samples : 0;
+    /* A frame alternates between the scene, shadows and reflection targets.
+     * Remember configurations rather than just the last pass: logging every
+     * transition otherwise keeps writing hundreds of identical lines a second.
+     * These diagnostics run only on the render thread and stay bounded even
+     * when a game creates many different target sizes. */
+    static struct { uint32_t w, h, samples, depth_ms; int bb, screen; } seen[32];
+    static unsigned count;
+    if (count == sizeof seen / sizeof seen[0]) return;
+    for (unsigned i = 0; i < count; ++i)
+        if (seen[i].w == t->w && seen[i].h == t->h && seen[i].samples == t->samples &&
+            seen[i].bb == bb && seen[i].screen == cs && seen[i].depth_ms == dm) return;
+    seen[count].w = t->w; seen[count].h = t->h; seen[count].samples = t->samples;
+    seen[count].bb = bb; seen[count].screen = cs; seen[count].depth_ms = dm;
+    ++count;
+    LOGVK("msaa pass %ux%u samples %u bb %d color_screen %d depth_ms %u", t->w, t->h, t->samples, bb, cs, dm);
+}
+
 static void target_select(s2r_device *d, vk_target *t)
 {
     wanted_target(d, t);
+    if (!same_target(t, &V.pass)) log_msaa_pass(t);
     if (V.pass_active && !same_target(t, &V.pass)) pass_end();
 }
 
@@ -1744,6 +1962,7 @@ static void vk_clear(s2r_device *d, uint32_t count, const int32_t *rects, uint32
     if (!V.ready) return;
     vk_target t;
     target_select(d, &t);
+    if (t.depth_held) flags &= ~6u;             /* the game bound no depth: do not clear the kept one */
     /* The viewport, and the scissor when it is on; explicit rects are clipped to the viewport. */
     const d3d_state *ds = &d->dev->st;
     int32_t x0 = (int32_t)ds->viewport[0], y0 = (int32_t)ds->viewport[1];
@@ -2179,7 +2398,14 @@ static VkSampler sampler_for(const uint32_t *ss, uint32_t levels, int compare_ok
     uint64_t key = (uint64_t)mag | (uint64_t)min << 4 | (uint64_t)mip << 8 | (uint64_t)au << 12 | (uint64_t)av << 16 |
                    (uint64_t)aw << 20 | (uint64_t)(aniso & 31) << 24 | (uint64_t)(max_level & 15) << 29 |
                    (uint64_t)(uint16_t)bias_q << 33 | (uint64_t)(levels > 1) << 49;
-    for (int i = 0; i < V.sampler_count; ++i) if (V.samplers[i].key == key) return V.samplers[i].s;
+    for (int i = 0; i < V.sampler_count; ++i) if (V.samplers[i].key == key) {
+        VkSampler hit = V.samplers[i].s;
+        // Keep all samplers selected for this draw away from the eviction victim.
+        memmove(&V.samplers[i], &V.samplers[i + 1], (size_t)(V.sampler_count - i - 1) * sizeof V.samplers[0]);
+        V.samplers[V.sampler_count - 1].key = key;
+        V.samplers[V.sampler_count - 1].s = hit;
+        return hit;
+    }
     /* border and mirror-once fall back to clamp and mirror, as the GLES layer does */
     static const VkSamplerAddressMode wraps[6] = { VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT,
         VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -2200,7 +2426,18 @@ static VkSampler sampler_for(const uint32_t *ss, uint32_t levels, int compare_ok
     }
     VkSampler s = VK_NULL_HANDLE;
     check(vkCreateSampler(V.dev, &ci, NULL, &s), "vkCreateSampler");
-    if (V.sampler_count < 256) { V.samplers[V.sampler_count].key = key; V.samplers[V.sampler_count].s = s; ++V.sampler_count; }
+    if (!s) return VK_NULL_HANDLE;
+    if (V.sampler_count == 256) {
+        // Uncached overflow used to allocate a sampler on every draw forever.
+        // Descriptors already recorded may still reference the evicted handle.
+        defer_new()->sampler = V.samplers[0].s;
+        memmove(&V.samplers[0], &V.samplers[1], 255 * sizeof V.samplers[0]);
+        --V.sampler_count;
+        static unsigned evicted;
+        if (++evicted <= 4 || !(evicted & (evicted - 1)))
+            LOGVK("sampler cache: %u retired after submission, 256 resident", evicted);
+    }
+    V.samplers[V.sampler_count].key = key; V.samplers[V.sampler_count].s = s; ++V.sampler_count;
     return s;
 }
 
@@ -2289,7 +2526,7 @@ static void vk_draw(s2r_device *d, const s2r_draw *draw)
     }
     k.topology = (uint8_t)topology(draw->primitive);
     k.cull = rs[22] == 2 ? 2 : rs[22] == 3 ? 3 : 1;
-    int depth_ok = t.depth != NULL;
+    int depth_ok = t.depth != NULL && !t.depth_held;
     k.ztest = depth_ok && rs[7] != 0;
     k.zwrite = k.ztest && rs[14] != 0;
     k.zfunc = compare_op(rs[23], 7);
@@ -2382,10 +2619,56 @@ static void vk_draw(s2r_device *d, const s2r_draw *draw)
         vk_tex *tx = img ? (vk_tex *)img->backend : NULL;
         int bound = tx == t.color || tx == t.depth;
         for (uint32_t x = 0; x < t.xcount; ++x) if (tx == t.extra[x]) bound = 1;
-        if (!tx || !tx->view || (uint32_t)tx->kind != want || bound) {
+        /* A multisampled colour or depth is a different image from the 1x view shaders sample.
+         * Resolving (pass_end) publishes that view; the black dummy stays for MRT and for a target
+         * that has no 1x view. AA off never has samples > 1. */
+        int sample_resolved = bound && tx && tx->view && t.samples > 1 && (uint32_t)tx->kind == want &&
+            (tx == t.color || tx == t.depth);
+        if (sample_resolved) {
+            if (V.pass_active && (V.pass.color == tx || V.pass.depth == tx)) pass_end();
+            if (tx->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                transition(cb_for(tx), tx, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            tx->used = V.serial;
+            views[b] = tx;
+            samplers[b] = sampler_for(st->ss[stage], tx->levels, 0, s2r_stage_first_level(d, stage, tx->levels));
+            static VkImage seen[8];
+            static int nseen;
+            int known = 0;
+            for (int i = 0; i < nseen; ++i) if (seen[i] == tx->image) known = 1;
+            if (!known && nseen < 8) {
+                seen[nseen++] = tx->image;
+                LOGVK("sample-while-bound stage %u %ux%u bb %d screen %d bound %d ms %u layout %d pass_samples %u",
+                    stage, tx->width, tx->height, tx->is_bb, tx->screen_sized, 1, tx->ms_samples,
+                    (int)tx->layout, t.samples);
+            }
+        } else if (!tx || !tx->view || (uint32_t)tx->kind != want || bound) {
+            if (t.samples > 1 && tx && tx->screen_sized && tx->image) {
+                static VkImage seen0[8];
+                static int nseen0;
+                int known = 0;
+                for (int i = 0; i < nseen0; ++i) if (seen0[i] == tx->image) known = 1;
+                if (!known && nseen0 < 8) {
+                    seen0[nseen0++] = tx->image;
+                    LOGVK("sample-while-bound stage %u %ux%u bb %d screen %d bound %d ms %u layout %d pass_samples %u",
+                        stage, tx->width, tx->height, tx->is_bb, tx->screen_sized, bound ? 1 : 0, tx->ms_samples,
+                        (int)tx->layout, t.samples);
+                }
+            }
             views[b] = &V.dummy[want < 3 ? want : 0];
             samplers[b] = sampler_for(st->ss[stage], 1, 0, 0);
         } else {
+            if (t.samples > 1 && tx->screen_sized && tx->image) {
+                static VkImage seen0[8];
+                static int nseen0;
+                int known = 0;
+                for (int i = 0; i < nseen0; ++i) if (seen0[i] == tx->image) known = 1;
+                if (!known && nseen0 < 8) {
+                    seen0[nseen0++] = tx->image;
+                    LOGVK("sample-while-bound stage %u %ux%u bb %d screen %d bound %d ms %u layout %d pass_samples %u",
+                        stage, tx->width, tx->height, tx->is_bb, tx->screen_sized, 0, tx->ms_samples,
+                        (int)tx->layout, t.samples);
+                }
+            }
             if (tx->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                 VkCommandBuffer cb = cb_for(tx);
                 transition(cb, tx, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -2394,7 +2677,7 @@ static void vk_draw(s2r_device *d, const s2r_draw *draw)
             views[b] = tx;
             samplers[b] = sampler_for(st->ss[stage], tx->levels, 0, s2r_stage_first_level(d, stage, tx->levels));
         }
-        uint64_t pair[2] = { (uint64_t)(uintptr_t)views[b]->view, (uint64_t)(uintptr_t)samplers[b] };
+        uint64_t pair[2] = { (uint64_t)views[b]->view, (uint64_t)samplers[b] };
         sig = (sig ^ fnv64(pair, sizeof pair)) * 1099511628211ull ^ b;
     }
     /* the pass (an image read above may have ended it) */
@@ -2444,7 +2727,7 @@ static void vk_draw(s2r_device *d, const s2r_draw *draw)
     memcpy(viewport, st->viewport, sizeof viewport);
     memcpy(scissor, st->scissor, sizeof scissor);
     /* Direct3D pixels in the target's stored pixels (the render scale), edges scaled alike */
-    float ks = t.scale;
+    float ks = t.scale * (d->dev->ui_scale > 0.0f ? d->dev->ui_scale : 1.0f);
     int32_t vx = s2r_scaled((int32_t)viewport[0], ks), vy = s2r_scaled((int32_t)viewport[1], ks);
     VkViewport vp = { (float)vx, (float)vy, (float)(s2r_scaled((int32_t)(viewport[0] + viewport[2]), ks) - vx),
         (float)(s2r_scaled((int32_t)(viewport[1] + viewport[3]), ks) - vy), st->viewport_z[0], st->viewport_z[1] };
@@ -2529,6 +2812,7 @@ static int vk_blit(s2r_device *d, const s2r_target *src, const uint32_t *sr, con
     VkImageLayout rest = t->depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL :
         t->is_bb ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     transition(cb, t, tback == VK_IMAGE_LAYOUT_UNDEFINED ? rest : tback == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ? rest : tback);
+    if (t->depth) t->ms_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     s->used = t->used = V.serial;
     return 1;
 }
@@ -2543,6 +2827,7 @@ static void swapchain_destroy(void)
         V.sc_fbs[i] = VK_NULL_HANDLE; V.sc_views[i] = VK_NULL_HANDLE; V.sc_done[i] = VK_NULL_HANDLE;
     }
     V.sc_count = 0;
+    memset(V.sc_initialized, 0, sizeof V.sc_initialized);
 }
 
 static int present_init(VkFormat format);
@@ -2866,7 +3151,8 @@ static vk_tex *run_filters(vk_tex *input, uint32_t w, uint32_t h)
     vk_rp_key k;
     memset(&k, 0, sizeof k);
     k.cfmt = VK_FORMAT_R8G8B8A8_UNORM; k.samples = 1;
-    k.cload = VK_ATTACHMENT_LOAD_OP_DONT_CARE; k.cinit = VK_IMAGE_LAYOUT_UNDEFINED;
+    k.cload = s2r_tilesafe ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    k.cinit = s2r_tilesafe ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
     k.cfinal = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkRenderPass rp = render_pass(&k);
     pass_end();
@@ -2883,6 +3169,10 @@ static vk_tex *run_filters(vk_tex *input, uint32_t w, uint32_t h)
         VkDescriptorSet set = V.filter_pipe[which] ? filter_set(source) : VK_NULL_HANDLE;
         if (!set) { result = NULL; break; }
         vk_tex *out = &V.filter_img[i & 1];
+        if (s2r_tilesafe) {
+            tilesafe_initialize(out);
+            transition(cb, out, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
         VkImageView view = out->att[0];
         VkFramebuffer fb = framebuffer(&view, 1, w, h, compat);
         VkRenderPassBeginInfo bi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
@@ -2899,6 +3189,7 @@ static vk_tex *run_filters(vk_tex *input, uint32_t w, uint32_t h)
         vkCmdPushConstants(cb, V.filter_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, push);
         vkCmdDraw(cb, 4, 1, 0, 0);
         vkCmdEndRenderPass(cb);
+        tilesafe_barrier(cb);
         out->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         out->used = V.serial;
         source->used = V.serial;
@@ -2979,6 +3270,14 @@ static void vk_present(s2r_device *d)
     VkCommandBufferBeginInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cb, &cbi);
+    tilesafe_barrier(cb);
+    if (s2r_tilesafe) {
+        vk_tex window = { 0 };
+        window.image = V.sc_images[image]; window.levels = window.layers = 1;
+        window.layout = V.sc_initialized[image] ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED;
+        transition(cb, &window, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        V.sc_initialized[image] = 1;
+    }
     VkClearValue black = { 0 };
     black.color.float32[3] = 1.0f;
     VkRenderPassBeginInfo bi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
@@ -2986,6 +3285,11 @@ static void vk_present(s2r_device *d)
     bi.renderArea.extent = V.sc_extent;
     bi.clearValueCount = 1; bi.pClearValues = &black;
     vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    if (s2r_tilesafe) {
+        VkClearAttachment ca = { VK_IMAGE_ASPECT_COLOR_BIT, 0, black };
+        VkClearRect rect = { { { 0, 0 }, V.sc_extent }, 0, 1 };
+        vkCmdClearAttachments(cb, 1, &ca, 1, &rect);
+    }
     VkDescriptorSet set = descriptor_alloc(V.present_dsl);
     if (set) {
         VkDescriptorImageInfo ii[2] = { { V.present_sampler, source->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
@@ -3011,6 +3315,7 @@ static void vk_present(s2r_device *d)
         vkCmdDraw(cb, 4, 1, 0, 0);
     }
     vkCmdEndRenderPass(cb);
+    tilesafe_barrier(cb);
     if (show->is_bb) transition(cb, show, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     vkEndCommandBuffer(cb);
     V.cur_pipe = VK_NULL_HANDLE;
@@ -3195,9 +3500,9 @@ static int present_init(VkFormat format)
     VkAttachmentDescription at = { 0 };
     at.format = format;
     at.samples = VK_SAMPLE_COUNT_1_BIT;
-    at.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    at.loadOp = s2r_tilesafe ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR; at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     at.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    at.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; at.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    at.initialLayout = s2r_tilesafe ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED; at.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     VkAttachmentReference ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     VkSubpassDescription sp = { 0 };
     sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp.colorAttachmentCount = 1; sp.pColorAttachments = &ref;
@@ -3424,6 +3729,7 @@ static int vk_init(s2r_device *d)
 {
     (void)d;
     memset(&V, 0, sizeof V);
+    held_depth = NULL;
     V.serial = 1;
     int kind = s2r_vk_driver();
     /* Only the chosen driver: one that cannot start is the launcher's renderer failure (s2r_init), never a
@@ -3432,6 +3738,10 @@ static int vk_init(s2r_device *d)
         vk_close_device();
         return 0;
     }
+    LOGVK("tile-safety gpu=%s renderer=Vulkan driver=%s driverVersion=0x%08x api=%u.%u.%u tilesafe=%d load-store=%d full-barriers=%d no-invalidate=1 msaa-disabled=%d",
+        V.props.deviceName, s2r_vk_driver_name(kind), V.props.driverVersion,
+        VK_VERSION_MAJOR(V.props.apiVersion), VK_VERSION_MINOR(V.props.apiVersion), VK_VERSION_PATCH(V.props.apiVersion),
+        s2r_tilesafe, s2r_tilesafe, s2r_tilesafe, s2r_tilesafe);
     V.has_aniso = V.have.samplerAnisotropy;
     V.max_aniso = V.has_aniso ? V.props.limits.maxSamplerAnisotropy : 1.0f;
     /* The game's data holds DXT1, DXT3 and DXT5 (BC1-BC3; 13873 / 13392 / 701 TXTR in Base..EP9
@@ -3453,8 +3763,8 @@ static int vk_init(s2r_device *d)
     d3d_gl_limits.max_3d_texture = V.props.limits.maxImageDimension3D;
     /* Direct3D's four simultaneous render targets (MRT) */
     d3d_gl_limits.max_draw_buffers = V.props.limits.maxColorAttachments >= 4 ? 4 : V.props.limits.maxColorAttachments;
-    /* The launcher's scene MSAA: transient multisampled attachments, resolved as passes end */
-    uint32_t samples = (uint32_t)s2r_msaa_samples();
+    /* Scene MSAA: transient colour resolves at pass end; depth persists across splits. */
+    uint32_t samples = s2r_tilesafe ? 0 : (uint32_t)s2r_msaa_samples();
     VkSampleCountFlags counts = V.props.limits.framebufferColorSampleCounts & V.props.limits.framebufferDepthSampleCounts;
     if (samples && !(counts & samples)) samples = (counts & VK_SAMPLE_COUNT_2_BIT) ? 2 : 0;
     V.msaa_samples = samples;

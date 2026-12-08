@@ -20,6 +20,8 @@ typedef struct s2_window_state {
         uint32_t root, id;
         unsigned hits, misses, opaque, nodes, foreign;
     } rows[64];
+    int clock_mode;
+    unsigned clock_reported, clock_counts[4], clock_reject[8];
 } s2_window_state;
 extern const s2_window_binding s2_base_window_binding;
 extern s2_window_state s2_base_window_state;
@@ -29,3 +31,6 @@ extern s2_window_state s2_cs_window_state;
 #endif
 void s2_window_search(const s2_window_binding *, s2_window_state *);
 void s2_window_present(const s2_window_binding *, s2_window_state *, unsigned frame);
+
+void s2_window_clock_enter(void);
+void s2_window_clock_leave(void);

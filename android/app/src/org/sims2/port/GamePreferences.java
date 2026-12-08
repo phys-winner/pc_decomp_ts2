@@ -21,7 +21,13 @@ public final class GamePreferences implements PortHooks {
     }
 
     @Override public java.util.function.Consumer<android.app.AlertDialog> failureActions(android.app.Activity activity,String distribution,android.app.AlertDialog.Builder dialog){
-        return LEGACY.equals(distribution)?NeighborhoodRecovery.addAction(activity,dialog):null;
+        return LEGACY.equals(distribution)||CASTAWAY.equals(distribution)?NeighborhoodRecovery.addAction(activity,dialog):null;
+    }
+
+    /** Default profile log. A QA userdata extra overrides this through the launch "log" property. */
+    @Override public String logFile(Context context, String distribution) {
+        String folder = CASTAWAY.equals(distribution) ? "castaway-userdata" : "userdata";
+        return new File(Environment.getExternalStorageDirectory(), "Sims2/" + folder + "/sims2.log").getAbsolutePath();
     }
     private static android.content.SharedPreferences controls;
     static void initControls(Context context){controls=context.getSharedPreferences("controls",Context.MODE_PRIVATE);}

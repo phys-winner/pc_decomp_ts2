@@ -28,6 +28,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 
@@ -72,6 +73,15 @@ def xz_tool():
             if number >= 50040002:
                 return candidate
     raise SystemExit("xz 5.4 or newer is needed (XZ Utils; Git for Windows has one in mingw64/bin)")
+
+
+def strip_library(library, output):
+    """Strip only the packaged copy; retain the build-id and host symbol file."""
+    tool = NDK / "toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-objcopy.exe"
+    run(tool, "--strip-all", library, output)
+    print(f"native: {library} -> {output.stat().st_size} bytes stripped "
+          f"(from {library.stat().st_size})")
+    return output
 
 
 def compress_library(library, bcj="arm64", low_memory=False):
@@ -453,7 +463,9 @@ def main():
             apk.write(build_unpacker(target), libdir + "/libs2xz.so")
             if not args.java_only:
                 # libs2xz.so maps this stored asset directly and unpacks it in parallel.
-                packed, digest, size, sizes = compress_library(library, "armthumb" if arm32 else "arm64", low_memory=args.low_memory)
+                with tempfile.TemporaryDirectory(prefix="native-strip-", dir=OUT) as temporary:
+                    stripped = strip_library(library, Path(temporary) / library.name)
+                    packed, digest, size, sizes = compress_library(stripped, "armthumb" if arm32 else "arm64", low_memory=args.low_memory)
                 apk.write(packed, native + "/libsims2.so.xz", compress_type=zipfile.ZIP_STORED)
                 apk.writestr(native + "/index.txt", f"libsims2.so {size} {digest} {CHUNK} {sizes}\n")
     aligned = OUT / "aligned.apk"

@@ -46,6 +46,10 @@ public final class Launch {
     private boolean reached;
     private static volatile boolean migrated;
     private static volatile String monitoredEdition;
+
+    /** The distribution this process attached, or null before {@link #attach}. SessionLog reads it
+     *  when the activity intent has no launcher.distribution extra. */
+    public static String currentEdition() { return monitoredEdition; }
     /** SystemClock.elapsedRealtime of this process's first presented frame (firstFrame); 0: none yet. */
     private static volatile long presentedAt;
 

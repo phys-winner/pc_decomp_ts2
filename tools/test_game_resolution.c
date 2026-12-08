@@ -37,6 +37,7 @@ static void void_end_modal_messages(unsigned previous) {
 static int s2_is_castaway(void) { return 0; }
 static const char *s2_profile_game_name(void) { return "The Sims 2"; }
 #include "../android/host/sims2_settings.c"
+void s2_card_preview_cancel(uint32_t owner) { (void)owner; }
 void s2_touch_reset_camera(void) {}
 int s2_loading_animations(void) { return 1; }
 void s2_touch_reset_cas_pan(void) {}
@@ -121,6 +122,7 @@ void sub_A05BE74D_lifted(void) {
 }
 void sub_A0C47EFC_lifted(void) { assert(ui_fit_depth && ui_fit_height_depth && (s2_touch_context() & S2_TOUCH_LOADING));g_eax=0xABCDEF01;g_esp+=20; }
 void sub_A0C471DA_lifted(void) { ++town_step_calls;g_eax=load_step_result;g_esp+=4; }
+void sub_00E82C71_lifted(void) { ++town_step_calls;g_eax=load_step_result;g_esp+=4; }
 void void_process_exit(uint32_t code, int run_detach) {
     assert(code == 68 && run_detach == 0);
     ++town_exit_calls;
@@ -496,13 +498,22 @@ int main(void)
     const char *path = "Neighborhoods/N001/N001_Neighborhood.package";
     memcpy(GPTR(4), path, strlen(path) + 1);
     MEM32(380) = 4; MEM32(396) = strlen(path); MEM32(400) = strlen(path);
-    neighborhood_failure_record(64);
+    neighborhood_failure_record(64, &hood_fail_base);
     assert(!strncmp(s2_neighborhood_failure_info(), "N001\n", 5));
     assert(!strcmp(s2_neighborhood_failure_info() + 5, path));
-    MEM32(400) = 0; neighborhood_failure_record(64);
+    MEM32(400) = 0; neighborhood_failure_record(64, &hood_fail_base);
     assert(!strcmp(s2_neighborhood_failure_info(), "N001"));
-    MEM8(349) = '\n'; neighborhood_failure_record(64); assert(!*s2_neighborhood_failure_info());
-    MEM32(256) = 0; neighborhood_failure_record(64); assert(!*s2_neighborhood_failure_info());
+    MEM8(349) = '\n'; neighborhood_failure_record(64, &hood_fail_base); assert(!*s2_neighborhood_failure_info());
+    MEM32(256) = 0; neighborhood_failure_record(64, &hood_fail_base); assert(!*s2_neighborhood_failure_info());
+    /* Castaway: info at +0x20, string vtable 0x012B53A0, no object-vtable requirement. */
+    memset(guest, 0, sizeof guest);
+    MEM32(64 + 0x20) = 256; MEM32(256) = 0x11111111u;
+    MEM32(344) = MEM32(376) = 0x012B53A0u;
+    memcpy(GPTR(348), "N001", 5); MEM32(364) = 4; MEM32(368) = 15;
+    neighborhood_failure_record(64, &hood_fail_cs);
+    assert(!strcmp(s2_neighborhood_failure_info(), "N001"));
+    MEM32(344) = 0; neighborhood_failure_record(64, &hood_fail_cs);
+    assert(!*s2_neighborhood_failure_info());
     puts("game resolution PASS (fixed canvas across UI/render choices, nested ownership/ABI, atomic persistence)");
     return 0;
 }

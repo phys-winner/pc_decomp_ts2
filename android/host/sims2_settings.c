@@ -4,8 +4,9 @@
  *   s2UIScale         100..300 %  independent UI layout/drawing transform,
  *                                 fitted to the currently visible panels
  *   s2FrameRateLimit  0 (off), 30 and this display's refresh rates
- *   s2RenderScale     50..150 %   of the screen's own pixels, for the
+ *   s2RenderScale     50/75/100 %   of the screen's own pixels, for the
  *                                 backbuffer the game draws into
+ *   s2RenderMSAA      0/2/4      scene sample count, independent of the UI
  *   s2MinimalGraphics 0, 1        the game's own graphics options at their
  *                                 lowest, for devices short of memory.
  *                                 PORT_OPTION_MINIMAL_GRAPHICS=1 asks for
@@ -31,7 +32,8 @@ static _Atomic int ui_scale = 300;
 static int adaptive_ui;
 static _Atomic int fps_limit = 60;
 static int render_scale = 100;
-static int ui_fsr,render_aa,render_upscaler,render_msaa;
+static int ui_fsr,render_aa,render_upscaler;
+static _Atomic int render_msaa;
 static int ui_scale_choice;
 static int ui_startup_fit;
 static unsigned ui_fit_depth, ui_fit_height_depth;
@@ -65,18 +67,36 @@ static int minimal_applying;
 /* The Graphics/Performance panel's controller (its second interface, as its refresh gets it) and that
  * interface's table: the pointer is used only while Options are open and the table still matches. */
 static uint32_t graphics_panel, graphics_panel_table;
+/* Guest ABIs differ: Legacy has SSO strings; Stories has begin/end/capacity
+ * strings. Keep the rendering policy and atomic writer shared. */
+typedef struct {
+    uint32_t user_props, release_props, any_uint32, refresh_bindings;
+} graphics_binding;
+static const graphics_binding graphics_base = {
+    0xA01CBAF3u, 0xA01CBD79u, 0xA0D9F534u, 0xA0648AABu
+};
+static const graphics_binding graphics_cs = {
+    0x00424D74u, 0x00424D1Au, 0x011A8878u, 0x004FE5D5u
+};
+static const graphics_binding *graphics_bindings(void)
+{
+    return s2_is_castaway() ? &graphics_cs : &graphics_base;
+}
 static char props_path[1200];
 static int display_rates[10] = {0, 30, 60}, display_rate_count = 3;
 
 static void read_display_rates(void)
 {
-    const char *text = getenv("S2_DISPLAY_RATES");
+    const char *text = getenv("S2_FRAME_RATES");
+    int minimum = text && *text ? 15 : 30;
+    if (!text || !*text) text = getenv("S2_DISPLAY_RATES");
     if (!text || !*text) return;
-    int rates[10] = {0, 30}, count = 2;
+    int rates[10] = {0, 30}, count = minimum == 15 ? 1 : 2;
+    int first = count;
     while (*text) {
         char *end;
         long hz = strtol(text, &end, 10);
-        if (end == text || (*end && *end != ',') || hz < 30 || hz > 240) return;
+        if (end == text || (*end && *end != ',') || hz < minimum || hz > 240) return;
         int found = 0;
         for (int i = 0; i < count; ++i) if (rates[i] == hz) found = 1;
         if (!found) {
@@ -88,7 +108,7 @@ static void read_display_rates(void)
         text = end + 1;
         if (!*text) return;
     }
-    for (int i = 2; i < count; ++i) for (int j = i; j > 1 && rates[j] < rates[j - 1]; --j) {
+    for (int i = first; i < count; ++i) for (int j = i; j >= first && rates[j] < rates[j - 1]; --j) {
         int value = rates[j]; rates[j] = rates[j - 1]; rates[j - 1] = value;
     }
     memcpy(display_rates, rates, sizeof rates);
@@ -281,18 +301,8 @@ void s2_game_resolution(int *w, int *h)
         *h = (min_height + 1) & ~1;
         *w = (phys_w * *h / phys_h + 1) & ~1;
     }
-#ifdef VOID_HAS_CASTAWAY
-    if (s2_is_castaway() && adaptive_ui) {
-        /* CS rasterizes its UI into its desktop bitmap. Use a fitted logical
-         * desktop; d3d_render_factor retains physical 3D storage and viewport
-         * density, and the shared input path maps touches into this desktop. */
-        double factor = ui_bounded_factor(*w, *h, 800, 600);
-        *w = (int)ceil(*w / factor) & ~1;
-        *h = (int)ceil(*h / factor) & ~1;
-        if (*w < 800) *w = 800;
-        if (*h < 600) *h = 600;
-    }
-#endif
+    /* Castaway also keeps this desktop fixed. Its owner-thread root layout,
+     * UI-only raster viewport and inverse event transform share one factor. */
 
 }
 
@@ -317,9 +327,84 @@ static void ui_fit(int enter, int full_height)
     ui_layout_pending = 1;
 }
 
+#ifdef VOID_HAS_CASTAWAY
+/* Both modal dialogs and the nonmodal neighborhood lot card must stay
+ * inside the temporary full-height canvas. Preserve their original size. */
+static void cs_fit_window(uint32_t manager, uint32_t root, uint32_t window, int old_w, int old_h)
+{
+    void_regs saved;
+    void_regs_save(&saved);
+    /* RunModal has not attached a parentless dialog yet. A root resize
+     * cannot move it: preserve a centered placement in the new canvas,
+     * otherwise only clamp an overflowing dialog to the fitted area. */
+    if (root && void_vm_readable(window, 0x5C) && MEM32(window + 4) == manager &&
+        (!MEM32(window + 0x58) || MEM32(window + 0x58) == root) &&
+        MEM32(manager + 0x40) == root && !MEM32(root + 0x24) && !MEM32(root + 0x28)) {
+        int l = (int32_t)MEM32(window + 0x24), t = (int32_t)MEM32(window + 0x28);
+        /* Original unsigned centering underflows when the 562-high chooser
+         * is built against the 360-high HUD. Its wrapped span is still valid;
+         * signed edge subtraction/abs would itself overflow here. */
+        uint32_t span_w = MEM32(window + 0x2C) - MEM32(window + 0x24);
+        uint32_t span_h = MEM32(window + 0x30) - MEM32(window + 0x28);
+        int w = span_w <= 4096u ? (int)span_w : 0;
+        int h = span_h <= 4096u ? (int)span_h : 0;
+        int rw = (int)MEM32(root + 0x2C), rh = (int)MEM32(root + 0x30);
+        uint32_t vt = MEM32(window);
+        uint32_t set = void_vm_readable(vt + 0x100, 4) ? MEM32(vt + 0x100) : 0;
+        if (w > 0 && h > 0 && w <= rw && h <= rh && (rw != old_w || rh != old_h) &&
+            (set == 0x006D53FEu || set == 0x006CA9FBu)) {
+            int64_t cx = (int32_t)(2u * (uint32_t)l + span_w - (uint32_t)old_w);
+            int64_t cy = (int32_t)(2u * (uint32_t)t + span_h - (uint32_t)old_h);
+            int x = cx >= -2 && cx <= 2 ? (rw - w) / 2 : clamp(l, 0, rw - w);
+            int y = cy >= -2 && cy <= 2 ? (rh - h) / 2 : clamp(t, 0, rh - h);
+            uint32_t bounds[] = {(uint32_t)x, (uint32_t)y, (uint32_t)(x + w), (uint32_t)(y + h)};
+            if (x != l || y != t) void_call_guest_this(set, window, 4, bounds);
+            void_log("[fit] Castaway dialog %dx%d in %dx%d at %d,%d", w, h, rw, rh, x, y);
+        }
+    }
+    void_regs_load(&saved);
+}
+
+/* The lot info card is a direct child of the original root. A hidden cached
+ * card never keeps the neighborhood HUD fitted. No guest calls in this scan. */
+static uint32_t cs_visible_lot_card(uint32_t manager, uint32_t root)
+{
+    if (!manager || !root || !void_vm_readable(root, 0x58)) return 0;
+    uint32_t list = MEM32(root + 0x54);
+    uint32_t head = list && void_vm_readable(list, 4) ? MEM32(list) : 0;
+    uint32_t node = head && void_vm_readable(head, 12) ? MEM32(head) : 0;
+    for (unsigned n = 0; node && node != head && n < 128 && void_vm_readable(node, 12); ++n) {
+        uint32_t window = MEM32(node + 8);
+        node = MEM32(node);
+        if (window && void_vm_readable(window, 0xDC) && MEM32(window) == 0x011AB030u &&
+            MEM32(window + 4) == manager && MEM32(window + 0x58) == root &&
+            MEM32(window + 0x10) == 0xCDC02DE3u && (MEM32(window + 0xD8) & 3u) == 3u) return window;
+    }
+    return 0;
+}
+
+void s2_cs_modal_fit(int enter, uint32_t window)
+{
+    void_regs saved;
+    void_regs_save(&saved);
+    uint32_t manager = enter ? s2_touch_cs_owner_manager() : 0;
+    uint32_t root = manager ? MEM32(manager + 0x40) : 0;
+    int old_w = root ? (int)MEM32(root + 0x2C) : 0;
+    int old_h = root ? (int)MEM32(root + 0x30) : 0;
+    if (enter) ++ui_fit_height_depth;
+    else if (ui_fit_height_depth) --ui_fit_height_depth;
+    s2_fit_tick();
+    if (enter) cs_fit_window(manager, root, window, old_w, old_h);
+    void_regs_load(&saved);
+}
+#endif
+
 /* Consecutive dialogs share a fit; apply at an owner-thread pump boundary,
  * or before a hidden card builds its layout, without rebuilding the scene. */
 static int apply_minimal_graphics(int on, int resume);
+#ifdef VOID_HAS_CASTAWAY
+unsigned s2_cs_tracked_mode(uint32_t owner);
+#endif
 
 void s2_fit_tick(void)
 {
@@ -327,7 +412,43 @@ void s2_fit_tick(void)
     if (s2_is_castaway()) {
         int width, height;
         s2_game_resolution(&width, &height);
-        s2_touch_cs_ui_layout((int)(width / ui_applied_factor), (int)(height / ui_applied_factor));
+        /* Share Base's user UI scale and adaptive 360/600 height policy.
+         * The story HUD also needs its own minimum width below. Mode commits
+         * identify play; apply through root SetArea without a device reset. */
+        int menu = 1, floor_w = 800;
+        if (void_vm_readable(0x014440ECu, 4)) {
+            unsigned mode = s2_cs_tracked_mode(MEM32(0x014440ECu));
+            if (mode == 2 || mode == 3 || mode == 4 || mode == 8 || mode == 9 || mode == 11) menu = 0;
+            if (mode == 2 || mode == 3 || mode == 4 || mode == 11) floor_w = 1024;
+        }
+        /* CS's story HUD adds Wants/Goals/Rewards to the Base-sized UCP.
+         * Its native horizontal layout needs the original 1024-pixel floor;
+         * 800 clips Rewards even though the root itself fits the display. */
+        uint32_t card_manager = s2_touch_cs_owner_manager();
+        uint32_t card_root = card_manager ? MEM32(card_manager + 0x40) : 0;
+        uint32_t card = cs_visible_lot_card(card_manager, card_root);
+        int old_w = card_root ? (int)MEM32(card_root + 0x2C) : 0;
+        int old_h = card_root ? (int)MEM32(card_root + 0x30) : 0;
+        int floor_h = menu || !adaptive_ui || ui_fit_height_depth || card ? 600 : 360;
+        double factor = ui_bounded_factor(width, height, floor_w, floor_h);
+        int logical_w = (int)ceil(width / factor) & ~1;
+        int logical_h = (int)ceil(height / factor) & ~1;
+        if (logical_w < floor_w) logical_w = floor_w;
+        if (logical_h < floor_h) logical_h = floor_h;
+        uint64_t start = void_monotonic_ns();
+        s2_touch_cs_ui_layout(logical_w, logical_h);
+        uint32_t manager = s2_touch_cs_owner_manager();
+        if (!manager || !void_vm_readable(manager, 0x44)) return;
+        uint32_t root = MEM32(manager + 0x40);
+        if (!root || !void_vm_readable(root, 0x34)) return;
+        if (MEM32(root + 0x2C) == (uint32_t)logical_w && MEM32(root + 0x30) == (uint32_t)logical_h &&
+            ui_applied_factor != factor) {
+            ui_applied_factor = factor;
+            void_log("[ui-layout] Castaway scale %.4f root %ux%u in %.3f ms (no device reset)", factor,
+                (unsigned)logical_w, (unsigned)logical_h, (double)(void_monotonic_ns() - start) / 1e6);
+        }
+        if (card && manager == card_manager && root == card_root)
+            cs_fit_window(manager, root, card, old_w, old_h);
         return;
     }
 #endif
@@ -405,8 +526,9 @@ static void ui_owner_fit(uint32_t *owner, uint32_t self, int open)
 }
 
 static _Thread_local unsigned ui_sampling_depth;
+static _Thread_local unsigned cs_scene_drawing;
 int s2_font_drawing(void);
-int s2_ui_drawing(void) { return ui_sampling_depth!=0 || s2_font_drawing(); }
+int s2_ui_drawing(void) { return !cs_scene_drawing && (ui_sampling_depth!=0 || s2_font_drawing()); }
 
 void sub_A08B8600_lifted(void);
 void sub_A08B8600(void)
@@ -432,12 +554,314 @@ void sub_A08B8390(void)
 }
 
 #ifdef VOID_HAS_CASTAWAY
-/* Retained native entry adapters; CS density is applied by the shared
- * virtual canvas/presentation path, not inside either canvas implementation. */
+static _Thread_local int cs_cinematic_drawing;
+
+static uint32_t cs_cutscene_call(uint32_t object, unsigned slot)
+{
+    if (!object || !void_vm_readable(object, 4)) return 0;
+    uint32_t vt = MEM32(object);
+    if (vt < 0x01195000u || vt > 0x0137A000u - slot - 4 || !void_vm_readable(vt + slot, 4)) return 0;
+    uint32_t method = MEM32(vt + slot);
+    return void_dispatch_find(method) ? void_call_guest_this(method, object, 0, NULL) : 0;
+}
+
+static int cs_cutscene_running(void)
+{
+    if (!void_vm_readable(0x014440ECu, 4)) return 0;
+    uint32_t owner = MEM32(0x014440ECu);
+    if (!owner || !void_vm_readable(owner, 0x74) || MEM32(owner) != 0x011ACC80u ||
+        MEM32(owner + 0x3C) != 2 || MEM32(owner + 0x40) != 2) return 0;
+    uint32_t iface = MEM32(owner + 0x6C);
+    if (iface < 0xE8) return 0;
+    uint32_t scene = iface - 0xE8;
+    if (!void_vm_readable(scene, 0xF8) || MEM32(scene) != 0x011B6290u) return 0;
+    /* Original CameraSysIsProgramRunning (008DBB30): game+D4 -> camera+A4
+     * -> 007B4C40, which returns program+29. Query fresh on the guest owner. */
+    uint32_t camera = cs_cutscene_call(MEM32(scene + 0xF4), 0xD4);
+    uint32_t program = cs_cutscene_call(camera, 0xA4);
+    return program && void_vm_readable(program, 0x2A) && MEM8(program + 0x29) != 0;
+}
+
+/* Screen pixels of the mouse record currently inside sub_00708CC1, and the
+ * logical point it wrote. Buy/Build world tools read that logical point as
+ * a viewport pixel. Live tools keep logical UI points until their ray calls. */
+struct cs_mouse_scope {
+    uint32_t event;
+    struct cs_mouse_scope *previous;
+    int scaled;
+    int32_t x, y, lx, ly;
+};
+static _Thread_local struct cs_mouse_scope *cs_mouse_active;
+
+/* Keep the canvas bind unchanged. CS magnifies its completed screen UI
+ * in our raster viewport; offscreen canvases retain their coordinate system. */
 void sub_0092C320_lifted(void);
 void sub_0092C320(void) { sub_0092C320_lifted(); }
 void sub_00708CC1_lifted(void);
-void sub_00708CC1(void) { sub_00708CC1_lifted(); }
+void sub_00708CC1(void)
+{
+    /* Original 00708CEF..00708D01 consumes signed x/y at event+4/+8;
+     * type 20 (leave) branches before those fields. Preserve the caller's
+     * record and apply the transform once across nested manager dispatch. */
+    uint32_t event = MEM32(g_esp + 4);
+    int repeated = 0;
+    for (struct cs_mouse_scope *scope = cs_mouse_active; scope; scope = scope->previous)
+        if (scope->event == event) { repeated = 1; break; }
+    int scaled = !repeated && ui_applied_factor != 1.0 && void_vm_readable(event, 12) && MEM32(event) != 20;
+    uint32_t x = 0, y = 0;
+    int32_t lx = 0, ly = 0;
+    if (scaled) {
+        x = MEM32(event + 4); y = MEM32(event + 8);
+        lx = (int32_t)((int32_t)x / ui_applied_factor);
+        ly = (int32_t)((int32_t)y / ui_applied_factor);
+        MEM32(event + 4) = (uint32_t)lx;
+        MEM32(event + 8) = (uint32_t)ly;
+    }
+    /* A button can run a modal pump before its outer mouse handler returns.
+     * New records in that pump still need scaling; only the same active
+     * record must be protected from a second inverse transform. */
+    struct cs_mouse_scope current = {event, cs_mouse_active, scaled, (int32_t)x, (int32_t)y, lx, ly};
+    cs_mouse_active = &current;
+    sub_00708CC1_lifted();
+    cs_mouse_active = current.previous;
+    if (scaled) { MEM32(event + 4) = x; MEM32(event + 8) = y; }
+}
+
+/* 005DC506 is the Buy/Build tool input (hand 011A59F8, sledge 011A2170,
+ * wall/floor). It copies the mouse point and the lot projector treats that
+ * copy as a screen pixel. UI dispatch and the live tool (011A48F0 ->
+ * 005DC6D8) keep the logical point for pie anchoring; their ray calls convert it. */
+/* UI events are logical; the world projector consumes backbuffer pixels.
+ * Recover the exact finger pixel when this point came from the active event. */
+static void cs_world_screen_point(int32_t lx, int32_t ly, int32_t *sx, int32_t *sy)
+{
+    *sx = (int32_t)((double)lx * ui_applied_factor);
+    *sy = (int32_t)((double)ly * ui_applied_factor);
+    for (struct cs_mouse_scope *scope = cs_mouse_active; scope; scope = scope->previous) {
+        if (!scope->scaled || scope->lx != lx || scope->ly != ly) continue;
+        *sx = scope->x; *sy = scope->y; break;
+    }
+}
+
+/* Live's mouse handler also uses its point to anchor the logical pie UI.
+ * Convert only the two by-value ray arguments, where the original scene
+ * projector consumes backbuffer pixels. Buy/Build already convert their
+ * borrowed event point in 005DC506 and must not be scaled a second time. */
+static void cs_live_ray_point(void (*lifted)(void))
+{
+    uint32_t tool = g_ecx, point = g_esp + 4;
+    uint32_t vt = tool && void_vm_readable(tool, 4) ? MEM32(tool) : 0;
+    int rewrite = (vt == 0x011A47E8u || vt == 0x011A48F0u) &&
+        ui_applied_factor > 1.0 && void_vm_writable(point, 8);
+    uint32_t x = 0, y = 0;
+    if (rewrite) {
+        int32_t sx, sy;
+        x = MEM32(point); y = MEM32(point + 4);
+        cs_world_screen_point((int32_t)x, (int32_t)y, &sx, &sy);
+        MEM32(point) = (uint32_t)sx; MEM32(point + 4) = (uint32_t)sy;
+    }
+    lifted();
+    if (rewrite && void_vm_writable(point, 8)) {
+        MEM32(point) = x; MEM32(point + 4) = y;
+    }
+}
+
+void sub_005DC876_lifted(void);
+void sub_005DC876(void)
+{
+    cs_live_ray_point(sub_005DC876_lifted);
+}
+void sub_005DC88C_lifted(void);
+void sub_005DC88C(void)
+{
+    cs_live_ray_point(sub_005DC88C_lifted);
+}
+
+static int cs_buy_world_tool(uint32_t vt)
+{
+    switch (vt) {
+    case 0x011A59F8u: case 0x011A2170u:
+    case 0x011A1500u: case 0x011A1AD0u: case 0x011A22F8u: case 0x011A28C8u:
+    case 0x011A2CB8u: case 0x011A2F08u: case 0x011A30F8u:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* The Hand's frame-side replay may already have divided its saved logical
+ * point before reaching this world-only boundary. Cache the last physical
+ * ray across callbacks, fenced by each accepted CS point packet. */
+extern uint64_t void_cs_point_sequence(void);
+static pthread_mutex_t cs_hand_echo_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    uint32_t tool;
+    int valid;
+    int32_t lx, ly, sx, sy;
+    double factor;
+    uint64_t generation, sequence;
+} cs_hand_echo;
+
+void sub_005DC506_lifted(void);
+void sub_005DC506(void)
+{
+    uint32_t point = MEM32(g_esp + 12), tool = g_ecx;
+    uint32_t vt = tool && void_vm_readable(tool, 4) ? MEM32(tool) : 0;
+    int32_t sx = 0, sy = 0, lx = 0, ly = 0;
+    int rewrite = 0;
+    /* The router copies the post-divide event point. These tools project it
+     * in backbuffer pixels (Base's buy pick does the same with sx,sy). */
+    if (cs_buy_world_tool(vt) && ui_applied_factor > 1.0 && point && void_vm_readable(point, 8)) {
+        lx = (int32_t)MEM32(point);
+        ly = (int32_t)MEM32(point + 4);
+        uint64_t generation = void_input_cs_idle_generation(), sequence = void_cs_point_sequence();
+        int replay = 0, divided = 0, depth = 0;
+        pthread_mutex_lock(&cs_hand_echo_lock);
+        /* A fresh accepted packet always advances sequence, even if its point
+         * coincides with a divided cache value. Never suppress that packet. */
+        if (cs_hand_echo.valid && cs_hand_echo.factor == ui_applied_factor && cs_hand_echo.sequence == sequence) {
+            int32_t ex = cs_hand_echo.lx, ey = cs_hand_echo.ly;
+            for (depth = 1; depth <= 8; ++depth) {
+                ex = (int32_t)(ex / ui_applied_factor); ey = (int32_t)(ey / ui_applied_factor);
+                if (lx == ex && ly == ey) { divided = 1; break; }
+                if (!ex && !ey) break;
+            }
+        }
+        /* Frame-side Hand replays can use another instance or idle generation
+         * without accepting a point packet. Retain the vt/type/valid/scale and
+         * sequence fences, and never replace the cache with its own divide. */
+        replay = divided && vt == 0x011A59F8u && (MEM32(g_esp + 8) == 3 || MEM32(g_esp + 8) == 7);
+        if (replay && (cs_hand_echo.tool != tool || !generation || cs_hand_echo.generation != generation)) {
+            static unsigned old_guard_logs;
+            if (old_guard_logs++ < 80)
+                void_log("[cs-point] hand old-guard-reject type=%u tool_diff=%d generation_zero=%d generation_diff=%d cached_tool=%08X tool=%08X cached_generation=%llu generation=%llu sequence=%llu depth=%d",
+                    MEM32(g_esp + 8), cs_hand_echo.tool != tool, !generation, cs_hand_echo.generation != generation,
+                    cs_hand_echo.tool, tool, (unsigned long long)cs_hand_echo.generation,
+                    (unsigned long long)generation, (unsigned long long)sequence, depth);
+        }
+        if (replay) {
+            sx = cs_hand_echo.sx; sy = cs_hand_echo.sy;
+            static unsigned logs;
+            if (logs++ < 80)
+                void_log("[cs-point] hand replay type=%u tool=%08X input=%d,%d logical=%d,%d screen=%d,%d depth=%d generation=%llu sequence=%llu",
+                    MEM32(g_esp + 8), tool, lx, ly, cs_hand_echo.lx, cs_hand_echo.ly, sx, sy, depth,
+                    (unsigned long long)generation, (unsigned long long)sequence);
+        } else {
+            cs_world_screen_point(lx, ly, &sx, &sy);
+            if (!divided) {
+                cs_hand_echo.valid = vt == 0x011A59F8u;
+                cs_hand_echo.tool = tool; cs_hand_echo.factor = ui_applied_factor;
+                cs_hand_echo.lx = lx; cs_hand_echo.ly = ly; cs_hand_echo.sx = sx; cs_hand_echo.sy = sy;
+                cs_hand_echo.generation = generation; cs_hand_echo.sequence = sequence;
+            }
+        }
+        pthread_mutex_unlock(&cs_hand_echo_lock);
+        rewrite = 1;
+        static unsigned logs;
+        static int32_t last_x = -1, last_y = -1;
+        if (logs < 160 && (sx != last_x || sy != last_y || MEM32(g_esp + 8) == 4 || MEM32(g_esp + 8) == 5)) {
+            ++logs; last_x = sx; last_y = sy;
+            void_log("[cs-point] world vt=%08X screen=%d,%d logical=%d,%d type=%u",
+                vt, sx, sy, lx, ly, MEM32(g_esp + 8));
+        }
+        MEM32(point) = (uint32_t)sx;
+        MEM32(point + 4) = (uint32_t)sy;
+    }
+    if (ui_applied_factor == 1.0) {
+        pthread_mutex_lock(&cs_hand_echo_lock); cs_hand_echo.valid = 0; pthread_mutex_unlock(&cs_hand_echo_lock);
+    }
+    sub_005DC506_lifted();
+    /* The router reuses this published copy as its next cursor sample.
+     * Keep pixels here: restoring logical coordinates feeds another divide
+     * into the next move. ECX is caller-saved after nested original calls. */
+    if (rewrite) {
+        if (void_vm_readable(tool, 0x1C) && MEM32(tool) == vt) {
+            MEM32(tool + 0x14) = (uint32_t)sx;
+            MEM32(tool + 0x18) = (uint32_t)sy;
+        }
+    }
+}
+
+/* Neighborhood lot tool 011A4C78 uses 005D1482 -> 004C3C00,
+ * rather than Buy/Build's 005DC506. Both eventually project screen pixels.
+ * This thunk does not cache the point (unlike 005DC6D8), so restore its copy. */
+void sub_005D1482_lifted(void);
+void sub_005D1482(void)
+{
+    uint32_t point = MEM32(g_esp + 12), tool = g_ecx;
+    uint32_t vt = tool && void_vm_readable(tool, 4) ? MEM32(tool) : 0;
+    int rewrite = vt == 0x011A4C78u && ui_applied_factor > 1.0 && point && void_vm_readable(point, 8);
+    int32_t lx = 0, ly = 0, sx = 0, sy = 0;
+    if (rewrite) {
+        lx = (int32_t)MEM32(point); ly = (int32_t)MEM32(point + 4);
+        cs_world_screen_point(lx, ly, &sx, &sy);
+        MEM32(point) = (uint32_t)sx; MEM32(point + 4) = (uint32_t)sy;
+        static unsigned logs;
+        if (logs++ < 32) void_log("[cs-point] town screen=%d,%d logical=%d,%d type=%u",
+            sx, sy, lx, ly, MEM32(g_esp + 8));
+    }
+    sub_005D1482_lifted();
+    if (rewrite) { MEM32(point) = (uint32_t)lx; MEM32(point + 4) = (uint32_t)ly; }
+}
+
+/* 011CC088/011CA0D0+198 -> 006CA77E; root traversal and final canvas flush. */
+/* cTSWinGame (011B6290+194) renders its scene and cinematic postprocessing
+ * inside that traversal. Those draws already use the full backbuffer: applying
+ * the UI viewport multiplier also magnifies the letterbox and crops the scene.
+ * Keep the scope nested, since guest callbacks can re-enter the draw path. */
+void sub_00593C11_lifted(void);
+void sub_00593C11(void)
+{
+    static unsigned logged;
+    if (!logged++ && void_vm_readable(g_ecx, 0xF8)) {
+        uint32_t game = MEM32(g_ecx + 0xF4);
+        uint32_t vt = game && void_vm_readable(game, 4) ? MEM32(game) : 0;
+        void_log("[cs-scene] physical scene scope inside UI depth=%u game=%08X table=%08X state=%08X",
+            ui_sampling_depth, game, vt, vt && void_vm_readable(vt + 0xE0, 4) ? MEM32(vt + 0xE0) : 0);
+    }
+    ++cs_scene_drawing;
+    sub_00593C11_lifted();
+    --cs_scene_drawing;
+}
+
+void sub_006CA77E_lifted(void);
+void sub_006CA77E(void)
+{
+    int previous = cs_cinematic_drawing;
+    void_regs saved;
+    void_regs_save(&saved);
+    cs_cinematic_drawing = cs_cutscene_running();
+    void_regs_load(&saved);
+    if (!ui_sampling_depth) {
+        static int last = -1;
+        if (last != cs_cinematic_drawing) {
+            last = cs_cinematic_drawing;
+            void_log("[cs-cutscene] camera program running=%d", last);
+        }
+    }
+    ++ui_sampling_depth;
+    sub_006CA77E_lifted();
+    --ui_sampling_depth;
+    cs_cinematic_drawing = previous;
+}
+
+void sub_006CA0FB_lifted(void);
+void sub_006CA0FB(void)
+{
+    /* 005CFC6C constructs the native action icon at VT 011BAFD0;
+     * secondary 011BAF98 owns its queued interaction. Omit only painting
+     * this subtree while the original camera program runs. No window flags,
+     * queued actions, or UI state are changed, so normal play restores it. */
+    if (cs_cinematic_drawing && ui_sampling_depth && void_vm_readable(g_ecx, 4) && MEM32(g_ecx) == 0x011BAFD0u) {
+        static unsigned logged;
+        if (logged++ < 2) void_log("[cs-cutscene] action icon omitted from cinematic paint");
+        g_eax = (g_eax & 0xFFFFFF00u) | 1u;
+        g_esp += 8;
+        return;
+    }
+    sub_006CA0FB_lifted();
+}
+
 #endif
 
 void sub_A09713BE(void)
@@ -766,18 +1190,35 @@ static char neighborhood_failure_info[1024];
 
 const char *s2_neighborhood_failure_info(void) { return neighborhood_failure_info; }
 
-static void neighborhood_failure_record(uint32_t self)
+/* One loader shape. Base sub_A0C471DA and Castaway sub_00E82C71 both switch on
+ * the step (cmp ..., 0x13), copy the neighborhood through the same resource
+ * ids 0xF05F6B5A/0xF05F6B60, store the result byte, and advance to step 6.
+ * Castaway fields sit four bytes higher (castaway_00E80000.c). info_vt 0 skips
+ * the object-vtable check: the Castaway cTSNeighborhoodInfo vtable is not
+ * confirmed, so a string is copied only when its own vtable matches. */
+struct s2_hood_fail {
+    uint32_t step_off, result_off, hood_off, info_off, info_vt, string_vt, readable;
+};
+static const struct s2_hood_fail hood_fail_base = {
+    0x10, 0x28, 0x30, 0x1C, 0xA0DCBD50u, 0xA0D9B470u, 0x34
+};
+static const struct s2_hood_fail hood_fail_cs = {
+    0x14, 0x2C, 0x34, 0x20, 0, 0x012B53A0u, 0x38
+};
+void void_process_exit(uint32_t code, int run_detach);
+
+static void neighborhood_failure_record(uint32_t self, const struct s2_hood_fail *game)
 {
     neighborhood_failure_info[0] = 0;
-    uint32_t info = MEM32(self + 0x1C);
+    uint32_t info = MEM32(self + game->info_off);
     /* cTSNeighborhoodInfo's original getters return its two cGZString8 fields (A0238EC0/A04A6CF0). */
-    if (!void_vm_readable(info, 0x94) || MEM32(info) != 0xA0DCBD50u) return;
+    if (!void_vm_readable(info, 0x94) || (game->info_vt && MEM32(info) != game->info_vt)) return;
     size_t used = 0;
     for (unsigned i = 0; i < 2; ++i) {
         uint32_t text = info + (i ? 120 : 88);
         uint32_t length = MEM32(text + 0x14), capacity = MEM32(text + 0x18);
         uint32_t data = capacity > 15 ? MEM32(text + 4) : text + 4;
-        if (MEM32(text) != 0xA0D9B470u || !length || length > capacity ||
+        if (MEM32(text) != game->string_vt || !length || length > capacity ||
             length > 500 || !void_vm_readable(data, length)) continue;
         int valid = 1;
         for (uint32_t j = 0; j < length; ++j) if (MEM8(data + j) < 32) valid = 0;
@@ -789,21 +1230,38 @@ static void neighborhood_failure_record(uint32_t self)
     }
 }
 
+static int neighborhood_load_failed(uint32_t self, const struct s2_hood_fail *game)
+{
+    return void_vm_readable(self, game->readable) && MEM32(self + game->step_off) == 6 &&
+        (!MEM8(self + game->result_off) || !MEM32(self + game->hood_off));
+}
+
+static void neighborhood_load_exit(uint32_t self, const struct s2_hood_fail *game)
+{
+    void_log("[loading] neighborhood initialization failed (result %u, neighborhood %08X)",
+             (unsigned)MEM8(self + game->result_off), MEM32(self + game->hood_off));
+    neighborhood_failure_record(self, game);
+    void_log("[loading] neighborhood data: %s", neighborhood_failure_info);
+    void_process_exit(68, 0);
+}
+
 void sub_A0C471DA_lifted(void);
-void void_process_exit(uint32_t code, int run_detach);
 void sub_A0C471DA(void)
 {
     uint32_t self = g_ecx;
     /* A rejected NGBH still reaches step 6; the original failure callback leaves the loading screen open. */
-    if (void_vm_readable(self, 0x34) && MEM32(self + 0x10) == 6 &&
-        (!MEM8(self + 0x28) || !MEM32(self + 0x30))) {
-        void_log("[loading] neighborhood initialization failed (result %u, neighborhood %08X)",
-                 (unsigned)MEM8(self + 0x28), MEM32(self + 0x30));
-        neighborhood_failure_record(self);
-        void_log("[loading] neighborhood data: %s", neighborhood_failure_info);
-        void_process_exit(68, 0);
-    } else sub_A0C471DA_lifted();
+    if (neighborhood_load_failed(self, &hood_fail_base)) neighborhood_load_exit(self, &hood_fail_base);
+    else sub_A0C471DA_lifted();
     if (!(g_eax & 0xFF)) ui_owner_fit(&ui_fit_town_loading, self, 0);
+}
+
+void sub_00E82C71_lifted(void);
+void sub_00E82C71(void)
+{
+    uint32_t self = g_ecx;
+    /* Same rejected-neighborhood step as Base. Castaway has no town-loading fit owner here. */
+    if (neighborhood_load_failed(self, &hood_fail_cs)) neighborhood_load_exit(self, &hood_fail_cs);
+    else sub_00E82C71_lifted();
 }
 void sub_A0C46C58_lifted(void);
 void sub_A0C46C58(void)
@@ -841,6 +1299,9 @@ void sub_A0C42483(void)
     ui_owner_fit(&ui_fit_lot_loading, self, 0);
 }
 
+void s2_card_preview_cancel(uint32_t owner);
+int s2_preview_card_visible(uint32_t owner) { return ui_fit_lot_info == owner; }
+
 /* Lot Info stays attached while hidden. Fit only its visible family/lot
  * card; refreshing it temporarily hides and shows the same card. */
 void sub_A07B7B27_lifted(void);
@@ -861,6 +1322,7 @@ void sub_A07B6484_lifted(void);
 void sub_A07B6484(void)
 {
     uint32_t self = g_ecx - 0xC;
+    s2_card_preview_cancel(self);
     sub_A07B6484_lifted();
     if (!ui_lot_info_refresh_depth) ui_owner_fit(&ui_fit_lot_info, self, 0);
 }
@@ -877,6 +1339,7 @@ void sub_A07B2A6F_lifted(void);
 void sub_A07B2A6F(void)
 {
     uint32_t self = g_ecx;
+    s2_card_preview_cancel(self);
     sub_A07B2A6F_lifted();
     ui_owner_fit(&ui_fit_lot_info, self, 0);
 }
@@ -1020,6 +1483,7 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
         if ((v = xml_value(text, "s2UIScale")) > 0) ui_scale = v;
         if ((v = xml_value(text, "s2FrameRateLimit")) >= 0) fps_limit = v;
         if ((v = xml_value(text, "s2RenderScale")) > 0) render_scale = v;
+        if ((v = xml_value(text, "s2RenderMSAA")) >= 0) render_msaa = v == 2 || v == 4 ? v : 0;
     }
     /* The game can exit before userProps.xml is flushed. The stock values' saved copy
      * also marks the preset as enabled, and stays intact when it is reapplied. */
@@ -1036,7 +1500,7 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
              minimal_startup ? "requested" : minimal_resume ? "saved" : "off");
     ui_scale = clamp(ui_scale, 100, 300);
     fps_limit = fps_limit ? clamp(fps_limit, 15, 240) : 0;
-    render_scale = clamp(render_scale, 25, 200);
+    render_scale = render_scale < 63 ? 50 : render_scale < 88 ? 75 : 100;
     const char *adaptive = getenv("PORT_OPTION_ADAPTIVE_UI");
     adaptive_ui = adaptive && !strcmp(adaptive, "1");
     void_log("[settings] adaptive UI %s", adaptive_ui ? "on" : "off");
@@ -1045,15 +1509,17 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
     int saved_ui = ui_scale, saved_fps = fps_limit, saved_render = render_scale;
     const char *resolution=getenv("PORT_OPTION_SCREEN_RESOLUTION");
     int percent=resolution?atoi(resolution):0;
-    if (percent>=33 && percent<=100) saved_render=render_scale=percent;
+    if (xml_value(text, "s2RenderScale") < 0 && percent>=33 && percent<=100)
+        saved_render=render_scale=percent < 63 ? 50 : percent < 88 ? 75 : 100;
     const char *cap=getenv("PORT_OPTION_FRAME_RATE_LIMIT");
-    if (cap && (!strcmp(cap,"0") || !strcmp(cap,"30") || !strcmp(cap,"60") || !strcmp(cap,"90") || !strcmp(cap,"120")))
+    if (xml_value(text, "s2FrameRateLimit") < 0 && cap && (!strcmp(cap,"0") || !strcmp(cap,"30") || !strcmp(cap,"60") || !strcmp(cap,"90") || !strcmp(cap,"120")))
         saved_fps=fps_limit=atoi(cap);
     const char *fsr = getenv("PORT_OPTION_UI_FSR"), *aa = getenv("PORT_OPTION_RENDER_AA");
     ui_fsr = fsr && !strcmp(fsr, "1");
     render_aa = aa && !strcmp(aa, "1");
     const char *msaa=getenv("PORT_OPTION_RENDER_MSAA");
-    render_msaa=msaa && !strcmp(msaa,"4")?4:msaa && !strcmp(msaa,"2")?2:0;
+    if (xml_value(text, "s2RenderMSAA") < 0)
+        render_msaa=msaa && !strcmp(msaa,"4")?4:msaa && !strcmp(msaa,"2")?2:0;
     const char *upscaler=getenv("PORT_OPTION_RENDER_UPSCALER");
     /* "3" was FSR 3.1 (removed: too slow on phones); a profile that chose it keeps an upscaler, FSR 1 */
     render_upscaler=upscaler && (!strcmp(upscaler,"1") || !strcmp(upscaler,"3"))?1:0;
@@ -1098,8 +1564,39 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
         (double)phys_w * render_scale / gw);
 }
 
+/* Port choices must survive Android process death, not only the game's normal Quit. */
+static int persist_graphics_setting(const char *key, int setting)
+{
+    struct stat st;
+    if (stat(props_path, &st) || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) return 0;
+    size_t bytes = 0;
+    char *text = read_text(props_path, &bytes);
+    if (!text) return 0;
+    if (bytes != (size_t)st.st_size || !strstr(text, "<cGZPropertySetString") ||
+        !strstr(text, "</cGZPropertySetString>")) { free(text); return 0; }
+    if (xml_value(text, key) == setting) { free(text); return 1; }
+    char value[16], temporary[sizeof props_path + 32];
+    snprintf(value, sizeof value, "%d", setting);
+    text = xml_set(text, "AnyUint32", key, "0xeb61e4f7", value);
+    if (xml_value(text, key) != setting) { free(text); return 0; }
+    snprintf(temporary, sizeof temporary, "%s.native-graphics.tmp", props_path);
+    FILE *f = fopen(temporary, "wb");
+    int ok = 0;
+    if (f) {
+        size_t length = strlen(text);
+        ok = fwrite(text, 1, length, f) == length && !fflush(f) && !fsync(fileno(f));
+        if (fclose(f)) ok = 0;
+        if (ok) ok = rename(temporary, props_path) == 0;
+        if (!ok) remove(temporary);
+    }
+    free(text);
+    return ok;
+}
+
+
 static void changed(const char *key, uint32_t value)
 {
+    int persist_value = -1;
     /* A value forced for this run (S2_*) stays, whatever the game loads. */
     if ((!strcmp(key, "s2FrameRateLimit") && getenv("S2_FPS_LIMIT")) ||
         (!strcmp(key, "s2RenderScale") && getenv("S2_RENDER_SCALE")) || (!strcmp(key, "s2UIScale") && getenv("S2_UI_SCALE")))
@@ -1107,14 +1604,21 @@ static void changed(const char *key, uint32_t value)
     if (!strcmp(key, "s2FrameRateLimit")) {
         fps_limit = value ? clamp((int)value, 15, 240) : 0;
         void_log("[settings] frame rate limit %d", fps_limit);
+        persist_value = fps_limit;
     } else if (!strcmp(key, "s2RenderScale")) {
         int v = clamp((int)value, 25, 200);
+        persist_value = v;
         if (v != render_scale) {
             render_scale = v;
             s2_touch_reset_cas_pan();
             s2_ui_scale_requested(ui_scale);
-            void_log("[settings] render scale %d%%", render_scale);
+            void_log("[settings] render scale %d%% requested render=%dx%d display=%dx%d", render_scale,
+                (phys_w * render_scale + 50) / 100, (phys_h * render_scale + 50) / 100, phys_w, phys_h);
         }
+    } else if (!strcmp(key, "s2RenderMSAA")) {
+        render_msaa = value == 2 || value == 4 ? (int)value : 0;
+        void_log("[settings] scene MSAA %dx", (int)render_msaa);
+        persist_value = render_msaa;
     } else if (!strcmp(key, "s2MinimalGraphics")) {
         int v = value ? 1 : 0;
         minimal_requested = v != minimal_graphics ? v : -1;
@@ -1129,6 +1633,9 @@ static void changed(const char *key, uint32_t value)
             }
         }
     }
+    if (persist_value >= 0 && graphics_panel && void_vm_readable(graphics_panel, 4) &&
+        MEM32(graphics_panel) == graphics_panel_table && !persist_graphics_setting(key, persist_value))
+        void_log("[settings] could not persist %s=%d", key, persist_value);
 }
 
 static int persist_ui_scale(int scale)
@@ -1165,14 +1672,22 @@ int s2_ui_scale_apply(int scale)
     unsigned log = diagnostics++ < 16;
     const char *stage = "bounds";
     uint32_t slot = 0, set = 0, table = 0, setter = 0, getter = 0, readback = 0, any_table = 0, value = 0;
-    int applied = 0, persisted = -1;
+    int applied = 0, persisted = -1, cs = 0;
+    uint32_t constructor = 0xA01CBAF3u, release = 0xA01CBD79u, uint32_type = 0xA0D9F534u;
+#ifdef VOID_HAS_CASTAWAY
+    cs = s2_is_castaway();
+    if (cs) {
+        const graphics_binding *binding = graphics_bindings();
+        constructor = binding->user_props; release = binding->release_props; uint32_type = binding->any_uint32;
+    }
+#endif
     if (scale < 100 || scale > 300 || getenv("S2_UI_SCALE")) goto done;
     stage = "allocation";
     slot = void_galloc(72);
     if (!slot) goto done;
     uint32_t key = slot + 4, chars = slot + 28, any = slot + 60;
     memset(GPTR(slot), 0, 72);
-    void_call_guest_this(0xA01CBAF3u, slot, 0, NULL);
+    void_call_guest_this(constructor, slot, 0, NULL);
     stage = "service";
     set = MEM32(slot);
     if (!set || !void_vm_readable(set, 4)) goto cleanup;
@@ -1180,15 +1695,16 @@ int s2_ui_scale_apply(int scale)
     stage = "table";
     if (!table || !void_vm_readable(table, 0x24)) goto cleanup;
     setter = MEM32(table + 0xC);
-    getter = MEM32(table + 0x20);
+    getter = MEM32(table + (cs ? 0x24 : 0x20));
     stage = "methods";
     if ((setter == 0xA01BF515u && getter == 0xA01BF670u) ||
-        (table == 0xA0E98C60u && setter == 0xA0C299E2u && getter == 0xA01BF670u)) {
+        (table == 0xA0E98C60u && setter == 0xA0C299E2u && getter == 0xA01BF670u) ||
+        (cs && (setter == 0x00E4FFE3u || (table == 0x01267928u && setter == 0x00E6FF8Eu)) && getter == 0x00E4FBBDu)) {
         memcpy(GPTR(chars), "s2UIScale", 10);
         MEM32(key) = chars;
-        MEM32(key + 16) = 9;
-        MEM32(key + 20) = 31;
-        MEM32(any) = 0xA0D9F534u;
+        if (cs) { MEM32(key + 4) = chars + 9; MEM32(key + 8) = chars + 32; }
+        else { MEM32(key + 16) = 9; MEM32(key + 20) = 31; }
+        MEM32(any) = uint32_type;
         MEM32(any + 4) = (uint32_t)scale;
         uint32_t args[2] = { key, any };
         void_call_guest_this(setter, set, 2, args);
@@ -1197,12 +1713,12 @@ int s2_ui_scale_apply(int scale)
         if (readback && void_vm_readable(readback, 8)) {
             any_table = MEM32(readback);
             value = MEM32(readback + 4);
-            stage = any_table != 0xA0D9F534u ? "valueType" : value != (uint32_t)scale ? "value" : "live";
-            applied = any_table == 0xA0D9F534u && value == (uint32_t)scale && s2_ui_scale() == scale;
+            stage = any_table != uint32_type ? "valueType" : value != (uint32_t)scale ? "value" : "live";
+            applied = any_table == uint32_type && value == (uint32_t)scale && s2_ui_scale() == scale;
         }
     }
 cleanup:
-    if (set) void_call_guest_this(0xA01CBD79u, slot, 0, NULL);
+    if (set) void_call_guest_this(release, slot, 0, NULL);
     void_gfree(slot);
     if (applied) {
         stage = "done";
@@ -1233,6 +1749,27 @@ void sub_A01BF515(void)
     if (key[0]) changed(key, MEM32(any + 4));
 }
 
+#ifdef VOID_HAS_CASTAWAY
+/* Stories' std::string is three pointers, with no small-string variant. */
+void sub_00E4FFE3_lifted(void);
+void sub_00E4FFE3(void)
+{
+    uint32_t name = MEM32(g_esp + 4), any = MEM32(g_esp + 8);
+    char key[40] = "";
+    uint32_t chars = MEM32(name), end = MEM32(name + 4);
+    uint32_t length = end - chars;
+    /* As in Legacy's typed SetProperty hook, reject non-port keys cheaply:
+     * this method also serves the game's high-volume material/property sets. */
+    if (end >= chars && length >= 3 && length < sizeof key &&
+        MEM8(chars) == 's' && MEM8(chars + 1) == '2') {
+        memcpy(key, GPTR(chars), length);
+        key[length] = 0;
+    }
+    sub_00E4FFE3_lifted();
+    if (key[0]) changed(key, MEM32(any + 4));
+}
+#endif
+
 /* The Graphics/Performance Options controller refreshes its own controls
  * (slot 3 of its second interface, 0xA064CB41) without the base class's
  * refresh of the panel's property bindings (0xA0648AAB), which the other
@@ -1243,27 +1780,34 @@ void sub_A01BF515(void)
  * before the bindings read them: the panel shows the values in effect. */
 static void put_live_settings(void)
 {
-    static const char *const names[4] = { "s2UIScale", "s2FrameRateLimit", "s2RenderScale", "s2MinimalGraphics" };
-    uint32_t values[4] = { (uint32_t)ui_scale_choice, (uint32_t)fps_limit, (uint32_t)render_scale, (uint32_t)minimal_graphics };
+    const graphics_binding *binding = graphics_bindings();
+    static const char *const names[5] = { "s2UIScale", "s2FrameRateLimit", "s2RenderScale", "s2MinimalGraphics", "s2RenderMSAA" };
+    uint32_t values[5] = { (uint32_t)ui_scale_choice, (uint32_t)fps_limit, (uint32_t)render_scale, (uint32_t)minimal_graphics, (uint32_t)render_msaa };
     uint32_t slot = void_galloc(4 + 24 + 32 + 8);
+    if (!slot) return;
     uint32_t key = slot + 4, chars = slot + 28, any = slot + 60;
     MEM32(slot) = 0;
-    void_call_guest_this(0xA01CBAF3u, slot, 0, NULL);          /* the user property set (cTSUserProps) */
+    void_call_guest_this(binding->user_props, slot, 0, NULL); /* the user property set (cTSUserProps) */
     uint32_t set = MEM32(slot);
-    for (int i = 0; set && i < 4; ++i) {
+    for (int i = 0; set && i < 5; ++i) {
         uint32_t length = (uint32_t)strlen(names[i]);
         memset(GPTR(key), 0, 24);
         memset(GPTR(chars), 0, 32);
         memcpy(GPTR(chars), names[i], length);
         MEM32(key) = chars;                                    /* std::string, heap form */
-        MEM32(key + 16) = length;
-        MEM32(key + 20) = 31;
-        MEM32(any) = 0xA0D9F534u;                              /* AnyUint32 */
+        if (s2_is_castaway()) {
+            MEM32(key + 4) = chars + length;
+            MEM32(key + 8) = chars + 32;
+        } else {
+            MEM32(key + 16) = length;
+            MEM32(key + 20) = 31;
+        }
+        MEM32(any) = binding->any_uint32;
         MEM32(any + 4) = values[i];
         uint32_t args[2] = { key, any };
         void_call_guest_this(MEM32(MEM32(set) + 12), set, 2, args);
     }
-    if (set) void_call_guest_this(0xA01CBD79u, slot, 0, NULL);
+    if (set) void_call_guest_this(binding->release_props, slot, 0, NULL);
     void_gfree(slot);
 }
 
@@ -1399,10 +1943,16 @@ void sub_A064CB41(void)
 
 static int options_caption(uint32_t window, const char *caption)
 {
+    /* Standalone Legacy ABI probes omit the edition header. */
+#ifdef SIMS2_EDITION_H
+    int cs = s2_is_castaway();
+#else
+    int cs = 0;
+#endif
     if (!window || !void_vm_readable(window, 0xEC)) return 0;
     uint32_t table = MEM32(window), method;
-    if (table == 0xA0E54498u) method = 0xA0939083u;
-    else if (table == 0xA0E53EECu) method = 0xA0628F0Eu;
+    if (table == (cs ? 0x011CC088u : 0xA0E54498u)) method = cs ? 0x006D4324u : 0xA0939083u;
+    else if (table == (cs ? 0x011CB600u : 0xA0E53EECu)) method = cs ? 0x00525E66u : 0xA0628F0Eu;
     else return 0;
     if (!void_vm_readable(table, 0x16C) || MEM32(table + 0x168) != method) return 0;
     size_t length = strlen(caption);
@@ -1410,10 +1960,15 @@ static int options_caption(uint32_t window, const char *caption)
     uint32_t text = void_galloc(28 + (uint32_t)length + 1);
     if (!text) return 0;
     memset(GPTR(text), 0, 28);
-    MEM32(text) = 0xA0D9B470u;                 /* original cGZString, heap-form std::string */
+    MEM32(text) = cs ? 0x012B53A0u : 0xA0D9B470u; /* original cGZString */
     MEM32(text + 4) = text + 28;
-    MEM32(text + 20) = (uint32_t)length;
-    MEM32(text + 24) = length > 15 ? (uint32_t)length : 16;
+    if (cs) {
+        MEM32(text + 8) = text + 28 + (uint32_t)length;
+        MEM32(text + 12) = text + 28 + (uint32_t)length + 1;
+    } else {
+        MEM32(text + 20) = (uint32_t)length;
+        MEM32(text + 24) = length > 15 ? (uint32_t)length : 16;
+    }
     memcpy(GPTR(text + 28), caption, length + 1);
     void_call_guest_this(method, window, 1, &text);
     void_gfree(text);
@@ -1422,18 +1977,35 @@ static int options_caption(uint32_t window, const char *caption)
 
 static void options_display_rates(uint32_t group)
 {
-    if (!group || !void_vm_readable(group, 0xEC) || MEM32(group) != 0xA0E54498u ||
-        MEM32(group + 0x60) != 0xA0D9B470u) return;
-    uint32_t string = group + 0x64, length = MEM32(string + 16), capacity = MEM32(string + 20);
-    uint32_t chars = capacity > 15 ? MEM32(string) : string;
+#ifdef SIMS2_EDITION_H
+    int cs = s2_is_castaway();
+#else
+    int cs = 0;
+#endif
+    uint32_t gen_table = cs ? 0x011CC088u : 0xA0E54498u;
+    uint32_t button_table = cs ? 0x011CB600u : 0xA0E53EECu;
+    uint32_t string_table = cs ? 0x012B53A0u : 0xA0D9B470u;
+    uint32_t find_window = cs ? 0x006CB7EFu : 0xA09314F0u;
+    uint32_t set_flags = cs ? 0x006D2D96u : 0xA093621Du;
+    if (!group || !void_vm_readable(group, 0xEC) || MEM32(group) != gen_table ||
+        MEM32(group + 0x60) != string_table) return;
+    uint32_t string = group + 0x64, length, chars;
+    if (cs) {
+        chars = MEM32(string);
+        if (MEM32(string + 4) < chars) return;
+        length = MEM32(string + 4) - chars;
+    } else {
+        length = MEM32(string + 16);
+        chars = MEM32(string + 20) > 15 ? MEM32(string) : string;
+    }
     const char prefix[] = "radio:s2FrameRateLimit:int:";
     if (length < sizeof prefix - 1 || length > 159 || !void_vm_readable(chars, length + 1) ||
         MEM8(chars + length) || memcmp(GPTR(chars), prefix, sizeof prefix - 1)) return;
     uint32_t buttons[10];
     for (uint32_t id = 1; id <= 10; ++id) {
-        buttons[id - 1] = void_call_guest_this(0xA09314F0u, group, 1, &id);
-        if (!buttons[id - 1] || !void_vm_readable(buttons[id - 1], 0xEC) || MEM32(buttons[id - 1]) != 0xA0E53EECu ||
-            MEM32(0xA0E53EECu + 0x14C) != 0xA093621Du) return;
+        buttons[id - 1] = void_call_guest_this(find_window, group, 1, &id);
+        if (!buttons[id - 1] || !void_vm_readable(buttons[id - 1], 0xEC) || MEM32(buttons[id - 1]) != button_table ||
+            MEM32(button_table + 0x14C) != set_flags) return;
     }
     char caption[160];
     size_t used = (size_t)snprintf(caption, sizeof caption, "%s", prefix);
@@ -1448,7 +2020,7 @@ static void options_display_rates(uint32_t group)
     }
     for (int i = 0; i < 10; ++i) {
         uint32_t flags[2] = { 1, i < display_rate_count };
-        void_call_guest_this(0xA093621Du, buttons[i], 2, flags);
+        void_call_guest_this(set_flags, buttons[i], 2, flags);
     }
     void_log("[settings] FPS options %s", caption);
 }
@@ -1462,6 +2034,40 @@ void sub_A0649404(void)
     void_regs_load(&saved);
     sub_A0649404_lifted();
 }
+
+#ifdef VOID_HAS_CASTAWAY
+void sub_0050AF70_lifted(void);
+void sub_0050AF70(void)
+{
+    uint32_t self = g_ecx;
+    graphics_panel = self;
+    graphics_panel_table = MEM32(self);
+    sub_0050AF70_lifted();
+    void_regs saved;
+    void_regs_save(&saved);
+    put_live_settings();
+    void_call_guest_this(graphics_bindings()->refresh_bindings, self, 0, NULL);
+    void_regs_load(&saved);
+}
+
+/* Radio binding enters the protected 501017 body directly from 11A8FA0,
+ * rather than through the base controller's 500FE0 thunk. The CPS runner
+ * calls this before its unchanged first block; no guest RET is consumed. */
+void s2_cs_options_bind(void)
+{
+    void_regs saved;
+    void_regs_save(&saved);
+    options_display_rates(MEM32(g_esp + 4));
+    void_regs_load(&saved);
+}
+
+void sub_0050AC19_lifted(void);
+void sub_0050AC19(void)
+{
+    if (graphics_panel == g_ecx + 8) graphics_panel = graphics_panel_table = 0;
+    sub_0050AC19_lifted();
+}
+#endif
 
 /* The game keeps two sets of interface layouts: 800x600 (group 0x08000600, 60 screens such as the CAS
  * steps) and the regular one for 1024x768 and up (0xA99D8A11). At its first interface load it reads its

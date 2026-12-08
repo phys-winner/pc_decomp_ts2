@@ -9,6 +9,34 @@
 #include <stdio.h>
 #include <time.h>
 
+/* The registry/parser workflow is shared; each executable owns its ABI. */
+typedef struct {
+    uint32_t service, interface_table, execute, parser, text_begin, text_end;
+} cheat_binding;
+static const cheat_binding base_binding = {
+    0xA10C9378u, 0xA0EB8188u, 0xA0CBE460u, 0xA0CBE190u, 0xA0001000u, 0xA0D99800u
+};
+#ifdef VOID_HAS_CASTAWAY
+static const cheat_binding cs_binding = {
+    0x014339FCu, 0x0129D700u, 0x01058E20u, 0x01058E00u, 0x00401000u, 0x01195000u
+};
+#endif
+static const cheat_binding *cheat_bindings(void)
+{
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return &cs_binding;
+#endif
+    return &base_binding;
+}
+static unsigned cheat_input_context(void)
+{
+    unsigned context = s2_touch_context();
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway() && !context) return s2_touch_cs_world_context();
+#endif
+    return context;
+}
+
 enum { CHEAT_IDLE, CHEAT_QUEUED, CHEAT_STARTED, CHEAT_DONE };
 static pthread_mutex_t cheat_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned cheat_serial, cheat_state, cheat_result, cheat_context, cheat_epoch;
@@ -19,9 +47,115 @@ static char cheat_command[513];
 static char **cheat_rows;
 static unsigned cheat_count;
 static atomic_int testing_cheats;
+static atomic_int testing_shift;
+static atomic_int testing_override;
+
+static int testing_word(const char *p, const char *word, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char a = (unsigned char)p[i], b = (unsigned char)word[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + 32);
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static const char *testing_skip(const char *p)
+{
+    while (*p == ' ' || *p == '\t') ++p;
+    return p;
+}
+
+/* boolProp testingCheatsEnabled true|false. The guest property is separate;
+ * this only publishes it to the touch checkbox. */
+static int testing_assignment(const char *command, int *enabled)
+{
+    if (!command) return 0;
+    const char *p = testing_skip(command);
+    if (*p == '#' || *p == ';' || !*p) return 0;
+    if (!testing_word(p, "boolprop", 8)) return 0;
+    p += 8;
+    if (*p != ' ' && *p != '\t') return 0;
+    p = testing_skip(p);
+    if (!testing_word(p, "testingcheatsenabled", 20)) return 0;
+    p = testing_skip(p + 20);
+    if (testing_word(p, "true", 4)) { p += 4; *enabled = 1; }
+    else if (testing_word(p, "false", 5)) { p += 5; *enabled = 0; }
+    else return 0;
+    p = testing_skip(p);
+    return *p == 0 || *p == '#' || *p == ';';
+}
+
+/* Worker diagnostics are opt-in through the existing QA profile convention. */
+static int qa_trace_enabled(void)
+{
+    const char *data = void_data_dir();
+    return data && strstr(data, "userdata-qa-") != NULL;
+}
+
+static void testing_note_command(const char *command)
+{
+    int enabled = 0;
+    int matched = testing_assignment(command, &enabled);
+    if (qa_trace_enabled()) void_log("[cheats] note match=%d enabled=%d cmd=%.80s", matched, enabled, command ? command : "");
+    if (!matched) return;
+    atomic_store(&testing_override, 1);
+    atomic_store(&testing_cheats, enabled);
+}
+
+#ifdef VOID_HAS_CASTAWAY
+/* CS has no safe no-arg getter. Read the startup file once; a later console
+ * command owns the flag so this file cannot clobber it. */
+static void testing_sample_castaway(void)
+{
+    static int once;
+    if (once || atomic_load(&testing_override)) return;
+    const char *data = void_data_dir();
+    if (!data || !*data) return;
+    once = 1;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/Documents/Electronic Arts/%s/Config/userStartup.cheat",
+             data, s2_profile_game_name());
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (qa_trace_enabled()) void_log("[cheats] startup missing %s", path);
+        return;
+    }
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    for (char *line = buf; *line; ) {
+        char *end = line;
+        while (*end && *end != '\n' && *end != '\r') ++end;
+        char saved = *end;
+        *end = 0;
+        int enabled = 0;
+        if (testing_assignment(line, &enabled)) atomic_store(&testing_cheats, enabled);
+        if (!saved) break;
+        line = end + 1;
+        if (saved == '\r' && *line == '\n') ++line;
+    }
+    if (qa_trace_enabled()) void_log("[cheats] startup testing=%d", atomic_load(&testing_cheats));
+}
+#endif
+
+static void s2_cheats_set_testing_shift(int on)
+{
+    atomic_store(&testing_shift, on ? 1 : 0);
+}
+
+int s2_cheats_testing_shift(void)
+{
+    return atomic_load(&testing_shift) && atomic_load(&testing_cheats);
+}
 
 void s2_cheats_sample_testing(void)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) { testing_sample_castaway(); return; }
+#endif
     static uint32_t last;
     uint32_t now = void_tick_ms();
     if (now - last < 250) return;
@@ -49,6 +183,12 @@ static void cheat_clear_rows(void)
 
 static int cheat_world(unsigned context)
 {
+#ifdef VOID_HAS_CASTAWAY
+    /* CS publishes its world context after an original world pick. Registry
+     * access from the native options button can precede that first pick;
+     * the owner still requires a live, nonmodal, uncaptured CS manager. */
+    if (s2_is_castaway() && !context) return 1;
+#endif
     unsigned world = context & ~S2_TOUCH_OPTIONS;
     return context == S2_TOUCH_OPTIONS || world == S2_TOUCH_TOWN || world == S2_TOUCH_LIVE ||
         world == S2_TOUCH_BUY || world == S2_TOUCH_BUILD;
@@ -56,7 +196,7 @@ static int cheat_world(unsigned context)
 
 static uint64_t cheat_request(const char *command)
 {
-    unsigned context = s2_touch_context();
+    unsigned context = cheat_input_context();
     if (!cheat_world(context) || (command && (!*command || strlen(command) > 512 ||
         strpbrk(command, "\r\n\t")))) return S2_SLIDER_REJECTED;
     pthread_mutex_lock(&cheat_lock);
@@ -118,6 +258,12 @@ static int cheat_valid(uint32_t manager)
 {
     int width, height;
     void_input_screen_size(&width, &height);
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return manager && (!cheat_manager || manager == cheat_manager) &&
+        manager == s2_touch_cs_owner_manager() && void_vm_readable(manager, 0x180) && !MEM32(manager + 0x30) &&
+        cheat_input_context() == cheat_context && cheat_world(cheat_context) &&
+        s2_touch_layout_epoch() == cheat_epoch && width == cheat_width && height == cheat_height;
+#endif
     return manager && (!cheat_manager || manager == cheat_manager) && manager == s2_touch_owner_manager() &&
         void_vm_readable(manager, 0x48) && !MEM32(manager + 0x34) &&
         s2_touch_context() == cheat_context && cheat_world(cheat_context) &&
@@ -128,7 +274,8 @@ static uint32_t cheat_method(uint32_t object, unsigned slot)
 {
     if (!object || !void_vm_readable(object, 4) || !void_vm_readable(MEM32(object), slot + 4)) return 0;
     uint32_t method = MEM32(MEM32(object) + slot);
-    return method >= 0xA0001000u && method < 0xA0D99800u ? method : 0;
+    const cheat_binding *binding = cheat_bindings();
+    return method >= binding->text_begin && method < binding->text_end ? method : 0;
 }
 
 static char *cheat_string(uint32_t address, unsigned limit)
@@ -150,8 +297,9 @@ static char *cheat_string(uint32_t address, unsigned limit)
 
 static unsigned cheat_run(uint32_t manager, const char *command, char ***rows, unsigned *count)
 {
-    if (!void_vm_readable(0xA10C9378u, 4)) return S2_SLIDER_REJECTED;
-    uint32_t service = MEM32(0xA10C9378u), query = cheat_method(service, 0x14);
+    const cheat_binding *binding = cheat_bindings();
+    if (!void_vm_readable(binding->service, 4)) return S2_SLIDER_REJECTED;
+    uint32_t service = MEM32(binding->service), query = cheat_method(service, 0x14);
     if (!query || !cheat_valid(manager)) return S2_SLIDER_REJECTED;
     uint32_t slot = void_galloc(517);
     if (!slot) return S2_SLIDER_FAILED;
@@ -160,14 +308,14 @@ static unsigned cheat_run(uint32_t manager, const char *command, char ***rows, u
     uint32_t queried = void_call_guest_this(query, service, 3, args) & 255u;
     uint32_t iface = MEM32(slot), release = queried ? cheat_method(iface, 8) : 0;
     unsigned result = S2_SLIDER_REJECTED;
-    if (!queried || !release || !void_vm_readable(iface, 4) || MEM32(iface) != 0xA0EB8188u || !cheat_valid(manager)) goto done;
+    if (!queried || !release || !void_vm_readable(iface, 4) || MEM32(iface) != binding->interface_table || !cheat_valid(manager)) goto done;
     if (*command) {
         memcpy(GPTR(slot + 4), command, strlen(command) + 1);
         uint32_t text = slot + 4;
         /* The original console uses this exact Execute(const char*) entry at A0CAA70D. */
-        result = void_call_guest_this(0xA0CBE460u, iface, 1, &text) & 255u ? S2_SLIDER_CHANGED : S2_SLIDER_REJECTED;
+        result = void_call_guest_this(binding->execute, iface, 1, &text) & 255u ? S2_SLIDER_CHANGED : S2_SLIDER_REJECTED;
     } else {
-        uint32_t parser = void_call_guest_this(0xA0CBE190u, iface, 0, NULL);
+        uint32_t parser = void_call_guest_this(binding->parser, iface, 0, NULL);
         uint32_t length_fn = cheat_method(parser, 0xA0), item_fn = cheat_method(parser, 0xA4);
         if (!length_fn || !item_fn || !cheat_valid(manager)) goto done;
         unsigned n = void_call_guest_this(length_fn, parser, 0, NULL);
@@ -213,6 +361,7 @@ void s2_cheats_owner(unsigned serial, uint32_t manager)
     pthread_mutex_unlock(&cheat_lock);
     char **rows = NULL; unsigned count = 0;
     unsigned result = cheat_run(manager, command, &rows, &count);
+    if (result == S2_SLIDER_CHANGED) testing_note_command(command);
     pthread_mutex_lock(&cheat_lock);
     cheat_rows = rows; cheat_count = count; cheat_result = result; cheat_state = CHEAT_DONE;
     pthread_mutex_unlock(&cheat_lock);
@@ -224,6 +373,10 @@ void s2_cheats_owner(unsigned serial, uint32_t manager)
 JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeTestingCheats(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls; return atomic_load(&testing_cheats) != 0;
+}
+JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeTestingCheatsShift(JNIEnv *env, jclass cls, jboolean on)
+{
+    (void)env; (void)cls; s2_cheats_set_testing_shift(on);
 }
 JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeCheatsRequest(JNIEnv *env, jclass cls, jstring command)
 {

@@ -13,6 +13,7 @@ import subprocess
 import struct
 import tempfile
 import zipfile
+import xml.etree.ElementTree as ET
 
 import build_game_apk as build
 
@@ -67,11 +68,15 @@ def dex_classes(data):
     return result
 
 
-def check(apk, legacy_only=False, min_version_code=None):
+def check(apk, legacy_only=False, min_version_code=None, version_name=None):
     assert apk.is_file(), apk
+    if version_name is None:
+        manifest = ET.parse(build.ROOT / 'android/app/AndroidManifest.xml').getroot()
+        version_name = manifest.attrib['{http://schemas.android.com/apk/res/android}versionName']
+    assert version_name, 'Expected versionName must be nonempty'
     badging = run(build.TOOLS / 'aapt2.exe', 'dump', 'badging', apk)
     package = re.search(r"^package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", badging, re.M)
-    assert package and package[1] == 'org.sims2.port' and package[3] == '0.4.1-dev', 'production package/version'
+    assert package and package[1] == 'org.sims2.port' and package[3] == version_name, 'production package/version'
     assert int(package[2]) >= (min_version_code if min_version_code is not None else (11 if legacy_only else 10)), 'production versionCode too low'
     assert 'application-debuggable' not in badging, 'debuggable APK'
     tree = run(build.TOOLS / 'aapt2.exe', 'dump', 'xmltree', apk, '--file', 'AndroidManifest.xml')
@@ -167,8 +172,9 @@ def main():
     parser.add_argument('apk', type=Path)
     parser.add_argument('--legacy-only', action='store_true', help='Reject Castaway manifest, launcher, runtime, native module and activity DEX')
     parser.add_argument('--min-version-code', type=int, help='Minimum accepted production versionCode')
+    parser.add_argument('--version-name', help='Expected versionName (default: source AndroidManifest.xml)')
     args = parser.parse_args()
-    check(args.apk.resolve(), legacy_only=args.legacy_only, min_version_code=args.min_version_code)
+    check(args.apk.resolve(), legacy_only=args.legacy_only, min_version_code=args.min_version_code, version_name=args.version_name)
 
 
 if __name__ == '__main__':

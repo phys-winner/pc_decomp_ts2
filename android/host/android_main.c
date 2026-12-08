@@ -4,6 +4,7 @@
 #ifdef VOID_ANDROID_APP
 #define _GNU_SOURCE
 #include "host.h"
+#include "sims2_pie_timing.h"
 #include "hud.h"
 #include "input.h"
 #ifdef VOID_HAS_CASTAWAY
@@ -41,6 +42,32 @@ static jobject activity;
  * has switched to; a destroyed surface waits (briefly) for that. */
 static uint32_t window_serial, window_acked;
 static uint64_t audio_pause_state;
+
+/* Raw Android contact precedes gesture recognition and synthetic mouse input.
+ * One atomic word publishes both contact and the last transition timestamp:
+ * an up/cancel must never expose an old idle timestamp to the guest thread. */
+static uint64_t preview_touch_state;
+
+static void preview_touch_contact(int active)
+{
+    uint64_t state = (void_monotonic_ns() & ~UINT64_C(1)) | (active ? 1u : 0u);
+    __atomic_store_n(&preview_touch_state, state, __ATOMIC_RELEASE);
+}
+
+uint64_t void_android_preview_idle_ns(void)
+{
+    uint64_t state = __atomic_load_n(&preview_touch_state, __ATOMIC_ACQUIRE);
+    if (!state) return UINT64_MAX; /* No touchscreen interaction in this process. */
+    if (state & 1u) return 0;
+    uint64_t now = void_monotonic_ns();
+    return now >= state ? now - state : 0;
+}
+
+JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativePreviewContact(JNIEnv *env, jclass cls, jboolean active)
+{
+    (void)env; (void)cls;
+    preview_touch_contact(active != JNI_FALSE);
+}
 
 uint64_t void_audio_pause_state(void)
 {
@@ -118,6 +145,13 @@ JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeFpsLimit(JNIEnv *e
 {
     (void)env; (void)cls;
     return s2_fps_limit();
+}
+JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeDisplayMode(JNIEnv *env, jclass cls,
+    jint mode, jfloat hz, jint fps, jint divisor)
+{
+    (void)env; (void)cls;
+    void_log("[settings] display mode=%d panel=%.3f Hz target=%d fps divisor=%d swap interval=1 (native pacing)",
+        (int)mode, (double)hz, (int)fps, (int)divisor);
 }
 JNIEXPORT jstring JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodFailure(JNIEnv *env, jclass cls)
 {
@@ -395,6 +429,13 @@ static uint32_t dik_to_vk(uint32_t dik)
 JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeKey(JNIEnv *env, jobject self, jint vk, jboolean down)
 {
     (void)env; (void)self;
+    if (down && (vk == 0x21 || vk == 0x22) && strstr(data_dir, "userdata-qa-")) {
+        static unsigned floor_logs;
+        if (floor_logs < 8) {
+            ++floor_logs;
+            void_log("[touch] floor key %02X", (unsigned)vk);
+        }
+    }
     if (vk > 0 && vk < 256) void_input_key((uint32_t)vk, down);
 }
 
@@ -423,7 +464,21 @@ JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeTouchContext(JNIEn
     (void)env; (void)cls;
     unsigned context = s2_touch_context();
 #ifdef VOID_HAS_CASTAWAY
-    if (!context && s2_is_castaway()) context = s2_touch_cs_world_context();
+    if (s2_is_castaway()) {
+        unsigned ui = s2_touch_cs_ui_context();
+        unsigned world = s2_touch_cs_world_context();
+        unsigned lot = s2_touch_cs_lot_context();
+        unsigned merged = context | ui;
+        unsigned blockers = S2_TOUCH_MODAL | S2_TOUCH_OPTIONS | S2_TOUCH_CHOOSER |
+            S2_TOUCH_CAS | S2_TOUCH_FOCUSED_TEXT;
+        unsigned world_bits = S2_TOUCH_TOWN | S2_TOUCH_LIVE | S2_TOUCH_BUY | S2_TOUCH_BUILD;
+        /* A stuck loading flag must not hide an exact Live/Buy/Build lot. */
+        if (lot && !(merged & blockers))
+            merged = (merged & ~(S2_TOUCH_LOADING | S2_TOUCH_LOT_INFO | world_bits)) | lot;
+        else if (!(merged & world_bits) && (world & world_bits))
+            merged |= world & world_bits;
+        context = merged;
+    }
 #endif
     return (jint)context;
 }
@@ -617,8 +672,14 @@ JNIEXPORT jobjectArray JNICALL Java_org_sims2_port_GameActivity_nativeTouchTarge
     (void)cls;
     int gx, gy;
     if (!view_to_game(x, y, &gx, &gy)) return NULL;
+    s2_pie_timing_begin();
+    S2_PIE_TIMING("targets_in", 0);
     s2_world_targets targets;
-    if (!s2_touch_world_targets(gx, gy, radius, &targets)) return NULL;
+    if (!s2_touch_world_targets(gx, gy, radius, &targets)) {
+        S2_PIE_TIMING("targets_failed", 0);
+        return NULL;
+    }
+    S2_PIE_TIMING("targets_out", targets.count);
 
     jclass type = (*env)->FindClass(env, "org/sims2/port/GameActivity$WorldTarget");
     if (!type) return NULL;
@@ -655,14 +716,10 @@ JNIEXPORT jfloatArray JNICALL Java_org_sims2_port_GameActivity_nativeTouchUiPick
     (void)cls;
     int gx, gy, edge_x, edge_y, kind = (s2_touch_context() & S2_TOUCH_LOADING) ? 1 : 0;
     float values[3] = {0, x, y};
-#ifdef VOID_HAS_CASTAWAY
-    if (s2_is_castaway()) {
-        /* Keep the original view point; no Legacy target expansion/round trip. */
-        unsigned epoch = s2_touch_layout_epoch();
-        kind = view_to_game(x, y, &gx, &gy) ? s2_touch_pick(gx, gy) : 0;
-        if (epoch != s2_touch_layout_epoch()) kind = 0;
-    } else
-#endif
+    int cs = s2_is_castaway();
+    unsigned epoch = s2_touch_layout_epoch();
+    if (cs) kind = 0;
+    /* Both editions keep the same target diameter and game/view projection. */
     if (!kind && isfinite(diameter) && diameter > 0 && diameter <= .25f && view_to_game(x, y, &gx, &gy)) {
         view_to_game(x < .5f ? x + diameter : x - diameter, y, &edge_x, &edge_y);
         uint64_t point = (uint64_t)(uint32_t)gy << 32 | (uint32_t)gx;
@@ -679,6 +736,7 @@ JNIEXPORT jfloatArray JNICALL Java_org_sims2_port_GameActivity_nativeTouchUiPick
             values[2] = ((uint32_t)(point >> 32) * scale + (sh - h * scale) * .5f) / sh;
         }
     }
+    if (cs && epoch != s2_touch_layout_epoch()) kind = 0;
     values[0] = kind;
     jfloatArray result = (*env)->NewFloatArray(env, 3);
     if (result) (*env)->SetFloatArrayRegion(env, result, 0, 3, values);

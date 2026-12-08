@@ -23,6 +23,8 @@ static _Atomic unsigned marker, nset, refs, frees, bad, block, blocked, unblock;
 static unsigned callback_mode, value_len, arena;
 static uint8_t value[513];
 static int s2_is_castaway(void){return 1;}
+static uint32_t void_window_main(void){return current_hwnd;}
+static void void_cs_post_input(uint32_t hwnd,uint32_t msg,uint32_t wp,uint32_t lp){(void)hwnd;(void)msg;(void)wp;(void)lp;atomic_store(&bad,83);}
 static unsigned void_thread_id(void){return current_thread;}
 static int s2_cs_drag_busy(void){return drag;}
 static uint64_t void_audio_pause_state(void){return awake?0:1;}
@@ -30,6 +32,8 @@ static unsigned layout;
 unsigned s2_touch_layout_epoch(void){return layout;}
 unsigned s2_touch_context(void){return context;}
 int s2_ui_scale(void){return 100;}
+double s2_ui_factor(void){return 1.0;}
+int _fltused; /* freestanding Windows fixture, no CRT */
 uint32_t s2_touch_owner_manager(void){atomic_store(&bad,80);return 0;}
 uint32_t s2_ui_mouse_pick(uint32_t r,int x,int y){(void)r;(void)x;(void)y;atomic_store(&bad,81);return 0;}
 static int16_t void_input_key_state(uint32_t i){return i==1&&held?0x8000:0;}

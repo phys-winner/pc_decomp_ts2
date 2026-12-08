@@ -131,4 +131,8 @@
     <string name="raise_object">Alza oggetto</string>
     <string name="lower_object">Abbassa oggetto</string>
     <string name="object_height_unconfirmed">La modifica di altezza non è confermata. Controlla l’oggetto prima di riprovare.</string>
+  <string name="launcher_graphics_effects">Graphics effects</string>
+  <string name="launcher_packs">Expansion and stuff packs</string>
+  <string name="launcher_toggle_all">Toggle all</string>
+  <string name="launcher_enabled_count">%1$d/%2$d on</string>
 </resources>

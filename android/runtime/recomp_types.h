@@ -287,10 +287,16 @@ extern const uint32_t recomp_dispatch_count;
  * still reads it. Generated code does not: ADDR folds the constant. */
 extern VOID_HIDDEN ptrdiff_t g_mem_base;
 
+#if defined(__arm__) && !defined(__aarch64__)
+#include "arm32_image.h"
+#define ADDR(va)     s2_arm32_addr((uint32_t)(va))
+#define GVA(p)       s2_arm32_gva((uintptr_t)(p))
+#else
 #define ADDR(va)     ((uintptr_t)(uint32_t)(va) + (uintptr_t)VOID_GUEST_BASE)
+#define GVA(p)       ((uint32_t)((uintptr_t)(p) - (uintptr_t)VOID_GUEST_BASE))
+#endif
 /* Host pointer <-> guest VA for host code. */
 #define GPTR(va)     ((void *)ADDR(va))
-#define GVA(p)       ((uint32_t)((uintptr_t)(p) - (uintptr_t)VOID_GUEST_BASE))
 
 /* Thread-relative segment bases. In Win32, fs: points at the TIB/TEB; gs is
  * unused on x86. The lifter emits fs:/gs: accesses as FS_BASE/GS_BASE + addr,

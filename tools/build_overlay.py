@@ -3,24 +3,30 @@ images. The host serves these copies at their original game paths.
 
 The Graphics/Performance Options panel (ui.package, type 0, instance
 0x49060F03, groups 0xA99D8A11 for 1024x768 and up and 0x08000600 for
-800x600) gets four option groups in its own style where the PC-only
+800x600) gets five option groups in its own style where the PC-only
 controls were (Window Size list, Refresh Rate list, Smooth Edges slider,
 Use Square Pixels, all kept in the tree but hidden for the panel's code):
 
     UI Scale          100% 150% 200% 300%        radio:s2UIScale
     Frame Rate Limit  Off, 30 and display rates radio:s2FrameRateLimit
-    Render Scale      50% 75% 100% 125% 150%     radio:s2RenderScale
+    Render Scale      50% 75% 100%     radio:s2RenderScale
     Minimal Graphics  Off On                     radio:s2MinimalGraphics
+    Smooth Edges      Off 2x 4x                  radio:s2RenderMSAA
 
 The panel base class binds the windows with IDs 0xA0, 0xA1, ... (searched
 recursively, until one is missing or is not a GZWinGen) whose caption reads
 "radio:<property>:<type>:<values>" to that property of the game's user
 property set (Config/userProps.xml). The graphics panel's Object Hiding
 group held 0xA0-0xA2; it moves to 0xB0-0xB2 (its controller follows through
-config/Sims2EP9.patches.json) and the new groups take 0xA0-0xA3. The host
+config/Sims2EP9.patches.json) and the new groups take 0xA0-0xA4. The host
 sees the values change through cGZPropertySetString::SetProperty
 (android/host/sims2_settings.c). The savedProps.txt overlay adds those keys
 to the game's save list, so Apply keeps the chosen values across restarts.
+
+Castaway's separate UI package gets Render Scale, Frame Rate Limit and
+Smooth Edges at A0-A2 in its original three columns. Its Object Hiding
+controller IDs follow config/SimsCS.patches.json; Config and CSConfig get
+the same saved keys. The native settings hook also saves changes atomically.
 
     python tools/build_overlay.py [--out build/overlay]
 """
@@ -31,6 +37,7 @@ import os
 import re
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -79,12 +86,17 @@ OPTIONS = [
     (0xA0, "s2UIScale", "UI Scale", (100, 150, 200, 300), ("100%", "150%", "200%", "300%")),
     # Runtime supplies the display's rates before the original binder hides unused buttons.
     (0xA1, "s2FrameRateLimit", "Frame Rate Limit", (0, 30, 60), ("Off", "30", "60") + ("",) * 7),
-    (0xA2, "s2RenderScale", "Render Scale", (50, 75, 100, 125, 150), ("50%", "75%", "100%", "125%", "150%")),
+    (0xA2, "s2RenderScale", "Render Scale", (50, 75, 100), ("50%", "75%", "100%")),
     # The game's own options at their lowest (android/host/sims2_settings.c), for devices short of memory.
     (0xA3, "s2MinimalGraphics", "Minimal Graphics", (0, 1), ("Off", "On")),
+    (0xA4, "s2RenderMSAA", "Smooth Edges", (0, 2, 4), ("Off", "2x", "4x")),
 ]
 # Each option's title in the port's string table (Options.package STR# 0xFF00).
 TITLE_INDEX = {0xA0: 1, 0xA1: 2, 0xA2: 3, 0xA3: 5}
+TITLE_PROPERTY_INDEX = {option[1]: TITLE_INDEX[option[0]] for option in OPTIONS if option[0] in TITLE_INDEX}
+# Stories' controller uses the same consecutive binding IDs, with its own
+# compact layout. Keep this list separate so touch options can follow at A3.
+CASTAWAY_OPTIONS = [(0xA0, *OPTIONS[2][1:]), (0xA1, *OPTIONS[1][1:]), (0xA2, *OPTIONS[4][1:])]
 LABEL_INDEX = {"Off": 4, "On": 6}
 # The panel's Object Hiding group held 0xA0-0xA2 (a flat rectangle the binder
 # cannot take, which ended the binding there); it moves to 0xB0-0xB2, and the
@@ -103,7 +115,8 @@ def group_markup(option, area, indent="   "):
     ident, prop, title, values, labels = option
     x0, y0, x1, y1 = area
     caption = f"radio:{prop}:int:" + ":".join(str(v) for v in values)
-    title_resource = f" captionres={{7f232750,{PORT_STRING_INSTANCE:04x}{TITLE_INDEX[ident]:04x}}}"
+    title_resource = (" captionres={7f232750,00810014}" if prop == "s2RenderMSAA" else
+                      f" captionres={{7f232750,{PORT_STRING_INSTANCE:04x}{TITLE_PROPERTY_INDEX[prop]:04x}}}")
     lines = [
         f"{indent}<LEGACY clsid=GZWinGen iid=IGZWinGen id=0x{ident:08x} area=({x0},{y0},{x1},{y1}) fillcolor=(0,0,0) "
         f'caption="{caption}" ' + FLAGS.format(t="no", a="no", f="yes") +
@@ -117,11 +130,13 @@ def group_markup(option, area, indent="   "):
         "gutters=(2,2) textoffsets=(0,0) >",
     ]
     # Six FPS choices use two columns so the group stays above the next setting.
-    columns = 2 if prop == "s2FrameRateLimit" else 1
-    width = 60 if columns == 2 else 83
+    columns = 2 if prop == "s2FrameRateLimit" else 3 if prop in ("s2RenderScale", "s2RenderMSAA") else 1
+    width = 60 if columns == 2 else 40 if columns == 3 else 83
+    step = 42 if columns == 3 else 62
     for k, label in enumerate(labels):
-        left, top = 62 * (k % columns), 26 + 16 * (k // columns)
-        label_resource = (f" captionres={{7f232750,{PORT_STRING_INSTANCE:04x}{LABEL_INDEX[label]:04x}}}"
+        left, top = step * (k % columns), 26 + 16 * (k // columns)
+        label_resource = (" captionres={7f232750,00800003}" if prop == "s2RenderMSAA" and label == "Off" else
+                          f" captionres={{7f232750,{PORT_STRING_INSTANCE:04x}{LABEL_INDEX[label]:04x}}}"
                           if label in LABEL_INDEX else "")
         lines.append(
             f"{indent}   <LEGACY clsid=GZWinBtn iid=IGZWinBtn id=0x{k + 1:08x} area=({left},{top},{left + width},{top + 16}) "
@@ -160,6 +175,10 @@ def patch_panel(text):
             break
     else:
         raise SystemExit("panel has no Object Hiding group at 0xA0")
+    # Two horizontal rows fit above Object Hiding in both UI layouts.
+    x0, y0, x1, y1 = areas[2]
+    areas[2] = (x0, y0, x0 + 125, y0 + 50)
+    areas.append((x0, y0 + 53, x0 + 125, y0 + 103))
     rest = "\r\n".join(lines)
     if any(f"id=0x{o[0]:08x} " in rest for o in OPTIONS) or any(f"id=0x{b:08x} " in text for b in RENUMBERED.values()):
         raise SystemExit("the IDs the port uses are taken in the panel")
@@ -245,9 +264,45 @@ def rewrite_package(source, out, replacements, *, additions=None):
     out.write_bytes(bytes(header) + bytes(blobs) + table)
 
 
-def patch_saved_props(data):
+def write_package_delta(source, patched, out):
+    """Ship changed bytes and original-resource ranges, not another full UI package.
+
+    sims2_cs_overlay.c reconstructs the exact rewrite_package output in private
+    runtime storage, using either the installed folder or the mounted archive.
+    Hidden recipe names are ignored by the host's overlay directory scanner.
+    """
+    original, result = dbpf.Package(source), dbpf.Package(patched)
+    originals = {original.key(e): e for e in original.entries}
+    commands = []
+    cursor = 0
+    for entry in sorted(result.entries, key=lambda e: e['offset']):
+        at, size = entry['offset'], entry['size']
+        if at > cursor:
+            commands.append((0xFFFFFFFFFFFFFFFF, result.data[cursor:at]))
+        assert at >= cursor, 'rewritten package resources must not overlap'
+        old = originals.get(result.key(entry))
+        if size:
+            if old is not None and original.raw(old) == result.raw(entry):
+                commands.append((old['offset'], size))
+            else:
+                commands.append((0xFFFFFFFFFFFFFFFF, result.raw(entry)))
+        cursor = at + size
+    if cursor < len(result.data):
+        commands.append((0xFFFFFFFFFFFFFFFF, result.data[cursor:]))
+    payload = bytearray(struct.pack('<8sQIQII', b'S2DPF001', len(original.data),
+                                   zlib.crc32(original.data), len(result.data),
+                                   zlib.crc32(result.data), len(commands)))
+    for offset, value in commands:
+        size = len(value) if isinstance(value, bytes) else value
+        payload += struct.pack('<QI', offset, size)
+        if offset == 0xFFFFFFFFFFFFFFFF:
+            payload += value
+    out.write_bytes(payload)
+
+
+def patch_saved_props(data, options=OPTIONS):
     keys = {line.partition(b'#')[0].strip() for line in data.splitlines()}
-    missing = [option[1].encode('ascii') for option in OPTIONS if option[1].encode('ascii') not in keys]
+    missing = [option[1].encode('ascii') for option in options if option[1].encode('ascii') not in keys]
     if not missing:
         return data
     newline = b'\r\n' if b'\r\n' in data else b'\n'
@@ -315,19 +370,92 @@ def write_graphics_queries(game, out):
     return targets
 
 
+def patch_castaway_graphics(data):
+    # Stories predates SM3 NVIDIA cards: its vendor branch only enables shaders
+    # for major == 2, unlike Legacy's unconditional useShaders. The native
+    # backends implement SM3; fixed-function water is not an equivalent fallback.
+    newline = b'\r\n' if b'\r\n' in data else b'\n'
+    marker = b'# Android port: native shader and texture-memory capabilities'
+    if marker not in data:
+        # Seed the parser input before it selects AA/resolution and memory budgets.
+        # GetAvailableTextureMem reports the same 1 GiB budget. Stories' obsolete
+        # discovery path otherwise falls back to a 32 MiB texture budget.
+        prefix = newline.join((marker, b'seti textureMemory 1024', b''))
+        data = prefix + data
+        # Device capabilities only; do not override saved quality options.
+        data += newline + marker + newline + b'boolProp useShaders true' + newline
+    return patch_graphics_queries(data)
+
+
 def write_castaway_defaults(game, out):
     """The flat Stories layout has separate live-game and CAS config paths."""
     targets = []
     for folder in ('Config', 'CSConfig'):
         for name, patch in (('globalProps.xml', patch_camera_defaults),
-                            ('Graphics Rules.sgr', patch_graphics_queries)):
+                            ('Graphics Rules.sgr', patch_castaway_graphics)):
             relative = Path('TSData/Res') / folder / name
             target = out / relative
             data = patch((game / relative).read_bytes())
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
             targets.append(target)
+        # CSConfig has no stock list; seed it from Config so either search path
+        # keeps all original keys as well as the port's graphics properties.
+        relative = Path('TSData/Res') / folder / 'savedProps.txt'
+        source = game / relative
+        if not source.is_file():
+            source = game / 'TSData/Res/Config/savedProps.txt'
+        target = out / relative
+        # Live Port Settings uses the same property as the Base UI-scale control.
+        target.write_bytes(patch_saved_props(source.read_bytes(), (*CASTAWAY_OPTIONS, OPTIONS[0])))
+        targets.append(target)
+    ui_relative = Path('TSData/Res/UI/ui.package')
+    ui = dbpf.Package(game / ui_relative)
+    replacements = {}
+    for group in GROUPS:
+        entry = next(e for e in ui.entries if (e['type'], e['group'], e['instance']) == (0, group, PANEL_INSTANCE))
+        replacements[(0, group, PANEL_INSTANCE)] = patch_castaway_panel(ui.read(entry).decode('latin-1')).encode('latin-1')
+    rewrite_package(game / ui_relative, out / ui_relative, replacements)
+    delta = (out / ui_relative).with_name('.ui.package.delta')
+    write_package_delta(game / ui_relative, out / ui_relative, delta)
+    (out / ui_relative).unlink()  # Build output only; original game data is untouched.
+    targets.append(delta)
+    text_relative = Path('TSData/Res/Text/Options.package')
+    rewrite_package(game / text_relative, out / text_relative, {},
+                    additions={(0x53545223, 0xFFFFFFFF, PORT_STRING_INSTANCE): port_strings()})
+    targets.append(out / text_relative)
     return targets
+
+
+def patch_castaway_panel(text):
+    """Use Stories' three desktop-control columns in both native panel sizes."""
+    lines, areas = text.split('\r\n'), []
+    for caption in ('screensize', 'refresh rates', 'Smooth Edges', 'Square pixels'):
+        for i, line in enumerate(lines):
+            if 'clsid=GZWinFlatRect ' in line and f'caption="{caption}"' in line:
+                x0, y0, x1, y1 = map(int, re.search(r'area=\((-?\d+),(-?\d+),(-?\d+),(-?\d+)\)', line).groups())
+                if caption != 'Square pixels':
+                    areas.append((x0, y0, x0 + 125, y0 + (107 if caption == 'refresh rates' else 50)))
+                lines[i] = line.replace('winflag_visible=yes', 'winflag_visible=no', 1)
+                break
+        else:
+            raise ValueError(f'Castaway panel has no {caption!r} container')
+    # Match the Stories controller's Object Hiding ID patches. No other panel
+    # changes IDs, and the original hidden desktop widgets remain in the tree.
+    for i, line in enumerate(lines):
+        if 'caption="Object Hiding"' in line and 'id=0x000000a0 ' in line:
+            for j in range(i, min(i + 8, len(lines))):
+                for before, after in RENUMBERED.items():
+                    lines[j] = lines[j].replace(f'id=0x{before:08x} ', f'id=0x{after:08x} ')
+            break
+    else:
+        raise ValueError('Castaway panel has no Object Hiding at A0')
+    rest = '\r\n'.join(lines)
+    if any(f'id=0x{o[0]:08x} ' in rest for o in CASTAWAY_OPTIONS):
+        raise ValueError('Castaway port binding IDs are already taken')
+    end = max(i for i, line in enumerate(lines) if line.strip() == '</CHILDREN>')
+    added = [line for option, area in zip(CASTAWAY_OPTIONS, areas, strict=True) for line in group_markup(option, area)]
+    return '\r\n'.join(lines[:end] + added + lines[end:])
 
 
 def patch_neighborhood_warning(data):
@@ -416,7 +544,7 @@ def main():
         targets = write_castaway_defaults(CASTAWAY_GAME, Path(args.castaway_out))
         # The packager also supplies the pinned Castaway PE in this overlay root.
         count += sum(p.is_file() for p in Path(args.castaway_out).rglob('*')) + 1
-        print(f'{len(targets)} Castaway live-game/CAS configurations: EVENT queries enabled; camera defaults patched')
+        print(f'{len(targets)} Castaway overlay files: graphics Options, saved keys, shader and camera defaults')
     if count > 64:
         raise SystemExit(f'{count} overlay files exceed the host capacity of 64')
     print(f'{count} overlay files fit the host capacity of 64')

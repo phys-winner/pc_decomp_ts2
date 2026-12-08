@@ -131,4 +131,8 @@
     <string name="raise_object">Поднять объект</string>
     <string name="lower_object">Опустить объект</string>
     <string name="object_height_unconfirmed">Изменение высоты не подтверждено. Проверьте объект перед повторной попыткой.</string>
+  <string name="launcher_graphics_effects">Графические эффекты</string>
+  <string name="launcher_packs">Дополнения и наборы</string>
+  <string name="launcher_toggle_all">Переключить всё</string>
+  <string name="launcher_enabled_count">Включено: %1$d/%2$d</string>
 </resources>

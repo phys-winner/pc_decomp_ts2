@@ -9,6 +9,7 @@ import check_touch as T
 
 EXTRA = r'''
  Object neighborhoodSession;
+ boolean isCastaway(){return false;}
  static boolean nativeNeighborhoodActive(boolean active){return true;}
  void bindHeightButton(android.widget.Button button,int direction){}
  void stopHeightRepeat(){}

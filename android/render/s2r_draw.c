@@ -341,17 +341,19 @@ static void trace_draw(s2r_device *d, const s2r_draw *dr)
     s2r_target c[4], z;
     s2r_targets(d, c, &z);
     S2R_LOG("draw prim %u count %u idx %d base %d inst %u | vs %s ps %s fvf %X decl[%s ] | rt %ux%u fmt %u depth %s | "
-        "vp %u,%u %ux%u | op0 %u/%u/%u a %u/%u/%u op1 %u | blend %u %u/%u/%u z %u/%u/%u cull %u | fog %d atest %d",
+        "vp %u,%u %ux%u ui %u scale %.4f | op0 %u/%u/%u a %u/%u/%u op1 %u | blend %u %u/%u/%u z %u/%u/%u cull %u | fog %d atest %d",
         dr->primitive, dr->count, dr->indexed, dr->base_vertex, dr->instances, dr->vs ? dr->vs->name : "ff",
         dr->ps ? dr->ps->name : "ff", s->fvf, text, c[0].img ? c[0].img->width : 0, c[0].img ? c[0].img->height : 0,
         c[0].img ? c[0].img->d3dfmt : 0, z.img ? "yes" : "no", s->viewport[0], s->viewport[1], s->viewport[2],
-        s->viewport[3], s->tss[0][1], s->tss[0][2], s->tss[0][3], s->tss[0][4], s->tss[0][5], s->tss[0][6], s->tss[1][1],
+        s->viewport[3], (unsigned)d->dev->ui_draw, d->dev->ui_scale,
+        s->tss[0][1], s->tss[0][2], s->tss[0][3], s->tss[0][4], s->tss[0][5], s->tss[0][6], s->tss[1][1],
         s->rs[27], s->rs[171], s->rs[19], s->rs[20], s->rs[7], s->rs[14], s->rs[23], s->rs[22], dr->fog, dr->alpha_func);
     for (uint32_t i = 0; i < 8; ++i) {
         d3d_texture *t = (d3d_texture *)s->textures[i];
         s2r_image *img = t ? s2r_texture_image(t) : NULL;
-        if (t) S2R_LOG("  sampler %u: %ux%u fmt %u (%s) levels %u lod %u kind %d rt %d", i, t->width, t->height, t->format,
-            img ? s2r_gpu_name(img->gpu) : "no storage", t->levels, t->gl_lod, img ? img->kind : -1, img ? img->render_target : 0);
+        if (t) S2R_LOG("  sampler %u: %ux%u fmt %u (%s) levels %u lod %u kind %d rt %d filter mag/min/mip %u/%u/%u aniso %u", i, t->width, t->height, t->format,
+            img ? s2r_gpu_name(img->gpu) : "no storage", t->levels, t->gl_lod, img ? img->kind : -1, img ? img->render_target : 0,
+            s->ss[i][5], s->ss[i][6], s->ss[i][7], s->ss[i][10]);
     }
     /* One traced frame only (debug.s2.trace). Cascade matches d3d_ff_stage_enabled. */
     {

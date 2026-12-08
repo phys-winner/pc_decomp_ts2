@@ -719,7 +719,7 @@ void d3d_gl_apply_state(d3d_device *d)
         gls.color_masks = masks;
     }
     /* Scissor and viewport, in the target's GL pixels (render scale). */
-    float k = target_scale;
+    float k = target_scale * (d->ui_scale > 0.0f ? d->ui_scale : 1.0f);
     set_cap(GL_SCISSOR_TEST, rs[174] != 0, &gls.scissor);
     if (rs[174]) {
         GLint box[4] = { scaled_px(d->st.scissor[0], k), scaled_px(d->st.scissor[1], k),
