@@ -30,7 +30,13 @@ def main():
 
     host = (ROOT / 'android/host/sims2_settings.c').read_text(encoding='utf-8')
     assert 'static const struct s2_hood_fail hood_fail_cs = {\n    0x14, 0x2C, 0x34, 0x20, 0, 0x012B53A0u, 0x38\n};' in host
-    assert 'if (neighborhood_load_failed(self, &hood_fail_cs)) neighborhood_load_exit(self, &hood_fail_cs);' in host
+    # Castaway case 6 never reads the result byte (+0x2C); only a null hood (+0x34) is fatal there.
+    # Exiting on result 0 turned normal location loads into "file damaged" (0.5-dev, item 6).
+    wrapper = host[host.index('void sub_00E82C71(void)'):]
+    wrapper = wrapper[:wrapper.index('\n}') + 2].replace('\r', '')
+    assert 'MEM32(self + hood_fail_cs.step_off) == 6 &&\n        !MEM32(self + hood_fail_cs.hood_off))\n        neighborhood_load_exit(self, &hood_fail_cs);' in wrapper, wrapper
+    exit_test = wrapper[:wrapper.index('neighborhood_load_exit(self, &hood_fail_cs);')]
+    assert 'result_off' not in exit_test and 'neighborhood_load_failed(self, &hood_fail_cs)' not in wrapper, wrapper
     assert 'sub_00E82C71' in build.NATIVE_OVERRIDES
 
     # Save-and-quit OK is confirmed in lifted C and intentionally not a Base safe_quit_sites rewrite.

@@ -150,7 +150,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private Button raiseButton,lowerButton;
     private Runnable heightRepeat;
     private LinearLayout photoControls;
-    private Button rotateButton,placeButton,cancelButton,helpButton,toolsButton;
+    private Button rotateButton,placeButton,cancelButton,helpButton,toolsButton,ctrlButton;
+    private boolean ctrlLatched;
     private CheckBox testingCheats;
     private FpsOverlay fpsOverlay;
     private String fpsMode;
@@ -262,6 +263,14 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
     private boolean inputOverlayOpen(){return settingsDialog!=null||textDialog!=null||cheatUi()||targetMenu!=null;}
+    boolean touchBlockJustified(){return !hasWindowFocus()||inputOverlayOpen()||cheatSerial!=0||toolMenu!=null
+            ||targetMenu!=null||active!=this||!started;}
+    static void logTouchDrop(String message){
+        GameActivity activity=active;
+        if(message.startsWith("[touch-drop] reason="))message+=" focus="+(activity!=null&&activity.hasWindowFocus())
+                +" overlay="+(activity!=null&&activity.inputOverlayOpen());
+        android.util.Log.i("Sims2",message);
+    }
 
     private boolean cheatUi(){return cheatDialog!=null||cheatSerial!=0||toolMenu!=null;}
     private boolean cheatRussian(){return "ru".equals(strings.getResources().getConfiguration().getLocales().get(0).getLanguage());}
@@ -483,6 +492,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         toolsLayout.rightMargin=toolsLayout.bottomMargin=Math.round(8*density);root.addView(toolsButton,toolsLayout);
         toolsButton.setOnClickListener(v->showToolMenu());
         toolsButton.setOnLongClickListener(v->{showToolMenu();return true;});
+        ctrlButton=objectButton("Ctrl","Ctrl");
+        ctrlButton.setTextSize(16);ctrlButton.setVisibility(View.GONE);
+        FrameLayout.LayoutParams ctrlLayout=new FrameLayout.LayoutParams(-2,Math.round(48*density),android.view.Gravity.TOP);
+        ctrlLayout.leftMargin=ctrlLayout.topMargin=Math.round(8*density);root.addView(ctrlButton,ctrlLayout);
+        ctrlButton.setOnClickListener(v->{if(active==this&&started)setCtrlLatched(!ctrlLatched);});
         photoControls=new LinearLayout(this);
         photoControls.setVisibility(View.GONE);
         Button shoot=objectButton(text(R.string.take_photo),text(R.string.take_photo));
@@ -645,6 +659,17 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             return true;
         });
     }
+    private void setCtrlLatched(boolean latched){
+        if(ctrlLatched==latched)return;
+        ctrlLatched=latched;
+        if(started)nativeKey(0x11,latched);
+        if(ctrlButton!=null){
+            android.graphics.drawable.GradientDrawable background=objectControlBackground(getResources().getDisplayMetrics().density);
+            background.setColor(latched?Color.rgb(35,60,112):Color.rgb(200,211,239));
+            ctrlButton.setBackground(background);ctrlButton.setTextColor(latched?Color.WHITE:Color.rgb(35,60,112));
+            ctrlButton.setContentDescription("Ctrl");
+        }
+    }
     private void refreshObjectControls(){
         if(objectControls==null||touch==null)return;
         boolean controlsAllowed=active==this&&started&&!inputOverlayOpen();
@@ -656,6 +681,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         raiseButton.setEnabled(height);lowerButton.setEnabled(height);
         placeButton.setVisibility(View.VISIBLE);cancelButton.setVisibility(View.VISIBLE);
         int mode=nativeTouchContext();
+        boolean showCtrl=controlsAllowed&&firstFrame&&!isCastaway()&&mode==TouchLayer.BUILD;
+        ctrlButton.setVisibility(showCtrl?View.VISIBLE:View.GONE);
+        if(!showCtrl)setCtrlLatched(false);
         boolean developerCheats=nativeTestingCheats();
         if(!developerCheats&&testingCheats.isChecked())testingCheats.setChecked(false);
         boolean cheatToggle=controlsAllowed&&firstFrame&&developerCheats&&mode==TouchLayer.LIVE;
@@ -726,6 +754,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         cheatsLayout.rightMargin=helpLayout.rightMargin;cheatsLayout.topMargin=helpLayout.topMargin;
         testingCheats.setLayoutParams(cheatsLayout);
         positionTargetRadiusControls(getResources().getDisplayMetrics().density);
+        FrameLayout.LayoutParams ctrlLayout=(FrameLayout.LayoutParams)ctrlButton.getLayoutParams();
+        ctrlLayout.leftMargin=left+Math.round(8*getResources().getDisplayMetrics().density);
+        ctrlLayout.topMargin=top+Math.round(8*getResources().getDisplayMetrics().density);ctrlButton.setLayoutParams(ctrlLayout);
         FrameLayout.LayoutParams toolsLayout=(FrameLayout.LayoutParams)toolsButton.getLayoutParams();
         toolsLayout.rightMargin=right+Math.round(8*getResources().getDisplayMetrics().density);
         toolsLayout.bottomMargin=bottom+Math.round(8*getResources().getDisplayMetrics().density);toolsButton.setLayoutParams(toolsLayout);
@@ -950,6 +981,12 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             String qaAdaptive=getIntent().getStringExtra("qa_adaptive_ui");
             if("0".equals(qaAdaptive)||"1".equals(qaAdaptive))try{android.system.Os.setenv("PORT_OPTION_ADAPTIVE_UI",qaAdaptive,true);}
             catch(android.system.ErrnoException failure){android.util.Log.w("Sims2","QA adaptive interface: "+failure);}
+            String qaCasLayout=getIntent().getStringExtra("qa_cas_layout");
+            if("0".equals(qaCasLayout)||"1".equals(qaCasLayout))try{android.system.Os.setenv("PORT_OPTION_CAS_LAYOUT",qaCasLayout,true);}
+            catch(android.system.ErrnoException failure){android.util.Log.w("Sims2","QA CAS layout: "+failure);}
+            String qaCasHorplus=getIntent().getStringExtra("qa_cas_horplus");
+            if("0".equals(qaCasHorplus)||"1".equals(qaCasHorplus))try{android.system.Os.setenv("PORT_OPTION_CAS_HORPLUS",qaCasHorplus,true);}
+            catch(android.system.ErrnoException failure){android.util.Log.w("Sims2","QA CAS Hor+: "+failure);}
             /* Guest heap allocation-site tracker (memory.c): read once at guest memory init, so it
              * must be in the environment before nativeStart; release packages cannot use wrap.sh. */
             if(getIntent().getBooleanExtra("qa_heap_track",false))try{android.system.Os.setenv("PORT_HEAP_TRACK","1",true);}
@@ -1006,7 +1043,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                     neighborhoodBackup.beginSession();
                     neighborhoodSession = neighborhoodBackup;
                 }
-                if (!castaway) scanMods(data);
+                if (!castaway) {
+                    Sims2PackInstaller.installPending(data, new File(data, SessionLog.LOG));
+                    scanMods(data);
+                }
                 File resources=GameAssets.prepare(getAssets(),getFilesDir());
                 if(castaway&&!new File(resources,GameAssets.CASTAWAY_EXE).isFile())
                     throw new IOException("This build is missing the Castaway Stories runtime (SimsCS.exe).");
@@ -1357,7 +1397,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     @Override public void onWindowFocusChanged(boolean hasFocus){
         super.onWindowFocusChanged(hasFocus);
         updateFpsOverlay();
-        if(!hasFocus)closeTargetMenu();
+        if(!hasFocus){closeTargetMenu();setCtrlLatched(false);}
         if(gamepad!=null)gamepad.setEnabledInput(hasFocus&&active==this&&!inputOverlayOpen());
         if(active!=this&&active!=null){if(touch!=null)touch.releaseLocal();return;}
         if(touch!=null){if(started)touch.setBlocked(!hasFocus||inputOverlayOpen());else touch.releaseLocal();}
@@ -1373,7 +1413,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     @Override public void surfaceDestroyed(SurfaceHolder holder){if(started&&ownsInput()){closeTargetMenu();cancelTextSession();if(touch!=null)touch.releaseAll();nativeSurface(null);}}
     @Override protected void onPause(){
         if(started&&!isCastaway())nativePreviewContact(false);
-        stopHeightRepeat();
+        setCtrlLatched(false);stopHeightRepeat();
         controlHandler.removeCallbacks(updateControls);
         stopFpsOverlay();
         closeTargetMenu();
@@ -1413,7 +1453,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if(started&&active==this){nativeTouchCameraContact(false);nativePause(false);controlHandler.removeCallbacks(updateControls);controlHandler.post(updateControls);}
     }
     @Override protected void onDestroy(){
-        stopHeightRepeat();
+        setCtrlLatched(false);stopHeightRepeat();
         controlHandler.removeCallbacks(updateControls);
         stopFpsOverlay();
         closeTargetMenu();

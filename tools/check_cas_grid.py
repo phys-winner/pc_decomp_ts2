@@ -9,6 +9,20 @@ from check_virtual_query import function
 
 
 def main():
+    layout = (ROOT / 'android/host/sims2_cas_layout.c').read_text()
+    aspect = (ROOT / 'android/host/sims2_aspect.c').read_text()
+    activity = (ROOT / 'android/app/src/org/sims2/port/GameActivity.java').read_text()
+    assert 'if (!qa_layout || qa_layout[0]!=\'1\' || qa_layout[1]) return;' in layout
+    assert 'if (option && option[0]==\'0\' && !option[1]) return 0;' in aspect
+    assert 'if (option && option[0]==\'1\' && !option[1]) return 1;' in aspect
+    assert 'return cs;' in aspect
+    assert 'if (aspect_off==0xF8 && cas && cas_horplus_enabled(1)) cs_cas_shift(slot);' in aspect
+    assert 'float aim=-0.16f;' in aspect and 'if (delta>0.8f) delta=0.8f;' in aspect
+    assert 'MEM32(slot+0x74+4*i)=f_to_bits(x+delta*w);' in aspect
+    assert 'if (editor && cas_reports++<4)' in aspect
+    assert 'if (notes++<8) void_log("[cas-shift] cs fraction=%.3f delta=%.3f",fraction,delta);' in aspect
+    assert 'getStringExtra("qa_cas_layout")' in activity and 'setenv("PORT_OPTION_CAS_LAYOUT",qaCasLayout,true)' in activity
+    assert 'getStringExtra("qa_cas_horplus")' in activity and 'setenv("PORT_OPTION_CAS_HORPLUS",qaCasHorplus,true)' in activity
     source = (ROOT / 'android/host/sims2_touch.c').read_text()
     prelude = r'''
 typedef unsigned char uint8_t;

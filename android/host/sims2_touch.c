@@ -1955,6 +1955,20 @@ static int touch_pie_outside(uint32_t pie, uint32_t root, int *x, int *y)
     return 1;
 }
 
+/* Want/fear panel is cGZWinGen id 480E8304; its raw thumbnail hits
+ * are generic FlatRects without a thumbnail proc of their own. Keep those
+ * mouse picks at the finger instead of snapping to a nearby HUD button. */
+static int touch_live_want_fear_point(uint32_t root, int x, int y)
+{
+    if (s2_touch_context() != S2_TOUCH_LIVE) return 0;
+    uint32_t window = s2_ui_mouse_pick(root, x, y);
+    for (unsigned depth = 0; window && depth < 16 && void_vm_readable(window, 0xEC); ++depth) {
+        if (MEM32(window + 0x10) == 0x480E8304u) return 1;
+        window = MEM32(window + 0x58);
+    }
+    return 0;
+}
+
 static uint32_t touch_ui_target(uint32_t root, uint32_t hit, int *x, int *y, int side)
 {
     double factor = s2_ui_factor();
@@ -5610,7 +5624,9 @@ void s2_touch_barrier(unsigned serial)
             item == 1 ? "item" : item == 2 ? "label" : (result & 16384) ? "dismiss" : "none", hit);
     }
     else if (!step && radius < 0 && root && !(context & S2_TOUCH_LOADING)) {
-        uint32_t target = touch_ui_target(root, hit, &target_x, &target_y, -radius);
+        int keep_raw_want = touch_live_want_fear_point(root, x, y);
+        uint32_t target = keep_raw_want ? 0 :
+            touch_ui_target(root, hit, &target_x, &target_y, -radius);
         /* Enlarged tap targets must not change the gesture that starts at the finger. */
         const unsigned swipe_flags = 256 | 512 | 1024 | (3 << 11);
         unsigned gestures = result & swipe_flags;
@@ -5639,7 +5655,7 @@ void s2_touch_barrier(unsigned serial)
             }
         }
         /* TouchLayer.HOLD_BUTTON: a held finger keeps an original button pressed, as a held mouse. */
-        if ((result & 3) == 1)
+        if (!keep_raw_want && (result & 3) == 1)
             for (uint32_t window = hit, depth = 0; window && depth < 4 && void_vm_readable(window, 0xEC); ++depth) {
                 if (touch_ui_button(window)) { result |= 65536; break; }
                 window = MEM32(window + 0x58);

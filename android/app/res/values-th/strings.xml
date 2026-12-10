@@ -135,4 +135,16 @@
   <string name="launcher_packs">Expansion and stuff packs</string>
   <string name="launcher_toggle_all">Toggle all</string>
   <string name="launcher_enabled_count">%1$d/%2$d on</string>
+  <string name="s2pack_title">ติดตั้ง Sims2Pack หรือไม่</string>
+  <string name="s2pack_details">%1$s\n\nไฟล์ที่มี (%2$s)\n\nโปรไฟล์ปลายทาง: %3$s</string>
+  <string name="s2pack_summary_error">อ่านเนื้อหาแพ็กไม่ได้: %1$s</string>
+  <string name="s2pack_install">ติดตั้ง</string>
+  <string name="s2pack_siblings">แพ็กอื่นในโฟลเดอร์นี้</string>
+  <string name="s2pack_result">ผลการติดตั้ง Sims2Pack</string>
+  <string name="s2pack_success">ติดตั้ง %1$s แล้ว\nปลายทาง: %2$s\n%3$s</string>
+  <string name="s2pack_restart">ใช้งานได้หลังจากเริ่มเกมใหม่</string>
+  <string name="s2pack_failure">ติดตั้ง %1$s ไม่ได้: %2$s</string>
+  <string name="s2pack_invalid">ไฟล์นี้ไม่ใช่ Sims2Pack ที่ถูกต้อง</string>
+  <string name="s2pack_no_siblings">ไม่พบไฟล์ Sims2Pack อื่น</string>
+  <string name="s2pack_no_selected">ไม่ได้เลือกแพ็กใดไว้</string>
 </resources>

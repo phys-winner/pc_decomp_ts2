@@ -135,4 +135,16 @@
   <string name="launcher_packs">Expansion and stuff packs</string>
   <string name="launcher_toggle_all">Toggle all</string>
   <string name="launcher_enabled_count">%1$d/%2$d on</string>
+  <string name="s2pack_title">Installer Sims2Pack?</string>
+  <string name="s2pack_details">%1$s\n\nIndeholdte filer (%2$s)\n\nMålprofil: %3$s</string>
+  <string name="s2pack_summary_error">Kunne ikke læse pakkens indhold: %1$s</string>
+  <string name="s2pack_install">Installer</string>
+  <string name="s2pack_siblings">Andre pakker i denne mappe</string>
+  <string name="s2pack_result">Resultat af Sims2Pack-installation</string>
+  <string name="s2pack_success">Installeret %1$s\nDestinationer: %2$s\n%3$s</string>
+  <string name="s2pack_restart">Tilgængelig, når spillet genstartes.</string>
+  <string name="s2pack_failure">Kunne ikke installere %1$s: %2$s</string>
+  <string name="s2pack_invalid">Denne fil er ikke en gyldig Sims2Pack.</string>
+  <string name="s2pack_no_siblings">Fandt ingen andre Sims2Pack-filer.</string>
+  <string name="s2pack_no_selected">Ingen pakker valgt.</string>
 </resources>

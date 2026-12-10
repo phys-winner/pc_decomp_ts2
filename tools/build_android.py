@@ -40,6 +40,10 @@ API = 29
 # linked against the API 26 system libraries with undefined symbols refused.
 MIN_API = 26
 EMULATED_TLS = ["-femulated-tls"]
+# None: do not annotate. A frozenset is the loaded hot list (cold lifted
+# functions are those absent from it). Set from main() before override_source.
+HOT_FUNCTIONS = None
+_COLD_DEF = re.compile(rb"^void (sub_[0-9A-Fa-f]+)\(void\) \{\r?$", re.M)
 TARGET = f"aarch64-linux-android{API}"
 OUT = ROOT / "build/arm64"
 # -ffunction-sections: the link packs the functions the device runs together
@@ -297,9 +301,8 @@ if "castaway" in MODULES:
     NATIVE_OVERRIDES += ("sub_00593C11",)  # CS full-backbuffer scene/postprocessing inside UI traversal
     NATIVE_OVERRIDES += ("sub_006CA0FB",)  # CS action-icon painting respects original cinematic camera programs
     NATIVE_OVERRIDES += ("sub_00DC36F2",)  # CS shares the exact native BC1 encoder (sims2_bc1.c)
-    NATIVE_OVERRIDES += ("sub_0092C320", "sub_00708CC1")  # CS canvas and inverse mouse transform
+    NATIVE_OVERRIDES += ("sub_0092C320", "sub_00708CC1", "sub_00592668")  # CS canvas and inverse mouse transform
     NATIVE_OVERRIDES += ("sub_005DC506", "sub_005D1482")  # CS Buy/Build and neighborhood tool points: screen pixels
-    NATIVE_OVERRIDES += ("sub_005DC876", "sub_005DC88C")  # CS Live ray arguments: pixels, pie anchor stays logical
     NATIVE_OVERRIDES += ("sub_00932F60", "sub_00932B30", "sub_00933420", "sub_009367D0", "sub_00E26408")  # CS font Begin/End/Draw/atlas/dtor
     NATIVE_OVERRIDES += ("sub_00E25114",)  # opt-in CPU font/cache path tracing
     NATIVE_OVERRIDES += ("sub_0092F290",)  # full-alpha atlas for high-density fonts
@@ -1016,6 +1019,38 @@ def heaptrack_calls(text):
     return text
 
 
+def load_hot_functions(path):
+    """Symbols that stay at -O2. Missing file: one warning, no minsize attributes."""
+    global HOT_FUNCTIONS
+    path = Path(path)
+    if not path.is_file():
+        print("[warn] cold minsize off: build/pgo/hot-functions.txt is missing", flush=True)
+        HOT_FUNCTIONS = None
+        return
+    HOT_FUNCTIONS = frozenset(line for line in path.read_text(encoding="utf-8").splitlines() if line)
+
+
+def cold_minsize(text, hot):
+    """Redeclare cold sub_* definitions with minsize. Definition lines stay intact
+    (tools/common_functions.py FUNCTION_START). One block, file newline style,
+    directly before the first cold definition."""
+    matches = [match for match in _COLD_DEF.finditer(text) if match.group(1).decode("ascii") not in hot]
+    if not matches:
+        return text
+    newline = b"\r\n" if b"\r\n" in text else b"\n"
+    seen = set()
+    lines = []
+    for match in matches:
+        name = match.group(1)
+        if name in seen:
+            continue
+        seen.add(name)
+        lines.append(b"__attribute__((minsize)) void " + name + b"(void);")
+    block = newline.join(lines) + newline
+    first = matches[0].start()
+    return text[:first] + block + text[first:]
+
+
 def override_source(source, local_xmm):
     """The file to compile for a generated source and its extra flags: a
     patched copy under build/ when it defines one of NATIVE_OVERRIDES or (with
@@ -1123,6 +1158,10 @@ def override_source(source, local_xmm):
             text = localize_registers(text)
         if module in ("sims2", "castaway", "ijl15"):
             text = heaptrack_calls(text)
+        # Last transform, Legacy lifted modules only. Castaway and the dispatch
+        # table stay on the translation-unit -O2 (hot functions keep -O2 via the list).
+        if module in ("sims2", "ijl15") and HOT_FUNCTIONS is not None:
+            text = cold_minsize(text, HOT_FUNCTIONS)
     if text == original:
         return source, []
     patched = OUT / "patched" / source.parent.name / source.name
@@ -1261,6 +1300,9 @@ def main():
                         help="Optimise the generated code with a merged profile (llvm-profdata merge); "
                              "default build/pgo/abb24fae-20261022.profdata when present")
     parser.add_argument("--no-pgo", action="store_true", help="Build without the profile")
+    parser.add_argument("--no-cold-minsize", action="store_true",
+                        help="Compile every lifted function at -O2 (default: minsize on functions "
+                             "absent from build/pgo/hot-functions.txt)")
     parser.add_argument("--compile-only", action="store_true", help="Compile the objects, do not link")
     parser.add_argument("--lto", action="store_true",
                         help="ThinLTO over the generated code and the host (build/arm64-lto): the hot small "
@@ -1336,6 +1378,19 @@ def main():
         args.pgo_use = str(ROOT / "build/pgo/abb24fae-20261022.profdata")
     if args.no_pgo:
         args.pgo_use = None
+    if not args.no_cold_minsize:
+        load_hot_functions(ROOT / "build/pgo/hot-functions.txt")
+    if HOT_FUNCTIONS is not None:
+        # minsize without the machine outliner: outlined sequences shrink the
+        # stripped arm64 library (-9%) but remove the repetition xz packs (APK
+        # entry +7.6%); without it both shrink. Thumb-2 does not outline by default.
+        GENERATED_FLAGS = GENERATED_FLAGS + ["-mllvm", "-enable-machine-outliner=never"]
+    if args.abi == "arm64":
+        # Lifted frames carry no unwind tables (arm32 never had them): guest C++
+        # EH leaves through _longjmp (android/host/eh.c), nothing unwinds through
+        # lifted code but the diagnostic void_backtrace, which then stops at the
+        # first lifted frame. -6 MB stripped, -1 MB xz.
+        GENERATED_FLAGS = GENERATED_FLAGS + ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
     # The default generated code keeps registers in locals and accesses guest
     # memory plainly (first location on the Redmi Note 8 Pro: 37-43 fps against
     # 33-39 with both off). The upstream modes build in their own directories
@@ -1560,7 +1615,9 @@ def main():
     # clang++ links glslang's C++ runtime statically (libc++ is not a system library).
     page = "4096" if args.abi == "arm32" else "16384"
     link_target = TARGET[:-len(str(API))] + str(MIN_API)
+    # minSdk 26. Packed Android relocations (APS2), not RELR (API 28+).
     link = [str(CLANGXX), "--target=" + link_target, "-fuse-ld=lld", "-Wl,--no-undefined", "-static-libstdc++", "-Wl,--gc-sections", "-Wl,-z,nostart-stop-gc",
+            "-Wl,--pack-dyn-relocs=android",
             f"-Wl,--threads={args.jobs}",
             f"-Wl,-z,max-page-size={page}", f"-Wl,-z,common-page-size={page}",
             "-Wl,--build-id=sha1", "@" + str(response), "-o", str(output), "-lm", "-lz", "-llog", "-ldl", "-lEGL", "-lGLESv3"]

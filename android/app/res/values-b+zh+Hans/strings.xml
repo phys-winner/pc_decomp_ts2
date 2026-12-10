@@ -135,4 +135,16 @@
   <string name="launcher_packs">Expansion and stuff packs</string>
   <string name="launcher_toggle_all">Toggle all</string>
   <string name="launcher_enabled_count">%1$d/%2$d on</string>
+  <string name="s2pack_title">安装 Sims2Pack？</string>
+  <string name="s2pack_details">%1$s\n\n包含的文件（%2$s）\n\n目标用户配置：%3$s</string>
+  <string name="s2pack_summary_error">无法读取压缩包内容：%1$s</string>
+  <string name="s2pack_install">安装</string>
+  <string name="s2pack_siblings">此文件夹中的其他压缩包</string>
+  <string name="s2pack_result">Sims2Pack 安装结果</string>
+  <string name="s2pack_success">已安装 %1$s\n目标位置：%2$s\n%3$s</string>
+  <string name="s2pack_restart">重新启动游戏后即可使用。</string>
+  <string name="s2pack_failure">无法安装 %1$s：%2$s</string>
+  <string name="s2pack_invalid">此文件不是有效的 Sims2Pack。</string>
+  <string name="s2pack_no_siblings">未找到其他 Sims2Pack 文件。</string>
+  <string name="s2pack_no_selected">未选择任何压缩包。</string>
 </resources>

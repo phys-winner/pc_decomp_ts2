@@ -192,8 +192,12 @@ def main():
     uc.mem_map(stack, 0x10000); uc.mem_map(stop, 0x1000)
     for segment in elf.iter_segments():
         if segment['p_type'] == 'PT_LOAD': uc.mem_write(base + segment['p_vaddr'], segment.data())
-    for r in elf.get_section_by_name('.rela.dyn').iter_relocations():
-        assert r['r_info_type'] == 1027
+    from android_relocs import iter_dyn_relocations
+    for r in iter_dyn_relocations(elf):
+        # R_AARCH64_RELATIVE. Other dynamic tags (for example an undefined
+        # GLOB_DAT) are left for the loader; this fixture only rebases itself.
+        if r['r_info_type'] != 1027:
+            continue
         uc.mem_write(base + r['r_offset'], (base + r['r_addend']).to_bytes(8, 'little'))
     uc.reg_write(A.UC_ARM64_REG_TPIDR_EL0, stack + 0x100)
     uc.reg_write(A.UC_ARM64_REG_SP, stack + 0xF000); uc.reg_write(A.UC_ARM64_REG_LR, stop)

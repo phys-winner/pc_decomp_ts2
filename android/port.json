@@ -1670,6 +1670,64 @@
       ]
     },
     {
+      "key": "audio_cubic",
+      "only": [
+        "legacy"
+      ],
+      "type": "bool",
+      "default": "0",
+      "title": {
+        "en": "Cubic audio interpolation",
+        "ru": "Кубическая интерполяция звука",
+        "de": "Kubische Audiointerpolation",
+        "pl": "Sześcienna interpolacja dźwięku",
+        "fr": "Interpolation audio cubique",
+        "it": "Interpolazione audio cubica",
+        "es": "Interpolación de audio cúbica",
+        "sv": "Kubisk ljudinterpolation",
+        "fi": "Kuutiollinen äänen interpolointi",
+        "nl": "Kubieke audio-interpolatie",
+        "da": "Kubisk lydinterpolation",
+        "pt-BR": "Interpolação cúbica de áudio",
+        "cs": "Kubická interpolace zvuku",
+        "ja": "キュービック音声補間",
+        "ko": "큐빅 오디오 보간",
+        "zh-Hans": "立方音频插值",
+        "zh-Hant": "立方音訊插值",
+        "th": "การประมาณค่าเสียงแบบลูกบาศก์",
+        "nb": "Kubisk lydinterpolasjon",
+        "pt-PT": "Interpolação cúbica de áudio",
+        "hu": "Köbös hanginterpoláció"
+      },
+      "hint": {
+        "en": "Improves resampling quality, but can hurt performance.",
+        "ru": "Улучшает качество пересэмплирования звука, но может снизить производительность",
+        "de": "Verbessert die Resampling-Qualität, kann aber die Leistung beeinträchtigen.",
+        "pl": "Poprawia jakość resamplingu, ale może obniżyć wydajność.",
+        "fr": "Améliore la qualité du rééchantillonnage, mais peut nuire aux performances.",
+        "it": "Migliora la qualità del ricampionamento, ma può ridurre le prestazioni.",
+        "es": "Mejora la calidad del remuestreo, pero puede reducir el rendimiento.",
+        "sv": "Förbättrar omsamplingskvaliteten men kan försämra prestandan.",
+        "fi": "Parantaa uudelleennäytteistyksen laatua, mutta voi heikentää suorituskykyä.",
+        "nl": "Verbetert de kwaliteit van hersampling, maar kan de prestaties verminderen.",
+        "da": "Forbedrer kvaliteten af resampling, men kan forringe ydeevnen.",
+        "pt-BR": "Melhora a qualidade da reamostragem, mas pode prejudicar o desempenho.",
+        "cs": "Zlepšuje kvalitu převzorkování, ale může snížit výkon.",
+        "ja": "リサンプリング品質が向上しますが、性能が低下することがあります。",
+        "ko": "리샘플링 품질을 높이지만 성능이 저하될 수 있습니다.",
+        "zh-Hans": "提高重采样质量，但可能影响性能。",
+        "zh-Hant": "提升重新取樣品質，但可能影響效能。",
+        "th": "ปรับปรุงคุณภาพการรีแซมเปิล แต่อาจลดประสิทธิภาพ",
+        "nb": "Forbedrer kvaliteten på resampling, men kan redusere ytelsen.",
+        "pt-PT": "Melhora a qualidade da reamostragem, mas pode prejudicar o desempenho.",
+        "hu": "Javítja az újramintavételezés minőségét, de ronthatja a teljesítményt."
+      },
+      "groupTitle": {
+        "en": "Audio and performance",
+        "ru": "Звук и производительность"
+      }
+    },
+    {
       "key": "adpf",
       "type": "bool",
       "title": {

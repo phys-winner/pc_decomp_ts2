@@ -135,4 +135,16 @@
   <string name="launcher_packs">Expansion and stuff packs</string>
   <string name="launcher_toggle_all">Toggle all</string>
   <string name="launcher_enabled_count">%1$d/%2$d on</string>
+  <string name="s2pack_title">Sims2Pack installeren?</string>
+  <string name="s2pack_details">%1$s\n\nIngesloten bestanden (%2$s)\n\nDoelprofiel: %3$s</string>
+  <string name="s2pack_summary_error">Kan de inhoud van het pakket niet lezen: %1$s</string>
+  <string name="s2pack_install">Installeren</string>
+  <string name="s2pack_siblings">Andere pakketten in deze map</string>
+  <string name="s2pack_result">Resultaat van Sims2Pack-installatie</string>
+  <string name="s2pack_success">%1$s geïnstalleerd\nBestemmingen: %2$s\n%3$s</string>
+  <string name="s2pack_restart">Beschikbaar nadat je de game opnieuw hebt gestart.</string>
+  <string name="s2pack_failure">Kan %1$s niet installeren: %2$s</string>
+  <string name="s2pack_invalid">Dit bestand is geen geldige Sims2Pack.</string>
+  <string name="s2pack_no_siblings">Geen andere Sims2Pack-bestanden gevonden.</string>
+  <string name="s2pack_no_selected">Geen pakketten geselecteerd.</string>
 </resources>

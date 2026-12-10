@@ -27,6 +27,9 @@ COVERAGE_CACHE_NAME = "common-coverage.json"
 MODULE_RANK = {"sims2": 0, "ijl15": 1, "castaway": 2}
 FUNCTION_START = re.compile(rb"^void (sub_\w+)\(void\) \{\r?$", re.M)
 FUNCTION_END = re.compile(rb"\n\}\r?\n")
+# Cold minsize redeclarations sit immediately before a definition, often inside
+# the register-macro block. They are not part of the guest body.
+MINSIZE_PROTO = re.compile(rb"__attribute__\(\(minsize\)\) void sub_[0-9A-Fa-f]+\(void\);")
 ENTER_RE = re.compile(r"\bRECOMP_ENTER\((0x[0-9A-Fa-f]+u?)\)")
 LABEL_RE = re.compile(r"\bL_[0-9A-Fa-f]+\b")
 CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
@@ -340,6 +343,7 @@ def canon(span, symbol, entry):
         raise UnsafeInput("missing function definition")
     # Directive boundaries are semantic. Normalize only their entry literal and CRLF.
     macro = text[:at.start()].replace("\r\n", "\n")
+    macro = re.sub(r"(?m)^__attribute__\(\(minsize\)\) void sub_[0-9A-Fa-f]+\(void\);\n?", "", macro)
     macro = macro.replace("#define RECOMP_CALLER_VA " + entry,
                           "#define RECOMP_CALLER_VA ENTRY", 1)
     body = text[at.start():]
@@ -375,7 +379,7 @@ def _macro_start(text, func_start):
         return func_start
     block = text[head:func_start]
     for line in block.splitlines():
-        if line.startswith(b"#") or line.strip() == b"":
+        if line.startswith(b"#") or line.strip() == b"" or MINSIZE_PROTO.fullmatch(line):
             continue
         return func_start
     return head
@@ -444,6 +448,8 @@ def _parse_file(path, text, module, flags, allow, native, strict, exclusions, er
     preamble = re.compile(
         r'\s*(?:#define RECOMP_GENERATED_CODE|#include "recomp_types\.h"|'
         r'void sub_[0-9A-Fa-f]{8}(?:_lifted)?\(void\);|'
+        # build_android cold minsize: one redeclaration, the definition line stays parseable.
+        r'__attribute__\(\(minsize\)\) void sub_[0-9A-Fa-f]+\(void\);|'
         r'void void_lift_trap\(uint32_t address, const char \*instruction\);)\s*')
     if preamble.sub("", outside).strip() or (Path(path).parent / "recomp_types.h").is_file():
         _bump(exclusions, "file_context")
@@ -576,7 +582,13 @@ def _rewrite_file(text, members):
     for member in sorted(members, key=lambda item: item["macro_at"], reverse=True):
         pieces_out.append(text[member["end"]:cursor])
         wrapper = ("void %s(void) { recomp_common_%s(%s); }" % (member["symbol"], member["id"], member["entry"])).encode("ascii") + newline
-        pieces_out.append(wrapper)
+        # The minsize block is inserted before the first cold definition, which
+        # is inside this span when that function is outlined. Keep the prototypes.
+        kept = []
+        for line in text[member["macro_at"]:member["func_at"]].splitlines():
+            if MINSIZE_PROTO.fullmatch(line):
+                kept.append(line + newline)
+        pieces_out.append(b"".join(kept) + wrapper)
         removed += member["end"] - member["macro_at"]
         added += len(wrapper)
         ids.append(member["id"])

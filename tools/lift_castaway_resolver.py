@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pefile
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32, CS_GRP_CALL, CS_GRP_JUMP, CS_GRP_RET
-from capstone.x86 import X86_OP_MEM
+from capstone.x86 import X86_OP_IMM, X86_OP_MEM
 
 from liftlib import CheckedLifter, Instruction
 from tools.lift.lift32 import COND_MAP, _is_far_indirect
@@ -251,15 +251,126 @@ def write_if_changed(path, text):
         pending.replace(path)
 
 
-def emit_native_routes(graph, blocks):
+PURE_LOOP_OPS = frozenset((
+    'mov', 'movzx', 'movsx', 'lea', 'cmp', 'test', 'add', 'adc', 'sub', 'sbb',
+    'inc', 'dec', 'and', 'or', 'xor', 'not', 'neg', 'shl', 'shr', 'sar',
+    'rol', 'ror', 'nop',
+))
+
+
+def block_successors(block):
+    """Derive direct CFG successors using the same transfer/fallthrough rules as emission."""
+    i = block[-1]
+    if i.is_ret:
+        return ()
+    if i.is_uncond_jump:
+        if len(i.operands) == 1 and i.operands[0].type == X86_OP_IMM:
+            return (i.operands[0].imm & 0xFFFFFFFF,)
+        return (None,)
+    if i.is_cond_jump:
+        target = i.get_branch_target()
+        return (target, i.end_address) if target is not None else (None, i.end_address)
+    if i.is_call:
+        target = i.get_branch_target()
+        return ((target, i.end_address) if target is not None else (None, i.end_address))
+    return (i.end_address,)
+
+
+def pure_loop_rejection(i):
+    """Return the first reason an instruction is outside the read-only loop subset."""
+    m = i.mnemonic.split()[-1]
+    if i.mnemonic.startswith('lock '):
+        return 'lock prefix'
+    if m == 'jmp' or m in COND_MAP:
+        if m == 'jmp' and (len(i.operands) != 1 or i.operands[0].type != X86_OP_IMM):
+            return 'indirect jmp'
+        if m != 'jmp' and i.get_branch_target() is None:
+            return 'non-immediate conditional branch'
+        return None
+    if m not in PURE_LOOP_OPS and not (m.startswith('set') and len(m) > 3) and not (
+            m.startswith('cmov') and len(m) > 4):
+        return f'disallowed instruction: {i.mnemonic} {i.op_str}'.rstrip()
+    # CMP and TEST read their first operand; all other listed destinations may write.
+    if m not in ('cmp', 'test') and i.operands and i.operands[0].type == X86_OP_MEM:
+        return 'memory destination write'
+    return None
+
+
+def tarjan_scc(graph):
+    # Iterative Tarjan avoids Python recursion limits on the 500k-block graph.
+    index, stack, on_stack, indexes, lowlinks, result = 0, [], set(), {}, {}, []
+    for root in graph:
+        if root in indexes:
+            continue
+        indexes[root] = lowlinks[root] = index
+        index += 1
+        stack.append(root)
+        on_stack.add(root)
+        frames = [(root, iter(graph[root]))]
+        while frames:
+            node, children = frames[-1]
+            try:
+                nxt = next(children)
+            except StopIteration:
+                frames.pop()
+                if frames:
+                    parent = frames[-1][0]
+                    lowlinks[parent] = min(lowlinks[parent], lowlinks[node])
+                if lowlinks[node] == indexes[node]:
+                    component = []
+                    while True:
+                        item = stack.pop()
+                        on_stack.remove(item)
+                        component.append(item)
+                        if item == node:
+                            break
+                    result.append(component)
+                continue
+            if nxt not in indexes:
+                indexes[nxt] = lowlinks[nxt] = index
+                index += 1
+                stack.append(nxt)
+                on_stack.add(nxt)
+                frames.append((nxt, iter(graph[nxt])))
+            elif nxt in on_stack:
+                lowlinks[node] = min(lowlinks[node], indexes[nxt])
+    return result
+
+
+def pure_data_loop_sccs(blocks):
+    successors = {pc: block_successors(block) for pc, block in blocks.items()}
+    graph = {pc: {n for n in succ if n in blocks} for pc, succ in successors.items()}
+    qualifying = []
+    near_misses = []
+    for component in tarjan_scc(graph):
+        members = set(component)
+        if len(members) == 1 and next(iter(members)) not in graph[next(iter(members))]:
+            continue
+        reason = next((why for pc in sorted(members) for i in blocks[pc]
+                       if (why := pure_loop_rejection(i))), None)
+        if reason is None and any(any(n is None or n not in blocks for n in successors[pc])
+                                  for pc in members):
+            reason = 'successor outside verified blocks'
+        if reason is None:
+            qualifying.append(members)
+        elif len(near_misses) < 5:
+            rejected = next((i for pc in sorted(members) for i in blocks[pc]
+                             if pure_loop_rejection(i)), None)
+            near_misses.append((min(members), rejected, reason))
+    return qualifying, near_misses
+
+
+def emit_native_routes(graph, blocks, pure_loop_blocks=()):
     native = graph.get('static_native_tail_loop_coverage', {})
     loop_sites = set(native.get('sites', []))
     loop_blocks = {pc for pc, block in blocks.items() if any(i.address in loop_sites for i in block)}
     require(all(all(i.address in loop_sites for i in blocks[pc]) for pc in loop_blocks),
             'Native loop block mixes unrelated instructions')
-    return '/* Source-verified ordinary native loops; included with two macro definitions. */\n' + ''.join(
-        f'CASTAWAY_NATIVE_ENTRY({pc:08X})\n' for pc in native.get('entries', [])) + ''.join(
-        f'CASTAWAY_NATIVE_LOOP_BLOCK({pc:08X})\n' for pc in sorted(loop_blocks))
+    all_loop_blocks = sorted(loop_blocks | set(pure_loop_blocks))
+    return ('/* Source-verified ordinary native loops; included with two macro definitions. */\n' + ''.join(
+        f'CASTAWAY_NATIVE_ENTRY({pc:08X})\n' for pc in native.get('entries', [])) +
+        '/* Statically proven pure read-only loops (no calls/stores/indirect exits). */\n' + ''.join(
+        f'CASTAWAY_NATIVE_LOOP_BLOCK({pc:08X})\n' for pc in all_loop_blocks))
 
 
 def main():
@@ -271,6 +382,8 @@ def main():
     graph, sites, image, text = read_graph(module, args.image or ROOT / module['file'])
     blocks = make_blocks(sites, graph_entries(graph), graph['edges'])
     require(len(blocks) == graph['coverage']['basic_blocks'], 'Block count differs from resolver metadata')
+    pure_sccs, near_misses = pure_data_loop_sccs(blocks)
+    pure_blocks = set().union(*pure_sccs) if pure_sccs else set()
     body = emit_blocks(blocks, set(graph.get('static_native_tail_loop_coverage', {}).get('sites', [])))
     ranges = '/* Generated PE bounds (exclusive ends). */\n' + ''.join(
         f'#define CASTAWAY_{name}_{end} 0x{va:08X}u\n'
@@ -281,8 +394,9 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     write_if_changed(args.output / 'blocks.inc', ranges + body)
     write_if_changed(args.output / 'entries.inc', entries)
-    write_if_changed(args.output / 'native_routes.inc', emit_native_routes(graph, blocks))
-    print(f"Castaway resolver: {len(blocks)} bounded static blocks, {len(sites)} verified instruction sites")
+    write_if_changed(args.output / 'native_routes.inc', emit_native_routes(graph, blocks, pure_blocks))
+    print(f"Castaway resolver: {len(blocks)} bounded static blocks, {len(sites)} verified instruction sites; "
+          f"{len(pure_sccs)} pure-data loop SCCs, {len(pure_blocks)} budget-free blocks")
 
 
 if __name__ == '__main__':

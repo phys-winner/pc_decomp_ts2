@@ -135,4 +135,16 @@
   <string name="launcher_packs">Expansion and stuff packs</string>
   <string name="launcher_toggle_all">Toggle all</string>
   <string name="launcher_enabled_count">%1$d/%2$d on</string>
+  <string name="s2pack_title">Sims2Pack을 설치할까요?</string>
+  <string name="s2pack_details">%1$s\n\n포함된 파일(%2$s)\n\n대상 프로필: %3$s</string>
+  <string name="s2pack_summary_error">팩 내용을 읽을 수 없습니다: %1$s</string>
+  <string name="s2pack_install">설치</string>
+  <string name="s2pack_siblings">이 폴더의 다른 팩</string>
+  <string name="s2pack_result">Sims2Pack 설치 결과</string>
+  <string name="s2pack_success">%1$s 설치 완료\n대상: %2$s\n%3$s</string>
+  <string name="s2pack_restart">게임을 다시 시작한 후 사용할 수 있습니다.</string>
+  <string name="s2pack_failure">%1$s을(를) 설치할 수 없습니다: %2$s</string>
+  <string name="s2pack_invalid">유효한 Sims2Pack 파일이 아닙니다.</string>
+  <string name="s2pack_no_siblings">다른 Sims2Pack 파일을 찾을 수 없습니다.</string>
+  <string name="s2pack_no_selected">선택한 팩이 없습니다.</string>
 </resources>

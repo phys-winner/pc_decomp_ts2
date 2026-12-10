@@ -176,6 +176,7 @@ typedef struct vk_tex {
     uint32_t width, height, layers, levels, depth3d, samples;
     VkImageLayout layout;         /* of every subresource, after everything recorded so far */
     uint32_t used;                /* serial of the main command buffer that last used it */
+    uint32_t write_serial;        /* colour attachment writes for feedback snapshot caching */
     /* Scene MSAA: colour samples live in `ms_image` and are resolved into `image` with
        vkCmdResolveImage at pass end (the image shaders and StretchRect sample). Depth is
        device-backed: its samples must survive splits for copies, overlays and readbacks. */
@@ -371,6 +372,10 @@ typedef struct vk_state {
     uint32_t msaa_samples;
     int lazy_memory;
     vk_tex reload_img;            /* a copy of a multisampled pass's target that loads (its first draw fills the samples) */
+    vk_tex feedback_img;          /* single-sample attachment feedback snapshot */
+    vk_tex *feedback_source;
+    uint32_t feedback_serial;
+    int feedback_logged;
     struct { VkFormat cfmt, dfmt; uint32_t samples; VkPipeline pipe; } reloads[8];
     int reload_count;
     /* the present's filters (s2r_filter.c): output-size images used in turn */
@@ -1003,6 +1008,7 @@ static vk_tex *held_depth;
 static void tex_release(vk_tex *t)
 {
     if (held_depth == t) held_depth = NULL;
+    if (V.feedback_source == t) V.feedback_source = NULL;
     if (!t->image) return;
     int in_pass = V.pass.color == t || V.pass.depth == t;
     for (uint32_t i = 0; i < V.pass.xcount; ++i) if (V.pass.extra[i] == t) in_pass = 1;
@@ -1731,6 +1737,41 @@ static int reload_copy(vk_tex *c)
     return 1;
 }
 
+static int feedback_snapshot(vk_tex *c)
+{
+    vk_tex *r = &V.feedback_img;
+    if (!c || !c->image || c->depth || c->samples != 1) return 0;
+    if (r->image && (r->width != c->width || r->height != c->height || r->format != c->format)) {
+        tex_release(r);
+        V.feedback_source = NULL;
+    }
+    if (!r->image) {
+        static const uint8_t identity[4] = { S2R_SW_R, S2R_SW_G, S2R_SW_B, S2R_SW_A };
+        if (!tex_init(r, S2R_TEX_2D, c->format, c->width, c->height, 1, 1, identity, 0, 0, 0)) return 0;
+    }
+    if (V.feedback_source != c || V.feedback_serial != c->write_serial) {
+        VkCommandBuffer cb = main_cb();
+        transition(cb, c, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        transition(cb, r, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy region = { 0 };
+        region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.srcSubresource.layerCount = region.dstSubresource.layerCount = 1;
+        region.extent.width = c->width; region.extent.height = c->height; region.extent.depth = 1;
+        vkCmdCopyImage(cb, c->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r->image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        transition(cb, r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        transition(cb, c, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        V.feedback_source = c;
+        V.feedback_serial = c->write_serial;
+        if (!V.feedback_logged) {
+            LOGVK("feedback snapshot %ux%u for sampled render target", c->width, c->height);
+            V.feedback_logged = 1;
+        }
+    }
+    r->used = V.serial;
+    return 1;
+}
+
 /* Begins the pass of `t`; `clear` (1 colour, 2 depth, 4 stencil) loads those
  * attachments cleared to the values given. */
 static void pass_begin(const vk_target *t, uint32_t clear, const VkClearValue *cc, const VkClearValue *dc)
@@ -1939,6 +1980,7 @@ static void clear_target(const vk_target *t, uint32_t flags, const int32_t *rect
         ++n;
     }
     if (!n) return;
+    if ((flags & 1) && t->color) ++t->color->write_serial;
     if (V.pass_active && !same_target(t, &V.pass)) pass_end();
     if (!V.pass_active && full) { pass_begin(t, flags, &cc, &dc); return; }
     if (!V.pass_active) pass_begin(t, 0, NULL, NULL);
@@ -2624,7 +2666,13 @@ static void vk_draw(s2r_device *d, const s2r_draw *draw)
          * that has no 1x view. AA off never has samples > 1. */
         int sample_resolved = bound && tx && tx->view && t.samples > 1 && (uint32_t)tx->kind == want &&
             (tx == t.color || tx == t.depth);
-        if (sample_resolved) {
+        int feedback = bound && tx && tx == t.color && t.samples <= 1 && t.xcount == 0 &&
+            tx->view && (uint32_t)tx->kind == want && s2r_stage_first_level(d, stage, tx->levels) == 0;
+        if (feedback && V.pass_active && V.pass.color == tx) pass_end();
+        if (feedback && feedback_snapshot(tx)) {
+            views[b] = &V.feedback_img;
+            samplers[b] = sampler_for(st->ss[stage], V.feedback_img.levels, 0, 0);
+        } else if (sample_resolved) {
             if (V.pass_active && (V.pass.color == tx || V.pass.depth == tx)) pass_end();
             if (tx->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
                 transition(cb_for(tx), tx, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -2771,6 +2819,7 @@ static void vk_draw(s2r_device *d, const s2r_draw *draw)
         int32_t base = draw->up_indices ? 0 : draw->base_vertex;
         vkCmdDrawIndexed(cb, draw->count, instances, draw->up_indices ? 0 : draw->start, base, 0);
     } else vkCmdDraw(cb, draw->count, instances, draw->up_vertices ? 0 : draw->start, 0);
+    if (V.pass.color) ++V.pass.color->write_serial;
 }
 
 /* ============================================================== copies */

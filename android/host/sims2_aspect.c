@@ -11,6 +11,7 @@
 #include "host.h"
 #include "sims2_settings.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 static float bits_to_f(uint32_t bits)
@@ -202,8 +203,51 @@ static void cas_center(uint32_t viewer, uint32_t slot, uint32_t aspect_off, cons
     }
 }
 
-static void call_hor_plus(void (*lifted)(void), uint32_t aspect_off, const char *game)
+static int cas_horplus_enabled(int cs)
 {
+    const char *option=getenv("PORT_OPTION_CAS_HORPLUS");
+    if (option && option[0]=='0' && !option[1]) return 0;
+    if (option && option[0]=='1' && !option[1]) return 1;
+    return cs;
+}
+
+/* The widest authored CS CAS panel (hair) ends near x=1480 on the
+ * 2400x1080 target (scaled by height). Center the free area to its right; the layout helper's
+ * left/right interval describes the moved-pane layout, not this default. */
+static void cs_cas_shift(uint32_t slot)
+{
+    static unsigned notes;
+    if (!s2_cas_view_editor(1) || !void_vm_readable(slot+0x74,64) ||
+        !void_vm_writable(slot+0x74,64)) return;
+    float fraction; int width,height;
+    if (!s2_cas_view_center(1,&fraction,&width,&height) ||
+        !(fraction>0.55f && fraction<0.95f)) {
+        int physical_w,physical_h;
+        s2_physical_size(&physical_w,&physical_h);
+        if (physical_w<=0 || physical_h<=0) return;
+        /* Original panes scale with the height: the widest ends at 1480 px
+         * of a 1080 px tall view. Keep the framing when the free area is small. */
+        float pane_right=1480.f/1080.f*(float)physical_h;
+        if ((float)physical_w-pane_right < .3f*(float)physical_w) return;
+        fraction=(pane_right+(float)physical_w)/(2.f*(float)physical_w);
+    }
+    float aim=-0.16f; /* authored Sim centre: ~1010px / 2400, Hor+ screenshot */
+    float delta=(2.f*fraction-1.f)-aim;
+    if (!isfinite(delta)) return;
+    if (delta>0.8f) delta=0.8f;
+    if (delta< -0.8f) delta=-0.8f;
+    for (unsigned i=0;i<4;++i) {
+        float x=bits_to_f(MEM32(slot+0x74+4*i));
+        float w=bits_to_f(MEM32(slot+0x74+4*(12+i)));
+        if (!isfinite(x) || !isfinite(w)) return;
+        MEM32(slot+0x74+4*i)=f_to_bits(x+delta*w);
+    }
+    if (notes++<8) void_log("[cas-shift] cs fraction=%.3f delta=%.3f",fraction,delta);
+}
+
+static void call_hor_plus(void (*lifted)(void), uint32_t aspect_off, const char *game, int cas)
+{
+    if (cas && !cas_horplus_enabled(aspect_off==0xF8)) { lifted(); return; }
     uint32_t viewer = g_ecx;
     uint32_t slot = void_vm_readable(g_esp, 8) ? MEM32(g_esp + 4) : 0;
     uint32_t repl = 0, orig = 0;
@@ -216,20 +260,28 @@ static void call_hor_plus(void (*lifted)(void), uint32_t aspect_off, const char 
     }
     lifted();
     if (apply && void_vm_writable(slot + 0x3C, 4)) MEM32(slot + 0x3C) = orig;
-    if (slot) cas_center(viewer,slot,aspect_off,game);
+    if (slot) {
+        cas_center(viewer,slot,aspect_off,game);
+#ifdef VOID_HAS_CASTAWAY
+        if (aspect_off==0xF8 && cas && cas_horplus_enabled(1)) cs_cas_shift(slot);
+#endif
+    }
 }
 
 void sub_A0A656F0_lifted(void);
 void sub_A0A656F0(void)
 {
-    call_hor_plus(sub_A0A656F0_lifted, 0xF4, "base");
+    call_hor_plus(sub_A0A656F0_lifted, 0xF4, "base", !!(s2_touch_context() & S2_TOUCH_CAS));
 }
 
 #ifdef VOID_HAS_CASTAWAY
 void sub_00F1A4D0_lifted(void);
 void sub_00F1A4D0(void)
 {
-    call_hor_plus(sub_00F1A4D0_lifted, 0xF8, "cs");
+    static unsigned cas_reports;
+    uint32_t editor=s2_cas_view_editor(1);
+    if (editor && cas_reports++<4) void_log("[cas-horplus] cs editor=%08X active=1",editor);
+    call_hor_plus(sub_00F1A4D0_lifted, 0xF8, "cs", editor != 0);
 }
 #endif
 

@@ -69,6 +69,8 @@ final class TouchLayer extends View {
     private long token,originToken,chordTime;
     private long originSize,originEpoch;
     private int commandSerial;
+    private long commandStartedAt;
+    private final Map<String,Long> lastDropByReason=new HashMap<>();
     private float downX,downY,lastX,lastY,camX,camY,camDistance,camAngle,zoomRest,turnRest,scrollRest;
     Runnable cancelStylus;
     private Click pending,pickupAnchor;
@@ -194,7 +196,7 @@ final class TouchLayer extends View {
     private void commandReceipt(long receipt,int kind){
         int status=(int)receipt&255,serial=(int)(receipt>>>32);
         if(commandSerial!=0&&serial!=commandSerial)return;
-        if(status==1){commandSerial=serial;commandKind=kind;return;}
+        if(status==1){if(commandSerial==0||commandSerial!=serial)commandStartedAt=android.os.SystemClock.uptimeMillis();commandSerial=serial;commandKind=kind;return;}
         commandSerial=0;
         if((kind==ROTATE||kind==HEIGHT)&&(status==0||status==3||status==7))preview=null;
         if(status==2||retired||blocked)return;
@@ -209,7 +211,7 @@ final class TouchLayer extends View {
                 GameActivity.text(R.string.rotate_unknown));
     }
     void takePendingCommand(TouchLayer previous){
-        commandSerial=previous.commandSerial;commandKind=previous.commandKind;previous.commandSerial=0;
+        commandSerial=previous.commandSerial;commandKind=previous.commandKind;commandStartedAt=previous.commandStartedAt;previous.commandSerial=0;previous.commandStartedAt=0;
         optionReturnContext=previous.optionReturnContext;
     }
     void releaseLocal(){if(cancelStylus!=null)cancelStylus.run();swipeNotice=null;clear(false,false);retired=true;blocked=true;}
@@ -727,14 +729,31 @@ final class TouchLayer extends View {
         for(int h=0;h<e.getHistorySize()&&!tapMoved;h++)
             if(Math.hypot(e.getHistoricalX(i,h)-gestureX,e.getHistoricalY(i,h)-gestureY)>threshold)tapMoved=true;
     }
+    private void logTouchDrop(String reason){
+        long now=android.os.SystemClock.uptimeMillis(),last=lastDropByReason.getOrDefault(reason,0L);
+        if(last!=0&&now-last<5000)return;
+        lastDropByReason.put(reason,now);
+        GameActivity.logTouchDrop("[touch-drop] reason="+reason+" blocked="+blocked+" retired="+retired
+                +" cmd="+commandSerial+" kind="+originKind+" ctx="+Integer.toHexString(context));
+    }
     @Override public boolean onTouchEvent(MotionEvent e){
         if(qaTapTiming&&e.getActionMasked()==MotionEvent.ACTION_UP)
             android.util.Log.i("Sims2","[pie-input] up mono "+e.getEventTime()*1000000L);
         int a=e.getActionMasked(),idx=e.getActionIndex(),id=e.getPointerId(idx);
         if(a==MotionEvent.ACTION_CANCEL){releaseAll();return true;}
-        if(retired||blocked)return true;
+        if(retired){if(a==MotionEvent.ACTION_DOWN)logTouchDrop("retired");return true;}
+        if(blocked){
+            if(a==MotionEvent.ACTION_DOWN&&getContext() instanceof GameActivity
+                    &&!((GameActivity)getContext()).touchBlockJustified()){
+                GameActivity.logTouchDrop("[touch-drop] stale block cleared");setBlocked(false);
+            }else{if(a==MotionEvent.ACTION_DOWN)logTouchDrop("blocked");return true;}
+        }
         // A STARTED owner command finishes once. Discard whole streams received while awaiting it.
-        if(commandSerial!=0){releaseAll();return true;}
+        if(commandSerial!=0){
+            if(a==MotionEvent.ACTION_DOWN&&android.os.SystemClock.uptimeMillis()-commandStartedAt>15000){
+                GameActivity.logTouchDrop("[touch-drop] command "+commandSerial+" timed out");commandSerial=0;commandStartedAt=0;
+            }else{if(a==MotionEvent.ACTION_DOWN)logTouchDrop("command");releaseAll();return true;}
+        }
         if(a!=MotionEvent.ACTION_DOWN&&!stream)return true;
         if(a!=MotionEvent.ACTION_DOWN&&velocity!=null)velocity.addMovement(e);
         if(a!=MotionEvent.ACTION_DOWN){trackChord(e);trackTap(e);}
@@ -771,7 +790,7 @@ final class TouchLayer extends View {
             widgetSwipe=GamePreferences.uiSwipeControls()&&(originKind&(SWIPE_HORIZONTAL|SWIPE_VERTICAL))!=0;
             timeSpeed=(originKind>>>11)&3;timeVisible=false;invalidate();
             if(stopOnly){cameraContact(false);consumed=true;return true;}
-            if((originKind&3)==0){consumed=true;return true;}
+            if((originKind&3)==0){logTouchDrop("kind0");consumed=true;return true;}
             // No warp or long press: cursor motion alone would highlight a pie item by direction.
             if((originKind&PIE_DISMISS)!=0)return true;
             if((originKind&3)==2&&!navigation()&&(tool<2||token==0)){consumed=true;GameActivity.touchNotice(GameActivity.text(R.string.choose_tool));return true;}

@@ -1496,6 +1496,11 @@ public class TouchCheck {
   a.lowerButton.touchListener.touch(a.lowerButton,one(0,10,10));calls=GameActivity.heightCalls;
   GameActivity.generation++;Handler.advance(400);assert GameActivity.heightCalls==calls&&a.heightRepeat==null;
   GameActivity.context=128;a.refreshObjectControls();assert a.heightControls.visibility==8;
+  a.firstFrame=true;GameActivity.context=512;a.refreshObjectControls();assert a.ctrlButton.visibility==0;
+  a.ctrlButton.performClick();assert a.ctrlLatched&&GameActivity.keys[0x11];
+  GameActivity.context=256;a.refreshObjectControls();assert a.ctrlButton.visibility==8&&!a.ctrlLatched&&!GameActivity.keys[0x11];
+  GameActivity.context=512;a.refreshObjectControls();a.ctrlButton.performClick();assert GameActivity.keys[0x11];
+  a.onWindowFocusChanged(false);assert !a.ctrlLatched&&!GameActivity.keys[0x11];
  }
  public static void main(String[] args)throws Exception {heightPickup();heightButtons();castawayPoints();touchUx();world();targetMenu();navigationMouseMoves();cameraContacts();pieDismiss();directTools();ui();multi();contextHold();widgetSwipes();cancelTap();settingsChord();floorGestures();gestureSafety();actualActivity();radialMenu();controller();objectPreview();objectRotation();catalogDrag();areaFill();commandHandoff();platform();System.out.println("Native-first touch PASS: guarded objectpreview/buttons/commit-once, kind6click-only, camera/tap2 distinction, mixed HUD/world pinches, pie off-item dismissal and slow item taps, held original buttons, remaining finger/rejoined pinch, UI hold right click and balanced cancellation, natural yaw, Escape order, pinned UI, Town0, CAS model/pan/3xzoom, batched motion, chooser swipes, three-finger floors, no gesture clicks, full text/scale, held-object twist/fill serial, Activity ownership, safe insets/rotation, QA profile validation and display rates");}
 }
@@ -1508,15 +1513,32 @@ def method(source,signature):
     return source[start:end].replace('private ','')
 
 def main():
+    touch_source=(ROOT/'android/host/sims2_touch.c').read_text(encoding='utf-8')
+    assert 'int keep_raw_want = touch_live_want_fear_point(root, x, y);' in touch_source
+    assert 'uint32_t target = keep_raw_want ? 0 :' in touch_source
+    assert 's2_touch_context() != S2_TOUCH_LIVE' in touch_source
+    assert 's2_ui_mouse_pick(root, x, y)' in touch_source
+    assert '0x480E8304u' in touch_source
+    assert 'if (!keep_raw_want && (result & 3) == 1)' in touch_source
+    touch=(ROOT/'android/app/src/org/sims2/port/TouchLayer.java').read_text(encoding='utf-8')
+    for required in ['[touch-drop] reason=', 'blocked="+blocked', 'retired="+retired',
+                     'cmd="+commandSerial', 'kind="+originKind', 'ctx="+Integer.toHexString(context)',
+                     'now-last<5000', 'lastDropByReason.put(reason,now)', 'touchBlockJustified()', 'stale block cleared',
+                     'command "+commandSerial+" timed out', 'uptimeMillis()-commandStartedAt>15000',
+                     'logTouchDrop("kind0")']:
+        assert required in touch,required
     activity=(ROOT/'android/app/src/org/sims2/port/GameActivity.java').read_text(encoding='utf-8')
+    assert 'boolean touchBlockJustified()' in activity
+    assert 'targetMenu!=null||active!=this||!started' in activity
+    assert 'focus="+(activity!=null&&activity.hasWindowFocus())' in activity
+    assert 'overlay="+(activity!=null&&activity.inputOverlayOpen())' in activity
     for obsolete in ['touchPanel','addTouchControls','profileButton','HorizontalScrollView','nativeText(','loadControls(','int hudScale','float hudScale']:
         assert obsolete not in activity,obsolete
     assert 'root.addView(surface' in activity and 'root.addView(touch' in activity
     assert 'touch.pollCommands();' in activity, 'command polls reuse the existing Activity context timer'
     native=NATIVE
     for signature in ['static final class WorldTarget','static void touchObjectControlsChanged(','private Button objectButton(',
-                      'private void createObjectControls(','private android.graphics.drawable.GradientDrawable objectControlBackground(','private TextView targetRadiusText(','private void positionTargetRadiusControls(','private void refreshObjectControls(',
-                      'private void stopHeightRepeat(','private void bindHeightButton(',
+                      'private void createObjectControls(','private android.graphics.drawable.GradientDrawable objectControlBackground(','private TextView targetRadiusText(','private void positionTargetRadiusControls(','private void setCtrlLatched(','private void refreshObjectControls(','private void stopHeightRepeat(','private void bindHeightButton(',
                       'private boolean canUsePhotoControls(','private void photoKey(',
                       'private boolean toolMenuValid(','private void closeToolMenu(','private void showToolMenu(',
                       'private void applySafeInsets(','static String userdataName(','static String displayRates(',
@@ -1525,7 +1547,8 @@ def main():
                       'public void onWindowFocusChanged(','public void onBackPressed(','public void surfaceCreated(',
                       'public void surfaceDestroyed(','protected void onPause(','protected void onResume(','protected void onDestroy(']:
         native+=method(activity,signature)+'\n'
-    for signature in ['private void closeTargetMenu(', 'private boolean inputOverlayOpen(']:
+    for signature in ['private void closeTargetMenu(', 'private boolean inputOverlayOpen(',
+                      'boolean touchBlockJustified(', 'static void logTouchDrop(']:
         native+=method(activity,signature)+'\n'
     native+=method(activity,'static void chooseWorldTarget(').replace('chooseWorldTarget(', 'actualChooseWorldTarget(')+'\n'
     STUBS['org/sims2/port/WorldTargetMenu.java']='''package org.sims2.port;
@@ -1547,7 +1570,7 @@ final class WorldTargetMenu extends FrameLayout {
     STUBS['org/sims2/port/launcher/PortOptions.java']='package org.sims2.port.launcher;public class PortOptions{public static void append(android.content.Context c,android.widget.LinearLayout l,Object launch,String summary){}}'
     STUBS['android/view/View.java']=STUBS['android/view/View.java'].replace('public void setEnabled(', 'public int getVisibility(){return visibility;}public boolean pressed;public void setPressed(boolean value){pressed=value;}public interface Touch{boolean touch(View v,android.view.MotionEvent e);}public Touch touchListener;public void setOnTouchListener(Touch listener){touchListener=listener;}public void setEnabled(')
     STUBS['android/text/format/Formatter.java']='package android.text.format;public class Formatter{public static String formatFileSize(android.content.Context c,long n){return Long.toString(n);}}'
-    native=native.replace(' LinearLayout heightControls;', ' Object neighborhoodSession;static boolean nativeNeighborhoodActive(boolean interaction){return true;}android.content.Context strings=this;static class NeighborhoodBackup{static class Manifest{long bytes,time;}}java.util.List<NeighborhoodBackup.Manifest> neighborhoodGenerations=java.util.Collections.emptyList();boolean isCastaway(){return false;} LinearLayout heightControls;')
+    native=native.replace(' LinearLayout heightControls;', ' Object neighborhoodSession;static boolean nativeNeighborhoodActive(boolean interaction){return true;}android.content.Context strings=this;static class NeighborhoodBackup{static class Manifest{long bytes,time;}}java.util.List<NeighborhoodBackup.Manifest> neighborhoodGenerations=java.util.Collections.emptyList();boolean isCastaway(){return false;}android.widget.Button ctrlButton;boolean ctrlLatched; LinearLayout heightControls;')
     sources={**STUBS,'org/sims2/port/GameActivity.java':native,'org/sims2/port/TouchCheck.java':CHECK}
     style=ET.parse(ROOT/'android/app/res/values/styles.xml').getroot().find("style[@name='PortDialog']")
     assert style is not None and style.attrib['parent']=='android:style/Theme.Material.Light.Dialog.Alert'

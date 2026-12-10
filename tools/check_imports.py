@@ -6,6 +6,7 @@ import struct
 
 from elftools.elf.elffile import ELFFile
 import pefile
+from android_relocs import iter_dyn_relocations
 from build_android import ROOT
 
 
@@ -16,7 +17,7 @@ def main():
     raw = table.data()
     assert len(raw) % 32 == 0
     segments = [(s['p_vaddr'], s.data()) for s in elf.iter_segments() if s['p_type'] == 'PT_LOAD']
-    relocations = {r['r_offset']: r['r_addend'] for r in elf.get_section_by_name('.rela.dyn').iter_relocations()
+    relocations = {r['r_offset']: r['r_addend'] for r in iter_dyn_relocations(elf)
                    if r['r_info_type'] == 1027}
     strings = {}
     def string(address):

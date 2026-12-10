@@ -593,6 +593,29 @@ struct cs_mouse_scope {
 };
 static _Thread_local struct cs_mouse_scope *cs_mouse_active;
 
+/* Recent scaled mouse records: logical point -> finger pixel. The Live
+ * "Go Here" target is projected later (after the pie choice), outside the
+ * ground click's record, from the logical point the tool stored. */
+static struct { int32_t lx, ly, x, y; } cs_recent_points[16];
+static unsigned cs_recent_next;
+static void cs_remember_point(int32_t lx, int32_t ly, int32_t x, int32_t y)
+{
+    unsigned i = cs_recent_next++ % 16u;
+    cs_recent_points[i].lx = lx; cs_recent_points[i].ly = ly;
+    cs_recent_points[i].x = x; cs_recent_points[i].y = y;
+}
+static int cs_recent_physical(int32_t lx, int32_t ly, int32_t *x, int32_t *y)
+{
+    for (unsigned n = 0; n < 16u && n < cs_recent_next; ++n) {
+        unsigned i = (cs_recent_next - 1u - n) % 16u;
+        if (cs_recent_points[i].lx == lx && cs_recent_points[i].ly == ly) {
+            *x = cs_recent_points[i].x; *y = cs_recent_points[i].y;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Keep the canvas bind unchanged. CS magnifies its completed screen UI
  * in our raster viewport; offscreen canvases retain their coordinate system. */
 void sub_0092C320_lifted(void);
@@ -608,14 +631,24 @@ void sub_00708CC1(void)
     for (struct cs_mouse_scope *scope = cs_mouse_active; scope; scope = scope->previous)
         if (scope->event == event) { repeated = 1; break; }
     int scaled = !repeated && ui_applied_factor != 1.0 && void_vm_readable(event, 12) && MEM32(event) != 20;
-    uint32_t x = 0, y = 0;
+    uint32_t x = 0, y = 0, ox = 0, oy = 0;
     int32_t lx = 0, ly = 0;
     if (scaled) {
-        x = MEM32(event + 4); y = MEM32(event + 8);
+        x = ox = MEM32(event + 4); y = oy = MEM32(event + 8);
+        { /* 00709024 re-posts the manager's stored (already logical) point as a
+           * move (type 13). Map it back to its finger pixel so it is not divided twice. */
+            int32_t rx, ry;
+            if (cs_recent_physical((int32_t)x, (int32_t)y, &rx, &ry)) {
+                static unsigned rp_logs;
+                if (rp_logs++ < 40) void_log("[cs-repost] type=%u xy=%d,%d -> %d,%d", MEM32(event), (int32_t)x, (int32_t)y, rx, ry);
+                x = (uint32_t)rx; y = (uint32_t)ry;
+            }
+        }
         lx = (int32_t)((int32_t)x / ui_applied_factor);
         ly = (int32_t)((int32_t)y / ui_applied_factor);
         MEM32(event + 4) = (uint32_t)lx;
         MEM32(event + 8) = (uint32_t)ly;
+        cs_remember_point(lx, ly, (int32_t)x, (int32_t)y);
     }
     /* A button can run a modal pump before its outer mouse handler returns.
      * New records in that pump still need scaling; only the same active
@@ -624,7 +657,32 @@ void sub_00708CC1(void)
     cs_mouse_active = &current;
     sub_00708CC1_lifted();
     cs_mouse_active = current.previous;
-    if (scaled) { MEM32(event + 4) = x; MEM32(event + 8) = y; }
+    if (scaled) { MEM32(event + 4) = ox; MEM32(event + 8) = oy; }
+}
+
+/* The game scene consumes backbuffer pixels; restore the active finger point
+ * only for mouse events whose logical coordinates came from 00708CC1. */
+void sub_00592668_lifted(void);
+void sub_00592668(void)
+{
+    uint32_t event = MEM32(g_esp + 4);
+    uint32_t type = void_vm_readable(event, 4) ? MEM32(event) : 0;
+    struct cs_mouse_scope *scope = cs_mouse_active;
+    while (scope && scope->event != event) scope = scope->previous;
+    int conv = s2_is_castaway() && (type == 7 || type == 10 || type == 13) &&
+        scope && scope->scaled && void_vm_writable(event, 12) &&
+        (int32_t)MEM32(event + 4) == scope->lx && (int32_t)MEM32(event + 8) == scope->ly;
+    uint32_t ox = 0, oy = 0;
+    if (conv) {
+        ox = MEM32(event + 4); oy = MEM32(event + 8);
+        int32_t sx = scope->x, sy = scope->y;
+        MEM32(event + 4) = (uint32_t)sx; MEM32(event + 8) = (uint32_t)sy;
+        static unsigned logs;
+        if (logs++ < 20)
+            void_log("[cs-game] type=%u in=%d,%d out=%d,%d", type, (int32_t)ox, (int32_t)oy, sx, sy);
+    }
+    sub_00592668_lifted();
+    if (conv && void_vm_writable(event, 12)) { MEM32(event + 4) = ox; MEM32(event + 8) = oy; }
 }
 
 /* 005DC506 is the Buy/Build tool input (hand 011A59F8, sledge 011A2170,
@@ -641,40 +699,6 @@ static void cs_world_screen_point(int32_t lx, int32_t ly, int32_t *sx, int32_t *
         if (!scope->scaled || scope->lx != lx || scope->ly != ly) continue;
         *sx = scope->x; *sy = scope->y; break;
     }
-}
-
-/* Live's mouse handler also uses its point to anchor the logical pie UI.
- * Convert only the two by-value ray arguments, where the original scene
- * projector consumes backbuffer pixels. Buy/Build already convert their
- * borrowed event point in 005DC506 and must not be scaled a second time. */
-static void cs_live_ray_point(void (*lifted)(void))
-{
-    uint32_t tool = g_ecx, point = g_esp + 4;
-    uint32_t vt = tool && void_vm_readable(tool, 4) ? MEM32(tool) : 0;
-    int rewrite = (vt == 0x011A47E8u || vt == 0x011A48F0u) &&
-        ui_applied_factor > 1.0 && void_vm_writable(point, 8);
-    uint32_t x = 0, y = 0;
-    if (rewrite) {
-        int32_t sx, sy;
-        x = MEM32(point); y = MEM32(point + 4);
-        cs_world_screen_point((int32_t)x, (int32_t)y, &sx, &sy);
-        MEM32(point) = (uint32_t)sx; MEM32(point + 4) = (uint32_t)sy;
-    }
-    lifted();
-    if (rewrite && void_vm_writable(point, 8)) {
-        MEM32(point) = x; MEM32(point + 4) = y;
-    }
-}
-
-void sub_005DC876_lifted(void);
-void sub_005DC876(void)
-{
-    cs_live_ray_point(sub_005DC876_lifted);
-}
-void sub_005DC88C_lifted(void);
-void sub_005DC88C(void)
-{
-    cs_live_ray_point(sub_005DC88C_lifted);
 }
 
 static int cs_buy_world_tool(uint32_t vt)
@@ -1259,9 +1283,23 @@ void sub_00E82C71_lifted(void);
 void sub_00E82C71(void)
 {
     uint32_t self = g_ecx;
-    /* Same rejected-neighborhood step as Base. Castaway has no town-loading fit owner here. */
-    if (neighborhood_load_failed(self, &hood_fail_cs)) neighborhood_load_exit(self, &hood_fail_cs);
-    else sub_00E82C71_lifted();
+    /* Castaway's step 6 ignores the result byte (+0x2C): it calls the hood's
+     * vtable +0x48 and branches on the flags at +0x1C. Result 0 with a hood
+     * is a normal location load (0.5-dev exited 68 there: "file damaged" on
+     * story travel). Only a null hood is fatal, as in the original case 6. */
+    if (void_vm_readable(self, hood_fail_cs.readable) && MEM32(self + hood_fail_cs.step_off) == 6 &&
+        !MEM32(self + hood_fail_cs.hood_off))
+        neighborhood_load_exit(self, &hood_fail_cs);
+    else {
+        static int logged;
+        if (logged < 8 && void_vm_readable(self, hood_fail_cs.readable) &&
+            MEM32(self + hood_fail_cs.step_off) == 6 && !MEM8(self + hood_fail_cs.result_off)) {
+            ++logged;
+            void_log("[loading] castaway step 6 result 0, neighborhood %08X: original continues",
+                     MEM32(self + hood_fail_cs.hood_off));
+        }
+        sub_00E82C71_lifted();
+    }
 }
 void sub_A0C46C58_lifted(void);
 void sub_A0C46C58(void)

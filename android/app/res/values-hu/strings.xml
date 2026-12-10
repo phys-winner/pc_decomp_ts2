@@ -135,4 +135,16 @@
   <string name="launcher_packs">Expansion and stuff packs</string>
   <string name="launcher_toggle_all">Toggle all</string>
   <string name="launcher_enabled_count">%1$d/%2$d on</string>
+  <string name="s2pack_title">Telepíti a Sims2Pack-fájlt?</string>
+  <string name="s2pack_details">%1$s\n\nTartalmazott fájlok (%2$s)\n\nCélprofil: %3$s</string>
+  <string name="s2pack_summary_error">Nem sikerült beolvasni a csomag tartalmát: %1$s</string>
+  <string name="s2pack_install">Telepítés</string>
+  <string name="s2pack_siblings">További csomagok ebben a mappában</string>
+  <string name="s2pack_result">Sims2Pack-telepítés eredménye</string>
+  <string name="s2pack_success">Telepítve: %1$s\nCélhelyek: %2$s\n%3$s</string>
+  <string name="s2pack_restart">A játék újraindítása után lesz elérhető.</string>
+  <string name="s2pack_failure">Nem sikerült telepíteni: %1$s (%2$s)</string>
+  <string name="s2pack_invalid">Ez a fájl nem érvényes Sims2Pack.</string>
+  <string name="s2pack_no_siblings">Nem található más Sims2Pack-fájl.</string>
+  <string name="s2pack_no_selected">Nincs kiválasztott csomag.</string>
 </resources>

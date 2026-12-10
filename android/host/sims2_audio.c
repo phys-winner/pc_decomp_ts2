@@ -20,6 +20,7 @@
  * four-point interpolation kernel below is native; the rest of its mix runs
  * unchanged. DirectSound itself is not provided any more. */
 #include "host.h"
+#include <stdlib.h>
 
 #ifdef S2_CASTAWAY_AUDIO
 #define SND_ADDRESS(legacy, castaway) castaway
@@ -102,12 +103,16 @@ void sub_A00E9C68(void)
     MEM16(SND_RATE) = MEM16(SNAPSHOT(SND_RATE)) = (uint16_t)rate;
     /* Both games leave SND's library-default interpolation at 25 (linear),
      * independently of their sound preset. Four-point is selected at >=50.
-     * Upgrade that default, including the snapshot restored by subsequent
-     * applies, while preserving explicit alternative quality values. */
+     * Only opt into cubic when requested; preserve explicit quality values. */
     if (MEM8(SND_CONFIG + 0x1Cu) == 25) {
-        MEM8(SND_CONFIG + 0x1Cu) = MEM8(SND_SNAPSHOT + 0x1Cu) = 100;
-        MEM8(SND_QUALITY_APPLIED) = 100;    /* SND's applied interpolation quality */
-        void_log("[snd] default interpolation: linear (25) -> native cubic (100)");
+        const char *cubic = getenv("PORT_OPTION_AUDIO_CUBIC");
+        if (cubic && cubic[0] == '1' && cubic[1] == '\0') {
+            MEM8(SND_CONFIG + 0x1Cu) = MEM8(SND_SNAPSHOT + 0x1Cu) = 100;
+            MEM8(SND_QUALITY_APPLIED) = 100;    /* SND's applied interpolation quality */
+            void_log("[snd] default interpolation: linear (25) -> native cubic (100) (port option)");
+        } else {
+            void_log("[snd] default interpolation: linear (25) (port option off)");
+        }
     }
     void_log("[snd] interpolation quality: config=%u snapshot=%u applied=%u",
              MEM8(SND_CONFIG + 0x1Cu), MEM8(SND_SNAPSHOT + 0x1Cu), MEM8(SND_QUALITY_APPLIED));

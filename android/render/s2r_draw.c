@@ -313,6 +313,10 @@ void s2r_port_block_fill(s2r_device *d, const s2r_draw *draw, float target_scale
 /* debug.s2.trace=N (a new N each time): the draws of the next frame. */
 static uint32_t trace_seen_frame = 0xFFFFFFFFu;
 static char trace_last[92];
+/* Diagnostic: debug.s2.skip=LO-HI drops the draws LO..HI (zero-based, per frame) to bisect a
+ * wrong picture to its draws; empty = off. Polled with debug.s2.trace. */
+static char trace_skip_last[92];
+static uint32_t trace_skip_lo = 1, trace_skip_hi = 0;
 
 static void trace_poll(s2r_device *d)
 {
@@ -321,6 +325,16 @@ static void trace_poll(s2r_device *d)
     s2r_trace_frame = 0;
     if (d->frame % 30) return;
     char v[92] = "";
+    char skip[92] = "";
+    __system_property_get("debug.s2.skip", skip);
+    if (strcmp(skip, trace_skip_last)) {
+        strcpy(trace_skip_last, skip);
+        unsigned lo = 0, hi = 0;
+        int n = sscanf(skip, "%u-%u", &lo, &hi);
+        trace_skip_lo = n >= 1 ? lo : 1u;
+        trace_skip_hi = n == 2 ? hi : n == 1 ? lo : 0u;
+        S2R_LOG("debug.s2.skip: draws %u-%u of each frame skipped", trace_skip_lo, trace_skip_hi);
+    }
     __system_property_get("debug.s2.trace", v);
     if (v[0] && strcmp(v, trace_last)) {
         strcpy(trace_last, v);
@@ -348,10 +362,16 @@ static void trace_draw(s2r_device *d, const s2r_draw *dr)
         s->viewport[3], (unsigned)d->dev->ui_draw, d->dev->ui_scale,
         s->tss[0][1], s->tss[0][2], s->tss[0][3], s->tss[0][4], s->tss[0][5], s->tss[0][6], s->tss[1][1],
         s->rs[27], s->rs[171], s->rs[19], s->rs[20], s->rs[7], s->rs[14], s->rs[23], s->rs[22], dr->fog, dr->alpha_func);
+    S2R_LOG("  targets c0=%p:%ux%u c1=%p:%ux%u c2=%p:%ux%u c3=%p:%ux%u depth=%p:%ux%u",
+        (void *)c[0].img, c[0].img ? c[0].img->width : 0, c[0].img ? c[0].img->height : 0,
+        (void *)c[1].img, c[1].img ? c[1].img->width : 0, c[1].img ? c[1].img->height : 0,
+        (void *)c[2].img, c[2].img ? c[2].img->width : 0, c[2].img ? c[2].img->height : 0,
+        (void *)c[3].img, c[3].img ? c[3].img->width : 0, c[3].img ? c[3].img->height : 0,
+        (void *)z.img, z.img ? z.img->width : 0, z.img ? z.img->height : 0);
     for (uint32_t i = 0; i < 8; ++i) {
         d3d_texture *t = (d3d_texture *)s->textures[i];
         s2r_image *img = t ? s2r_texture_image(t) : NULL;
-        if (t) S2R_LOG("  sampler %u: %ux%u fmt %u (%s) levels %u lod %u kind %d rt %d filter mag/min/mip %u/%u/%u aniso %u", i, t->width, t->height, t->format,
+        if (t) S2R_LOG("  sampler %u: img=%p %ux%u fmt %u (%s) levels %u lod %u kind %d rt %d filter mag/min/mip %u/%u/%u aniso %u", i, (void *)img, img ? img->width : t->width, img ? img->height : t->height, t->format,
             img ? s2r_gpu_name(img->gpu) : "no storage", t->levels, t->gl_lod, img ? img->kind : -1, img ? img->render_target : 0,
             s->ss[i][5], s->ss[i][6], s->ss[i][7], s->ss[i][10]);
     }
@@ -461,6 +481,7 @@ void s2r_draw_primitive(s2r_device *d, uint32_t type, uint32_t start, uint32_t v
     }
     void_hud_draw(hud | (picture && d->dev->rt[0] == d->dev->backbuffer ? 0x80000000u : 0));
     if (s2r_trace_frame) trace_draw(d, &draw);
+    if (d->frame_draws >= trace_skip_lo && d->frame_draws <= trace_skip_hi) { ++d->frame_draws; return; }
     d->be->draw(d, &draw);
     ++d->frame_draws;
     d->frame_prims += prims;

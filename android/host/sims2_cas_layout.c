@@ -4,6 +4,7 @@
 #include "host.h"
 #include "input.h"
 #include "sims2_settings.h"
+#include <stdlib.h>
 #ifdef VOID_HAS_CASTAWAY
 int s2_touch_cs_layout_begin(uint32_t manager, uint32_t root);
 void s2_touch_cs_layout_end(void);
@@ -264,6 +265,10 @@ void s2_cas_layout(uint32_t editor, int cs)
         if (!((dw==800 && dh==600) || (dw==1024 && dh==768))) return;
         *s=(cas_state){.editor=editor,.resource=resource,.root=root,.manager=manager,.design_w=dw,.design_h=dh};
     }
+    /* The editor identity above is always captured (CS framing needs it);
+     * the 0.5-dev pane moves are a QA opt-in, default = original placement. */
+    const char *qa_layout=getenv("PORT_OPTION_CAS_LAYOUT");
+    if (!qa_layout || qa_layout[0]!='1' || qa_layout[1]) return;
     uint32_t rows[64]; unsigned n=cas_children(&p,resource,rows);
     if (!n) return;
     cas_place(&p,cas_original(&p,editor),0,0,p.width,p.height,0);

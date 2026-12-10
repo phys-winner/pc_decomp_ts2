@@ -210,6 +210,28 @@ void void_castaway_return_pruning(int enabled) { castaway_prune_returns = enable
 #define CASTAWAY_BLOCK_BUDGET 30000u
 #endif
 
+static pthread_mutex_t castaway_budget_warning_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t castaway_budget_warned_pcs[16];
+static unsigned castaway_budget_warning_count;
+
+static void castaway_warn_budget(uint32_t pc)
+{
+    pthread_mutex_lock(&castaway_budget_warning_lock);
+    for (unsigned i = 0; i < castaway_budget_warning_count; ++i) {
+        if (castaway_budget_warned_pcs[i] == pc) {
+            pthread_mutex_unlock(&castaway_budget_warning_lock);
+            return;
+        }
+    }
+    if (castaway_budget_warning_count < sizeof castaway_budget_warned_pcs /
+                                        sizeof castaway_budget_warned_pcs[0]) {
+        castaway_budget_warned_pcs[castaway_budget_warning_count++] = pc;
+        void_log("[castaway] resolver run exceeded %u blocks at %08X (continuing)",
+                 CASTAWAY_BLOCK_BUDGET, pc);
+    }
+    pthread_mutex_unlock(&castaway_budget_warning_lock);
+}
+
 static void castaway_run(uint32_t pc)
 {
     /* As for ordinary lifted functions, entry through the host ABI starts
@@ -230,10 +252,12 @@ static void castaway_run(uint32_t pc)
         if (pc == 0x00501017u && s2_cs_options_bind) s2_cs_options_bind();
         const struct castaway_dispatch_entry *entry = castaway_dispatch_find(pc);
         if (entry) {
-            if (entry->budget_cost && !budget--) {
-                void_lift_trap(pc, "Castaway resolver exhausted its static block budget");
-                return;
+            if (entry->budget_cost && !budget) {
+                /* The budget diagnoses long protected runs; it must not kill legal code. */
+                castaway_warn_budget(pc);
+                budget = CASTAWAY_BLOCK_BUDGET;
             }
+            if (entry->budget_cost) --budget;
             pc = entry->block(&df);
             continue;
         }

@@ -568,7 +568,7 @@ static void pump_host_input(void)
         }
         pthread_mutex_unlock(&user_lock);
         if (input_pending || void_input_active()) s2_preview_input_pending();
-        else s2_preview_tick();
+        s2_preview_tick();
     }
 }
 
@@ -1236,6 +1236,19 @@ WINAPI_EXPORT(U32, SetCursorPos, 2)
             void_input_cs_recenter(w->hwnd, (int)ARG(0), (int)ARG(1));
             return 1;
         }
+    }
+    /* CS restores the cursor to its stored mouse point, which 00708CC1 made
+     * logical (finger px / UI factor). Taken as pixels it moved the cursor
+     * toward the top-left and the next polled move put the Live hover and
+     * Go Here target there (item 10). Restore the physical pixel. */
+    if (s2_is_castaway() && s2_ui_factor() > 1.0) {
+        double f = s2_ui_factor();
+        int x = (int)((int32_t)ARG(0) * f + 0.5), y = (int)((int32_t)ARG(1) * f + 0.5);
+        static unsigned warp_logs;
+        if (warp_logs++ < 40)
+            void_log("[cs-warp] func=%08X in=%d,%d out=%d,%d factor=%.4f", g_cur_func, (int32_t)ARG(0), (int32_t)ARG(1), x, y, f);
+        void_input_set_cursor(x, y);
+        return 1;
     }
 #endif
     void_input_set_cursor((int)ARG(0), (int)ARG(1));

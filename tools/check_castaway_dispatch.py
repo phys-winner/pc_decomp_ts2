@@ -8,12 +8,53 @@ import subprocess
 import build_android as B
 
 p = argparse.ArgumentParser(description=__doc__)
-p.add_argument('--serial', required=True)
+p.add_argument('--serial', help='Device serial (required unless --offline is used)')
+p.add_argument('--offline', action='store_true', help='Run the dispatch/cache model without building or using a device')
 p.add_argument('--benchmark', action='store_true')
 p.add_argument('--output', type=Path, default=B.ROOT / 'build/test/castaway-dispatch')
 a = p.parse_args()
+if a.offline == bool(a.serial):
+    p.error('specify exactly one of --serial or --offline')
 a.output.mkdir(parents=True, exist_ok=True)
 s = (B.ROOT / 'android/host/castaway_resolver.c').read_text(encoding='utf-8')
+if a.offline:
+    import random
+    import re
+    entries = [int(x, 16) for x in re.findall(r'^CASTAWAY_ENTRY\(([0-9A-F]{8})\)$',
+               (B.ROOT / 'generated/castaway-resolver/entries.inc').read_text(encoding='ascii'), re.M)]
+    routes = (B.ROOT / 'generated/castaway-resolver/native_routes.inc').read_text(encoding='ascii')
+    unbudgeted = {int(x, 16) for x in re.findall(r'^CASTAWAY_NATIVE_LOOP_BLOCK\(([0-9A-F]{8})\)$', routes, re.M)}
+    assert entries == sorted(set(entries))
+    assert 'budget_cost = !castaway_native_loop_block(entries[i].pc)' in s
+    assert 'budget = CASTAWAY_BLOCK_BUDGET;' in s and ' (continuing)' in s
+    size = 1 << 17
+    slots = [None] * size
+    costs = {}
+    for pc in entries:
+        slot = ((pc * 2654435761) & 0xffffffff) >> (32 - 17)
+        while slots[slot] is not None:
+            slot = (slot + 1) & (size - 1)
+        slots[slot] = pc
+        costs[pc] = int(pc not in unbudgeted)
+    def lookup(pc):
+        slot = ((pc * 2654435761) & 0xffffffff) >> (32 - 17)
+        while slots[slot] is not None:
+            if slots[slot] == pc:
+                return pc, costs[pc]
+            slot = (slot + 1) & (size - 1)
+        return None
+    def verify(pc):
+        old = (pc, int(pc not in unbudgeted)) if pc in costs else None
+        assert lookup(pc) == old
+    for pc in entries:
+        verify(pc); verify((pc - 1) & 0xffffffff); verify((pc + 1) & 0xffffffff)
+    rng = random.Random(0xCA57A)
+    for _ in range(2_000_000): verify(rng.getrandbits(32))
+    verify(0); verify(0xffffffff); verify(0xdead0000)
+    print(f'PASS {len(entries)} exact entries/budget classifications, adjacent addresses and 2000000 random queries; offline model; unbudgeted {len(unbudgeted)}')
+    raise SystemExit(0)
+if not a.serial:
+    p.error('--serial is required for device execution')
 index = s[s.index('/* Every protected basic-block transition resolves here.'):
           s.index('recomp_func_t void_castaway_resolve')]
 cache = s[s.index('static struct castaway_dispatch_entry {'):
@@ -46,12 +87,9 @@ static void check_pc(uint32_t pc) {
     if(old) {
         assert(next->pc==old->pc && next->block==old->block);
         assert(next->budget_cost==!castaway_native_loop_block(pc));
-        for(unsigned initial=0;initial<3;initial++) {
-            uint32_t x=initial,y=initial;
-            bool old_trap=!castaway_native_loop_block(pc)&&!x--;
-            bool new_trap=next->budget_cost&&!y--;
-            assert(old_trap==new_trap && x==y);
-        }
+        /* Budget exhaustion now warns, resets and continues in castaway_run;
+         * this fixture only verifies that both caches classify budget cost identically. */
+        assert(next->budget_cost == (unsigned)!castaway_native_loop_block(pc));
     }
 }
 static pthread_barrier_t barrier;

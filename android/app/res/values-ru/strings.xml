@@ -135,4 +135,16 @@
   <string name="launcher_packs">Дополнения и наборы</string>
   <string name="launcher_toggle_all">Переключить всё</string>
   <string name="launcher_enabled_count">Включено: %1$d/%2$d</string>
+  <string name="s2pack_title">Установить Sims2Pack?</string>
+  <string name="s2pack_details">%1$s\n\nСодержимое (%2$s)\n\nЦелевой профиль: %3$s</string>
+  <string name="s2pack_summary_error">Не удалось прочитать содержимое архива: %1$s</string>
+  <string name="s2pack_install">Установить</string>
+  <string name="s2pack_siblings">Другие архивы в этой папке</string>
+  <string name="s2pack_result">Результат установки Sims2Pack</string>
+  <string name="s2pack_success">Установлено: %1$s\nМеста назначения: %2$s\n%3$s</string>
+  <string name="s2pack_restart">Будет доступно после перезапуска игры.</string>
+  <string name="s2pack_failure">Не удалось установить %1$s: %2$s</string>
+  <string name="s2pack_invalid">Этот файл не является корректным Sims2Pack.</string>
+  <string name="s2pack_no_siblings">Другие файлы Sims2Pack не найдены.</string>
+  <string name="s2pack_no_selected">Пакеты не выбраны.</string>
 </resources>

@@ -34,6 +34,7 @@ uint64_t void_android_preview_idle_ns(void);
  * including the gaps between repeated taps, and admit one per quiet interval. */
 #define PREVIEW_TOUCH_QUIET_NS UINT64_C(2000000000)
 #endif
+#define PREVIEW_MAX_WAIT_NS UINT64_C(1000000000)
 
 enum { FAMILY_THUMBNAIL, LOT_THUMBNAIL };
 typedef struct {
@@ -50,6 +51,11 @@ static unsigned cas_budget_seen;
  * Start queued work only after input has drained, and give the game a useful
  * interactive interval after a slow callback instead of consuming every frame. */
 static uint64_t preview_input_ns, preview_resume_ns;
+static uint64_t preview_wait_ns, last_slow_job_end_ns;
+#ifdef VOID_ANDROID_APP
+static unsigned preview_starved_logs;
+#endif
+static uint64_t cas_wait_ns;
 static uint32_t cas_input_frame;
 static unsigned cas_input_seen;
 static int cas_input_quiet = 1;
@@ -63,14 +69,36 @@ void s2_cas_input_quiet_enable(int enabled)
 /* A tab click must paint before an indivisible cold CAS render can run.
  * Counted work is optional in the original queue, so retain its preamble
  * and postpone only thumbnail admission until the touch has settled. */
-static int cas_input_ready(void)
+static int cas_input_ready(int pending)
 {
-    if (!cas_input_quiet) return 1;
-    if (cas_input_seen && cas_input_frame == submitted_frame) return 0;
+    if (!cas_input_quiet) {
+        if (pending) cas_wait_ns = 0;
+        return 1;
+    }
+    uint64_t now = void_monotonic_ns();
+    if (!pending) cas_wait_ns = 0;
+    int allow = !(cas_input_seen && cas_input_frame == submitted_frame);
 #ifdef VOID_ANDROID_APP
-    if (!void_android_preview_idle_ns()) return 0;
+    uint64_t touch_idle = void_android_preview_idle_ns();
+    if (!touch_idle) allow = 0;
 #endif
-    return 1;
+    if (allow) {
+        if (pending) cas_wait_ns = 0;
+        return 1;
+    }
+    if (pending && !cas_wait_ns) cas_wait_ns = now;
+    if (pending && cas_wait_ns && now - cas_wait_ns >= PREVIEW_MAX_WAIT_NS) {
+#ifdef VOID_ANDROID_APP
+        if (touch_idle) {
+            cas_wait_ns = 0;
+            return 1;
+        }
+#else
+        cas_wait_ns = 0;
+        return 1;
+#endif
+    }
+    return 0;
 }
 
 /* A lot-card bitmap has its own interface owner, rather than a family-bin
@@ -80,7 +108,10 @@ static uint32_t preview_idle_frame;
 
 void s2_preview_idle_callback(void (*callback)(void))
 {
+    int had_work = job_count != 0 || preview_idle_job != NULL;
     preview_idle_job = callback;
+    if (!had_work && callback) preview_wait_ns = void_monotonic_ns();
+    if (!job_count && !preview_idle_job) preview_wait_ns = 0;
     if (callback) {
         preview_idle_frame = submitted_frame;
         preview_input_ns = void_monotonic_ns();
@@ -115,6 +146,7 @@ static void remove_preview(unsigned index)
 {
     --job_count;
     memmove(&jobs[index], &jobs[index + 1], (job_count - index) * sizeof jobs[0]);
+    if (!job_count && !preview_idle_job) preview_wait_ns = 0;
 }
 
 static int grow_preview_queue(void)
@@ -146,12 +178,14 @@ static int queue_preview(uint32_t owner, unsigned kind)
     while (index < job_count && jobs[index].owner != owner) ++index;
     if (index == job_count && !grow_preview_queue()) return 0;
     if (index < job_count && jobs[index].key == key && jobs[index].bitmap == bitmap) return 1;
+    int had_work = job_count != 0 || preview_idle_job != NULL;
 
     void_regs saved;
     void_regs_save(&saved);
     if (index == job_count) {
         void_call_guest_this(0xA0146A55u, owner, 0, NULL); /* Secondary interface AddRef */
         ++job_count;
+        if (!had_work) preview_wait_ns = void_monotonic_ns();
     }
     /* Slot +0x10 is SetImage. Leave the previous bitmap in place until replay. */
     jobs[index] = (preview_job){owner, key, bitmap, submitted_frame, kind};
@@ -222,11 +256,15 @@ void s2_preview_tick(void)
     if (preview_idle_job ? submitted_frame == preview_idle_frame :
         submitted_frame == jobs[0].posted_frame) return;
     uint64_t now = void_monotonic_ns();
-    if ((preview_input_ns && now - preview_input_ns < 300000000ull) ||
-        now < preview_resume_ns) return;
+    int starved = preview_wait_ns && now - preview_wait_ns >= PREVIEW_MAX_WAIT_NS;
+    if (!starved && ((preview_input_ns && now - preview_input_ns < 300000000ull) ||
+        now < preview_resume_ns)) return;
+    if (starved && last_slow_job_end_ns && now < last_slow_job_end_ns + 250000000ull) return;
 #ifdef VOID_ANDROID_APP
     uint64_t touch_idle = void_android_preview_idle_ns();
-    if (touch_idle < PREVIEW_TOUCH_QUIET_NS) return;
+    if (starved) {
+        if (!touch_idle) return;
+    } else if (touch_idle < PREVIEW_TOUCH_QUIET_NS) return;
 #endif
 
     if (preview_idle_job) {
@@ -238,6 +276,10 @@ void s2_preview_tick(void)
         void_regs_save(&saved);
         uint64_t start = void_monotonic_ns();
 #ifdef VOID_ANDROID_APP
+        if (starved && preview_starved_logs < 64) {
+            void_log("[preview-starved] waited_ms=%llu", (unsigned long long)((now - preview_wait_ns) / 1000000ull));
+            ++preview_starved_logs;
+        }
         void_log("[preview-idle-admit] mono=%llu touch_idle_ms=%llu",
             (unsigned long long)start, (unsigned long long)(touch_idle / 1000000ull));
 #endif
@@ -247,6 +289,7 @@ void s2_preview_tick(void)
         callback();
         uint64_t end = void_monotonic_ns();
         if (end - start >= 12000000ull) {
+            last_slow_job_end_ns = end;
             preview_resume_ns = end + 100000000ull;
 #ifdef VOID_ANDROID_APP
             if (touch_idle != UINT64_MAX) preview_resume_ns = end + PREVIEW_TOUCH_QUIET_NS;
@@ -263,15 +306,25 @@ void s2_preview_tick(void)
         }
         void_regs_load(&saved);
         active_owner = 0;
+        preview_wait_ns = job_count || preview_idle_job ? end : 0;
         return;
     }
 
+#ifdef VOID_ANDROID_APP
+    uint64_t waited_ns = preview_wait_ns;
+#endif
     preview_job job = jobs[0];
     remove_preview(0);
     processed_frame = submitted_frame;
     active_owner = job.owner;
     void_regs saved;
     void_regs_save(&saved);
+#ifdef VOID_ANDROID_APP
+    if (starved && preview_starved_logs < 64) {
+        void_log("[preview-starved] waited_ms=%llu", (unsigned long long)((now - waited_ns) / 1000000ull));
+        ++preview_starved_logs;
+    }
+#endif
     if (MEM32(job.owner + 12) && MEM32(job.owner + 20) == job.bitmap &&
         MEM32(job.owner + preview_key_offset(job.kind)) == job.key) {
         uint64_t start = void_monotonic_ns();
@@ -290,6 +343,7 @@ void s2_preview_tick(void)
         uint64_t end = void_monotonic_ns();
         double ms = (end - start) / 1e6;
         if (ms >= 12) {
+            last_slow_job_end_ns = end;
 #ifdef __ANDROID__
             preview_cost after = preview_cost_now();
 #endif
@@ -315,6 +369,7 @@ void s2_preview_tick(void)
     void_call_guest_this(0xA05BDFC7u, job.owner, 0, NULL);
     void_regs_load(&saved);
     active_owner = 0;
+    preview_wait_ns = job_count || preview_idle_job ? void_monotonic_ns() : 0;
 }
 
 /* Original CAS update drains every pending head while processed < this+0x64.
@@ -328,7 +383,8 @@ void sub_A07588F7(void)
     if (clamp) {
         saved = MEM32(owner + 0x64);
         uint32_t pending = MEM32(owner + 0x24);
-        unsigned allow = (!cas_budget_seen || cas_budget_frame != submitted_frame) && cas_input_ready();
+        unsigned input_ready = cas_input_ready(saved != 0 && pending != 0);
+        unsigned allow = (!cas_budget_seen || cas_budget_frame != submitted_frame) && input_ready;
         if (saved != 0 && pending != 0) {
             uint32_t cap = allow ? 1u : 0u;
             if (allow) {
@@ -374,7 +430,9 @@ void sub_0062145A(void)
     if (!saved) goto original;
     /* Preamble callbacks can populate an initially empty list. Defer those
      * new heads without reserving the frame for this owner. */
-    unsigned allow = MEM32(head) != head && (!cas_budget_seen || cas_budget_frame != submitted_frame) && cas_input_ready();
+    unsigned has_pending = MEM32(head) != head;
+    unsigned input_ready = cas_input_ready(has_pending);
+    unsigned allow = has_pending && (!cas_budget_seen || cas_budget_frame != submitted_frame) && input_ready;
     if (allow) {
         cas_budget_seen = 1;
         cas_budget_frame = submitted_frame;

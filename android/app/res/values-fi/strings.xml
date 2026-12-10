@@ -135,4 +135,16 @@
   <string name="launcher_packs">Expansion and stuff packs</string>
   <string name="launcher_toggle_all">Toggle all</string>
   <string name="launcher_enabled_count">%1$d/%2$d on</string>
+  <string name="s2pack_title">Asennetaanko Sims2Pack?</string>
+  <string name="s2pack_details">%1$s\n\nSisältyvät tiedostot (%2$s)\n\nKohdeprofiili: %3$s</string>
+  <string name="s2pack_summary_error">Pakettien sisältöä ei voitu lukea: %1$s</string>
+  <string name="s2pack_install">Asenna</string>
+  <string name="s2pack_siblings">Muut paketit tässä kansiossa</string>
+  <string name="s2pack_result">Sims2Pack-asennuksen tulos</string>
+  <string name="s2pack_success">Asennettu %1$s\nKohteet: %2$s\n%3$s</string>
+  <string name="s2pack_restart">Käytettävissä pelin uudelleenkäynnistyksen jälkeen.</string>
+  <string name="s2pack_failure">Pakettia %1$s ei voitu asentaa: %2$s</string>
+  <string name="s2pack_invalid">Tämä tiedosto ei ole kelvollinen Sims2Pack.</string>
+  <string name="s2pack_no_siblings">Muita Sims2Pack-tiedostoja ei löytynyt.</string>
+  <string name="s2pack_no_selected">Paketteja ei ole valittu.</string>
 </resources>

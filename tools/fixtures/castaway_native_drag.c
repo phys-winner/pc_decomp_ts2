@@ -25,6 +25,8 @@ static _Alignas(16) unsigned char memory[0x01300000];
 #include "sims2_cs_drag.h"
 #define VOID_HAS_CASTAWAY 1
 #include "input.h"
+/* user32.c SetCursorPos scales Castaway warps by the UI factor; 1.0 keeps the plain path here. */
+static double s2_ui_factor(void) { return 1.0; }
 
 recomp_machine_t g_m;
 x87_window_t g_x87;

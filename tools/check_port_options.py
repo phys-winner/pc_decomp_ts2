@@ -105,6 +105,18 @@ def main():
     spec = json.loads((ROOT / 'android/port.json').read_text(encoding='utf-8'))
     options = spec['options']
     by_key = {option['key']: option for option in options}
+    audio_cubic = by_key['audio_cubic']
+    assert audio_cubic['type'] == 'bool' and audio_cubic['default'] == '0'
+    assert audio_cubic['title']['en'] == 'Cubic audio interpolation'
+    assert audio_cubic['hint']['en'] == 'Improves resampling quality, but can hurt performance.'
+    assert audio_cubic['title']['ru'] == 'Кубическая интерполяция звука'
+    assert audio_cubic['hint']['ru'] == 'Улучшает качество пересэмплирования звука, но может снизить производительность'
+    assert set(audio_cubic['title']) == set(spec['app']['languages'])
+    assert set(audio_cubic['hint']) == set(spec['app']['languages'])
+    audio = (ROOT / 'android/host/sims2_audio.c').read_text(encoding='utf-8')
+    assert 'getenv("PORT_OPTION_AUDIO_CUBIC")' in audio
+    assert '[snd] default interpolation: linear (25) -> native cubic (100) (port option)' in audio
+    assert '[snd] default interpolation: linear (25) (port option off)' in audio
     assert by_key['screen_resolution']['default'] == '100'
     assert by_key['regular_ui_layouts']['default'] == '0'
     assert by_key['adpf']['default'] == '1'

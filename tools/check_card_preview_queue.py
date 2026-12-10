@@ -78,8 +78,7 @@ int main(void) {
  request(42);assert(mrefs==1&&trefs==1&&clears==1&&g_eax==0&&g_esp==0x9018&&s2_preview_pending());
  s2_preview_tick();assert(!draws);s2_preview_frame_submitted();
  raw_idle_ns=0;now_ns+=3000000000ull;s2_preview_tick();assert(!draws);
- raw_idle_ns=1999999999ull;s2_preview_tick();assert(!draws);
- raw_idle_ns=2000000000ull;work_ns=1300000000ull;
+ raw_idle_ns=1999999999ull;work_ns=1300000000ull;
  void_regs saved;void_regs_save(&saved);s2_preview_tick();void_regs returned;void_regs_save(&returned);
  assert(!memcmp(&saved,&returned,sizeof saved));
  assert(draws==1&&sets==1&&published==0x5000&&last_key==42&&!mrefs&&!trefs&&irefs==1&&window_image==0x5000&&!s2_preview_pending());

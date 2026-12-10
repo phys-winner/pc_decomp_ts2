@@ -22,17 +22,20 @@ int main(void) {
     const uint8_t values[] = {0, 24, 25, 26, 49, 50, 75, 100};
     for (unsigned i = 0; i < sizeof values; ++i) {
         open_quality(values[i], 1);
-        uint8_t expected = values[i] == 25 ? 100 : values[i];
+        const char *cubic = getenv("PORT_OPTION_AUDIO_CUBIC");
+        uint8_t expected = values[i] == 25 && cubic && cubic[0] == '1' ? 100 : values[i];
         assert(MEM8(SND_CONFIG + 0x1Cu) == expected);
         assert(MEM8(SND_SNAPSHOT + 0x1Cu) == expected);
         assert(MEM8(SND_QUALITY_APPLIED) == expected);
         assert(MEM16(SND_RATE) == 48000 && MEM8(SND_CHANNELS) == 2);
     }
+    const char *cubic = getenv("PORT_OPTION_AUDIO_CUBIC");
     open_quality(25, 0);
-    assert(MEM8(SND_CONFIG + 0x1Cu) == 100);
-    assert(MEM8(SND_SNAPSHOT + 0x1Cu) == 100);
-    assert(MEM8(SND_QUALITY_APPLIED) == 100);
-    puts("PASS shared interpolation: default 25 -> 100, applied/snapshot state, explicit alternatives preserved, mixer/no-mixer opens");
+    uint8_t expected = cubic && cubic[0] == '1' ? 100 : 25;
+    assert(MEM8(SND_CONFIG + 0x1Cu) == expected);
+    assert(MEM8(SND_SNAPSHOT + 0x1Cu) == expected);
+    assert(MEM8(SND_QUALITY_APPLIED) == expected);
+    puts("PASS shared interpolation: port-option default, applied/snapshot state, explicit alternatives preserved, mixer/no-mixer opens");
     return 0;
 }
 '''

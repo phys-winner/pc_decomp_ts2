@@ -53,7 +53,7 @@ if __name__ == "__main__":
     source = (ROOT / "android/host/sims2_previews.c").read_text(encoding="utf-8")
     compile_probe("neighborhood-preview-idle", host + source.split('#include "host.h"', 1)[1] + CASES, {})
     user32 = (ROOT / "android/host/user32.c").read_text(encoding="utf-8")
-    assert "if (input_pending || void_input_active()) s2_preview_input_pending();\n        else s2_preview_tick();" in user32
+    assert "if (input_pending || void_input_active()) s2_preview_input_pending();\n        s2_preview_tick();" in user32
     pump = user32.split("static void pump_host_input(void)", 1)[1].split("\n}\n", 1)[0]
     compile_probe("neighborhood-preview-message-priority", r"""
 #include <assert.h>
@@ -82,12 +82,12 @@ int main(void) {
  pump_host_input();assert(pumps==1&&fits==1&&!ticks&&!notes);
  work=1;pump_host_input();assert(ticks==1&&!notes);
  queue.head=1023;queue.count=2;queue.items[1023].msg=0xF;queue.items[0].msg=0x201;
- pump_host_input();assert(ticks==1&&notes==1&&queue.count==2);
- queue.items[0].msg=0x100;pump_host_input();assert(ticks==1&&notes==2);
- queue.items[0].msg=VOID_TOUCH_QUERY_MESSAGE;pump_host_input();assert(ticks==1&&notes==3);
- queue.count=0;held=1;pump_host_input();assert(ticks==1&&notes==4);
- held=0;pump_host_input();assert(ticks==2&&notes==4);
- main_thread=0;pump_host_input();assert(ticks==2&&notes==4&&!locks);
+ pump_host_input();assert(ticks==2&&notes==1&&queue.count==2);
+ queue.items[0].msg=0x100;pump_host_input();assert(ticks==3&&notes==2);
+ queue.items[0].msg=VOID_TOUCH_QUERY_MESSAGE;pump_host_input();assert(ticks==4&&notes==3);
+ queue.count=0;held=1;pump_host_input();assert(ticks==5&&notes==4);
+ held=0;pump_host_input();assert(ticks==6&&notes==4);
+ main_thread=0;pump_host_input();assert(ticks==6&&notes==4&&!locks);
  puts("PASS neighborhood preview message priority: actual pump, wrapped FIFO, held input and owner guard");
  return 0;
 }
