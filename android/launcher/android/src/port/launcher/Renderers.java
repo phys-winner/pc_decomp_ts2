@@ -54,15 +54,22 @@ final class Renderers {
     }
 
     static List<Status> evaluate(Context context, Spec spec, Spec.Distribution d, Gpu gpu, boolean convertedTextures, boolean originalsRemoved) {
+        return evaluate(context, spec, d, gpu, convertedTextures, originalsRemoved, false);
+    }
+
+    /** A direct activity start honors an explicit saved choice while a probe is still pending.
+     *  Known failures and edition limits still apply; the launcher keeps pending rows disabled. */
+    static List<Status> evaluate(Context context, Spec spec, Spec.Distribution d, Gpu gpu, boolean convertedTextures,
+            boolean originalsRemoved, boolean allowUnchecked) {
         Set<String> present = libraries(context);
         Map<String, String> report = Probe.needed(spec) ? Probe.report(context) : null;
         boolean probing = report == null && Probe.running(context);
         boolean carried = present.contains(Probe.FILE);
         PortHooks hooks = PortHooks.of(context);
         List<Status> result = new ArrayList<>();
-        for (String id : d.renderers) {
-            Spec.Mode mode = spec.mode(id);
-            if (mode == null) continue;
+        for (Spec.Mode mode : rows(spec, d)) {
+            String unsupported = editionProblem(context, spec, d, mode.id);
+            if (unsupported != null) { result.add(new Status(mode, false, false, unsupported)); continue; }
             String driver = mode.driverKey();
             String device = report != null && mode.vulkanKind() ? report.getOrDefault(driver + ".device", gpu.renderer) : gpu.renderer;
             String version = mode.vulkanKind() ? report == null ? "" : report.getOrDefault(driver + ".driver", "") : gpu.glesDriver;
@@ -71,10 +78,28 @@ final class Renderers {
                 result.add(new Status(mode, false, false, problem));
                 continue;
             }
-            result.add(evaluate(context, mode, gpu, present, convertedTextures, originalsRemoved, carried, report, probing,
-                d.textureFormats != null ? d.textureFormats : mode.originalFormats, d.originalTextureRenderers.contains(mode.id), spec));
+            Status status = evaluate(context, mode, gpu, present, convertedTextures, originalsRemoved, carried, report, probing,
+                d.textureFormats != null ? d.textureFormats : mode.originalFormats, d.originalTextureRenderers.contains(mode.id), spec);
+            result.add(checkedStatus(spec, status, allowUnchecked));
         }
         return result;
+    }
+
+    static Status checkedStatus(Spec spec, Status status, boolean allowUnchecked) {
+        return spec.sharedEditionSettings && !allowUnchecked && status.mode.vulkanKind() && !status.verified && status.available
+            ? new Status(status.mode, false, false, status.reason) : status;
+    }
+
+    static String editionProblem(Context context, Spec spec, Spec.Distribution d, String mode) {
+        return spec.sharedEditionSettings && !d.renderers.contains(mode) ? Texts.t(context, Texts.R_EDITION_RENDERER) : null;
+    }
+
+    /** A shared renderer setting offers the complete build-wide list in every edition. */
+    static List<Spec.Mode> rows(Spec spec, Spec.Distribution d) {
+        if (spec.sharedEditionSettings) return new ArrayList<>(spec.modes);
+        List<Spec.Mode> rows = new ArrayList<>();
+        for (String id : d.renderers) { Spec.Mode mode = spec.mode(id); if (mode != null) rows.add(mode); }
+        return rows;
     }
 
     static boolean on(String value) { return "1".equals(value) || "true".equals(value); }
@@ -82,6 +107,8 @@ final class Renderers {
     private static Status evaluate(Context context, Spec.Mode mode, Gpu gpu, Set<String> present, boolean converted,
                                    boolean originalsRemoved, boolean carried, Map<String, String> report, boolean probing,
                                    List<String> originals, boolean originalOnly, Spec spec) {
+        String abi=VulkanDriver.abiProblem(Probe.external(context,mode),android.os.Process.is64Bit());
+        if(abi!=null)return new Status(mode,false,false,abi);
         boolean turnip = "turnip".equals(mode.kind);
         if (turnip) {
             int vendor = report == null ? 0 : Probe.vendor(report, "stock");
@@ -113,13 +140,15 @@ final class Renderers {
                 return new Status(mode, false, false, Texts.fmt(context, Texts.GL_REQUIRED, glVersion(mode.gles)));
             return new Status(mode, true, true, null);
         }
-        if (!turnip && !"panvk".equals(mode.kind) && (report == null || !report.containsKey("stock.api"))) {
+        if (!turnip && !"panvk".equals(mode.kind) && report == null) {
             /* The system Vulkan driver, as the platform declares it. */
             if (gpu.vulkan == 0) return new Status(mode, false, false, Texts.t(context, Texts.R_NO_VULKAN));
             if (mode.vulkan != 0 && Integer.compareUnsigned(gpu.vulkan, mode.vulkan) < 0)
                 return new Status(mode, false, false, Texts.fmt(context, Texts.R_VULKAN, Gpu.version(gpu.vulkan), Gpu.version(mode.vulkan)));
         }
-        if (!carried || report == null)
+        if (!carried)
+            return new Status(mode, false, false, Texts.fmt(context, Texts.R_LIBRARIES, Probe.FILE));
+        if (report == null)
             return new Status(mode, !"panvk".equals(mode.kind), false, Texts.t(context, probing ? Texts.R_CHECKING : Texts.R_UNCHECKED));
         return judge(context, mode, report, originals);
     }
@@ -281,7 +310,7 @@ final class Renderers {
         return null;
     }
 
-    static String key(Spec.Distribution d) { return "renderer." + d.id; }
+    static String key(Spec spec, Spec.Distribution d) { return spec.sharedEditionSettings ? EditionChoices.RENDERER : "renderer." + d.id; }
 
     /** The player's renderer: the game's own setting (hooks), else the launcher's, else the default. */
     static String chosen(Context context, Spec spec, Spec.Distribution d, PortHooks hooks) {
@@ -291,16 +320,17 @@ final class Renderers {
 
     /** The mode the player chose (in the game's settings or the launcher); null when nobody did. */
     static String explicitChoice(Context context, Spec spec, Spec.Distribution d, PortHooks hooks) {
-        String mode = null;
-        try { mode = hooks.renderer(context); } catch (RuntimeException e) { android.util.Log.w("Launcher", "hooks renderer: " + e); }
-        if (mode == null || spec.mode(mode) == null) mode = State.get(context, State.CHOICES, key(d), "");
+        String mode = spec.sharedEditionSettings ? State.get(context, State.CHOICES, EditionChoices.RENDERER, null) : null;
+        try { if (mode == null) mode = hooks.renderer(context); } catch (RuntimeException e) { android.util.Log.w("Launcher", "hooks renderer: " + e); }
+        if (mode == null || spec.mode(mode) == null) mode = State.get(context, State.CHOICES, key(spec, d), "");
         /* The mode's current id: the saved one may be an alias from before a rename. */
         return spec.mode(mode) != null ? spec.mode(mode).id : null;
     }
 
-    static void choose(Context context, Spec.Distribution d, PortHooks hooks, String mode) {
-        State.put(context, State.CHOICES, key(d), mode);
+    static boolean choose(Context context, Spec.Distribution d, PortHooks hooks, String mode) {
+        if (!State.put(context, State.CHOICES, key(Spec.get(context), d), mode)) return false;
         try { hooks.setRenderer(context, mode); } catch (RuntimeException e) { android.util.Log.w("Launcher", "hooks renderer: " + e); }
+        return true;
     }
 
     /** The renderer a start uses: the chosen one if it can run here (one the driver check has not

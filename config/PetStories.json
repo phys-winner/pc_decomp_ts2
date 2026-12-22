@@ -1,0 +1,15 @@
+{
+  "name": "SimsPS",
+  "prefix": "petstories",
+  "file": "original/SimsPS.exe",
+  "source": "TSBin/SimsPS.exe",
+  "normalization": "UPX 4.2.4 decompression; packed source hash recorded separately",
+  "sha256": "d222cf42ac224c15d5f8b0996b180feb506ea52188008693a507c51e8c72551b",
+  "packed_sha256": "d515b7a32258f795d2f2ef99b5f3f9125eb63560309245cd2c2129599b4dadc1",
+  "base": "0x00400000",
+  "ida_catalog": "research/ida/SimsPS.ida.json",
+  "ida_switches": "research/ida/SimsPS.switches.json",
+  "bound_function_tails": true,
+  "computed_ret": true,
+  "call_pop": ["0x0199D00B"]
+}

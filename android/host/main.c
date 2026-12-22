@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "readcache.h"
 #include "host.h"
+#include "settings_commit.h"
 #include "sims2_packs.h"
 #include "dircache.h"
 #include "input.h"
@@ -149,6 +150,7 @@ int void_game_main(const char *game, const char *data, const char *images, int s
     void_log("[void] The Sims 2 %s host: game=%s data=%s images=%s", host_abi, game, data, images);
     void_log("[void] command line: %s", void_command_line);
     if (!s2_is_castaway()) s2_extender_init(data);
+    s2_setting_apply_runtime();
     void_stat_start();
     if (!void_guest_reserve()) return 65;
     void_threads_init();

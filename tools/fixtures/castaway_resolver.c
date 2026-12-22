@@ -17,6 +17,8 @@ static uintptr_t arena;
 
 VOID_HIDDEN x87_window_t g_x87;
 VOID_HIDDEN int g_fp_bias;
+VOID_HIDDEN uint16_t g_fpu_sw, g_fpu_tw = 0xffff;
+VOID_HIDDEN unsigned g_fpu_top_bias;
 VOID_HIDDEN recomp_machine_t g_m = {
     .m_fpu_cw = 0x027F, .m_mxcsr = 0x1F80, .m_fpu_cmp = 1, .m_dispatch_gen = 1,
     .m_stp = g_x87.v + X87_CENTRE,
@@ -37,7 +39,29 @@ static uintptr_t stack_min, stack_max;
 void void_guest_jmp_reset(void) {}
 #include "eh_state.inc"
 
-void void_log(const char *fmt, ...) { (void)fmt; }
+/* Production warns once per PC when a run exceeds the block budget and then
+ * continues (legal long runs must not be killed). The fixture records that
+ * warning and ends the run at the warned PC: a bounded observation of an
+ * otherwise endless self-loop, reported by run() as result 2. */
+static unsigned budget_warnings;
+static uint32_t budget_warn_pc;
+
+void void_log(const char *fmt, ...)
+{
+    if (!strstr(fmt, "exceeded %u blocks")) return;
+    va_list ap;
+    va_start(ap, fmt);
+    (void)va_arg(ap, unsigned);
+    budget_warn_pc = va_arg(ap, uint32_t);
+    va_end(ap);
+    ++budget_warnings;
+    stopped = budget_warn_pc;
+    budget_trap = 1;
+    /* Leave castaway_warn_budget's critical section before unwinding. */
+    pthread_mutex_unlock(&castaway_budget_warning_lock);
+    void_eh_reset_thread();
+    longjmp(trap, 1);
+}
 _Noreturn void void_fatal(const char *fmt, ...) { (void)fmt; abort(); }
 int void_vm_readable(uint32_t va, uint32_t size) { return va >= 0x2E0000u && va <= 0x300000u - size; }
 void void_lift_trap(uint32_t va, const char *why)
@@ -208,6 +232,12 @@ __declspec(dllexport) unsigned loop_stats(uint32_t *span)
 {
     *span = loop_calls ? (uint32_t)(stack_max - stack_min) : 0;
     return loop_calls;
+}
+
+__declspec(dllexport) unsigned budget_stats(uint32_t *pc)
+{
+    *pc = budget_warn_pc;
+    return budget_warnings;
 }
 
 __declspec(dllexport) int entry_cache_test(void)

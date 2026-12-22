@@ -22,7 +22,10 @@
 #include "host.h"
 #include <stdlib.h>
 
-#ifdef S2_CASTAWAY_AUDIO
+#ifdef S2_LIFESTORIES_AUDIO
+#include "lifestories_audio.h"
+#define SND_ADDRESS(legacy, castaway) LS_SND_##castaway
+#elif defined(S2_CASTAWAY_AUDIO)
 #define SND_ADDRESS(legacy, castaway) castaway
 #define sub_A00E9ACB sub_01070E5C
 #define sub_A00E9C68 sub_01071024
@@ -104,7 +107,7 @@ void sub_A00E9C68(void)
     /* Both games leave SND's library-default interpolation at 25 (linear),
      * independently of their sound preset. Four-point is selected at >=50.
      * Only opt into cubic when requested; preserve explicit quality values. */
-    if (MEM8(SND_CONFIG + 0x1Cu) == 25) {
+    if (!s2_is_lifestories() && MEM8(SND_CONFIG + 0x1Cu) == 25) {
         const char *cubic = getenv("PORT_OPTION_AUDIO_CUBIC");
         if (cubic && cubic[0] == '1' && cubic[1] == '\0') {
             MEM8(SND_CONFIG + 0x1Cu) = MEM8(SND_SNAPSHOT + 0x1Cu) = 100;
@@ -211,6 +214,7 @@ void sub_A00EA0DD(void)
     g_esp = sp + 8;
 }
 
+#ifndef S2_LIFESTORIES_AUDIO
 /* SND's SIMD four-point kernels (Base A00EF830 / CS 01077650) square t twice,
  * multiplying the cubic coefficient by t^4. Their scalar references
  * (Base A00EF761 / CS 01077581) correctly use t^3.
@@ -246,8 +250,10 @@ void sub_A00EF830(void)
     g_esp += 4;                       /* cdecl; the caller removes seven args */
 }
 
+#endif
+
 /* dsound.dll #1. Its only caller was SND's PC driver, native above. */
-#ifndef S2_CASTAWAY_AUDIO
+#if defined(VOID_CASTAWAY_ONLY) || (!defined(S2_CASTAWAY_AUDIO) && !defined(S2_LIFESTORIES_AUDIO))
 WINAPI_ORDINAL("dsound.dll", DirectSoundCreate, 1, 3)
 {
     void_log("[snd] DirectSoundCreate from %08X: DirectSound is not provided", g_cur_func);

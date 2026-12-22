@@ -230,8 +230,15 @@ def patch_capture_backdrop(data):
 
 def rewrite_package(source, out, replacements, *, additions=None):
     """source with the resources in `replacements` ({(type, group, instance):
-    bytes}) replaced and stored uncompressed; every other resource copied as is."""
+    bytes}) replaced and stored uncompressed (no directory entry, so the game hands the bytes out
+    as stored); every other resource copied byte for byte with its directory size. tools/dbpf_gate.py
+    reads the result back with the game's decompression rule."""
     p = dbpf.Package(source)
+    wanted = {(*k, 0): v for k, v in replacements.items()}
+    extra = {(*k, 0): v for k, v in (additions or {}).items()}
+    if p.index_minor != 1:
+        # The index/directory below are written as 20/16-byte entries without a resource field.
+        raise ValueError(f"{source}: index 7.{p.index_minor} is not supported by rewrite_package (needs 7.1)")
     header = bytearray(p.data[:96])
     blobs, index, directory = bytearray(), [], []
     for e in p.entries:
@@ -262,6 +269,12 @@ def rewrite_package(source, out, replacements, *, additions=None):
     struct.pack_into("<III", header, 48, 0, 0, 0)     # no holes
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(bytes(header) + bytes(blobs) + table)
+    import dbpf_gate
+    try:
+        dbpf_gate.check_package(out, str(out), original=p, expected_changes=wanted, added=extra, exact_unchanged=True)
+    except dbpf_gate.GateError:
+        out.unlink()
+        raise
 
 
 def write_package_delta(source, patched, out):
@@ -424,6 +437,11 @@ def write_castaway_defaults(game, out):
     rewrite_package(game / text_relative, out / text_relative, {},
                     additions={(0x53545223, 0xFFFFFFFF, PORT_STRING_INSTANCE): port_strings()})
     targets.append(out / text_relative)
+    from build_shadow_fix import write_overlay
+    shadow = write_overlay(game / 'TSData/Res/Materials/Materials.package',
+                           out / 'TSData/Res/Materials/Materials.package')
+    if shadow:
+        targets.extend(shadow)
     return targets
 
 
@@ -539,11 +557,11 @@ def main():
         target = Path(args.out) / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-    count = sum(p.is_file() for p in Path(args.out).rglob('*'))
+    count = sum(p.is_file() and p.name != '.Materials.package.source' for p in Path(args.out).rglob('*'))
     if args.castaway:
         targets = write_castaway_defaults(CASTAWAY_GAME, Path(args.castaway_out))
         # The packager also supplies the pinned Castaway PE in this overlay root.
-        count += sum(p.is_file() for p in Path(args.castaway_out).rglob('*')) + 1
+        count += sum(p.is_file() and p.name != '.Materials.package.source' for p in Path(args.castaway_out).rglob('*')) + 1
         print(f'{len(targets)} Castaway overlay files: graphics Options, saved keys, shader and camera defaults')
     if count > 64:
         raise SystemExit(f'{count} overlay files exceed the host capacity of 64')

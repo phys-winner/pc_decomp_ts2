@@ -26,6 +26,9 @@
 #include <strings.h>
 #include <unistd.h>
 
+/* Reserved host metadata; implemented by files.c. */
+extern int s2_gallery_marker_name(const char *name);
+
 typedef struct {
     char *name;                 /* NULL: removed */
     uint32_t hash;              /* of the ASCII-folded name */
@@ -186,6 +189,7 @@ static int host_stat(const char *path, struct stat *st)
 static void zip_child(void *arg, const char *name, unsigned char type)
 {
     dc_dir *d = arg;
+    if (s2_gallery_marker_name(name)) return;
     if (!find_entry(d, name)) add_entry(d, name, type);
 }
 
@@ -202,6 +206,7 @@ static dc_dir *get_dir(const char *path)
     struct dirent *e;
     while (listing && (e = readdir(listing))) {
         if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
+        if (s2_gallery_marker_name(e->d_name)) continue;
         add_entry(d, e->d_name, e->d_type);
     }
     if (listing) closedir(listing);
@@ -315,6 +320,8 @@ static dc_entry *entry_of(const char *path, dc_dir **dir_out, char *work, size_t
 void dircache_created(const char *path, int is_dir)
 {
     if (!path || (!dircache_active() && !s2_zip_path(path))) return;
+    const char *name = strrchr(path, '/');
+    if (name && s2_gallery_marker_name(name + 1)) return;
     char work[4096], *leaf;
     dc_dir *d = NULL;
     pthread_mutex_lock(&dc_lock);
@@ -385,6 +392,12 @@ void dircache_writer(const char *path, int delta)
 void dircache_renamed(const char *from, const char *to)
 {
     if (!from || !to || (!dircache_active() && !s2_zip_path(from) && !s2_zip_path(to))) return;
+    const char *leaf = strrchr(to, '/');
+    if (leaf && s2_gallery_marker_name(leaf + 1)) {
+        dircache_removed(from);
+        dircache_removed(to);
+        return;
+    }
     char work[4096];
     dc_dir *d = NULL;
     pthread_mutex_lock(&dc_lock);

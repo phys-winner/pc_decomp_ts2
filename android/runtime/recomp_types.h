@@ -144,6 +144,8 @@ extern VOID_HIDDEN recomp_machine_t g_m;
 typedef struct { double v[X87_WINDOW]; int64_t i[X87_WINDOW]; } x87_window_t;
 extern VOID_HIDDEN x87_window_t g_x87;
 extern VOID_HIDDEN int      g_fp_bias;
+extern uint16_t g_fpu_sw, g_fpu_tw;
+extern unsigned g_fpu_top_bias;
 #define g_stbuf (g_x87.v)
 #define g_stibuf (g_x87.i)
 #define X87_SHADOW(sp) ((int64_t *)((char *)(sp) + sizeof(double) * X87_WINDOW))
@@ -289,12 +291,39 @@ extern VOID_HIDDEN ptrdiff_t g_mem_base;
 
 #if defined(__arm__) && !defined(__aarch64__)
 #include "arm32_image.h"
+#if defined(RECOMP_DENSITY) && RECOMP_DENSITY && (defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES))
+/* memory.c keeps these isolated processes at delta zero and checks startup. */
+#define ADDR(va)     ((uintptr_t)(uint32_t)(va))
+#else
 #define ADDR(va)     s2_arm32_addr((uint32_t)(va))
+#endif
 #define GVA(p)       s2_arm32_gva((uintptr_t)(p))
 #else
 #define ADDR(va)     ((uintptr_t)(uint32_t)(va) + (uintptr_t)VOID_GUEST_BASE)
 #define GVA(p)       ((uint32_t)((uintptr_t)(p) - (uintptr_t)VOID_GUEST_BASE))
 #endif
+/* Signed small-displacement accesses require the density runtime's contiguous
+ * 64 KiB guards and fault-address canonicalization on ARM64. Other targets
+ * retain the exact wrapping guest sum. */
+#if defined(RECOMP_DENSITY) && RECOMP_DENSITY && defined(__aarch64__)
+#define RECOMP_ADDR_DISP(base, disp) ((uintptr_t)VOID_GUEST_BASE + (uintptr_t)(uint32_t)(base) + (intptr_t)(disp))
+#else
+#define RECOMP_ADDR_DISP(base, disp) ADDR((uint32_t)((base) + (disp)))
+#endif
+#if !defined(__arm__) || defined(__aarch64__)
+typedef uint16_t recomp_u16_unaligned;
+typedef uint32_t recomp_u32_unaligned;
+typedef uint64_t recomp_u64_unaligned;
+typedef float recomp_f32_unaligned;
+typedef double recomp_f64_unaligned;
+#endif
+#define MEM8_DENSITY(base, disp) (*(RECOMP_MEM_QUAL uint8_t *)RECOMP_ADDR_DISP(base, disp))
+#define MEM16_DENSITY(base, disp) (*(RECOMP_MEM_QUAL recomp_u16_unaligned *)RECOMP_ADDR_DISP(base, disp))
+#define MEM32_DENSITY(base, disp) (*(RECOMP_MEM_QUAL recomp_u32_unaligned *)RECOMP_ADDR_DISP(base, disp))
+#define MEM64_DENSITY(base, disp) (*(RECOMP_MEM_QUAL recomp_u64_unaligned *)RECOMP_ADDR_DISP(base, disp))
+#define MEMF_DENSITY(base, disp) (*(RECOMP_MEM_QUAL recomp_f32_unaligned *)RECOMP_ADDR_DISP(base, disp))
+#define MEMD_DENSITY(base, disp) (*(RECOMP_MEM_QUAL recomp_f64_unaligned *)RECOMP_ADDR_DISP(base, disp))
+
 /* Host pointer <-> guest VA for host code. */
 #define GPTR(va)     ((void *)ADDR(va))
 
@@ -1117,10 +1146,21 @@ static __attribute__((noinline, cold)) ptrdiff_t fp_recentre_by(double *sp) {
 
 /* Push and pop on whatever g_st names: the global window pointer, or a lifted
  * body's local copy of it. */
+static inline void lift32_clear_c1(void);
+/* Preserve the eight physical payloads while retaining the moving window.
+ * Metadata follows the active local/global pointer; no global pointer reload. */
 #define fp_push(val) ({ double _fp_pushed = (val); \
     if (__builtin_expect(g_st == g_stbuf, 0)) g_st += fp_recentre_by(g_st); \
-    --g_st; g_st[0] = _fp_pushed; g_st_i64[0] = 0; (void)0; })
-#define fp_pop() ({ double _fp_popped = g_st[0]; ++g_st; \
+    --g_st; unsigned _p=(g_fpu_top_bias-(unsigned)X87_DEPTH(g_st))&7; \
+    if (((g_fpu_tw>>(2*_p))&3)!=3) { --g_fp_bias; g_fpu_top_bias=(g_fpu_top_bias-1)&7; } \
+    g_fpu_tw &= ~(3u<<(2*_p)); lift32_clear_c1(); \
+    g_st[0] = _fp_pushed; g_st_i64[0] = 0; (void)0; })
+#define fp_pop() ({ double _fp_popped = g_st[0]; \
+    unsigned _p=(g_fpu_top_bias-(unsigned)X87_DEPTH(g_st))&7; \
+    unsigned _empty=((g_fpu_tw>>(2*_p))&3)==3; \
+    g_fpu_tw |= 3u<<(2*_p); \
+    g_st[8]=g_st[0]; g_st_i64[8]=g_st_i64[0]; ++g_st; \
+    if (_empty) { ++g_fp_bias; g_fpu_top_bias=(g_fpu_top_bias+1)&7; } \
     if (__builtin_expect(g_st == g_stbuf + X87_WINDOW - 8, 0)) g_st += fp_recentre_by(g_st); \
     _fp_popped; })
 
@@ -1129,7 +1169,7 @@ static __attribute__((noinline, cold)) ptrdiff_t fp_recentre_by(double *sp) {
     fp_push((double)_pv); g_st_i64[0] = _pv; } while (0)
 /* fxch st(i), keeping each slot's shadow with its value. */
 #define fp_xch(i) do { double _t = _st[0]; _st[0] = _st[i]; _st[i] = _t; \
-    int64_t _ti = g_st_i64[0]; g_st_i64[0] = g_st_i64[i]; g_st_i64[i] = _ti; } while (0)
+    int64_t _ti = g_st_i64[0]; g_st_i64[0] = g_st_i64[i]; g_st_i64[i] = _ti; lift32_clear_c1(); } while (0)
 
 /* fist/fistp round by the control word's RC field (bits 10-11), not by C's
  * truncating cast. MSVC's __ftol sets chop before its fistp, so a plain cast
@@ -1307,6 +1347,36 @@ void void_heaptrack_call(void (*target)(void), uint32_t pc);
     else { _fn = void_resolve(_va); _ic_va = _va; _ic_fn = _fn; _ic_gen = g_dispatch_gen; } \
 } while (0)
 
+/* Opt-in generated-code density mode. One cache object permits offset-based
+ * accesses; only a miss calls the shared cold helper. Publication order and the
+ * post-resolve generation read match the ordinary cache (resolving can mutate
+ * g_dispatch_gen). Hidden weak linkage folds the helper across generated TUs.
+ * Caller/entry identity, recording, flags and register transfers stay at the
+ * original call site. Host code keeps its ordinary implementation. */
+#if defined(RECOMP_DENSITY) && RECOMP_DENSITY && defined(RECOMP_GENERATED_CODE)
+
+#if defined(__arm__) && !defined(__aarch64__)
+__attribute__((weak, noinline, visibility("hidden")))
+uintptr_t recomp_density_addr_cold(uint32_t va) { return s2_arm32_addr(va); }
+#endif
+typedef struct { uint32_t va, gen; recomp_func_t fn; } recomp_density_cache_t;
+__attribute__((weak, noinline, cold, visibility("hidden")))
+#if defined(__aarch64__)
+__attribute__((preserve_most))
+#endif
+recomp_func_t recomp_density_resolve(uint32_t va, recomp_density_cache_t *cache) {
+    recomp_func_t fn = void_resolve(va);
+    cache->va = va; cache->fn = fn; cache->gen = g_dispatch_gen;
+    return fn;
+}
+#undef RECOMP_RESOLVE_CACHED
+#define RECOMP_RESOLVE_CACHED(_va, _fn) do { \
+    static recomp_density_cache_t _ic; \
+    if (__builtin_expect((_va) == _ic.va && _ic.gen == g_dispatch_gen && _ic.fn != NULL, 1)) { _fn = _ic.fn; } \
+    else { _fn = recomp_density_resolve((_va), &_ic); } \
+} while (0)
+#endif
+
 /* The indirect-call record: the last target and its caller name a missing
  * import and the caller of a host COM method; with RECOMP_TRACE it is a ring
  * a crash dump lists. Without, one slot (the one (idx - 1) reads with idx 0). */
@@ -1430,4 +1500,11 @@ void recomp_dump_trace(const char* why);
 /* Packed-integer SSE2 and friends (tools/sse_ext.py). */
 #include "recomp_sse_ext.h"
 
+#include "instruction_math.h"
+#ifdef RECOMP_GENERATED_CODE
+#define lift32_status() (RECOMP_X87_OUT(), (lift32_status)())
+#define lift32_fist_status(v,s,b,c,t) (RECOMP_X87_OUT(), (lift32_fist_status)((v),(s),(b),(c),(t)))
+#define lift32_env(p,s,l,r,pc) (RECOMP_X87_OUT(), (lift32_env)((p),(s),(l),(r),(pc)), RECOMP_X87_IN())
+#define lift32_fninit() (RECOMP_X87_OUT(), (lift32_fninit)(), RECOMP_X87_IN())
+#endif
 #endif /* RECOMP_TYPES_H */

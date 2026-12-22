@@ -112,7 +112,7 @@ def check_fixture_generation(out):
     return chunk, dispatch
 
 
-def emit_fixture(out, code, imports, module, addresses, *, boundaries=()):
+def emit_fixture(out, code, imports, module, addresses, *, boundaries=(), initial_targets=None):
     enabled = module.get('computed_ret', False)
     raw = out / 'fixture.bin'
     raw.write_bytes(code)
@@ -127,7 +127,8 @@ def emit_fixture(out, code, imports, module, addresses, *, boundaries=()):
         assert set(functions) == addresses and not rejected
         lift._closure_init(raw, tables, module, [], [])
         with patch.dict(lift._CLOSURE, trusted=SimpleNamespace(accepts_immediate=lambda *_: False)):
-            assert lift._closure_batch([ENTRY]) == [(ENTRY, True, sorted(addresses - {ENTRY}))]
+            expected = addresses - {ENTRY} if initial_targets is None else initial_targets
+            assert lift._closure_batch([ENTRY]) == [(ENTRY, True, sorted(expected))]
 
         serial, worker = (out / (module['prefix'] + suffix) for suffix in ('-serial', '-worker'))
         worker.mkdir(parents=True)

@@ -17,8 +17,13 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+
+# Keep local imports available under python -I (isolated game-input tooling).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ts2_extender_patches
 import castaway_drag_sites
+import shader_support
+import object_reuse
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("sims2", "ijl15")
@@ -43,6 +48,8 @@ EMULATED_TLS = ["-femulated-tls"]
 # None: do not annotate. A frozenset is the loaded hot list (cold lifted
 # functions are those absent from it). Set from main() before override_source.
 HOT_FUNCTIONS = None
+CASTAWAY_ONLY = False
+REUSE_OBJECTS = None
 _COLD_DEF = re.compile(rb"^void (sub_[0-9A-Fa-f]+)\(void\) \{\r?$", re.M)
 TARGET = f"aarch64-linux-android{API}"
 OUT = ROOT / "build/arm64"
@@ -52,9 +59,18 @@ COMMON = ["--target=" + TARGET, "-fno-strict-aliasing", "-fwrapv", "-fvisibility
           "-ffp-contract=off", "-fno-math-errno", "-g0", "-ffunction-sections"]
 # The ring of the last function entries (RECOMP_TRACE: what a trap or fatal
 # signal dumps) costs a load and two stores at every call; --trace builds it.
-GENERATED_FLAGS = COMMON + ["-O2", "-w", "-DRECOMP_GENERATED_CODE", "-Iandroid/runtime"]
+# One default-off switch for every edition/ABI; flags enter object fingerprints.
+DENSITY_FLAGS = ["-DRECOMP_DENSITY=1"] if os.environ.get("RECOMP_DENSITY") == "1" else []
+
+def density_runtime_flags(abi):
+    # Thumb identity mode needs its zero-delta startup contract. ARM64's
+    # extra reservation belongs only to the experimental displacement mode.
+    return (["-DRECOMP_DENSITY_RUNTIME=1"] if DENSITY_FLAGS and
+            (abi == "arm32" or os.environ.get("RECOMP_DENSITY_DISP") == "1") else [])
+
+GENERATED_FLAGS = COMMON + ["-O2", "-w", "-DRECOMP_GENERATED_CODE", "-Iandroid/runtime"] + DENSITY_FLAGS
 HOST_FLAGS = COMMON + ["-O2", "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unused-variable",
-                       "-DRECOMP_TRACE", "-Iandroid/runtime", "-Iandroid/host"]
+                       "-DRECOMP_TRACE", "-Iandroid/runtime", "-Iandroid/host"] + density_runtime_flags("arm64")
 # MojoShader (zlib), pinned in dependencies.json; only the profiles the host uses.
 MOJO_DIR = "reference/mojoshader"
 MOJO_SOURCES = ["mojoshader.c", "mojoshader_common.c", "mojoshader_assembler.c", "mojoshader_preprocessor.c",
@@ -174,6 +190,7 @@ def glslang_build_info():
 # every call and the dispatch table bind to the native version while the host
 # can still run the lifted body for differential checks.
 NATIVE_OVERRIDES = (
+    "sub_A0C3FD0A",  # copied shipped-data mask setter capture wrapper (copied_data_flag.c)
     "sub_A08248A3", "sub_A0CC3940", "sub_A0CC2E80", "sub_A0B035E0", "sub_A0B0DD40",  # sims2_userdata.c: startup inputs / original parser error recovery
     "sub_A0C0F2B2",   # explicit pack choices filter merged EP9 catalogue definitions (sims2_pack_catalog.c)
     "sub_A0614501",   # no startup "pack removed" modals for launcher-disabled packs (sims2_pack_catalog.c)
@@ -296,7 +313,9 @@ NATIVE_OVERRIDES = (
 )
 NATIVE_OVERRIDES += ("sub_A0931A81",)  # CAS containers: visible-child input shape for picking and message routing
 if "castaway" in MODULES:
+    NATIVE_OVERRIDES += ("sub_004CF42D", "sub_004CAA1E", "sub_004CD4F2")  # shared owned-preview guards: direct and virtual entry
     NATIVE_OVERRIDES += ("sub_00CFF4DA", "sub_01053B20", "sub_010538A0", "sub_00CB2E80", "sub_0105FA18")  # sims2_userdata.c
+    NATIVE_OVERRIDES += ("sub_00E87FF9",)  # copied shipped-data mask setter capture wrapper (copied_data_flag.c)
     NATIVE_OVERRIDES += ("sub_00E4FFE3", "sub_0050AF70", "sub_0050AC19")  # CS graphics bindings / persistence
     NATIVE_OVERRIDES += ("sub_01070E5C", "sub_01071024", "sub_01070C5C", "sub_01070CC2",
                          "sub_01071217", "sub_010714E7", "sub_01077650")
@@ -304,6 +323,7 @@ if "castaway" in MODULES:
     NATIVE_OVERRIDES += ("sub_006CA77E",)  # CS UI traversal and canvas flush
     NATIVE_OVERRIDES += ("sub_00593C11",)  # CS full-backbuffer scene/postprocessing inside UI traversal
     NATIVE_OVERRIDES += ("sub_006CA0FB",)  # CS action-icon painting respects original cinematic camera programs
+    NATIVE_OVERRIDES += ("sub_006D6DCB",)  # CS bitmap paint: the menu backdrop covers the whole UI root
     NATIVE_OVERRIDES += ("sub_00DC36F2",)  # CS shares the exact native BC1 encoder (sims2_bc1.c)
     NATIVE_OVERRIDES += ("sub_0092C320", "sub_00708CC1", "sub_00592668")  # CS canvas and inverse mouse transform
     NATIVE_OVERRIDES += ("sub_005AF7F1",)  # CS product card opens on a hold, not on every catalog tap
@@ -636,6 +656,9 @@ DOT_INLINE_HELPER = b'''static inline __attribute__((always_inline)) double *dot
 {
     if (__builtin_expect(sp == g_stbuf, 0)) sp += fp_recentre_by(sp);
     --sp;
+    unsigned p=(g_fpu_top_bias-(unsigned)X87_DEPTH(sp))&7;
+    if (((g_fpu_tw>>(2*p))&3)!=3) { --g_fp_bias; g_fpu_top_bias=(g_fpu_top_bias-1)&7; }
+    g_fpu_tw &= ~(3u<<(2*p)); lift32_clear_c1();
     sp[0] = value;
     X87_SHADOW(sp)[0] = 0;
     return sp;
@@ -656,7 +679,14 @@ def inline_dot(text, callee=None):
         first = source.index(b"void sub_A01A6840(void) {")
         callee = source[first:source.index(b"\n}\n", first) + 3]
     callee = callee.replace(b"\r\n", b"\n")
-    if hashlib.sha256(callee).hexdigest() != "37248e73b518dd252148842585b577f31d052f0ef85b841b442d14817ccfd862":
+    # The common non-DOS RET lowering also checks computed returns. At these
+    # exact inline sites PUSH32 writes RECOMP_RETADDR and this checked leaf
+    # never modifies that slot. Accept only that exact epilogue substitution;
+    # keep the original whole-leaf hash guard for every arithmetic instruction.
+    dot_ret_old = b"    RECOMP_FLAGS_OUT(); esp += 4; { RECOMP_REGS_OUT(); return; } /* 0xA01A6884: ret  */"
+    dot_ret_new = b"    { uint32_t _rt = MEM32(esp); esp += 4; RECOMP_FLAGS_OUT(); if (_rt != RECOMP_RETADDR) RECOMP_RET_JUMP(_rt); { RECOMP_REGS_OUT(); return; } } /* 0xA01A6884: ret  */"
+    checked_callee = callee.replace(dot_ret_new, dot_ret_old, 1) if callee.count(dot_ret_new) == 1 else callee
+    if hashlib.sha256(checked_callee).hexdigest() != "37248e73b518dd252148842585b577f31d052f0ef85b841b442d14817ccfd862":
         raise ValueError("changed original dot leaf")
     if text.count(marker) != 1:
         raise ValueError("duplicate dot caller")
@@ -664,7 +694,7 @@ def inline_dot(text, callee=None):
     end = text.index(b"\n}\n", start) + 3
     body = text[start:end]
     first = callee.index(b"    ecx = MEM32(esp + 0x4);")
-    last = callee.index(b"    RECOMP_FLAGS_OUT(); esp += 4;", first)
+    last = callee.index(dot_ret_new if dot_ret_new in callee else dot_ret_old, first)
     arithmetic = callee[first:last]
     old_push = b"    fp_push(*(float*)&MEM32(esp + 0x4));"
     if arithmetic.count(old_push) != 1:
@@ -827,7 +857,7 @@ def ui_sampling_return_sites(text):
 
 def resource_enumeration_source(local_xmm=True):
     """A separate clone keeps the original enumeration's PGO name and object intact."""
-    if RELEASE is not None:
+    if RELEASE is not None or "sims2" not in available_modules():
         return None
     source = GENERATED / "sims2-x86/sims2_A09A8000.c"
     text = source.read_bytes()
@@ -1056,6 +1086,33 @@ def cold_minsize(text, hot):
     return text[:first] + block + text[first:]
 
 
+def copied_data_flag_sites(text):
+    sites = {
+        b"0xA0C412BF": (b"sub_A0C3FD0A", b"MEM32(ebp + 0x5C)"),
+        b"0x00E8999F": (b"sub_00E87FF9", b"MEM32(ebp + (-0x130))"),
+        b"0x00E1C29F": (b"sub_00E1A042", b"MEM32(ebp + (-0x1A0))"),
+        b"0x00DAA8F2": (b"sub_00DA90E6", b"MEM32(ebp + (-0x124))"),
+    }
+    lines = text.splitlines(keepends=True)
+    newline = b"\r\n" if b"\r\n" in text else b"\n"
+    current_function = b""
+    count = 0
+    for index, line in enumerate(lines):
+        function = re.match(rb"\s*void (sub_[0-9A-Fa-f]+)(?:_lifted)?\(void\) \{", line)
+        if function:
+            current_function = function.group(1)
+        pc = next((key for key in sites if key in line), None)
+        if not pc or b"RECOMP_ICALL" not in line or current_function != sites[pc][0]:
+            continue
+        if index + 1 >= len(lines) or b"RECOMP_FLAGS_IN();" not in lines[index + 1]:
+            raise ValueError("copied-data setter hook moved from its post-call boundary: " + pc.decode())
+        lines.insert(index + 2, b"    s2_copied_data_flag_capture(" + sites[pc][1] + b");" + newline)
+        count += 1
+    if count:
+        text = b"void s2_copied_data_flag_capture(unsigned int);" + newline + b"".join(lines)
+    return text, count
+
+
 def override_source(source, local_xmm):
     """The file to compile for a generated source and its extra flags: a
     patched copy under build/ when it defines one of NATIVE_OVERRIDES or (with
@@ -1063,7 +1120,7 @@ def override_source(source, local_xmm):
     original = text = source.read_bytes()
     flags = []
     if RELEASE is None:
-        if source.name == "recomp_dispatch.c":
+        if source.name == "recomp_dispatch.c" and "sims2" in available_modules():
             # This virtual method has no direct generated calls. Keep its old
             # symbol/PGO body as the exact OFF control, routing the guest VA here.
             entry = b"{0xA09AC040u, sub_A09AC040}"
@@ -1074,6 +1131,10 @@ def override_source(source, local_xmm):
             raise ValueError("DBPF enumeration gained a direct call; update native routing before building")
     for name in NATIVE_OVERRIDES:
         text = text.replace(b"\nvoid %s(void) {" % name.encode(), b"\nvoid %s_lifted(void) {" % name.encode(), 1)
+    text, copied_sites = copied_data_flag_sites(text)
+    expected_sites = {"sims2_A0C38000.c": 1, "castaway_00E80000.c": 1}.get(source.name)
+    if expected_sites is not None and copied_sites != expected_sites:
+        raise ValueError(f"copied-data setter hook count changed in {source.name}: {copied_sites}")
     if source.name != "recomp_dispatch.c":
         module = source.parent.name[:-len("-x86")]
         if module == "castaway":
@@ -1167,6 +1228,8 @@ def override_source(source, local_xmm):
         # table stay on the translation-unit -O2 (hot functions keep -O2 via the list).
         if module in ("sims2", "ijl15") and HOT_FUNCTIONS is not None:
             text = cold_minsize(text, HOT_FUNCTIONS)
+    from density import transform
+    text = transform(text, arm32_identity=CASTAWAY_ONLY)
     if text == original:
         return source, []
     patched = OUT / "patched" / source.parent.name / source.name
@@ -1200,7 +1263,7 @@ def generated_sources():
         sources += [GENERATED / f"{name}-x86" / f for f in files]
     dispatch = GENERATED / "dispatch/recomp_dispatch.c"
     if dispatch.is_file():   # absent while a release is still being lifted (--compile-only)
-        if "castaway" not in modules and _CASTAWAY_REPORT.is_file() and RELEASE is None:
+        if RELEASE is None and (CASTAWAY_ONLY or "castaway" not in modules and _CASTAWAY_REPORT.is_file()):
             from liftlib import emit_dispatch
             dispatch = OUT / "dispatch/recomp_dispatch.c"
             dispatch.parent.mkdir(parents=True, exist_ok=True)
@@ -1220,7 +1283,9 @@ def host_sources():
         # Do not link even empty Castaway-only translation units: their FILE symbols
         # otherwise leave castaway_ names in a Legacy engine's symbol table.
         excludes.update(("castaway_resolver.c", "sims2_castaway_audio.c", "sims2_castaway_lifetime.c"))
-    return sorted(p for p in (ROOT / "android/host").glob("*.c") if p.name not in excludes) + [
+    if CASTAWAY_ONLY:
+        excludes.update(("sims2_audio.c", "sims2_resource.c"))
+    return sorted(p for p in (ROOT / "android/host").glob("*.c") if p.name not in excludes and not p.name.startswith(("petstories_", "lifestories_"))) + [
         ROOT / "android/launcher/native/zipmount.c"]
 
 
@@ -1233,6 +1298,9 @@ def castaway_resolver_source(source):
     if text.count(prefix) != 5:
         raise ValueError('Castaway resolver include layout changed')
     text = text.replace(prefix, (OUT / 'castaway-resolver').as_posix() + '/')
+    if CASTAWAY_ONLY and DENSITY_FLAGS:
+        from density import transform
+        text = transform(text.encode('utf-8'), arm32_identity=True).decode('utf-8')
     target = OUT / 'native-generated/castaway_resolver.c'
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.is_file() or target.read_text(encoding='utf-8') != text:
@@ -1271,6 +1339,8 @@ def compile_one(source, obj, flags, fingerprint, cache):
         return rel, "reused", 0.0, entry
     obj.parent.mkdir(parents=True, exist_ok=True)
     start = time.time()
+    if REUSE_OBJECTS is not None and REUSE_OBJECTS.copy(fingerprint, obj):
+        return rel, "reused", 0.0, {"fingerprint": fingerprint, "object_sha256": sha_file(obj)}
     command = [str(CLANGXX if source.suffix == ".cpp" else CLANG)] + flags + ["-c", str(source), "-o", str(obj)]
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     elapsed = time.time() - start
@@ -1285,11 +1355,16 @@ def main():
     # One declaration for the whole function. A later `global` after an assignment
     # is a SyntaxError, and the arm32 branch assigns several of these names.
     global TARGET, OUT, COMMON, GENERATED_FLAGS, HOST_FLAGS, MOJO_FLAGS, RENDER_GEN
-    global GENERATED, RELEASE, MODULES, MODULE_IMAGES, NATIVE_OVERRIDES
+    global GENERATED, RELEASE, MODULES, MODULE_IMAGES, NATIVE_OVERRIDES, CASTAWAY_ONLY, REUSE_OBJECTS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--abi", choices=("arm64", "arm32"), default="arm64")
+    parser.add_argument("--module", choices=("SimsPS",),
+                        help="Compile the isolated Pet Stories lifted module (requires --compile-only; no host/link)")
     parser.add_argument("--no-castaway", action="store_true", help="Exclude the Castaway engine even when lifted sources exist")
+    parser.add_argument("--castaway-only", action="store_true", help="Build libsimscs.so from CS+ijl15 only; combined default stays available")
+    parser.add_argument("--reuse-objects", action="append", type=Path, default=[], help="Read-only fingerprint-checked object reuse from another build directory")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 4))
+    shader_support.add_arguments(parser)
     parser.add_argument("--host-only", action="store_true", help="Recompile host sources and relink only")
     parser.add_argument("--castaway-opt", type=int, choices=(0, 1, 2), default=2,
                         help="Protected Castaway code optimization; 0/1 shorten development builds (default: 2)")
@@ -1321,6 +1396,28 @@ def main():
     parser.add_argument("--output", type=Path, metavar="DIR",
                         help="Isolated output directory; must be a strict subdirectory of build/")
     args = parser.parse_args()
+    CASTAWAY_ONLY = args.castaway_only
+    if args.castaway_only:
+        if args.no_castaway or args.release or args.module:
+            parser.error("--castaway-only cannot be combined with --no-castaway, --release or --module")
+        if not _CASTAWAY_REPORT.is_file():
+            parser.error("Castaway lifted sources are missing")
+        MODULES = ("ijl15", "castaway")
+    elif args.no_castaway:
+        MODULES = ("sims2", "ijl15")
+    if args.reuse_objects:
+        REUSE_OBJECTS = object_reuse.ObjectReuse(ROOT, args.reuse_objects)
+    if args.shared_support and (not args.shared or args.compile_only):
+        parser.error("--shared-support requires an app shared-library build")
+    if args.module == "SimsPS":
+        if not args.compile_only or args.abi != "arm64":
+            parser.error("SimsPS phase 1 requires --compile-only --abi arm64")
+        if (args.release or args.host_only or args.pgo_use or args.pgo_generate or
+                args.lto or args.trace or args.global_regs or args.volatile_memory):
+            parser.error("SimsPS phase 1 supports only the unprofiled local-register module build")
+        from build_petstories_module import compile_module
+        compile_module(sys.modules[__name__], args)
+        return
     explicit_out = None
     if args.output is not None:
         build_root = (ROOT / "build").resolve()
@@ -1344,9 +1441,9 @@ def main():
         # alignment the compiler may assume. alignof and struct layout stay
         # put, so it is not applied to host or renderer code.
         GENERATED_FLAGS = COMMON + ["-O2", "-w", "-DRECOMP_GENERATED_CODE", "-Iandroid/runtime",
-                                    "-fmax-type-align=1"]
+                                    "-fmax-type-align=1"] + DENSITY_FLAGS
         HOST_FLAGS = COMMON + ["-O2", "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unused-variable",
-                               "-D_FILE_OFFSET_BITS=64", "-DRECOMP_TRACE", "-Iandroid/runtime", "-Iandroid/host"]
+                               "-D_FILE_OFFSET_BITS=64", "-DRECOMP_TRACE", "-Iandroid/runtime", "-Iandroid/host"] + density_runtime_flags("arm32")
         MOJO_FLAGS = COMMON + ["-O2", "-w", "-DMOJOSHADER_FLIP_RENDERTARGET", "-DMOJOSHADER_DEPTH_CLIPPING",
                                "-DSUPPORT_PROFILE_HLSL=0", "-DSUPPORT_PROFILE_ARB1=0", "-DSUPPORT_PROFILE_ARB1_NV=0",
                                "-DSUPPORT_PROFILE_METAL=0", "-DSUPPORT_PROFILE_SPIRV=0", "-DSUPPORT_PROFILE_GLSPIRV=0",
@@ -1374,7 +1471,12 @@ def main():
             raise SystemExit(f"run tools/lift_release.py {args.release} (or --finish) first")
         MODULES = tuple(RELEASE["modules"])
         MODULE_IMAGES = dict(RELEASE["images"])
-        NATIVE_OVERRIDES = tuple(RELEASE["native_overrides"])
+        release_native = list(RELEASE["native_overrides"])
+        if "sims2" in MODULES:
+            release_native.append("sub_A0C3FD0A")
+        if "castaway" in MODULES:
+            release_native.append("sub_00E87FF9")
+        NATIVE_OVERRIDES = tuple(dict.fromkeys(release_native))
         args.no_pgo = True
     # The first location gains ~12% (42-51 fps against 38-45) from the
     # profile, the map's settled phase more; a build without it is an explicit
@@ -1411,6 +1513,9 @@ def main():
         upstream.insert(0, args.release)
     if upstream:
         OUT = ROOT / (("build/arm32-" if args.abi == "arm32" else "build/arm64-") + "-".join(upstream))
+    if CASTAWAY_ONLY:
+        OUT = OUT.with_name(OUT.name + "-castaway")
+        RENDER_GEN = OUT / "gen"
     if explicit_out is not None:
         OUT = explicit_out
         RENDER_GEN = OUT / "gen"
@@ -1426,6 +1531,14 @@ def main():
                                              "-DVOID_PGO_PROFILE_" + sha_file(profile)[:16]]
     os.chdir(ROOT)
     has_castaway = "castaway" in available_modules()
+    if args.abi == "arm32" and os.environ.get("RECOMP_EP9_REBASE", "0") == "1" and not CASTAWAY_ONLY:
+        import ep9_rebase
+        ep9_rebase.install(sys.modules[__name__], args)
+    import share_lifted_build
+    if share_lifted_build.enabled():
+        if has_castaway and not CASTAWAY_ONLY:
+            raise ValueError('Lifted sharing requires separate roots: --no-castaway or --castaway-only')
+        share_lifted_build.module_ready(sys.modules[__name__], args, 'CS' if CASTAWAY_ONLY else 'B')
     if has_castaway and not args.compile_only:
         resolver = [sys.executable, str(ROOT / "tools/lift_castaway_resolver.py"),
                     "--output", str(OUT / "castaway-resolver")]
@@ -1438,8 +1551,7 @@ def main():
     cache_path = OUT / "objects.json"
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
     compiler_sha = sha_file(CLANG)
-    runtime_headers = [ROOT / "android/runtime/recomp_types.h", ROOT / "android/runtime/recomp_sse_ext.h",
-                       ROOT / "android/runtime/arm32_image.h", ROOT / "android/runtime/arm32_image_window.h"]
+    runtime_headers = sorted((ROOT / "android/runtime").glob("*.h"))
     # A module's sources see the runtime and their own headers; the merged
     # dispatch table (last module) sees every module's headers.
     # Chunks declare what they use themselves (tools/liftlib.py), so only the
@@ -1458,6 +1570,8 @@ def main():
     fold_reason = common_functions.disabled_reason(
         release=bool(args.release), pgo_generate=bool(args.pgo_generate),
         lto=bool(args.lto), global_regs=bool(args.global_regs))
+    if share_lifted_build.enabled():
+        fold_reason = "shared-lifted-external-api"
     fold_context = common_functions.generation_context(
         ROOT, compiler_sha, MODULE_IMAGES, NATIVE_OVERRIDES,
         runtime_headers + sorted((ROOT / "android/host").glob("*.h")))
@@ -1487,6 +1601,9 @@ def main():
                 digest += sha_file(ROOT / "android/host/guest_jmp.h")
                 if module == "castaway-x86":
                     digest += sha_file(ROOT / "android/host/sims2_cs_drag.h")
+            if share_lifted_build.enabled() and module in ("sims2-x86", "castaway-x86"):
+                source, share_flags = share_lifted_build.stage_source(args.abi, "CS" if module == "castaway-x86" else "B", source, OUT)
+                extra = [*extra, *share_flags]
             flags = GENERATED_FLAGS + extra
             staged.append({
                 "origin": origin,
@@ -1523,7 +1640,7 @@ def main():
         obj = OUT / "obj/native-generated/sims2_resource_enum.o"
         fp = hashlib.sha256(json.dumps([sha_file(native_enum), module_digest["sims2"], compiler_sha, GENERATED_FLAGS]).encode()).hexdigest()
         jobs.append((native_enum, obj, GENERATED_FLAGS, fp))
-    for name in MOJO_SOURCES:
+    for name in ([] if args.shared_support else MOJO_SOURCES):
         source = ROOT / MOJO_DIR / name
         obj = OUT / "obj/mojoshader" / (source.stem + ".o")
         fp = hashlib.sha256(json.dumps([sha_file(source), header_digest(sorted((ROOT / MOJO_DIR).glob("*.h"))),
@@ -1532,13 +1649,20 @@ def main():
     host_flags = HOST_FLAGS + EMULATED_TLS + (["-DVOID_ANDROID_APP"] if args.shared else [])
     if has_castaway:
         host_flags = host_flags + ["-DVOID_HAS_CASTAWAY"]
+    if CASTAWAY_ONLY:
+        host_flags = host_flags + ["-DVOID_CASTAWAY_ONLY"]
     if args.release:
         host_flags = host_flags + ["-DVOID_RELEASE", "-I" + GENERATED.relative_to(ROOT).as_posix()]
     host_dir = "obj/host-app" if args.shared else "obj/host"
     for source in [] if args.compile_only else host_sources():
+        if source.stem == 'state_storage' and not args.shared_support:
+            continue
         source = castaway_resolver_source(source)
+        if args.shared_support and shader_support.owns(source, sys.modules[__name__]):
+            continue
         obj = OUT / host_dir / (source.stem + ".o")
         flags = host_flags + (["-DVOID_RT_CHECK"] if args.rt_check and source.stem.startswith("d3d9_") else [])
+        flags += shader_support.root_flags(sys.modules[__name__], source, args.shared_support)
         if source.name in ("sims2_window_search.c", "sims2_cs_window.c", "sims2_base_window.c"):
             # Its fused guest frames use the lift's memory and tracing modes.
             flags = [f for f in flags if f != "-DRECOMP_TRACE"] + [
@@ -1558,20 +1682,26 @@ def main():
     # The native renderers and glslang (s2r_glslang.cpp) for their device translations.
     render_flags = host_flags + ["-Iandroid/render", "-I" + MOJO_DIR, "-I" + RENDER_GEN.relative_to(ROOT).as_posix()]
     for source in [] if args.compile_only else sorted(RENDER_DIR.glob("*.c")):
+        if args.shared_support and shader_support.owns(source, sys.modules[__name__]):
+            continue
         obj = OUT / ("obj/render-app" if args.shared else "obj/render") / (source.stem + ".o")
-        inputs = [sha_file(source), host_digest, header_digest(sorted((ROOT / MOJO_DIR).glob("*.h"))), compiler_sha, render_flags]
-        jobs.append((source, obj, render_flags, hashlib.sha256(json.dumps(inputs).encode()).hexdigest()))
+        flags = render_flags + (shader_support.consumer_flags(sys.modules[__name__])
+                                if args.shared_support and source.stem in shader_support.CONSUMERS else [])
+        inputs = [sha_file(source), host_digest, header_digest(sorted((ROOT / MOJO_DIR).glob("*.h"))), compiler_sha, flags]
+        jobs.append((source, obj, flags, hashlib.sha256(json.dumps(inputs).encode()).hexdigest()))
     glslang_build_info()
     cxx_flags = COMMON + EMULATED_TLS + ["-O2", "-std=c++17", "-fno-exceptions", "-fno-rtti", "-DGLSLANG_OSINCLUDE_UNIX",
                           "-I" + str(GLSLANG), "-I" + str(RENDER_GEN)]
     cxx_sha = sha_file(CLANGXX)
     glslang_digest = header_digest([RENDER_GEN / "glslang/build_info.h"])
-    for source in [] if args.compile_only else [RENDER_DIR / "s2r_glslang.cpp"] + [GLSLANG / n for n in GLSLANG_SOURCES]:
+    for source in [] if args.compile_only or args.shared_support else [RENDER_DIR / "s2r_glslang.cpp"] + [GLSLANG / n for n in GLSLANG_SOURCES]:
         rel = source.relative_to(GLSLANG).with_suffix(".o") if source.is_relative_to(GLSLANG) else Path(source.stem + ".o")
         obj = OUT / "obj/glslang" / rel
         flags = cxx_flags + (["-Wall"] if source.parent == RENDER_DIR else ["-w"])
         fp = hashlib.sha256(json.dumps([sha_file(source), glslang_digest, cxx_sha, flags, "c++"]).encode()).hexdigest()
         jobs.append((source, obj, flags, fp))
+    support_library = (shader_support.build_library(sys.modules[__name__], args.abi, args.jobs, args.support_dir)
+                       if args.shared_support else None)
     # Largest first keeps the pool busy at the end.
     jobs.sort(key=lambda j: -j[0].stat().st_size)
     start = time.time()
@@ -1613,9 +1743,13 @@ def main():
         objects = common_functions.build_link_objects(jobs, generated_objects, True, common_object)
     else:
         objects = common_functions.build_link_objects(jobs, [], False, common_object)
+    objects, host_library = shader_support.prepare_host_link(
+        sys.modules[__name__], args.abi, objects, support_library, args.jobs)
+    objects, lifted_link_flags, lifted_record = share_lifted_build.prepare_link(
+        sys.modules[__name__], args.abi, 'CS' if CASTAWAY_ONLY else 'B', objects, OUT, args.jobs)
     response = OUT / "link.rsp"
-    response.write_text("\n".join(o.replace("\\", "/") for o in objects))
-    library = "libsims2.so"
+    response.write_text("\n".join(str(o).replace("\\", "/") for o in objects))
+    library = "libsimscs.so" if CASTAWAY_ONLY else "libsims2.so"
     output = OUT / (library if args.shared else ("sims2-arm32" if args.abi == "arm32" else "sims2-arm64"))
     # clang++ links glslang's C++ runtime statically (libc++ is not a system library).
     page = "4096" if args.abi == "arm32" else "16384"
@@ -1626,6 +1760,8 @@ def main():
             f"-Wl,--threads={args.jobs}",
             f"-Wl,-z,max-page-size={page}", f"-Wl,-z,common-page-size={page}",
             "-Wl,--build-id=sha1", "@" + str(response), "-o", str(output), "-lm", "-lz", "-llog", "-ldl", "-lEGL", "-lGLESv3"]
+    if CASTAWAY_ONLY:
+        link += ["-Wl,-soname,libsimscs.so", "-Wl,-Map=" + str(OUT / "link.map")]
     if args.abi == "arm32":
         link.append("-latomic")
     link += ["-shared", "-landroid", "-lOpenSLES", "-laaudio"] if args.shared else ["-pie", "-landroid"]
@@ -1641,15 +1777,29 @@ def main():
     order = ROOT / "build/pgo/order.txt"
     if order.is_file() and not args.pgo_generate:
         link += ["-Wl,--symbol-ordering-file=" + order.as_posix(), "-Wl,--no-warn-symbol-ordering"]
+    if support_library is not None:
+        link += shader_support.link_flags(support_library, host_library)
+        shader_support.check_disk(OUT)
+    link += lifted_link_flags
     start = time.time()
     result = subprocess.run(link, cwd=ROOT, capture_output=True, text=True)
     if result.returncode:
+        (OUT / "link-errors.log").write_text(result.stderr, encoding="utf-8")
         print(result.stderr[-6000:])
         sys.exit(1)
     headers = subprocess.run([str(TOOLCHAIN / "bin/llvm-readelf.exe"), "-lW", str(output)], capture_output=True, text=True).stdout
     if any(line.split()[:1] == ["TLS"] for line in headers.splitlines()):
         print(f"{output} has a PT_TLS segment: Android before 10 cannot load it (compile the object with -femulated-tls)")
         sys.exit(1)
+    if support_library is not None:
+        shader_support.receipt(sys.modules[__name__], output, support_library, host_library)
+    if getattr(sys.modules[__name__], "_EP9_REBASE_INSTALLED", False):
+        ep9_rebase.linked(output)
+    share_lifted_build.linked(output, lifted_record)
+    if args.shared and RELEASE is None:
+        receipt = {"format": 1, "edition": "castaway" if CASTAWAY_ONLY else "legacy" if not has_castaway else "combined",
+                   "abi": args.abi, "modules": available_modules(), "sha256": sha_file(output)}
+        output.with_name(output.name + ".edition.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(f"linked {output} ({output.stat().st_size / 1e6:.1f} MB) in {time.time() - start:.0f}s")
 
 

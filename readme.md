@@ -401,6 +401,23 @@ allocator implementation used by this port; ASTC library sources are under
 
 See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) before distributing artifacts.
 
+### Local analysis files
+
+The lifter reads the function and switch lists in `research/ida/`. Git holds only the files that cannot
+be recreated exactly (Castaway Stories and `Sims2EP9`); the rest of `research/` is local.
+With the original executables in `original/` and IDA (idalib, `import idapro`) installed:
+
+```powershell
+python -X utf8 tools/prepare_research.py          # export the missing files from IDA
+python -X utf8 tools/prepare_research.py --check
+python -X utf8 tools/prepare_research.py --pack research-backup.zip
+python -X utf8 tools/prepare_research.py --restore research-backup.zip
+```
+
+`SimsCS.resolver.json` (Castaway Stories) is an accumulated trace and control-flow graph, not an IDA
+export: keep the tracked copy or restore it from a pack. A pack also restores the exact inputs of an earlier build; a new
+analysis can find a different set of functions.
+
 ## Generate and build
 
 Run from the repository root:

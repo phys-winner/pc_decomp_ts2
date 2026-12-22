@@ -12,6 +12,7 @@ import android.graphics.drawable.StateListDrawable;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -33,6 +34,8 @@ final class WorldTargetMenu extends FrameLayout {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path lead = new Path();
     private boolean confirmPressed;
+    private final long liveCreatedAt;
+    private boolean staleTouchStream;
 
     WorldTargetMenu(Context context, int width, int height, Rect safeArea, long gameSize,
             GameActivity.WorldTarget[] targets, BooleanSupplier current,
@@ -43,10 +46,11 @@ final class WorldTargetMenu extends FrameLayout {
         setFocusable(false);
         setWillNotDraw(false);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        setAccessibilityPaneTitle(GameActivity.text(R.string.choose_target));
+        setAccessibilityPaneTitle(GameInput.text(R.string.choose_target));
         paint.setStrokeCap(Paint.Cap.ROUND);
         paint.setStrokeJoin(Paint.Join.ROUND);
 
+        // Preserve terrain last, including a chooser opened for one untested object.
         Arrays.sort(targets, Comparator.comparingInt((GameActivity.WorldTarget target) -> target.key == -1 ? 1 : 0)
                 .thenComparingInt(target -> target.anchorY).thenComparingInt(target -> target.anchorX));
         rows = new Button[targets.length];
@@ -67,9 +71,9 @@ final class WorldTargetMenu extends FrameLayout {
             rightmost = Math.max(rightmost, targetX[i]);
             topmost = Math.min(topmost, targetY[i]);
             bottommost = Math.max(bottommost, targetY[i]);
-            String label = target.key == -1 ? GameActivity.text(R.string.target_ground)
+            String label = target.key == -1 ? GameInput.text(R.string.target_ground)
                     : new String(target.name, StandardCharsets.UTF_8);
-            if (label.trim().isEmpty()) label = GameActivity.text(R.string.target_object, i + 1);
+            if (label.trim().isEmpty()) label = GameInput.text(R.string.target_object, i + 1);
             Button row = new Button(context);
             row.setText(label);
             row.setAllCaps(false);
@@ -129,6 +133,20 @@ final class WorldTargetMenu extends FrameLayout {
         column.setOnScrollChangeListener((v, sx, sy, oldX, oldY) -> invalidate());
         column.addView(items);
         addView(column, layout);
+        liveCreatedAt=TouchLayer.liveTargetChooserCreated();
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event){
+        int action=event.getActionMasked();
+        if(action==MotionEvent.ACTION_DOWN){
+            staleTouchStream=event.getEventTime()<liveCreatedAt;
+            if(staleTouchStream)TouchLayer.logStaleTargetTap();
+        }
+        if(staleTouchStream){
+            if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)staleTouchStream=false;
+            return true;
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     boolean isCurrent() { return current.getAsBoolean(); }

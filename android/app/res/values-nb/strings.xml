@@ -3,7 +3,7 @@
   <string name="rotate">Roter</string>
   <string name="place">Plasser</string>
   <string name="cancel">Avbryt</string>
-  <string name="loading">Laster The Sims 2…</string>
+  <string name="loading">Laster %1$s…</string>
   <string name="scale_busy">Spillet er opptatt. Skaleringen ble ikke endret; velg den på nytt.</string>
   <string name="interface_settings">Innstillinger for Android-versjonen</string>
   <string name="close">Lukk</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">Denne filen er ikke en gyldig Sims2Pack.</string>
   <string name="s2pack_no_siblings">Fant ingen andre Sims2Pack-filer.</string>
   <string name="s2pack_no_selected">Ingen pakker er valgt.</string>
+  <string name="verbose_logging">Detaljert spillogg (krever omstart)</string>
+  <string name="single_core">Bruk én CPU-kjerne (krever omstart)</string>
+    <string name="camera_sensitivity">Berøringskameraets følsomhet: %1$d%%</string>
+    <string name="camera_inertia">Berøringskameraets treghet: %1$d%%</string>
+    <string name="camera_inertia_summary">Kameraet fortsetter bevegelsen kort når fingrene løftes. Ved 0%% stopper det straks.</string>
 </resources>

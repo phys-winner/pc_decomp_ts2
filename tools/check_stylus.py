@@ -439,6 +439,8 @@ def main():
     start = layer.index("void releaseAll(){")
     end = layer.index("\n    }", start) + len("\n    }")
     sources = dict(STUBS)
+    from input_test_bridge import recording_bridge
+    sources['org/sims2/port/GameInput.java']=recording_bridge((ROOT/'android/app/src/org/sims2/port/StylusInput.java').read_text(encoding='utf-8'))
     sources["org/sims2/port/TouchLayer.java"] = sources["org/sims2/port/TouchLayer.java"].replace(
         "void releaseAll(){if(cancelStylus!=null)cancelStylus.run();releaseFingerInput();}", layer[start:end])
     # Exercise the actual edition guard, so the Castaway regression cannot pass on a stub-only policy.

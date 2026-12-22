@@ -8,6 +8,7 @@
 #include <glslang/Public/ShaderLang.h>
 #include <SPIRV/GlslangToSpv.h>
 #include <cstdint>
+#include "s2_support.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -137,7 +138,7 @@ static void copy_log(char *log, size_t cap, const char *a, const char *b)
     std::snprintf(log, cap, "%s%s", a ? a : "", b ? b : "");
 }
 
-extern "C" int s2r_glslang_compile(int pixel, const char *source, uint32_t **words, uint32_t *count, char *log, size_t log_cap)
+extern "C" S2_SHADER_API int s2r_glslang_compile(int pixel, const char *source, uint32_t **words, uint32_t *count, char *log, size_t log_cap)
 {
     static bool ready = glslang::InitializeProcess();
     if (!ready) { copy_log(log, log_cap, "glslang did not initialise", nullptr); return 0; }

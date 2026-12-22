@@ -41,6 +41,9 @@ static char diagnostic[512];
 #define D3DPOOL_DEFAULT 0u
 #define d3d_dirty_field(d,f) ((void)(d))
 static int s2_is_castaway(void) { return castaway; }
+static int s2_is_isolated_stories(void) { return 0; }
+static void (*s2_stories_input_backbuffer)(uint32_t,uint32_t);
+static uint32_t void_window_main(void) { return 7; }
 static void void_log(const char *fmt, ...) {
     if (!strstr(fmt, "requested=")) return;
     va_list ap; va_start(ap,fmt); vsnprintf(diagnostic,sizeof diagnostic,fmt,ap); va_end(ap);

@@ -12,6 +12,7 @@ PRELUDE = r'''
 #include <stdio.h>
 static uint32_t memory[16384];
 #define MEM32(p) memory[(p)/4]
+#define GPTR(p) ((unsigned char*)memory+(uint32_t)(p))
 enum { S2_TOUCH_MODAL=1,S2_TOUCH_OPTIONS=2,S2_TOUCH_LOT_INFO=32 };
 static uint32_t scene_window=0x1800;
 static unsigned ui_target_logs, fixture_context=128, fixture_epoch=1;
@@ -23,6 +24,8 @@ static unsigned s2_touch_context(void){return fixture_context;}
 static unsigned s2_touch_layout_epoch(void){return fixture_epoch;}
 static uint32_t s2_touch_owner_manager(void){return 0x800;}
 static double s2_ui_factor(void){return fixture_factor;}
+static void void_input_screen_size(int *w,int *h){*w=(int)(2400*fixture_factor);*h=(int)(1080*fixture_factor);}
+static uint32_t touch_open_pie(uint32_t manager,uint32_t root){(void)manager;(void)root;return 0;}
 static const char *touch_type(uint32_t w){return MEM32(w)==0xA0E53EECu?".?AVcGZWinBtn@@":"";}
 static unsigned touch_widget(uint32_t w){(void)w;return 0;}
 static uint32_t touch_pie_owner(uint32_t w){(void)w;return 0;}
@@ -116,4 +119,8 @@ if __name__ == '__main__':
     source=Path(__file__).resolve().parents[1].joinpath('android/host/sims2_touch.c').read_text(encoding='utf-8')
     actual='\n'.join(function(source,name) for name in (
         'static int touch_ui_button(', 'static int touch_overlay_widget(', 'static uint32_t touch_pick_under_overlay(', 'static uint32_t touch_input_pick(', 'static uint32_t touch_ui_target('))
-    compile_probe('touch-pause',PRELUDE+actual+CHECK,{})
+    root=Path(__file__).resolve().parents[1]
+    ui=(root/'android/host/ui_targets.h').read_text(encoding='utf-8')+'\n'+(root/'android/host/ui_targets.c').read_text(encoding='utf-8')
+    ui='\n'.join(line for line in ui.splitlines() if not line.startswith('#include "'))
+    helpers=source[source.index('struct touch_ui_scope {'):source.index('static uint32_t touch_ui_target(')]
+    compile_probe('touch-pause',PRELUDE+ui+'static int touch_ui_button(uint32_t);\n'+helpers+actual+CHECK,{})

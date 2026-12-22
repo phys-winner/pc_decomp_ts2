@@ -9,6 +9,7 @@
   "ida_catalog": "research/ida/SimsCS.ida.json",
   "ida_switches": "research/ida/SimsCS.switches.json",
   "resolver_graph": "research/ida/SimsCS.resolver.json",
+  "resolver_supplement": "config/SimsCS.resolver-extra.json",
   "resolver_native_entries": [
     "0x00507A0D",
     "0x0052F975"

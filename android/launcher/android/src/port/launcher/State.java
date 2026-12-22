@@ -34,14 +34,23 @@ final class State {
     static Properties read(Context context, String name) { return read(folder(context), name); }
 
     static Properties read(File dir, String name) {
+        try { return load(dir, name); }
+        catch (IOException e) {
+            Work.warn("state " + name + ": " + e, e);
+            return new Properties();
+        }
+    }
+
+    /** A missing store is new; an unreadable existing store must never be replaced by defaults. */
+    private static Properties load(File dir, String name) throws IOException {
         Properties values = new Properties();
         File file = new File(dir, name + ".properties");
-        if (file.isFile()) {
-            try (FileInputStream in = new FileInputStream(file)) {
-                values.load(in);
-            } catch (IOException | IllegalArgumentException e) {
-                Work.warn("state " + name + ": " + e, e);
-            }
+        if (!file.exists()) return values;
+        if (!file.isFile()) throw new IOException("state is not a file: " + name);
+        try (FileInputStream in = new FileInputStream(file)) {
+            values.load(in);
+        } catch (IllegalArgumentException e) {
+            throw new IOException("invalid state: " + name, e);
         }
         return values;
     }
@@ -52,7 +61,7 @@ final class State {
     static synchronized boolean update(File dir, String name, Change change) {
         try (RandomAccessFile lockFile = new RandomAccessFile(new File(dir, name + ".lock"), "rw");
              FileLock lock = lockFile.getChannel().lock()) {
-            Properties values = read(dir, name);
+            Properties values = load(dir, name);
             change.apply(values);
             File part = new File(dir, name + ".tmp"), file = new File(dir, name + ".properties");
             try (FileOutputStream out = new FileOutputStream(part)) {

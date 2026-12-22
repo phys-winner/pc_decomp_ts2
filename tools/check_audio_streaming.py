@@ -487,6 +487,8 @@ static uint32_t void_call_guest(uint32_t va, int nargs, const uint32_t *args, in
 def snd_harness(body, castaway=False):
     source = (ROOT / "android/host/sims2_audio.c").read_text(encoding="utf8")
     source = "\n".join(line for line in source.split("\n") if line.strip() != '#include "host.h"')
+    # This harness exercises the B/CS driver; LS retains its original kernel.
+    source = 'static int s2_is_lifestories(void) { return 0; }\n' + source
     if not castaway:
         return SND_ENV + source + body
     addresses = {int(a, 16): int(b, 16) for a, b in re.findall(r'SND_ADDRESS\((0x[0-9A-F]+)u, (0x[0-9A-F]+)u\)', source)}

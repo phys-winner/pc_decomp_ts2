@@ -59,7 +59,7 @@ static const uint32_t M=0x11000,R=0x12000,W=0x13000,MOD=0x14000,FONT=0x24000;
 static unsigned type;
 static struct cs_modal_scope modal;
 static uint32_t void_call_guest_this(uint32_t va,uint32_t self,int n,const uint32_t *args){
- const struct cs_editor_api *a=&cs_editors[type];
+ const s2_editor_api *a=&cs_editors[type];
  if(atomic_load(&pick_lock))atomic_store(&bad,1);
  g_ecx=self;g_eax=0xA1;
  if(va==CS_MOUSE_PICK){if(self!=R||n!=2||args[0]!=700||args[1]!=500)atomic_store(&bad,2);return hit;}
@@ -101,12 +101,12 @@ API void prepare(void *clock,unsigned t,int native_modal){
  MEM32(M)=CS_MANAGER_VT;MEM32(M+4)=CS_MANAGER_INIT_VT;MEM8(M+0x2c)=1;MEM32(M+0x40)=R;
  MEM32(R)=CS_ROOT_VT;MEM32(R+4)=M;MEM32(R+0x54)=0x23000;MEM32(0x23000)=0x23010;MEM32(R+0xD8)=3;
  MEM32(CS_ROOT_VT+0x2C)=0x005B335C;MEM32(CS_ROOT_VT+0xC0)=CS_MOUSE_PICK;
- const struct cs_editor_api *a=&cs_editors[type];
+ const s2_editor_api *a=&cs_editors[type];
  MEM32(W)=a->primary;MEM32(W+4)=M;MEM32(W+0x58)=R;MEM32(W+0xD8)=0x8003;MEM32(W+0xE8)=a->secondary;
  MEM32(a->primary)=a->qi;MEM32(a->primary+4)=CS_TEXT_ADDREF;MEM32(a->primary+8)=CS_TEXT_RELEASE;
  MEM32(a->primary+0x2C)=0x005B335C;
- if(type){MEM32(W+0x100)=CS_TEXT_STRING;MEM32(W+0x118)=FONT;MEM8(W+0x149)=1;
-   MEM32(CS_TEXT_STRING+0x18)=a->get;MEM32(CS_TEXT_STRING+0x1C)=a->length;MEM32(a->secondary+0x58)=a->set;}
+ if(type){MEM32(W+0x100)=cs_text.string;MEM32(W+0x118)=FONT;MEM8(W+0x149)=1;
+   MEM32(cs_text.string+0x18)=a->get;MEM32(cs_text.string+0x1C)=a->length;MEM32(a->secondary+0x58)=a->set;}
  else{MEM8(W+0x138)=1;MEM32(a->secondary+0xC0)=a->get;MEM32(a->secondary+0xC4)=a->length;MEM32(a->secondary+0xCC)=a->set;}
  if(native_modal){modal=(struct cs_modal_scope){0,MOD,1};cs_touch.modal=&modal;context=S2_TOUCH_MODAL;
    MEM32(M+0x38)=MOD;MEM32(M+0x17C)=1;MEM32(W+0x58)=MOD;
@@ -170,8 +170,14 @@ def compile_fixture():
     cs_scope = touch[touch.index('static int cs_text_scope_locked('):touch.index('/* Original packet preflight.')]
     command = function(touch, 'int s2_touch_ui_command(')
     command = command[:command.index('#endif\n    float delta')]+'#endif\n    return 0;\n}\n'
+    import re
+    binding_source=(ROOT/'android/host/controls_binding.c').read_text(encoding='utf-8')
+    cs_table=re.search(r'static const s2_text_binding cs_text=.*?;',binding_source).group(0)
+    editor_header=strip((ROOT/'android/host/stories_text.h').read_text(encoding='utf-8'))
+    editor_core=strip((ROOT/'android/host/stories_text.c').read_text(encoding='utf-8'))
+    editor_binding=editor_header+'\n'+cs_table+'\n'+'typedef struct {const s2_text_binding *text;} s2_control_binding;\nstatic const s2_control_binding editor_controls={&cs_text};\nstatic const s2_control_binding *s2_controls_binding(void){return &editor_controls;}\n'
     text = strip((ROOT/'android/host/sims2_text.c').read_text())
-    source.write_text(front+STUBS+states+constants+text+'\n'+command+parts+cs_scope+GUEST)
+    source.write_text(front+STUBS+states+constants+editor_binding+editor_core+text+'\n'+command+parts+cs_scope+GUEST)
     obj, dll = source.with_suffix('.obj'), source.with_suffix('.dll')
     run([B.CLANG, '--target=x86_64-pc-windows-msvc', '-O2', '-std=c11', '-fno-builtin',
          '-fno-stack-protector', '-mno-stack-arg-probe', '-I'+str(ROOT/'android/host'), '-c', source, '-o', obj])

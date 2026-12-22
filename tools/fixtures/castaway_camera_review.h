@@ -7,6 +7,9 @@ static uint32_t current_service = SERVICE, service_view = VIEW, selected_overrid
 static unsigned setters, bases, rotations, view_gets, selects, suppressions;
 static void (*in_basis)(void), (*in_setter)(void);
 static uint32_t last_setter;
+#ifdef FIXTURE_GRANT
+static void camera_start_cinematic(void){MEM32(VIEW+0xC)=1;}
+#endif
 
 static int camera_dispatch(uint32_t address)
 {
@@ -297,6 +300,10 @@ static void camera_tests(void)
     assert(camera_pick() == 2 && camera_queue(.1f, 0, .2f, .5f, 0, NULL));
     in_setter = s2_touch_cs_invalidate; process(marker); in_setter = NULL;
     near_field(0xC0, .4f); near_field(0x68, 40); /* no host writes after setter invalidates */
+    assert(camera_pick() == 2 && camera_queue(.1f, 0, .2f, .5f, 0, NULL));
+    in_setter = camera_start_cinematic; process(marker); in_setter = NULL;
+    near_field(0xC0, .4f); near_field(0x68, 40); /* native cinematic can start inside the original setter */
+    MEM32(VIEW + 0xC) = 0;
     assert(camera_pick() == 2 && camera_queue(0, 0, .2f, 0, 0, NULL));
     s2_cs_camera_review_scope(0, 0, 0); no_apply(marker); assert(!camera_pick());
     camera_layout(0, 2);

@@ -13,6 +13,7 @@
 #include "readcache.h"
 #include "zip_files.h"
 #include "sims2_extender.h"
+#include "save_signal.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -135,7 +136,7 @@ int void_files_init(const char *game, const char *data)
         snprintf(path, sizeof path, "%s/drive_c/%s", data, root_dirs[i]);
         mkdirs(path);
     }
-    if (s2_is_castaway()) {
+    if (s2_is_stories()) {
         char parent[1200];
         snprintf(parent, sizeof parent, "%s/drive_c/Games/The Sims 2", data);
         mkdirs(parent);
@@ -184,6 +185,62 @@ static int original_game_object(const char *path)
     return !lstat(path, &st) || s2_zip_find(path) != NULL;
 }
 
+/* A full stock Materials overlay must not replace a player's edited package.
+ * Hidden APK-owned source bytes provide an exact, collision-free comparison.
+ * Downloads packages still override these ordinary TSData resources in-game. */
+/* A game file by its original names, before the guest machine runs. */
+static int early_game_path(char *path, size_t size, const char *const *parts, unsigned count)
+{
+    snprintf(path, size, "%s", game_root);
+    for (unsigned i = 0; i < count; ++i) {
+        char component[256]; snprintf(component, sizeof component, "%s", parts[i]);
+        DIR *directory = opendir(path);
+        if (directory) {
+            struct dirent *entry;
+            while ((entry = readdir(directory))) if (!strcasecmp(entry->d_name, parts[i])) {
+                snprintf(component, sizeof component, "%s", entry->d_name); break;
+            }
+            closedir(directory);
+        }
+        size_t used = strlen(path);
+        if (snprintf(path + used, size - used, "/%s", component) >= (int)(size - used)) return 0;
+    }
+    return 1;
+}
+
+static int shadow_overlay_matches(const char *host)
+{
+    const char *name = strrchr(host, '/');
+    if (!name || strcasecmp(name + 1, "Materials.package")) return 1;
+    char guard[1200], path[1200];
+    snprintf(guard, sizeof guard, "%.*s/.Materials.package.source", (int)(name - host), host);
+    FILE *saved = fopen(guard, "rb");
+    if (!saved) return errno == ENOENT;
+    static const char *const parts[] = { "TSData", "Res", "Materials", "Materials.package" };
+    int ok = 0;
+    FILE *original = NULL;
+    if (!early_game_path(path, sizeof path, parts, 4)) goto done;
+    original = fopen(path, "rb");
+    const zm_entry *zip = original ? NULL : s2_zip_find(path);
+    if (!original && !zip) goto done;
+    unsigned char expected[16384], actual[16384];
+    uint64_t at = 0;
+    size_t count;
+    while ((count = fread(expected, 1, sizeof expected, saved)) != 0) {
+        if (original) {
+            if (fread(actual, 1, count, original) != count) goto done;
+        } else if (s2_zip_read(zip, actual, count, at) != (long long)count) goto done;
+        if (memcmp(expected, actual, count)) goto done;
+        at += count;
+    }
+    ok = at && !ferror(saved) && (original ? fgetc(original) == EOF && !ferror(original) : at == zip->size);
+done:
+    if (original) fclose(original);
+    fclose(saved);
+    if (!ok) void_log("[shadow-overlay] keeping edited, missing or unsupported original Materials.package");
+    return ok;
+}
+
 static void scan_overlay(const char *host_dir, const char *win_dir)
 {
     DIR *d = opendir(host_dir);
@@ -199,6 +256,7 @@ static void scan_overlay(const char *host_dir, const char *win_dir)
         if (S_ISDIR(st.st_mode)) {
             scan_overlay(host, win);
         } else if (overlay_count < (int)(sizeof overlays / sizeof overlays[0])) {
+            if (!shadow_overlay_matches(host)) continue;
             snprintf(overlays[overlay_count].win, sizeof overlays[0].win, "%s", win);
             snprintf(overlays[overlay_count].host, sizeof overlays[0].host, "%s", host);
             ++overlay_count;
@@ -208,8 +266,66 @@ static void scan_overlay(const char *host_dir, const char *win_dir)
     closedir(d);
 }
 
+/* Pet Stories and Life Stories read the player's own globalProps.xml. Give them
+ * the camera defaults which tools/build_overlay.py (patch_camera_defaults) puts
+ * into the Legacy and Castaway overlays: no edge scrolling, and no idle drift
+ * camera, which pulled the neighbourhood view back about 2 s after a swipe. */
+static int stories_camera_off(char *text, const char *key)
+{
+    char name[64];
+    snprintf(name, sizeof name, "key=\"%s\"", key);
+    char *at = strstr(text, name), *value = at ? strchr(at, '>') : NULL;
+    if (!value || strstr(at + 1, name)) return 0;
+    value += 1 + strspn(value + 1, " \t\r\n");
+    if (!strncmp(value, "false<", 6)) return 1;
+    if (strncmp(value, "true<", 5)) return 0;
+    memmove(value + 5, value + 4, strlen(value + 4) + 1);
+    memcpy(value, "false", 5);
+    return 1;
+}
+
+static void stories_camera_defaults(void)
+{
+    static const char *const folders[] = {"Config", "CSConfig"};
+    for (unsigned i = 0; i < sizeof folders / sizeof *folders; ++i) {
+        char win[600], host[1100], part[1110];
+        snprintf(win, sizeof win, "%s\\TSData\\Res\\%s\\globalProps.xml", s2_game_root(), folders[i]);
+        if (void_overlay_path(win) || overlay_count >= (int)(sizeof overlays / sizeof *overlays)) continue;
+        size_t size = 0;
+        const char *const parts[] = {"TSData", "Res", folders[i], "globalProps.xml"};
+        uint8_t *data = early_game_path(host, sizeof host, parts, 4) ? s2_read_file(host, &size) : NULL;
+        /* Two values may each grow by one byte. */
+        char *text = data && size && size < 1u << 20 ? malloc(size + 3) : NULL;
+        if (text) { memcpy(text, data, size); text[size] = 0; }
+        free(data);
+        int ok = text && strlen(text) == size && stories_camera_off(text, "edgeScrolling") &&
+            stories_camera_off(text, "CameraDriftCamEnabled");
+        if (ok) {
+            snprintf(host, sizeof host, "%s/port-%s-globalProps.xml", data_root, folders[i]);
+            snprintf(part, sizeof part, "%s.part", host);
+            FILE *f = fopen(part, "wb");
+            size = strlen(text);
+            ok = f && fwrite(text, 1, size, f) == size;
+            if (f && fclose(f)) ok = 0;
+            ok = ok && !rename(part, host);
+        }
+        free(text);
+        if (ok) {
+            snprintf(overlays[overlay_count].win, sizeof overlays[0].win, "%s", win);
+            snprintf(overlays[overlay_count].host, sizeof overlays[0].host, "%s", host);
+            ++overlay_count;
+        }
+        void_log("[void] camera defaults %s: %s", win, ok ? "edge scrolling and drift camera off" : "unchanged");
+    }
+}
+
 void void_files_overlay(const char *dir)
 {
+    if (s2_is_isolated_stories()) {
+        scan_overlay(dir, s2_game_root());
+        stories_camera_defaults();
+        return;
+    }
     scan_overlay(dir, "C:\\Games\\The Sims 2 Legacy");
     if (s2_is_castaway()) {
         char castaway[1200];
@@ -486,6 +602,10 @@ typedef struct package_path {
     dev_t dev;
     ino_t ino;
     int created, created_fd, checked, denied, unusable;
+    struct stat checked_stat; /* cache key: path, inode, size and nanosecond mtime */
+    uint64_t mutation; /* guest-machine protected; invalidates probes that released it */
+    int damaged_candidate;
+    unsigned char damaged_magic[4];
     int probe_fd, probe_slot;
     unsigned char *prefix;
     size_t prefix_size;
@@ -545,6 +665,253 @@ static int downloads_package(const char *path)
     return relative && !strncasecmp(relative, "Downloads/", 10);
 }
 
+
+/* Only rejected Downloads probes enter here. The worker owns all report I/O;
+ * neither enumeration nor the render/guest threads open a package again. */
+#define DAMAGED_PACKAGE_LIMIT 200
+typedef struct {
+    char *relative, *path;
+    off_t size;
+    struct stat identity;
+} damaged_package;
+static damaged_package damaged_packages[DAMAGED_PACKAGE_LIMIT];
+static unsigned damaged_count;
+static int damaged_dirty, damaged_worker_started;
+static pthread_mutex_t damaged_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t damaged_changed = PTHREAD_COND_INITIALIZER;
+
+/* Metadata is sampled on the descriptor before and after the existing read.
+ * Do not turn a copy in progress into a permanent damaged-file diagnosis. */
+static int package_metadata_equal(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+        a->st_size == b->st_size && a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+        a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+}
+
+static int damaged_probe_candidate(const struct stat *before, const struct stat *after,
+    const struct stat *current, const unsigned char *header, ssize_t got, size_t probe_size)
+{
+    off_t expected = before->st_size < (off_t)probe_size ? before->st_size : (off_t)probe_size;
+    return got >= 4 && got >= expected && memcmp(header, "DBPF", 4) &&
+        package_metadata_equal(before, after) && package_metadata_equal(after, current);
+}
+
+static int damaged_metadata_old(const struct stat *st)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return now.tv_sec > st->st_mtim.tv_sec + 10 ||
+        (now.tv_sec == st->st_mtim.tv_sec + 10 && now.tv_nsec >= st->st_mtim.tv_nsec);
+}
+
+static unsigned damaged_retry_delay(unsigned delay, int success)
+{
+    return success ? 1 : delay >= 150 ? 300 : delay * 2;
+}
+
+static int damaged_compare(const void *a, const void *b)
+{
+    return strcmp(((const damaged_package *)a)->relative, ((const damaged_package *)b)->relative);
+}
+
+/* Only the report worker calls this: source checks never add path I/O to
+ * valid-package opens. Recheck even unchanged metadata to catch a repaired
+ * header whose size/mtime were restored by the copying tool. */
+enum { DAMAGED_INCONCLUSIVE = -1, DAMAGED_REPAIRED = 0, DAMAGED_CONFIRMED = 1 };
+
+static int damaged_entry_current(const damaged_package *entry)
+{
+    int fd = open(entry->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? DAMAGED_REPAIRED : DAMAGED_INCONCLUSIVE;
+    struct stat before, after, named;
+    unsigned char magic[4];
+    int verdict = DAMAGED_INCONCLUSIVE;
+    if (fstat(fd, &before)) {
+        if (errno == ENOENT) verdict = DAMAGED_REPAIRED;
+        goto done;
+    }
+    if (!S_ISREG(before.st_mode) || !package_metadata_equal(&before, &entry->identity)) {
+        verdict = DAMAGED_REPAIRED; goto done;
+    }
+    if (!damaged_metadata_old(&before)) goto done;
+    ssize_t got = pread(fd, magic, sizeof magic, 0);
+    /* EINTR and every other inconclusive read are retried by the bounded worker backoff. */
+    if (got < 0) {
+        if (errno == ENOENT) verdict = DAMAGED_REPAIRED;
+        goto done;
+    }
+    if (got != sizeof magic) goto done;
+    if (!memcmp(magic, "DBPF", 4)) { verdict = DAMAGED_REPAIRED; goto done; }
+    if (fstat(fd, &after)) {
+        if (errno == ENOENT) verdict = DAMAGED_REPAIRED;
+        goto done;
+    }
+    if (!package_metadata_equal(&before, &after)) { verdict = DAMAGED_REPAIRED; goto done; }
+    if (stat(entry->path, &named)) {
+        if (errno == ENOENT) verdict = DAMAGED_REPAIRED;
+        goto done;
+    }
+    verdict = package_metadata_equal(&after, &named) ? DAMAGED_CONFIRMED : DAMAGED_REPAIRED;
+done:
+    close(fd);
+    return verdict;
+}
+
+static void damaged_discard_snapshot(const damaged_package *entry)
+{
+    pthread_mutex_lock(&damaged_lock);
+    for (unsigned i = 0; i < damaged_count; ++i) {
+        if (strcmp(damaged_packages[i].path, entry->path) ||
+                !package_metadata_equal(&damaged_packages[i].identity, &entry->identity)) continue;
+        /* A newer finding for this path must survive an older snapshot's removal. */
+        free(damaged_packages[i].relative);
+        free(damaged_packages[i].path);
+        damaged_packages[i] = damaged_packages[--damaged_count];
+        break;
+    }
+    pthread_mutex_unlock(&damaged_lock);
+}
+
+static void *damaged_report_worker(void *unused)
+{
+    (void)unused;
+    unsigned retry_delay = 1;
+    for (;;) {
+        damaged_package snapshot[DAMAGED_PACKAGE_LIMIT];
+        pthread_mutex_lock(&damaged_lock);
+        while (!damaged_dirty) pthread_cond_wait(&damaged_changed, &damaged_lock);
+        /* Coalesce findings; never publish more than once per second. */
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += retry_delay;
+        while (pthread_cond_timedwait(&damaged_changed, &damaged_lock, &deadline) != ETIMEDOUT) {}
+        unsigned count = damaged_count;
+        for (unsigned i = 0; i < count; ++i) {
+            snapshot[i] = damaged_packages[i];
+            snapshot[i].relative = strdup(damaged_packages[i].relative);
+            snapshot[i].path = strdup(damaged_packages[i].path);
+            /* Escape record separators only in the report, preserving dedupe identity. */
+            if (snapshot[i].relative)
+                for (char *c = snapshot[i].relative; *c; ++c)
+                    if (*c == '\t' || *c == '\n' || *c == '\r') *c = ' ';
+        }
+        damaged_dirty = 0;
+        pthread_mutex_unlock(&damaged_lock);
+
+        char destination[2048], temporary[2048];
+        snprintf(destination, sizeof destination, "%s/damaged-packages.txt", data_root);
+        snprintf(temporary, sizeof temporary, "%s/damaged-packages.txt.tmp", data_root);
+        int ok = 1;
+        for (unsigned i = 0; i < count; ++i) if (!snapshot[i].relative || !snapshot[i].path) ok = 0;
+        if (ok) {
+            unsigned kept = 0;
+            for (unsigned i = 0; i < count; ++i) {
+                int verdict = damaged_entry_current(&snapshot[i]);
+                if (verdict == DAMAGED_INCONCLUSIVE) {
+                    /* Keep the live entry and retry the complete set; do not publish uncertainty. */
+                    ok = 0;
+                    snapshot[kept++] = snapshot[i];
+                } else if (verdict == DAMAGED_CONFIRMED) snapshot[kept++] = snapshot[i];
+                else {
+                    damaged_discard_snapshot(&snapshot[i]);
+                    free(snapshot[i].relative);
+                    free(snapshot[i].path);
+                }
+            }
+            count = kept;
+        }
+        if (ok) qsort(snapshot, count, sizeof *snapshot, damaged_compare);
+        /* Retraction of the final entry removes the report rather than publishing an empty list. */
+        if (!count) ok = !unlink(destination) || errno == ENOENT;
+        FILE *report = ok && count ? fopen(temporary, "wb") : NULL;
+        if (count && !report) ok = 0;
+        if (report) {
+            for (unsigned i = 0; i < count; ++i)
+                if (fprintf(report, "%s\t%lld\n", snapshot[i].relative, (long long)snapshot[i].size) < 0) ok = 0;
+            if (fclose(report)) ok = 0;
+            if (ok && rename(temporary, destination)) ok = 0;
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            free(snapshot[i].relative);
+            free(snapshot[i].path);
+        }
+        retry_delay = damaged_retry_delay(retry_delay, ok);
+        if (!ok) {
+            pthread_mutex_lock(&damaged_lock);
+            damaged_dirty = 1;
+            pthread_mutex_unlock(&damaged_lock);
+        }
+    }
+    return NULL;
+}
+
+static void damaged_package_remove(const char *path)
+{
+    const char *relative = profile_package(path);
+    if (!relative || strncasecmp(relative, "Downloads/", 10)) return;
+    relative += 10;
+    pthread_mutex_lock(&damaged_lock);
+    for (unsigned i = 0; i < damaged_count; ++i) {
+        if (strcmp(damaged_packages[i].relative, relative)) continue;
+        free(damaged_packages[i].relative);
+        free(damaged_packages[i].path);
+        damaged_packages[i] = damaged_packages[--damaged_count];
+        damaged_dirty = 1;
+        pthread_cond_signal(&damaged_changed);
+        break;
+    }
+    pthread_mutex_unlock(&damaged_lock);
+}
+
+static void damaged_package_record(const char *path, off_t size, const unsigned char *header, ssize_t got,
+    const struct stat *identity)
+{
+    if (got < 4 || !memcmp(header, "DBPF", 4)) return;
+    const char *relative = profile_package(path);
+    if (!relative || strncasecmp(relative, "Downloads/", 10)) return;
+    relative += 10;
+    pthread_mutex_lock(&damaged_lock);
+    unsigned i;
+    for (i = 0; i < damaged_count; ++i)
+        if (!strcmp(damaged_packages[i].relative, relative)) break;
+    if (i == damaged_count) {
+        if (damaged_count == DAMAGED_PACKAGE_LIMIT) { pthread_mutex_unlock(&damaged_lock); return; }
+        char *copy = strdup(relative), *full_path = strdup(path);
+        if (!copy || !full_path) {
+            free(copy); free(full_path); pthread_mutex_unlock(&damaged_lock); return;
+        }
+        damaged_packages[i].relative = copy;
+        damaged_packages[i].path = full_path;
+        ++damaged_count;
+        unsigned char magic[4] = {0};
+        for (unsigned j = 0; j < 4 && (ssize_t)j < got; ++j) magic[j] = header[j];
+        void_log("[downloads] damaged package skipped: %s (%lld bytes, magic %02x%02x%02x%02x)",
+            copy, (long long)size, magic[0], magic[1], magic[2], magic[3]);
+    } else if (damaged_packages[i].size == size &&
+            !strcmp(damaged_packages[i].path, path) &&
+            package_metadata_equal(&damaged_packages[i].identity, identity)) {
+        pthread_mutex_unlock(&damaged_lock); return;
+    } else if (strcmp(damaged_packages[i].path, path)) {
+        char *full_path = strdup(path);
+        if (!full_path) { pthread_mutex_unlock(&damaged_lock); return; }
+        free(damaged_packages[i].path);
+        damaged_packages[i].path = full_path;
+    }
+    damaged_packages[i].size = size;
+    damaged_packages[i].identity = *identity;
+    damaged_dirty = 1;
+    if (!damaged_worker_started) {
+        pthread_t worker;
+        if (!pthread_create(&worker, NULL, damaged_report_worker, NULL)) {
+            damaged_worker_started = 1;
+            pthread_detach(worker);
+        }
+    }
+    pthread_cond_signal(&damaged_changed);
+    pthread_mutex_unlock(&damaged_lock);
+}
+
 static package_path *package_record(const char *path, int create)
 {
     uint32_t hash = 2166136261u;
@@ -564,6 +931,12 @@ static package_path *package_record(const char *path, int create)
     return *bucket = p;
 }
 
+static void package_probe_mutated(const char *path)
+{
+    package_path *p = path ? package_record(path, 0) : NULL;
+    if (p) ++p->mutation;
+}
+
 static int package_created_inode(const char *path, const struct stat *st)
 {
     package_path *p = package_record(path, 0);
@@ -577,6 +950,7 @@ static void package_note_created(const char *path, int fd)
     package_path *p = package_record(path, 1);
     if (p && p->created && p->dev == st.st_dev && p->ino == st.st_ino) return;
     if (p) {
+        ++p->mutation;
         /* Retain the inode: an externally unlinked file must not grant its
          * writable capability to an unrelated file reusing the inode number. */
         if (p->created_fd >= 0) close(p->created_fd);
@@ -606,6 +980,7 @@ static void package_note_moved(const char *from, const char *to)
     if (!source || !source->created || stat(to, &st) || source->dev != st.st_dev || source->ino != st.st_ino) return;
     package_path *target = package_record(to, 1);
     if (target) {
+        ++target->mutation;
         if (target->created_fd >= 0) close(target->created_fd);
         target->created_fd = source->created_fd;
         source->created_fd = -1;
@@ -813,6 +1188,14 @@ static int package_take_probe(const char *path, unsigned char **prefix, size_t *
 {
     package_path *p = package_record(path, 0);
     if (!p || p->created || p->probe_fd < 0) return -1;
+    struct stat identity;
+    if (!p->checked || fstat(p->probe_fd, &identity) ||
+            !package_metadata_equal(&identity, &p->checked_stat)) {
+        /* Cached bytes must follow the same metadata key as the verdict. */
+        damaged_package_remove(path);
+        package_forget(path);
+        return -1;
+    }
     int fd = p->probe_fd;
     *prefix = p->prefix; *size = p->prefix_size;
     package_probes[p->probe_slot] = NULL;
@@ -829,7 +1212,21 @@ static void package_forget(const char *path)
         package_probes[p->probe_slot] = NULL;
         p->probe_fd = p->probe_slot = -1; p->prefix = NULL; p->prefix_size = 0;
     }
-    p->checked = 0; p->direct_size = -1; p->unusable = 0;
+    ++p->mutation;
+    p->checked = 0; p->direct_size = -1; p->unusable = 0; p->damaged_candidate = 0;
+}
+
+static int package_cached_metadata(const char *path, int fd, const struct stat *result,
+    struct stat *identity, struct stat *current)
+{
+    if (fd >= 0) {
+        if (fstat(fd, identity)) return 0;
+        *current = *identity;
+        return 1;
+    }
+    if (result) *identity = *result;
+    else if (stat(path, identity)) return 0;
+    return !stat(path, current);
 }
 
 /* One header probe per imported package, including enumeration before open.
@@ -844,28 +1241,38 @@ static int package_prepare(const char *path, int fd, struct stat *result, off_t 
     if (p && p->created) return 0;
     if (p && p->checked) {
         struct stat identity, current;
-        int ok = fd >= 0 ? !fstat(fd, &identity) : result ? (identity = *result, 1) : !stat(path, &identity);
-        if (ok && identity.st_dev == p->dev && identity.st_ino == p->ino &&
-                !stat(path, &current) && current.st_dev == p->dev && current.st_ino == p->ino) {
+        int ok = package_cached_metadata(path, fd, result, &identity, &current);
+        if (ok && package_metadata_equal(&identity, &p->checked_stat) &&
+                package_metadata_equal(&current, &p->checked_stat)) {
             if (result) package_fix_stat(path, result);
             if (direct_result) *direct_result = p->direct_size;
             return p->unusable;
         }
+        /* A changed input is no longer evidence for the old diagnosis. */
+        damaged_package_remove(path);
         package_forget(path);
     }
     int own_fd = fd < 0;
-    struct stat st;
+    struct stat st, before = {0};
     unsigned char header[4096];
     size_t probe_size = downloads_package(path) ? sizeof header : 96;
-    ssize_t got = -1;
+    ssize_t got = -1, notice_got = -1;
+    int saw_dbpf = 0;
     off_t old_size = -1;
     int direct = 0;
     off_t measured = -1;
+    uint64_t mutation = p ? p->mutation : 0;
+    /* Caller outputs and package/handle fields remain untouched while the machine is released. */
+    struct stat requested = {0};
+    if (result) requested = *result;
     void_blocking_begin();
     if (own_fd) fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode)) {
+        before = st;
         old_size = st.st_size;
         got = pread(fd, header, probe_size, 0);
+        notice_got = got;
+        saw_dbpf |= got >= 4 && !memcmp(header, "DBPF", 4);
         if (package_incomplete(header, got, st.st_size)) {
 #ifdef __ANDROID__
             if (package_statx_allowed()) {
@@ -882,6 +1289,8 @@ static int package_prepare(const char *path, int fd, struct stat *result, off_t 
                 if (!futimens(fd, times)) fstat(fd, &st);
             }
             got = pread(fd, header, probe_size, 0);
+            notice_got = got;
+            saw_dbpf |= got >= 4 && !memcmp(header, "DBPF", 4);
             if (package_incomplete(header, got, st.st_size)) {
                 char descriptor[64];
                 snprintf(descriptor, sizeof descriptor, "/proc/self/fd/%d", fd);
@@ -893,6 +1302,10 @@ static int package_prepare(const char *path, int fd, struct stat *result, off_t 
                 }
                 if (bypass >= 0) {
                     ssize_t actual = package_direct_pread(bypass, header, sizeof header, 0);
+                    /* This read overwrites header even if direct measurement fails.
+                     * Never diagnose its partial/error bytes using an earlier read's length. */
+                    notice_got = actual;
+                    saw_dbpf |= actual >= 4 && !memcmp(header, "DBPF", 4);
                     if (package_measure_direct(bypass, header, actual, &measured) &&
                             (measured != st.st_size || actual > got)) {
                         direct = 1; st.st_size = measured; got = actual;
@@ -903,23 +1316,40 @@ static int package_prepare(const char *path, int fd, struct stat *result, off_t 
             }
         }
     }
-    void_blocking_end();
-    if (direct_result && direct) *direct_result = measured;
     struct stat identity, current;
     int cacheable = old_size >= 0 && !fstat(fd, &identity) &&
         identity.st_dev == st.st_dev && identity.st_ino == st.st_ino &&
-        !stat(path, &current) && current.st_dev == st.st_dev && current.st_ino == st.st_ino &&
-        (!own_fd || !result || (result->st_dev == st.st_dev && result->st_ino == st.st_ino));
+        (!own_fd ? (current = identity, 1) : !stat(path, &current)) &&
+        current.st_dev == st.st_dev && current.st_ino == st.st_ino &&
+        (!own_fd || !result || (requested.st_dev == st.st_dev && requested.st_ino == st.st_ino));
+    void_blocking_end();
+    /* Another guest operation may have truncated, written, removed or re-created this input. */
+    if (p && (p->mutation != mutation || p->created)) {
+        if (own_fd && fd >= 0) close(fd);
+        return 0;
+    }
     if (!cacheable) {
         if (own_fd && direct_result) *direct_result = -1;
         if (own_fd && fd >= 0) close(fd);
         package_forget(path);
         return 0;
     }
+    if (direct_result && direct) *direct_result = measured;
     if (p) {
-        p->checked = 1; p->dev = st.st_dev; p->ino = st.st_ino;
+        off_t expected = before.st_size < (off_t)probe_size ? before.st_size : (off_t)probe_size;
+        p->checked = notice_got >= 4 && notice_got >= expected &&
+            (!saw_dbpf || !memcmp(header, "DBPF", 4)) && package_metadata_equal(&before, &identity) &&
+            package_metadata_equal(&identity, &current);
+        p->dev = st.st_dev; p->ino = st.st_ino;
+        p->checked_stat = identity;
+        /* Only complete magic from a metadata-stable read may support a notice.
+         * The enumeration rejection below is the sole publication point. */
+        p->damaged_candidate = !saw_dbpf &&
+            damaged_probe_candidate(&before, &identity, &current, header, notice_got, probe_size);
+        if (notice_got >= 4) memcpy(p->damaged_magic, header, 4);
         if (direct) p->direct_size = measured;
     }
+    if (saw_dbpf) damaged_package_remove(path);
     if (own_fd && fd >= 0) {
         if (p && old_size >= 0 && downloads_package(path)) package_keep_probe(p, fd, header, got);
         else close(fd);
@@ -983,6 +1413,9 @@ typedef struct file_t {
     off_t lazy_pos;       /* the file position until then */
     uint64_t neighborhood_pending; /* mutation sequence of this handle's last write, not open mode */
     int cache_wrote;      /* wrote into readcache.c's blocks: written back when closed */
+    int gallery_snapshot; /* CreateFile with write access, never the CopyFile template path */
+    int gallery_written;  /* at least one successful nonempty WriteFile */
+    int gallery_write_failed; /* sticky, including errors already reported to the guest */
     const zm_entry *zip_entry;
     struct file_t *file_next;
 } file_t;
@@ -1053,9 +1486,7 @@ static int neighborhood_mapping_count(void)
 
 static int neighborhood_path(const char *path)
 {
-    const char *suffix = s2_is_castaway()
-        ? "/Documents/Electronic Arts/The Sims Castaway Stories/Neighborhoods"
-        : "/Documents/EA Games/The Sims 2 Legacy/Neighborhoods";
+    const char *suffix = s2_edition()->neighborhoods;
     size_t root = strlen(data_root), n = strlen(suffix);
     return path && root && strlen(path) >= root + n && !strncmp(path, data_root, root)
         && !strncasecmp(path + root, suffix, n) && (!path[root + n] || path[root + n] == '/');
@@ -1124,10 +1555,9 @@ static void neighborhood_publish(const char *from, const char *to, int durable)
 /* Input can change the lot without touching a save file. Conservatively require
  * a new completed save after subsequent interaction, and rearm on foreground
  * before simulation resumes following a clean background transition. */
-JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodActive(JNIEnv *env, jclass cls, jboolean interaction)
+int void_files_neighborhood_active(int interaction)
 {
-    (void)env; (void)cls;
-    if (!__atomic_load_n(&file_handles_ready, __ATOMIC_ACQUIRE)) return JNI_TRUE;
+    if (!__atomic_load_n(&file_handles_ready, __ATOMIC_ACQUIRE)) return 1;
     void_machine_enter();
     int ok = !neighborhood_clean || neighborhood_marker("running");
     if (ok && (interaction || neighborhood_clean)) {
@@ -1138,7 +1568,12 @@ JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodAc
     }
     if (!ok) void_log("[files] cannot rearm neighborhood session before activity resumes");
     void_machine_leave();
-    return ok ? JNI_TRUE : JNI_FALSE;
+    return ok;
+}
+JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodActive(JNIEnv *env, jclass cls, jboolean interaction)
+{
+    (void)env;(void)cls;
+    return void_files_neighborhood_active(interaction!=0)?JNI_TRUE:JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodInput(JNIEnv *env, jclass cls, jstring source)
@@ -1220,6 +1655,7 @@ static int file_flush(file_t *f)
     VSTAT_END(start, VS_WRITE, done);
     f->wlen = 0;
     if (done && f->path_key) void_readcache_changed_key(f->path_key);
+    if (rc) f->gallery_write_failed = 1;
     if (rc) { errno = f->werr; void_log("[files] buffered write to %s failed: %s", f->host_path ? f->host_path : "?", strerror(f->werr)); }
     return rc;
 }
@@ -1305,9 +1741,10 @@ static int file_can_sync(const file_t *f)
  */
 static void neighborhood_install_save_signal(void)
 {
-    if (neighborhood_original_post || s2_is_castaway()
-            || !void_vm_readable(0xA10F519Cu, 4)) return;
-    uint32_t server = MEM32(0xA10F519Cu);
+    uint32_t global=s2_save_signal_server_global();
+    if(!global && !s2_is_stories())global=0xA10F519Cu;
+    if (neighborhood_original_post || !global || !void_vm_readable(global,4)) return;
+    uint32_t server = MEM32(global);
     if (!server || !void_vm_readable(server, 4)) return;
     uint32_t table = MEM32(server);
     if (!table || !void_vm_readable(table, 0x14)) return;
@@ -1323,6 +1760,11 @@ static void neighborhood_save_post(void)
 {
     int completion = 0, success = 0;
     uint32_t caller = g_cur_func, message = ARG(0), hood = 0, lot = 0;
+    int stories_result=s2_save_signal_result(caller,g_ecx,g_ebp,message);
+    if(stories_result>=0){
+        completion=1;success=stories_result;
+        void_log("[files] Stories whole Save result: edition=%s caller=%08x success=%d",s2_edition()->distribution,caller,success);
+    }
     if ((caller == 0xA0C31A9Eu || caller == 0xA0C31AA2u)
             && message && void_vm_readable(message, 0x28)
             && MEM32(message) == 0xA0DA4064u && MEM32(message + 0xc) == 0x6CCE5438u
@@ -1354,7 +1796,7 @@ void void_files_neighborhood_save_result(int success)
 {
     neighborhood_saved = 0;
     void_log("[files] normal Save completion: edition=%s success=%d",
-        s2_is_castaway() ? "castaway" : "legacy", success);
+        s2_edition()->distribution, success);
     if (!success) return;
     void_regs registers;
     void_regs_save(&registers);
@@ -1436,19 +1878,279 @@ static void file_unlist(file_t *f)
     f->wlisted = 0;
 }
 
+int s2_gallery_marker_name(const char *name)
+{
+    return name && !strcmp(name, ".nomedia");
+}
+
+/* Match the Java walk: game/image or game/Neighborhoods/hood/image. */
+static int gallery_image_folder(const char *path)
+{
+    if (!path_below(path, data_root)) return 0;
+    const char *relative = path + strlen(data_root);
+    const char *publishers[] = { "/Documents/EA Games/", "/Documents/Electronic Arts/" };
+    const char *game = NULL;
+    for (unsigned i = 0; i < sizeof publishers / sizeof publishers[0]; ++i)
+        if (!strncasecmp(relative, publishers[i], strlen(publishers[i])))
+            game = relative + strlen(publishers[i]);
+    if (!game || !*game) return 0;
+    const char *folder = strchr(game, '/');
+    if (!folder || folder == game) return 0;
+    ++folder;
+    if (!strncasecmp(folder, "Neighborhoods/", 14)) {
+        const char *hood = folder + 14;
+        folder = strchr(hood, '/');
+        if (!folder || folder == hood) return 0;
+        ++folder;
+    }
+    static const char *names[] = { "SC4Terrains", "Paintings", "Thumbnails", "Storytelling" };
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i)
+        if (!strcasecmp(folder, names[i])) return 1;
+    return 0;
+}
+
+static void gallery_mark_directory(const char *path)
+{
+    char resolved[4096], root[4096], marker[4096];
+    if (!gallery_image_folder(path) || !realpath(path, resolved) ||
+            !realpath(data_root, root) || !path_below(resolved, root)) return;
+    if (snprintf(marker, sizeof marker, "%s/.nomedia", resolved) >= (int)sizeof marker) return;
+    int fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0664);
+    if (fd >= 0) close(fd);
+    /* Markers are deliberately absent from the guest directory cache. */
+}
+
+static int gallery_snapshot_path(const char *path)
+{
+    if (!path_below(path, data_root)) return 0;
+    const char *name = strrchr(path, '/');
+    if (!name || strncasecmp(name + 1, "snapshot_", 9)) return 0;
+    size_t length = strlen(name + 1);
+    if (length <= 13 || strcasecmp(name + 1 + length - 4, ".jpg")) return 0;
+    const char *parent = name;
+    while (parent > path && parent[-1] != '/') --parent;
+    char folder[4096];
+    if ((size_t)(name - path) >= sizeof folder) return 0;
+    memcpy(folder, path, (size_t)(name - path));
+    folder[name - path] = 0;
+    return gallery_image_folder(folder) && (size_t)(name - parent) == strlen("Storytelling") &&
+        !strncasecmp(parent, "Storytelling", strlen("Storytelling"));
+}
+
+#define GALLERY_MAX_BYTES (8u << 20)
+#define GALLERY_COMPARE_LIMIT (8u << 20)
+#define GALLERY_MAX_NAMES 100u
+
+static void gallery_export_failure(const char *reason)
+{
+    void_log("[gallery] snapshot export failed: %.120s", reason);
+}
+
+/* Capture bounded, immutable bytes from the inode owned by this handle. */
+static unsigned char *gallery_read_snapshot(file_t *f, size_t *size)
+{
+    struct stat identity, input, after;
+    char source[4096], root[4096];
+    const char *failure = "source identity changed";
+    unsigned char *bytes = NULL;
+    int in = -1;
+    if (fstat(f->fd, &identity) || !realpath(f->host_path, source) ||
+            !realpath(data_root, root) || !path_below(source, root)) goto failed;
+    in = open(source, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (in < 0 || fstat(in, &input) || !S_ISREG(input.st_mode) ||
+            input.st_dev != identity.st_dev || input.st_ino != identity.st_ino) goto failed;
+    failure = "source JPEG size outside 4 bytes..8 MiB";
+    if (input.st_size < 4 || input.st_size > GALLERY_MAX_BYTES) goto failed;
+    *size = (size_t)input.st_size;
+    failure = "source snapshot allocation failed";
+    bytes = malloc(*size);
+    if (!bytes) goto failed;
+    failure = "source snapshot read failed";
+    for (size_t at = 0; at < *size;) {
+        ssize_t got = pread(in, bytes + at, *size - at, (off_t)at);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) goto failed;
+        at += (size_t)got;
+    }
+    failure = "source snapshot changed while reading";
+    if (fstat(in, &after) || after.st_size != input.st_size ||
+            after.st_mtim.tv_sec != input.st_mtim.tv_sec || after.st_mtim.tv_nsec != input.st_mtim.tv_nsec)
+        goto failed;
+    failure = "incomplete source JPEG";
+    if (bytes[0] != 0xff || bytes[1] != 0xd8 || bytes[*size - 2] != 0xff || bytes[*size - 1] != 0xd9)
+        goto failed;
+    if (close(in)) { in = -1; failure = "source read descriptor close failed"; goto failed; }
+    return bytes;
+failed:
+    if (in >= 0) close(in);
+    free(bytes);
+    gallery_export_failure(failure);
+    return NULL;
+}
+
+static void gallery_unique_name(char *name, size_t capacity, const char *original)
+{
+    static unsigned serial;
+    struct timespec now = {0};
+    clock_gettime(CLOCK_REALTIME, &now);
+    unsigned long long millis = (unsigned long long)now.tv_sec * 1000u + (unsigned long long)now.tv_nsec / 1000000u;
+    snprintf(name, capacity, "%.*s_%llu_%u.jpg", (int)strlen(original) - 4, original, millis, ++serial);
+}
+
+/* A pending name is never a public JPEG. Only remove the inode we created. */
+static void gallery_unlink_part(int directory, const char *part, const struct stat *owned)
+{
+    struct stat current;
+    if (!fstatat(directory, part, &current, AT_SYMLINK_NOFOLLOW) &&
+            current.st_dev == owned->st_dev && current.st_ino == owned->st_ino)
+        unlinkat(directory, part, 0);
+}
+
+/* Keep lookup and publication anchored to the same album descriptor. */
+static int gallery_publish(int directory, const char *part, const char *name)
+{
+    int result = (int)syscall(SYS_renameat2, directory, part, directory, name, 1u); /* RENAME_NOREPLACE */
+    if (!result) return 0;
+    if (errno != EINVAL && errno != ENOSYS && errno != EPERM) return -1;
+    struct stat target;
+    if (!fstatat(directory, name, &target, AT_SYMLINK_NOFOLLOW)) { errno = EEXIST; return -1; }
+    if (errno != ENOENT) return -1;
+    return renameat(directory, part, directory, name);
+}
+
+/* Atomic no-replace first; older FUSE falls back to checked flag-free renameat. */
+static void gallery_export_snapshot(const char *path, const unsigned char *bytes, size_t size)
+{
+#ifdef __ANDROID__
+    static const char album[] = "/sdcard/Pictures/The Sims 2";
+    char pictures[4096], resolved[4096], expected[4096], name[512] = "", part[520];
+    const char *failure = "public album unavailable";
+    int directory = -1, out = -1, partial = 0, owned_valid = 0, selected = 0;
+    struct stat owned, target;
+    if ((mkdir("/sdcard/Pictures", 0775) && errno != EEXIST) ||
+            !realpath("/sdcard/Pictures", pictures)) goto failed;
+    if (snprintf(expected, sizeof expected, "%s/The Sims 2", pictures) >= (int)sizeof expected) goto failed;
+    if ((mkdir(album, 0775) && errno != EEXIST) || !realpath(album, resolved) || strcmp(resolved, expected))
+        goto failed;
+    directory = open(album, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (directory < 0) goto failed;
+    const char *original = strrchr(path, '/');
+    if (!original || !gallery_snapshot_path(path)) { failure = "invalid capture path"; goto failed; }
+    ++original;
+    size_t compared = 0;
+    for (unsigned suffix = 1; suffix <= GALLERY_MAX_NAMES; ++suffix) {
+        int length = suffix == 1 ? snprintf(name, sizeof name, "%s", original) :
+            snprintf(name, sizeof name, "%.*s_%u.jpg", (int)strlen(original) - 4, original, suffix);
+        failure = "public snapshot name too long";
+        if (length < 0 || length >= (int)sizeof name) goto failed;
+        if (fstatat(directory, name, &target, AT_SYMLINK_NOFOLLOW)) {
+            if (errno == ENOENT) { selected = 1; break; }
+            failure = "public snapshot lookup failed"; goto failed;
+        }
+        int existing = openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (existing < 0) continue;
+        struct stat output;
+        int identical = !fstat(existing, &output) && S_ISREG(output.st_mode) && output.st_size == (off_t)size;
+        unsigned char other[16384];
+        for (size_t at = 0; identical && at < size;) {
+            size_t want = size - at < sizeof other ? size - at : sizeof other;
+            if (want > GALLERY_COMPARE_LIMIT - compared) {
+                close(existing); goto unique_name;
+            }
+            ssize_t got = pread(existing, other, want, (off_t)at);
+            if (got < 0 && errno == EINTR) continue;
+            compared += want;
+            if (got != (ssize_t)want || memcmp(bytes + at, other, want)) identical = 0;
+            at += want;
+        }
+        close(existing);
+        if (identical) { close(directory); return; }
+    }
+unique_name:
+    if (!selected) gallery_unique_name(name, sizeof name, original);
+    snprintf(part, sizeof part, ".%s.part", name);
+    out = openat(directory, part, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0664);
+    if (out < 0 && errno == EEXIST) {
+        gallery_unique_name(name, sizeof name, original);
+        snprintf(part, sizeof part, ".%s.part", name);
+        out = openat(directory, part, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0664);
+    }
+    failure = "exclusive pending snapshot creation failed";
+    if (out < 0) goto failed;
+    partial = 1;
+    failure = "pending snapshot identity unavailable";
+    if (fstat(out, &owned)) goto failed;
+    owned_valid = 1;
+    failure = "public snapshot copy failed";
+    for (size_t at = 0; at < size;) {
+        ssize_t put = write(out, bytes + at, size - at);
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) goto failed;
+        at += (size_t)put;
+    }
+    failure = "public snapshot fsync failed";
+    if (sync_file_data(out, NULL)) goto failed;
+    if (close(out)) { out = -1; failure = "public snapshot close failed"; goto failed; }
+    out = -1;
+    failure = "pending snapshot identity changed";
+    if (fstatat(directory, part, &target, AT_SYMLINK_NOFOLLOW) ||
+            target.st_dev != owned.st_dev || target.st_ino != owned.st_ino) goto failed;
+    failure = "public snapshot publication failed";
+    for (unsigned attempt = 0; attempt < GALLERY_MAX_NAMES; ++attempt) {
+        if (!gallery_publish(directory, part, name)) goto published;
+        if (errno != EEXIST) goto failed;
+        gallery_unique_name(name, sizeof name, original);
+    }
+    failure = "public snapshot publication collisions exhausted";
+    goto failed;
+published:
+    close(directory);
+    void_log("[gallery] exported %s %lld", name, (long long)size);
+    return;
+failed:
+    if (out >= 0) {
+        if (!fstat(out, &owned)) owned_valid = 1;
+        close(out);
+    }
+    if (partial && owned_valid) gallery_unlink_part(directory, part, &owned);
+    if (directory >= 0) close(directory);
+    gallery_export_failure(failure);
+#else
+    (void)path; (void)bytes; (void)size;
+#endif
+}
+
 static void file_destroy(void_object *o)
 {
     file_t *f = (file_t *)o->data;
     for (file_t **link = &live_files; *link; link = &(*link)->file_next)
         if (*link == f) { *link = f->file_next; break; }
-    file_flush(f);
+    int flush_failed = file_flush(f);
     if (f->cache_wrote) void_readcache_flush_key(f->path_key);
+    unsigned char *gallery_bytes = NULL;
+    size_t gallery_size = 0;
+    off_t dirty_size;
+    if (f->gallery_snapshot && !f->delete_on_close && (f->gallery_written || f->gallery_write_failed)) {
+        if (flush_failed || f->werr || f->gallery_write_failed || void_readcache_size(f->path_key, &dirty_size))
+            gallery_export_failure("source write/finalization failed");
+        else if (sync_file_data(f->fd, NULL))
+            gallery_export_failure("source fsync failed");
+        else gallery_bytes = gallery_read_snapshot(f, &gallery_size);
+    }
     file_unlist(f);
     free(f->wbuf);
     free(f->package_prefix);
     if (f->direct_read_fd >= 0 && f->direct_read_fd != f->fd) close(f->direct_read_fd);
     f->wbuf = NULL;
-    if (f->fd >= 0 && !f->std_stream) { VSTAT_BEGIN(start); close(f->fd); VSTAT_END(start, VS_CLOSE, 0); }
+    int source_close_failed = 0;
+    if (f->fd >= 0 && !f->std_stream) {
+        VSTAT_BEGIN(start); source_close_failed = close(f->fd); VSTAT_END(start, VS_CLOSE, 0);
+    }
+    if (gallery_bytes) {
+        if (source_close_failed) gallery_export_failure("source close failed");
+        else gallery_export_snapshot(f->host_path, gallery_bytes, gallery_size);
+        free(gallery_bytes);
+    }
     if (f->writable && f->host_path) dircache_writer(f->host_path, -1);
     if (f->delete_on_close && f->host_path && !refuse_download(f->host_path) &&
             (neighborhood_scratch(f->host_path) || neighborhood_mutation(f->host_path, NULL)) &&
@@ -1494,13 +2196,16 @@ static void release_file_operation(void_object **o)
 
 static uint64_t file_path_key(const char *path)
 {
+    /* JPEG writes must report failures to their handle, never void cache writeback. */
+    if (gallery_snapshot_path(path)) return 0;
     size_t root = strlen(data_root);
     const char *name = strrchr(path, '/');
     if (root && name && !strncmp(path, data_root, root) && path[root] == '/') {
         const char *extension = strrchr(name, '.');
-        /* CAS thumbnails are a regenerable cache, independent of neighborhood
-         * save transactions. Admit only the canonical cache filenames. */
-        if (void_readcache_cas_path(path, data_root)) {
+        /* The thumbnail caches (CAS and the four other packages) are regenerable,
+         * independent of neighborhood save transactions. Admit only the canonical
+         * cache filenames directly under the profile's Thumbnails/ folder. */
+        if (void_readcache_cas_path(path, data_root) || void_readcache_thumbnail_path(path, data_root)) {
             static int disabled = -1;
             if (disabled < 0) {
                 char flag[1200];
@@ -1588,12 +2293,11 @@ static int file_open_now(file_t *f, uint32_t h)
         VSTAT_END(start, VS_OPEN, 0);
         IOTRACE("M %08X %08X %llu %s\n", h, (unsigned)flags,
             (unsigned long long)((void_stat_now() - start) / 1000), path);
-        int same_path = f->host_path && !strcmp(path, f->host_path);
         off_t direct_size = -1;
         if (fd >= 0) package_prepare(path, fd, NULL, &direct_size);
-        if (direct_size >= 0) { f->direct_size = direct_size; f->path_key = 0; }
+        int same_path = f->host_path && !strcmp(path, f->host_path);
         free(path);
-        if (!f->lazy || !same_path) {
+        if (!f->lazy || !same_path || (f->lazy_flags & ~O_DIRECT) != (flags & ~O_DIRECT)) {
             if (fd >= 0) close(fd);
             continue;
         }
@@ -1608,6 +2312,7 @@ static int file_open_now(file_t *f, uint32_t h)
             errno = e;
             return -1;
         }
+        if (direct_size >= 0) { f->direct_size = direct_size; f->path_key = 0; }
         f->fd = fd;
         if (flags & O_DIRECT) f->direct_read_fd = fd;
         f->lazy = 0;
@@ -1821,7 +2526,11 @@ static uint32_t create_file_uncounted(const char *path, uint32_t access, uint32_
     }
     if (((oflags & (O_CREAT | O_TRUNC)) || (flags & FILE_FLAG_DELETE_ON_CLOSE_))
             && !neighborhood_mutation(host, NULL)) { free(host); return WIN_INVALID_HANDLE; }
+    /* OPEN_ALWAYS must prove creation rather than trust a potentially stale listing. */
+    int gallery_exclusive = write && disposition == OPEN_ALWAYS_ && !exists && gallery_snapshot_path(host);
+    if (gallery_exclusive) oflags |= O_EXCL;
     int fd, lazy = 0;
+    if (oflags & O_TRUNC) package_probe_mutated(host);
     errno = 0;
     if (!exists && !original_exists && !(oflags & O_CREAT)) {
         /* Known absent (dircache.c): a FUSE open of a missing name costs ~0.5 ms. */
@@ -1845,6 +2554,11 @@ static uint32_t create_file_uncounted(const char *path, uint32_t access, uint32_
         } else {
             void_blocking_begin();
             fd = open(host, oflags, 0664);
+            if (fd < 0 && errno == EEXIST && gallery_exclusive) {
+                exists = 1;
+                oflags &= ~(O_CREAT | O_EXCL);
+                fd = open(host, oflags, 0664);
+            }
             e = errno;
             void_blocking_end();
         }
@@ -1866,13 +2580,30 @@ static uint32_t create_file_uncounted(const char *path, uint32_t access, uint32_
     file_t *f = file_get(h);
     struct stat mod_st;
     f->mod_readonly = download && (fd < 0 || fstat(fd, &mod_st) || !package_created_inode(host, &mod_st));
-    if (exists && !(oflags & O_TRUNC)) package_prepare(host, fd, NULL, &f->direct_size);
+    if (exists && !(oflags & O_TRUNC)) {
+        void_object *held __attribute__((cleanup(release_file_operation))) = void_handle_acquire(h, VOID_OBJ_FILE);
+        char *probe_path = strdup(host);
+        off_t direct_size = -1, previous_size = f->direct_size;
+        if (probe_path) package_prepare(probe_path, fd, NULL, &direct_size);
+        int same = held && void_handle_get(h, VOID_OBJ_FILE) == held && f->fd == fd &&
+            f->host_path && probe_path && !strcmp(f->host_path, probe_path);
+        free(probe_path);
+        if (!held || void_handle_get(h, VOID_OBJ_FILE) != held) {
+            void_set_last_error(ERROR_INVALID_HANDLE_); return WIN_INVALID_HANDLE;
+        }
+        if (same && f->direct_size == previous_size && direct_size >= 0) f->direct_size = direct_size;
+        host = f->host_path;
+    }
     if (oflags & O_TRUNC)
         for (file_t *other = live_files; other; other = other->file_next)
             if (!strcmp(other->host_path, host)) other->zip_entry = NULL;
     if (flags & FILE_FLAG_DELETE_ON_CLOSE_) f->delete_on_close = 1;
     f->game_readonly = existing_original_write;
-    if (!exists) dircache_created(host, 0);
+    if (!exists || gallery_exclusive) dircache_created(host, 0);
+    f->gallery_snapshot = write && gallery_snapshot_path(host);
+    if (!(disposition == CREATE_NEW_ || disposition == CREATE_ALWAYS_ ||
+            disposition == TRUNCATE_EXISTING_ || (disposition == OPEN_ALWAYS_ && !exists)))
+        f->gallery_snapshot = 0;
     f->path_key = f->direct_size >= 0 ? 0 : file_path_key(host);
     f->cached_reads = (oflags & O_ACCMODE) != O_WRONLY;
     f->lazy = lazy;
@@ -2031,6 +2762,8 @@ WINAPI_EXPORT(K32, WriteFile, 5)
     uint32_t h = ARG(0), buffer = ARG(1), size = ARG(2), written_out = ARG(3), overlapped = ARG(4);
     void_object *object __attribute__((cleanup(release_file_operation))) = void_handle_acquire(h, VOID_OBJ_FILE);
     file_t *f = object ? object->data : NULL;
+    int previous_failure = f ? f->gallery_write_failed : 0;
+    if (f) f->gallery_write_failed = 1; /* every early failure is sticky */
     if ((size && !void_vm_readable(buffer, size)) || (written_out && !void_vm_writable(written_out, 4)) ||
         (overlapped && !void_vm_readable(overlapped, 16))) {
         void_set_last_error(998u); return 0;
@@ -2040,12 +2773,14 @@ WINAPI_EXPORT(K32, WriteFile, 5)
     if (f->std_stream) {
         console_write(f, (const uint8_t *)GPTR(buffer), size);
         if (written_out) MEM32(written_out) = size;
+        f->gallery_write_failed = previous_failure;
         return 1;
     }
     if (f->game_readonly) { refuse_game_path(f->host_path); return 0; }
     if (f->mod_readonly) { package_deny(f->host_path); return 0; }
     if (size && !neighborhood_mutation(f->host_path, f)) return 0;
     if (file_open_now(f, h)) { void_set_last_error(void_errno_to_win32(errno)); return 0; }
+    if (size) package_probe_mutated(f->host_path);
     IOTRACE("W %08X %u %lld %lld %u\n", h, size, overlapped ? (long long)overlapped_offset(overlapped) : -1LL,
         io_trace ? (long long)lseek(f->fd, 0, SEEK_CUR) + f->wlen : 0LL, f->wlen);
     if (f->werr) {
@@ -2060,7 +2795,9 @@ WINAPI_EXPORT(K32, WriteFile, 5)
         if (put >= 0) {
             if (!overlapped) lseek(f->fd, at + put, SEEK_SET);
             f->cache_wrote = 1;
+            if (put > 0) f->gallery_written = 1;
             if (written_out) MEM32(written_out) = (uint32_t)put;
+            f->gallery_write_failed = previous_failure || (put != (ssize_t)size);
             return 1;
         }
         if (put == -1) { void_set_last_error(void_errno_to_win32(errno)); return 0; }
@@ -2073,8 +2810,10 @@ WINAPI_EXPORT(K32, WriteFile, 5)
         if (f->wbuf) {
             memcpy(f->wbuf + f->wlen, GPTR(buffer), size);
             f->wlen += size;
+            f->gallery_written = 1;
             if (!f->wlisted) { f->wnext = dirty_files; dirty_files = f; f->wlisted = 1; }
             if (written_out) MEM32(written_out) = size;
+            f->gallery_write_failed = previous_failure;
             return 1;
         }
     }
@@ -2092,9 +2831,11 @@ WINAPI_EXPORT(K32, WriteFile, 5)
     if (elapsed >= UINT64_C(50000000) && strstr(void_data_dir(), "userdata-qa-"))
         void_log("[file-write] size=%u wall_ms=%.1f path=%s", size, elapsed / 1e6,
             f->host_path ? f->host_path : "<unlinked>");
+    if (put > 0) f->gallery_written = 1;
     if (put > 0 && f->path_key) void_readcache_changed_key(f->path_key);
     if (put < 0) { void_set_last_error(void_errno_to_win32(errno)); return 0; }
     if (written_out) MEM32(written_out) = (uint32_t)put;
+    f->gallery_write_failed = previous_failure || (put != (ssize_t)size);
     return 1;
 }
 
@@ -2206,6 +2947,7 @@ WINAPI_EXPORT(K32, FlushFileBuffers, 1)
     if (!f) return 0;
     if (file_flush(f)) { void_set_last_error(void_errno_to_win32(f->werr)); f->werr = 0; return 0; }
     if (f->lazy && (f->lazy_flags & O_ACCMODE) != O_RDONLY && file_open_now(f, ARG(0))) {
+        f->gallery_write_failed = 1;
         void_set_last_error(void_errno_to_win32(errno));
         return 0;
     }
@@ -2216,6 +2958,7 @@ WINAPI_EXPORT(K32, FlushFileBuffers, 1)
         int error = sync_file_data(fd, NULL);
         void_blocking_end();
         if (error) {
+            f->gallery_write_failed = 1;
             void_set_last_error(void_errno_to_win32(error));
             return 0;
         }
@@ -2232,9 +2975,10 @@ WINAPI_EXPORT(K32, SetEndOfFile, 1)
     if (f->mod_readonly) { package_deny(f->host_path); return 0; }
     if (!neighborhood_mutation(f->host_path, f)) return 0;
     if (f->wlen && file_flush(f)) { void_set_last_error(void_errno_to_win32(f->werr)); f->werr = 0; return 0; }
-    if (file_open_now(f, ARG(0))) { void_set_last_error(void_errno_to_win32(errno)); return 0; }
+    if (file_open_now(f, ARG(0))) { f->gallery_write_failed = 1; void_set_last_error(void_errno_to_win32(errno)); return 0; }
+    package_probe_mutated(f->host_path);
     off_t pos = lseek(f->fd, 0, SEEK_CUR);
-    if (pos < 0) { void_set_last_error(void_errno_to_win32(errno)); return 0; }
+    if (pos < 0) { f->gallery_write_failed = 1; void_set_last_error(void_errno_to_win32(errno)); return 0; }
     /* The DBPF writer makes the file longer up to the end of each resource it
      * is about to write, ~31,000 times in the first load of a town: the cache
      * keeps that like a write (an end where the file already ends changes
@@ -2244,7 +2988,7 @@ WINAPI_EXPORT(K32, SetEndOfFile, 1)
     IOTRACE("E %08X %lld %d\n", ARG(0), (long long)pos, kept);
     if (!kept) { f->cache_wrote = 1; return 1; }
     int error = write_back_released(f->fd, f->path_key, pos);
-    if (error) { void_set_last_error(void_errno_to_win32(error)); return 0; }
+    if (error) { f->gallery_write_failed = 1; void_set_last_error(void_errno_to_win32(error)); return 0; }
     package_path *package = f->host_path ? package_record(f->host_path, 0) : NULL;
     if (package && package->direct_size >= 0) package->direct_size = pos;
     if (f->direct_size >= 0) f->direct_size = pos;
@@ -2594,7 +3338,7 @@ WINAPI_EXPORT(K32, CreateDirectoryW, 2)
     if (host) {
         if (original_game_path(host) && access(host, F_OK)) log_game_path_once(host, 0);
         if (!neighborhood_mutation(host, NULL)) { free(host); free(path); return 0; }
-        if (!mkdir(host, 0775)) { ok = 1; dircache_created(host, 1); }
+        if (!mkdir(host, 0775)) { ok = 1; dircache_created(host, 1); gallery_mark_directory(host); }
         else void_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS_ : void_errno_to_win32(errno));
     } else {
         void_set_last_error(ERROR_PATH_NOT_FOUND_);
@@ -2613,7 +3357,7 @@ WINAPI_EXPORT(K32, CreateDirectoryA, 2)
     if (host) {
         if (original_game_path(host) && access(host, F_OK)) log_game_path_once(host, 0);
         if (!neighborhood_mutation(host, NULL)) { free(host); free(path); return 0; }
-        if (!mkdir(host, 0775)) { ok = 1; dircache_created(host, 1); }
+        if (!mkdir(host, 0775)) { ok = 1; dircache_created(host, 1); gallery_mark_directory(host); }
         else void_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS_ : void_errno_to_win32(errno));
     }
     free(host); free(path);
@@ -2728,6 +3472,7 @@ typedef struct { find_t *f; const char *pattern; int all; } find_match;
 
 static void find_gather(void *arg, const char *name, unsigned char type)
 {
+    if (s2_gallery_marker_name(name)) return;
     (void)type;
     find_match *m = (find_match *)arg;
     if (!strcmp(name, ".") || !strcmp(name, "..")) return;
@@ -2766,7 +3511,12 @@ static int fill_find_data(find_t *f, const char *name, uint32_t out)
         const char *package = f->extender_downloads ? s2_extender_download_path(name) : NULL;
         if (!package || dircache_stat(package, &st)) return 0;
     }
-    if (package_prepare(host, -1, &st, NULL) && f->package_scan) return 0;
+    if (package_prepare(host, -1, &st, NULL) && f->package_scan) {
+        package_path *p = package_record(host, 0);
+        if (p && p->damaged_candidate && damaged_metadata_old(&p->checked_stat))
+            damaged_package_record(host, st.st_size, p->damaged_magic, 4, &p->checked_stat);
+        return 0;
+    }
     MEM32(out) = S_ISDIR(st.st_mode) ? 0x10u : 0x20u;
     uint64_t ct = unix_to_filetime(st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
     uint64_t at = unix_to_filetime(st.st_atim.tv_sec, st.st_atim.tv_nsec);
@@ -3338,7 +4088,37 @@ static uint32_t remove_directory(const char *path)
     char *host = path ? to_host(path, NULL, NULL) : NULL;
     if (host && original_game_object(host) && refuse_game_path(host)) { free(host); return 0; }
     if (!neighborhood_mutation(host, NULL)) { free(host); return 0; }
-    uint32_t r = host && !rmdir(host);
+    /* Java may recreate its marker between unlink and rmdir; retry only once. */
+    uint32_t r = 0;
+    int removal_error = ENOENT;
+    for (unsigned attempt = 0; host && attempt < 2; ++attempt) {
+        char resolved[4096], root[4096];
+        if (host && gallery_image_folder(host) && realpath(host, resolved) &&
+                realpath(data_root, root) && path_below(resolved, root)) {
+            int directory_fd = open(host, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            DIR *directory = directory_fd >= 0 ? fdopendir(directory_fd) : NULL;
+            if (!directory && directory_fd >= 0) close(directory_fd);
+            int only_marker = directory != NULL, seen = 0;
+            struct dirent *entry;
+            errno = 0;
+            while (directory && (entry = readdir(directory))) {
+                if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+                if (s2_gallery_marker_name(entry->d_name)) seen = 1;
+                else { only_marker = 0; break; }
+            }
+            if (errno) only_marker = 0;
+            if (only_marker && seen && !unlinkat(dirfd(directory), ".nomedia", 0)) {
+                char marker[4096];
+                if (snprintf(marker, sizeof marker, "%s/.nomedia", host) < (int)sizeof marker)
+                    dircache_removed(marker);
+            }
+            if (directory) closedir(directory);
+        }
+        if (!rmdir(host)) { r = 1; break; }
+        removal_error = errno;
+        if (removal_error != ENOTEMPTY) break;
+    }
+    errno = removal_error;
     if (r) dircache_removed(host);
     if (!r) void_set_last_error(host ? void_errno_to_win32(errno) : ERROR_PATH_NOT_FOUND_);
     free(host);

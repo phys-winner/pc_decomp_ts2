@@ -10,6 +10,7 @@ from check_touch import JDK, ROOT
 
 LAUNCHER = ROOT / 'android/launcher/android/src/port/launcher'
 STUBS = {
+    'org/sims2/port/GalleryHygiene.java': 'package org.sims2.port; final class GalleryHygiene {static void runGameData(android.content.Context c,java.util.List<java.io.File> roots){}}',
     'android/app/Activity.java': 'package android.app; public class Activity extends android.content.Context {}',
     'android/app/AlertDialog.java': 'package android.app; public class AlertDialog {public static class Builder {}}',
     'org/sims2/port/NeighborhoodRecovery.java': 'package org.sims2.port; final class NeighborhoodRecovery {static java.util.function.Consumer<android.app.AlertDialog> addAction(android.app.Activity a,android.app.AlertDialog.Builder d){return null;}}',
@@ -27,7 +28,9 @@ STUBS = {
     'org/sims2/port/launcher/Launch.java': '''package org.sims2.port.launcher;
 public class Launch {public static java.util.Map<String,String> choices=new java.util.HashMap<>();
 public static String languageCode="en";
+public static void forwardQaProfile(android.content.Context c,android.content.Intent i){}
 public static String language(android.content.Context c){return languageCode;}
+public static String option(android.content.Context c,String key){return choices.getOrDefault("option."+key,"0");}
 public static void adopt(android.content.Context c,java.util.Map<String,String> values){for(String key:values.keySet())choices.putIfAbsent(key,values.get(key));}}''',
     'org/sims2/port/launcher/PortOptions.java': 'package org.sims2.port.launcher; public class PortOptions {public static int upscaler;public static void migrateUpscaler(android.content.Context c){upscaler++;}}',
     'org/sims2/port/TouchLayer.java': 'package org.sims2.port; class TouchLayer {static String old="";static String readText(java.io.File f){return old;}}',
@@ -51,6 +54,11 @@ public class PreferencesCheck {public static void main(String[] args){
  GamePreferences prefs=new GamePreferences();android.content.Context c=new android.content.Context();
  assert GamePreferences.uiSwipeControls();GamePreferences.initControls(c);assert GamePreferences.uiSwipeControls();
  GamePreferences.uiSwipeControls(false);assert !GamePreferences.uiSwipeControls();GamePreferences.initControls(c);assert !GamePreferences.uiSwipeControls();GamePreferences.uiSwipeControls(true);assert GamePreferences.uiSwipeControls();
+ assert GamePreferences.cameraSensitivity()==100&&GamePreferences.cameraInertia()==0;
+ assert GamePreferences.cameraSensitivity(175)&&GamePreferences.cameraInertia(75);
+ GamePreferences.initControls(c);assert GamePreferences.cameraSensitivity()==175&&GamePreferences.cameraInertia()==75;
+ assert !GamePreferences.cameraSensitivity(201)&&!GamePreferences.cameraInertia(91);
+ assert GamePreferences.cameraSensitivity(100)&&GamePreferences.cameraInertia(0);
  assert GamePreferences.objectHeightButtons();
  GamePreferences.objectHeightButtons(false);GamePreferences.initControls(c);assert !GamePreferences.objectHeightButtons();
  GamePreferences.objectHeightButtons(true);GamePreferences.initControls(c);assert GamePreferences.objectHeightButtons();
@@ -156,6 +164,19 @@ public class PreferencesCheck {public static void main(String[] args){
 
 
 
+def global_control_stubs():
+    """Use the real global store in every JVM fixture compiling GamePreferences."""
+    values={}
+    values['org/sims2/port/launcher/State.java']=(LAUNCHER/'State.java').read_text(encoding='utf-8').replace('port.launcher','org.sims2.port.launcher')
+    values['org/sims2/port/launcher/ControlChoices.java']=(ROOT/'android/app/src/org/sims2/port/launcher/ControlChoices.java').read_text(encoding='utf-8')
+    values['org/sims2/port/launcher/NativeChoices.java']=(ROOT/'android/app/src/org/sims2/port/launcher/NativeChoices.java').read_text(encoding='utf-8')
+    values['org/sims2/port/NativeSettings.java']=(ROOT/'android/app/src/org/sims2/port/NativeSettings.java').read_text(encoding='utf-8')
+    values['org/sims2/port/launcher/OriginalTasteCompat.java']='package org.sims2.port.launcher;public class OriginalTasteCompat{public static boolean migrate(android.content.Context c){return true;}}'
+    values['org/sims2/port/launcher/Work.java']='package org.sims2.port.launcher;final class Work{static void warn(String text,Throwable error){throw new AssertionError(text,error);}}'
+    values['android/widget/Toast.java']='package android.widget;public class Toast{public static final int LENGTH_LONG=1;public static Toast makeText(android.content.Context c,String s,int n){throw new AssertionError(s);}public void show(){}}'
+    values['org/sims2/port/R.java']='package org.sims2.port;public final class R{public static class string{public static final int settings_save_failed=1;}}'
+    return values
+
 def main():
     spec = json.loads((ROOT / 'android/port.json').read_text(encoding='utf-8'))
     options = {o['key']: o for o in spec['options']}
@@ -167,7 +188,9 @@ def main():
     assert 'three_finger_settings' not in options
     activity=(ROOT/'android/app/src/org/sims2/port/GameActivity.java').read_text(encoding='utf-8')
     assert 'GamePreferences.gameLocale(selectedLanguage,java.util.Locale.getDefault())' in activity
-    assert re.search(r'if\(!castaway&&!qa\)\{\s*File once=GamePreferences\.launcherFlag[^}]+GamePreferences\.armMinimalGraphics[^}]+PORT_OPTION_MINIMAL_GRAPHICS', activity)
+    assert re.search(r'if\(!qa\)\{\s*File once=GamePreferences\.launcherFlag[^}]+GamePreferences\.armMinimalGraphics[^}]+PORT_OPTION_MINIMAL_GRAPHICS', activity)
+    stories=(ROOT/'android/app/src/org/sims2/port/StoriesActivity.java').read_text(encoding='utf-8')
+    assert 'if(request.requested==null)' in stories and 'GamePreferences.armMinimalGraphics' in stories
     launcher = (LAUNCHER / 'LauncherActivity.java').read_text(encoding='utf-8')
     assert 'offerBeforeStart(d)' in launcher and 'playAfterTextures' in launcher
     for call in ('startOffer(this, d.id)', 'startOfferAnswer(this, d.id, accept)',
@@ -204,6 +227,16 @@ def main():
         if folder!='values':
             assert rows['gestures_help']!=english['gestures_help'] and rows['gamepad_help']!=english['gamepad_help'], folder
     print('PASS: base messages in all 21 game languages, with Android fallback for newer labels; Android quoting and format arguments; game locale independent of launcher locale')
+    # Controls now use the same actual locked State store across game processes.
+    STUBS.update(global_control_stubs())
+    STUBS['org/sims2/port/GlobalControlsCheck.java']='''package org.sims2.port;
+public class GlobalControlsCheck{public static void main(String[] args){
+ android.content.Context c=new android.content.Context();c.getSharedPreferences("controls",0).edit().putInt("world_target_radius",5).apply();
+ GamePreferences.initControls(c);assert GamePreferences.targetRadius()==48:"fresh process must preserve global choice";
+ org.sims2.port.launcher.ControlChoices.put(c,"world_target_radius","12");assert GamePreferences.targetRadius()==12:"fresh read must see the shared writer";
+ GamePreferences.uiScaleChoice(275);assert GamePreferences.uiScaleChoice()==275;
+ System.out.println("PASS fresh-process controls migration, global authority, fresh reads and requested UI scale");
+}}'''
     with tempfile.TemporaryDirectory(prefix='sims2-preferences-') as folder:
         out = Path(folder)
         sources = []
@@ -215,6 +248,7 @@ def main():
         sources.append(str(ROOT / 'android/app/src/org/sims2/port/GamePreferences.java'))
         subprocess.run([str(JDK / 'bin/javac.exe'), '--release', '8', '-encoding', 'UTF-8', '-d', str(out), *sources], check=True)
         subprocess.run([str(JDK / 'bin/java.exe'), '-ea', f'-Djava.io.tmpdir={out}', '-cp', str(out), 'org.sims2.port.PreferencesCheck'], check=True)
+        subprocess.run([str(JDK / 'bin/java.exe'), '-ea', f'-Djava.io.tmpdir={out}', '-cp', str(out), 'org.sims2.port.GlobalControlsCheck'], check=True)
 
 
 if __name__ == '__main__':

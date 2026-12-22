@@ -2,6 +2,8 @@
 #include "host.h"
 #include "input.h"
 #include "sims2_settings.h"
+#include "stories_catalog.h"
+#include "stories_rewards.h"
 #include <stdatomic.h>
 #include <pthread.h>
 
@@ -345,47 +347,15 @@ static struct cs_card_snapshot {
 
 static int cs_card_live(struct cs_card_snapshot request)
 {
-    uint32_t catalog = request.catalog, index = request.index;
-    if (!request.button || !s2_cs_catalog_mode() ||
-        !s2_touch_cs_card_scope(request.manager, request.root, request.button) || s2_touch_cs_modal_active() ||
-        s2_touch_layout_epoch() != request.epoch || !void_vm_readable(request.manager, 0x48) ||
-        MEM32(request.manager + 0x40) != request.root || MEM32(request.manager + 0x38) ||
-        !void_vm_readable(catalog, 0x19D) || MEM32(catalog) != 0x011BEB68u) return 0;
-    int width, height; void_input_screen_size(&width, &height);
-    if (width != request.width || height != request.height || !popup_window(request.button) ||
-        MEM32(request.button) != 0x011CB600u || MEM32(request.button + 0x10) != 3 ||
-        MEM32(request.button + 0x58) != request.window) return 0;
-    int owner_found = 0;
-    for (uint32_t w = request.button, n = 0; n < 32; ++n) {
-        if (!popup_window(w) || MEM32(w + 4) != request.manager) return 0;
-        uint32_t flags = MEM32(w + 0xD8);
-        if (!(flags & 1u)) return 0;
-        /* Match cs_button_hit: visible ignoremouse/lot plates can omit
-         * enabled without disabling their child buttons. The root is a canvas. */
-        if (w != request.root && (flags & 0x200003u) != 3) {
-            int plate = MEM32(w) == 0x011CC370u;
-            if (!n || (!plate && !(flags & 0x200000u))) return 0;
-        }
-        if (w == MEM32(catalog + 0x54)) owner_found = 1;
-        if (w == request.root) break;
-        w = MEM32(w + 0x58);
-        if (n == 31) return 0;
-    }
-    if (!owner_found || reward_proc(MEM32(catalog + 0x54), 0x011BEB68u, 0x54) != catalog) return 0;
-    uint32_t items = MEM32(catalog + 0x10), count = MEM32(catalog + 0x24);
-    uint32_t products = MEM32(catalog + 0x164), end = MEM32(catalog + 0x168);
-    if (!count || count > 512 || !void_vm_readable(items, count * 8) || end < products ||
-        (end - products) % 4 || end - products > 4000000 || index >= (end - products) / 4 ||
-        !void_vm_readable(products + index * 4, 4)) return 0;
-    for (uint32_t n = 0; n < count; ++n) {
-        if (MEM32(items + n * 8) != request.window) continue;
-        uint32_t thumbnail = MEM32(items + n * 8 + 4);
-        return thumbnail == request.thumbnail && void_vm_readable(thumbnail, 0x50) && MEM32(thumbnail) == 0x011C2F88u &&
-            MEM32(thumbnail + 8) == request.window && MEM32(thumbnail + 0x48) == index &&
-            MEM32(thumbnail + 0x14) && MEM32(thumbnail + 0x14) == request.product &&
-            MEM32(thumbnail + 0x14) == MEM32(products + index * 4);
-    }
-    return 0;
+    if(!request.button||!s2_cs_catalog_mode()||
+       !s2_touch_cs_card_scope(request.manager,request.root,request.button)||s2_touch_cs_modal_active()||
+       s2_touch_layout_epoch()!=request.epoch)return 0;
+    int width,height;void_input_screen_size(&width,&height);
+    if(width!=request.width||height!=request.height)return 0;
+    s2_catalog_scope target={0};
+    return s2_catalog_target(s2_catalog_binding_current(),request.button,request.manager,request.root,&target)&&
+        target.window==request.window&&target.catalog==request.catalog&&target.index==request.index&&
+        target.product==request.product&&target.thumbnail==request.thumbnail;
 }
 
 /* Snapshot a concrete cell on the owner thread; JNI never reads guest memory. */
@@ -397,21 +367,9 @@ void s2_cs_card_track(uint32_t button, uint32_t manager, uint32_t root, unsigned
         next.button = button; next.window = MEM32(button + 0x58);
         next.manager = manager; next.root = root; next.epoch = epoch;
         void_input_screen_size(&next.width, &next.height);
-        for (uint32_t w = next.window, n = 0; popup_window(w) && n < 32; ++n) {
-            next.catalog = reward_proc(w, 0x011BEB68u, 0x54);
-            if (next.catalog || w == root) break;
-            w = MEM32(w + 0x58);
-        }
-        if (next.catalog && void_vm_readable(next.catalog, 0x19D)) {
-            uint32_t items = MEM32(next.catalog + 0x10), count = MEM32(next.catalog + 0x24);
-            if (count <= 512 && void_vm_readable(items, count * 8))
-                for (unsigned n = 0; n < count; ++n) if (MEM32(items + n * 8) == next.window) {
-                    uint32_t thumb = MEM32(items + n * 8 + 4);
-                    if (void_vm_readable(thumb, 0x50)) {
-                        next.thumbnail = thumb; next.index = MEM32(thumb + 0x48); next.product = MEM32(thumb + 0x14);
-                    }
-                    break;
-                }
+        s2_catalog_scope target={0};
+        if(s2_catalog_target(s2_catalog_binding_current(),button,manager,root,&target)){
+            next.catalog=target.catalog;next.thumbnail=target.thumbnail;next.index=target.index;next.product=target.product;
         }
         if (!cs_card_live(next)) next.button = 0;
     }
@@ -433,41 +391,25 @@ static void cs_card_cancel_timer(uint32_t catalog)
         void_call_guest_this(0x00E427A6u, object + 0x38, 0, NULL);
 }
 
+static int cs_shared_card_guard(void *scope)
+{
+    const struct cs_card_snapshot *request=scope;
+    pthread_mutex_lock(&cs_card_lock);
+    int current=request->serial==cs_card_target.serial;
+    pthread_mutex_unlock(&cs_card_lock);
+    return current&&cs_card_live(*request);
+}
 int s2_cs_catalog_info(uint32_t button)
 {
-    if (preparing_catalog_popup) return 0;
+    if(preparing_catalog_popup||s2_catalog_preparing())return 0;
     pthread_mutex_lock(&cs_card_lock);
-    struct cs_card_snapshot request = cs_card_target;
+    struct cs_card_snapshot request=cs_card_target;
     pthread_mutex_unlock(&cs_card_lock);
-    if (request.button != button || !cs_card_live(request)) return 0;
-    /* Info prepares the card without touching the selected tree or placement.
-     * Its delayed Show is suppressed until the scoped explicit call below. */
-    preparing_catalog_popup = 1;
-    void_call_guest_this(0x0060344Eu, request.catalog, 1, &request.index);
-    preparing_catalog_popup = 0;
-    pthread_mutex_lock(&cs_card_lock);
-    int current = request.serial == cs_card_target.serial;
-    pthread_mutex_unlock(&cs_card_lock);
-    if (!current || !cs_card_live(request)) {
-        cs_card_cancel_timer(request.catalog);
-        return 0;
-    }
-    uint32_t adapter = MEM32(request.catalog + 0x18C);
-    uint32_t object = adapter >= 0x90 ? adapter - 0x90 : 0;
-    if (!object || !void_vm_readable(object, 0x298) || MEM32(object) != CS_CARD_VT ||
-        MEM32(object + 8) != CS_CARD_POPUP_VT || MEM32(adapter) != 0x011B9524u ||
-        MEM32(object + 0x290) != request.product || !popup_window(MEM32(object + 0x68)) || MEM32(object + 0x60) != MEM32(request.catalog + 0x54)) {
-        cs_card_cancel_timer(request.catalog);
-        return 0;
-    }
-    uint32_t previous = explicit_catalog_popup;
-    explicit_catalog_popup = object + 8;
-    /* Native Show cancels the 500ms timer at popup+30 before displaying. */
-    void_call_guest_this(0x005AF7F1u, object + 8, 0, NULL);
-    explicit_catalog_popup = previous;
-    if (getenv("PORT_OPTION_TOUCH_DIAGNOSTICS"))
-        void_log("[cs-catalog] direct info catalog=%08X index=%u product=%08X popup=%08X", request.catalog, request.index, request.product, object);
-    return 1;
+    if(request.button!=button||!cs_shared_card_guard(&request))return 0;
+    const s2_catalog_binding *binding=s2_catalog_binding_current();
+    s2_catalog_scope target={0};
+    return s2_catalog_target(binding,button,request.manager,request.root,&target)&&
+        s2_catalog_info_shared(binding,&target,cs_shared_card_guard,&request);
 }
 
 void sub_005AF7F1_lifted(void);
@@ -475,8 +417,8 @@ void sub_005AF7F1(void)
 {
     uint32_t popup = g_ecx;
     if (popup >= 8 && void_vm_readable(popup - 8, 0x298) && MEM32(popup - 8) == CS_CARD_VT &&
-        MEM32(popup) == CS_CARD_POPUP_VT && (s2_cs_catalog_mode() || preparing_catalog_popup)) {
-        int show = explicit_catalog_popup == popup;
+        MEM32(popup) == CS_CARD_POPUP_VT && (s2_cs_catalog_mode() || preparing_catalog_popup || s2_catalog_preparing())) {
+        int show = explicit_catalog_popup == popup || s2_catalog_explicit(popup);
         static unsigned logs;
         if (getenv("PORT_OPTION_TOUCH_DIAGNOSTICS") && logs++ < 16) void_log("[cs-catalog] card %s popup=%08X", show ? "opened by hold" : "kept closed", popup);
         if (!show) {
@@ -512,7 +454,8 @@ static uint32_t reward_proc(uint32_t window, uint32_t vt, unsigned member)
 
 uint32_t s2_reward_thumbnail(uint32_t window, uint32_t manager)
 {
-    uint32_t vt = s2_is_castaway() ? 0x011A6C00u : 0xA0DE6D98u;
+    if(s2_is_castaway()){if(!void_vm_readable(manager,0x44))return 0;s2_reward_scope s={0};return s2_rewards_target(window,manager,MEM32(manager+0x40),&s)?s.thumbnail:0;}
+    uint32_t vt = 0xA0DE6D98u;
     for (unsigned d = 0; popup_window(window) && MEM32(window + 4) == manager && d < 8; ++d) {
         uint32_t proc = reward_proc(window, vt, 0x0C);
         if (proc && void_vm_readable(proc, 0x28)) return proc;
@@ -573,8 +516,17 @@ static uint32_t reward_catalog(uint32_t thumbnail, uint32_t manager)
     return catalog;
 }
 
+struct shared_reward_guard {unsigned context,epoch;int width,height;};
+static int shared_reward_current(void *p){struct shared_reward_guard *s=p;int w,h;void_input_screen_size(&w,&h);return s2_touch_context()==s->context&&s2_touch_layout_epoch()==s->epoch&&w==s->width&&h==s->height;}
 int s2_reward_info(uint32_t thumbnail, uint32_t manager)
 {
+    if(s2_is_castaway()){
+        if(!void_vm_readable(thumbnail,0x28)||!void_vm_readable(manager,0x44))return 0;
+        s2_reward_scope s={0};struct shared_reward_guard guard={.context=s2_touch_context(),.epoch=s2_touch_layout_epoch()};
+        void_input_screen_size(&guard.width,&guard.height);
+        return s2_rewards_target(MEM32(thumbnail+0x0C),manager,MEM32(manager+0x40),&s)&&s.thumbnail==thumbnail&&s2_rewards_info(&s,shared_reward_current,&guard);
+    }
+
     if (preparing_reward_popup) return 0;
     int cs = s2_is_castaway();
     uint32_t catalog = reward_catalog(thumbnail, manager);

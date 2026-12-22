@@ -18,6 +18,7 @@ OUT=B.ROOT/'build/test/ui-quality/filter-production'
 PRELUDE=T.PRELUDE[:T.PRELUDE.index('int pthread_mutex_lock')]
 PRELUDE=PRELUDE.replace('static void drive(void);','static void drive(void){}')
 EXTRA=r'''
+uint16_t g_fpu_sw,g_fpu_tw=0xffff;unsigned g_fpu_top_bias; /* x87 tag/ring state (runtime header) */
 static int phys_w=2424,fixture_width=808,fixture_height=360;
 static double ui_applied_factor=3.0;
 static unsigned fixture_readable=1,fixture_thread,fixture_mode,lifted_calls,filter_cases;
@@ -25,9 +26,20 @@ static void tls_select(void *p){__asm__ __volatile__("msr tpidr_el0,%0"::"r"(p):
 void s2_game_resolution(int *w,int *h){*w=fixture_width;*h=fixture_height;}
 int void_vm_readable(uint32_t a,uint32_t n){return fixture_readable&&a>=0x10000&&(uint64_t)a+n<=0x30000;}
 static int same_bank(const void_regs *a,const void_regs *b){return !memcmp(a,b,sizeof *a);}
+/* x87 ring model (fp_push/fp_pop with tag word and top bias): a pop leaves the popped value in the register it vacated (ST7 of
+ * the restored window, tag empty, unobservable to x86 code), integer shadow 0. Only that slot may differ, and only by a factor
+ * this filter can produce; tags, top bias, the other seven registers, integer and SSE state must be identical. */
+static int same_bank_ring(const void_regs *expected,const void_regs *after){
+ void_regs norm=*after;
+ if(after->st[7]!=expected->st[7]||after->st_i64[7]!=expected->st_i64[7]){
+  double v=after->st[7];if((v!=1.&&v!=1.25&&v!=3.)||after->st_i64[7]!=0)return 0;
+ }
+ norm.st[7]=expected->st[7];norm.st_i64[7]=expected->st_i64[7];
+ return same_bank(expected,&norm);
+}
 static void seed(void){
  memset(&g_m,0,sizeof g_m);memset(&g_x87,0,sizeof g_x87);memset(g_mm,0,sizeof g_mm);
- g_stp=g_stbuf+X87_CENTRE;g_fp_bias=0;g_eax=0x10203040;g_ecx=0x11223344;g_edx=0x55667788;g_ebx=0x87654321;
+ g_fpu_sw=0;g_fpu_tw=0xffff;g_fpu_top_bias=0;g_stp=g_stbuf+X87_CENTRE;g_fp_bias=0;g_eax=0x10203040;g_ecx=0x11223344;g_edx=0x55667788;g_ebx=0x87654321;
  g_ebp=0x24680;g_esi=0x11112222;g_edi=0x33334444;g_fs_base=0x20000;g_cur_func=0xA08B8600;
  g_flag_k=4;g_flag_a=5;g_flag_b=6;g_flag_cf=1;void_fpu_cmp=2;g_fpu_cw=0x27F;g_mxcsr=0x1F80;
  g_xmm[0].u64[0]=0x123456789ABCDEF0ull;g_xmm[7].u64[1]=0xFEDCBA9876543210ull;g_mm[3]=0x87654321;
@@ -42,8 +54,7 @@ static double query(uint32_t site,uint32_t rect){
  g_esp=0x26000;MEM32(g_esp)=site;MEM32(g_esp+4)=rect;
  void_regs expected=before;expected.esp=0x26008;
  sub_A08B8390();double value=fp_pop();void_regs_save(&after);
- /* Pushing a float changes the unused shadow slot behind ST0, not the bank. */
- if(!same_bank(&expected,&after))bad=1;
+ if(!same_bank_ring(&expected,&after)||after.st[7]!=value)bad=1;
  g_esp=sp;return value;
 }
 void sub_A08B8600_lifted(void){
@@ -93,7 +104,7 @@ static int run(unsigned mode){
  sub_A08B8600();void_regs_save(&after);
  void_regs expected=before;expected.eax=0xDEADBEEF;expected.ecx=0xA0E4EC84;expected.edx=0x12560000;
  expected.flag_k=7;expected.flag_cf=0;expected.xmm[2].u64[1]=0x1122334455667788ull;expected.esp+=28;
- return same_bank(&expected,&after)&&!bad&&ui_sampling_depth==0;
+ return same_bank_ring(&expected,&after)&&!bad&&ui_sampling_depth==0;
 }
 uint32_t selftest(void){
  reset();REQUIRE(query(0xA08B8751,0x25000)==3.&&!bad);++filter_cases;
@@ -111,7 +122,7 @@ uint32_t selftest(void){
  reset();REQUIRE(run(0));REQUIRE(query(0xA08B8751,0x25000)==3.&&!bad);++filter_cases;
  /* Mouse scale shim remains identity, with exact x87 and RET4 effect. */
  reset();MEM32(g_esp+4)=0x25000;void_regs before={0},after={0};void_regs_save(&before);
- sub_A09713BE();REQUIRE(fp_pop()==3.);void_regs_save(&after);before.esp+=8;REQUIRE(same_bank(&before,&after));++filter_cases;
+ sub_A09713BE();REQUIRE(fp_pop()==3.);void_regs_save(&after);before.esp+=8;REQUIRE(same_bank_ring(&before,&after)&&after.st[7]==3.);++filter_cases;
  return 0;
 }
 '''

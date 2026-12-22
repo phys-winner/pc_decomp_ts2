@@ -70,7 +70,7 @@ final class StoredArchive {
             if (e.directory() || !e.name.regionMatches(true, 0, root, 0, root.length())) continue;
             String path = Install.relative(e.name.substring(root.length()));
             if (path == null) throw new Failure(Failure.UNSAFE, e.name);
-            if (path.isEmpty() || !Install.wanted(path, needed)) continue;
+            if (path.isEmpty() || Install.rootMarker(path) || !Install.wanted(path, needed)) continue;
             if (e.encrypted()) throw new Failure(Failure.ENCRYPTED, e.name);
             if (!Zip.supported(e.method)) throw new Failure(Failure.METHOD, Zip.methodName(e.method));
             boolean stored = e.method == Zip.STORED && e.packedSize == e.size;

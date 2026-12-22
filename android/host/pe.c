@@ -41,13 +41,18 @@ static pthread_mutex_t loader_lock = PTHREAD_MUTEX_INITIALIZER;
  * name is what the guest asks for; the file is the pre-based private copy. */
 typedef struct { const char *name; const char *file; uint32_t base; int exe; int optional; uint32_t bytes, crc;
     uint32_t mapped_file_tail_bytes;  /* zero unless explicitly opted in */
+    unsigned editions;
 } lifted_spec;
 static const lifted_spec lifted[] = {
-    {"Sims2EP9.exe", "Sims2EP9.exe", 0xA0000000u, 1, 0, 18662744u, 0x503BF839u},
-    {"ijl15.dll", "ijl15.dll", 0x60000000u, 0, 0, 352256u, 0x63A7E008u},
-#ifdef VOID_HAS_CASTAWAY
-    {"SimsCS.exe", "SimsCS.exe", 0x00400000u, 1, 0, 33143584u, 0x8936277Bu, 102u},
+#ifndef VOID_CASTAWAY_ONLY
+    {"Sims2EP9.exe", "Sims2EP9.exe", 0xA0000000u, 1, 0, 18662744u, 0x503BF839u, 0u,
+        (1u << S2_EDITION_BASE) | (1u << S2_EDITION_CS)},
 #endif
+    {"ijl15.dll", "ijl15.dll", 0x60000000u, 0, 0, 352256u, 0x63A7E008u, 0u,
+        (1u << S2_EDITION_BASE) | (1u << S2_EDITION_CS) | (1u << S2_EDITION_LS)},
+    {"SimsCS.exe", "SimsCS.exe", 0x00400000u, 1, 0, 33143584u, 0x8936277Bu, 102u, 1u << S2_EDITION_CS},
+    {"SimsPS.exe", "SimsPS.exe", 0x00400000u, 1, 0, 26587136u, 0xE2AEAACFu, 0u, 1u << S2_EDITION_PS},
+    {"SimsLS.exe", "SimsLS.exe", 0x00400000u, 1, 0, 15630336u, 0x47527FF9u, 0u, 1u << S2_EDITION_LS},
 };
 
 static const char *pseudo_names[] = {
@@ -187,7 +192,9 @@ static int missing_count;
  * target VA before transferring; the last record names the missing import. */
 static void missing_import(void)
 {
-    uint32_t va = g_icall_trace[(g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1)];
+    /* Isolated Stories chunks record transfers in the final trace slot. */
+    uint32_t va = s2_is_isolated_stories() ? g_icall_trace[ICALL_TRACE_SIZE - 1]
+        : g_icall_trace[(g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1)];
     const char *name = void_thunk_name(va);
     void_log("[void] unimplemented import %s called from %08X", name ? name : "?", g_cur_func);
     void_lift_trap(va, "unimplemented import");
@@ -406,12 +413,12 @@ int void_modules_init(const char *image_dir)
     for (size_t i = 0; i < sizeof pseudo_names / sizeof pseudo_names[0]; ++i) add_pseudo(pseudo_names[i]);
     for (size_t i = 0; i < sizeof lifted / sizeof lifted[0]; ++i) {
         int castaway_image = !strcmp(lifted[i].name, "SimsCS.exe");
-        if (castaway_image && !s2_is_castaway()) continue;
+        if (!(lifted[i].editions & (1u << s2_edition()->id))) continue;
         void_module *m = &modules[module_count++];
         memset(m, 0, sizeof *m);
         snprintf(m->name, sizeof m->name, "%s", lifted[i].name);
         snprintf(m->win_path, sizeof m->win_path, "%s\\%s",
-                 castaway_image ? s2_game_bin() : VIRTUAL_BIN, lifted[i].file);
+                 castaway_image || s2_is_isolated_stories() ? s2_game_bin() : VIRTUAL_BIN, lifted[i].file);
         m->kind = lifted[i].exe ? MOD_LIFTED_EXE : MOD_LIFTED_DLL;
         /* Image mapping runs before the guest can enter the general file resolver. */
         char external[1024];

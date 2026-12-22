@@ -15,21 +15,11 @@
 #endif
 
 /* ------------------------------------------------------------ register file */
-VOID_HIDDEN x87_window_t g_x87;
-VOID_HIDDEN int g_fp_bias;
-VOID_HIDDEN recomp_machine_t g_m = {
-    .m_fpu_cw = 0x027F, .m_mxcsr = 0x1F80, .m_fpu_cmp = 1, .m_dispatch_gen = 1, .m_stp = g_x87.v + X87_CENTRE,
-};
-VOID_HIDDEN uint16_t g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
-VOID_HIDDEN uint64_t g_mm[8];
-VOID_HIDDEN uint32_t g_gs_base, g_es_base;
-VOID_HIDDEN ptrdiff_t g_mem_base = (ptrdiff_t)VOID_GUEST_BASE;
-VOID_HIDDEN uint32_t g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
-VOID_HIDDEN uint32_t g_icall_trace_idx, g_icall_count;
-VOID_HIDDEN void (*recomp_yield_hook)(void);
-#define VOID_ENTER_RING 1024
-VOID_HIDDEN uint32_t g_enter_trace[VOID_ENTER_RING];
-VOID_HIDDEN uint32_t g_enter_idx;
+#ifdef S2_SHARED_SUPPORT
+#include "state_storage.h"
+#else
+#include "state_storage.inc"
+#endif
 
 int void_verbose;
 
@@ -43,6 +33,7 @@ void void_regs_save(void_regs *r)
     memcpy(r->st, g_stp, sizeof r->st);          /* ST(0)..ST(7) */
     memcpy(r->st_i64, X87_SHADOW(g_stp), sizeof r->st_i64);
     r->fp_top = X87_DEPTH(g_stp); r->fpu_cmp = void_fpu_cmp; r->fpu_cw = g_fpu_cw;
+    r->fpu_sw=g_fpu_sw; r->fpu_tw=g_fpu_tw; r->fpu_top_bias=g_fpu_top_bias;
     memcpy(r->mm, g_mm, sizeof g_mm);
     memcpy(r->xmm, g_xmm, sizeof g_xmm);
     r->mxcsr = g_mxcsr;
@@ -60,6 +51,7 @@ void void_regs_load(const void_regs *r)
     memcpy(g_stp, r->st, sizeof r->st);
     memcpy(X87_SHADOW(g_stp), r->st_i64, sizeof r->st_i64);
     g_fp_bias = r->fp_top; void_fpu_cmp = r->fpu_cmp; g_fpu_cw = r->fpu_cw;
+    g_fpu_sw=r->fpu_sw; g_fpu_tw=r->fpu_tw; g_fpu_top_bias=r->fpu_top_bias;
     memcpy(g_mm, r->mm, sizeof g_mm);
     memcpy(g_xmm, r->xmm, sizeof g_xmm);
     g_mxcsr = r->mxcsr;
@@ -136,6 +128,9 @@ static int in_image(uint32_t va)
 
 void void_dispatch_init(void)
 {
+#ifdef S2_SHARED_SUPPORT
+    void_host_support_bind();
+#endif
     for (uint32_t i = 0; i < recomp_dispatch_count; ++i) {
         if (i && recomp_dispatch_table[i].address <= recomp_dispatch_table[i - 1].address)
             void_fatal("dispatch table not strictly sorted at %u", i);
@@ -231,6 +226,14 @@ static void trace_arg_text(uint32_t va, char *out, size_t cap)
 
 static void trace_call(int k)
 {
+#ifdef VOID_PETSTORIES
+    extern void petstories_snapshot_trace(uint32_t entry);
+    petstories_snapshot_trace(trace_va[k]);
+    if (getenv("PS_TRACE_STACK")) {
+        void_log("[ps-trace] enter %08X from %08X esp=%08X eax=%08X ecx=%08X esi=%08X",trace_va[k],g_cur_func,g_esp,g_eax,g_ecx,g_esi);
+        if (void_vm_readable(g_esp,64)) void_log("[ps-trace] stack: %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X",MEM32(g_esp),MEM32(g_esp+4),MEM32(g_esp+8),MEM32(g_esp+12),MEM32(g_esp+16),MEM32(g_esp+20),MEM32(g_esp+24),MEM32(g_esp+28),MEM32(g_esp+32),MEM32(g_esp+36),MEM32(g_esp+40),MEM32(g_esp+44),MEM32(g_esp+48),MEM32(g_esp+52),MEM32(g_esp+56),MEM32(g_esp+60));
+    }
+#endif
     uint32_t ecx = g_ecx, caller = g_cur_func;
     if (getenv("VOID_TRACE_ARGS")) {
         char a1[128], a2[128], a3[128];
@@ -280,6 +283,9 @@ static void trace_call(int k)
     }
     uint32_t arg0 = MEM32(g_esp + 4);
     trace_real[k]();
+#ifdef VOID_PETSTORIES
+    if (getenv("PS_TRACE_STACK")) void_log("[ps-trace] leave %08X esp=%08X eax=%08X ecx=%08X esi=%08X",trace_va[k],g_esp,g_eax,g_ecx,g_esi);
+#endif
     uint32_t eax = g_eax;
     if (trace_va[k] == 0x11102B30u && arg0) {
         /* The callback keeps the first matching template in [+8] (-1: none); recognize returns true only
@@ -473,11 +479,19 @@ _Noreturn void void_fatal(const char *fmt, ...)
     void_log("[void] FATAL: %s", message);
     if (!atomic_exchange(&dumping, 1)) void_dump_state(message);
     void_log_flush();
+    /* JNI is never entered from an asynchronous signal handler. */
+    if (!log_in_signal && s2_is_isolated_stories()) {
+        extern void void_android_game_exited(int code) __attribute__((weak));
+        if (void_android_game_exited) void_android_game_exited(70);
+    }
     _exit(70);
 }
 
 void void_lift_trap(uint32_t address, const char *instruction)
 {
+    /* Preserve optional QA path/I/O evidence on the fail-closed trap path. */
+    extern void void_files_trace_flush(void);
+    if (!log_in_signal && s2_is_isolated_stories()) void_files_trace_flush();
     const char *name = void_thunk_name(address);
     void_fatal("guest trap at %08X%s%s: %s (caller %08X)", address, name ? " " : "", name ? name : "",
         instruction, g_cur_func);
@@ -505,8 +519,14 @@ static void on_signal(int signo, siginfo_t *info, void *context)
     uintptr_t fault = (uintptr_t)info->si_addr;
     char where[96] = "";
     uint32_t guest_va = 0;
-    if (void_fault_guest(fault, &guest_va))
+    if (void_fault_guest(fault, &guest_va)) {
+#if defined(RECOMP_DENSITY_RUNTIME) && defined(__aarch64__)
+        /* Keep this handler's diagnostics in the wrapped guest address space. */
+        fault = ADDR(guest_va);
+        info->si_addr = (void *)fault;
+#endif
         snprintf(where, sizeof where, " (guest VA %08X)", guest_va);
+    }
     void_log("[void] host signal %d code %d at %p%s", signo, info->si_code, info->si_addr, where);
     if (!atomic_exchange(&dumping, 1)) void_dump_state("host signal");
     void_log_flush();
@@ -582,7 +602,31 @@ void void_fpu_remainder(uint32_t address, int nearest)
         void_lift_trap(address, "unsupported FPREM stack/control word");
     double x = g_st[0], y = g_st[1];
     uint16_t status = 0;
-    if (isnan(x) || isnan(y) || isinf(x) || y == 0.0) {
+    if (isnan(y) || isnan(x)) {
+        /* Quiet an SNaN, then keep the larger fraction. Equal fractions keep
+         * the positive NaN. A single NaN operand is that value, quieted. */
+        uint64_t xb, yb;
+        memcpy(&xb, &x, sizeof xb);
+        memcpy(&yb, &y, sizeof yb);
+        int xn = (xb & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (xb & 0x000fffffffffffffull);
+        int yn = (yb & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (yb & 0x000fffffffffffffull);
+        uint64_t bits;
+        if (xn && yn) {
+            xb |= 0x0008000000000000ull;
+            yb |= 0x0008000000000000ull;
+            uint64_t fx = xb & 0x000fffffffffffffull, fy = yb & 0x000fffffffffffffull;
+            if (fx != fy) bits = fx > fy ? xb : yb;
+            else if ((xb ^ yb) & 0x8000000000000000ull) bits = (xb & 0x8000000000000000ull) ? yb : xb;
+            else bits = xb;
+        } else {
+            bits = (xn ? xb : yb) | 0x0008000000000000ull;
+        }
+        memcpy(&g_st[0], &bits, sizeof bits);
+        g_st_i64[0] = 0;
+        void_fpu_cmp = (int)0x10000u;
+        return;
+    }
+    if (isinf(x) || y == 0.0) {
         /* Masked invalid operation: the x87 "real indefinite" QNaN. */
         uint64_t indefinite = 0xFFF8000000000000ull;
         memcpy(&g_st[0], &indefinite, sizeof indefinite);
@@ -626,4 +670,19 @@ void void_fpu_remainder(uint32_t address, int nearest)
     }
     g_st_i64[0] = 0;
     void_fpu_cmp = (int)(0x10000u | status);
+}
+
+/* Check the full environment image before any state or guest-memory write.
+ * Reverse mapping also handles the ARM32 relocated image window. */
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc)
+{
+    uint32_t guest;
+    if (!void_fault_guest(memory, &guest) ||
+        (uint64_t)guest+bytes > UINT64_C(0x100000000) ||
+        (write ? !void_vm_writable(guest,bytes) : !void_vm_readable(guest,bytes)) ||
+        ADDR(guest+bytes-1) != memory+bytes-1) {
+        void_lift_trap(pc,"x87 environment requires a complete readable/writable image");
+        return 0;
+    }
+    return 1;
 }

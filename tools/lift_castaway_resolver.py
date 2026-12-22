@@ -119,6 +119,46 @@ def read_graph(module, image_path):
     return graph, sites, (base, base + mapped_size), (text_lo, text_hi)
 
 
+
+def apply_supplement(module, graph, sites, image_path):
+    """Merge additive, source-verified static continuations from config.
+
+    Keep the observation and its original coverage checks intact. Every added
+    instruction is independently checked against the pinned PE, just as the
+    observed sites are. No existing instruction may be replaced.
+    """
+    name = module.get('resolver_supplement')
+    if not name:
+        return graph, sites
+    supplement = json.loads((ROOT/name).read_text(encoding='utf-8'))
+    require(supplement['schema'] == 1 and supplement['source_sha256'] == module['sha256'],
+            'Resolver supplement source/schema mismatch')
+    from check_castaway_continuations import Image
+    image = Image(dict(module, file=str(image_path.resolve())))
+    merged = dict(sites)
+    for address, encoded in supplement['sites'].items():
+        pc, data = int(address), bytes.fromhex(encoded)
+        require(1 <= len(data) <= 15 and any(lo <= pc and pc+len(data) <= lo+len(raw)
+                for lo,raw in image.ranges), f'Supplement site outside executable bytes: {pc:08X}')
+        require(image.read(pc,len(data)) == data, f'Supplement PE bytes differ at {pc:08X}')
+        i = image.insn(pc)
+        require(i is not None and i.size == len(data), f'Invalid supplement instruction at {pc:08X}')
+        insn = Instruction(pc, i.size, i.mnemonic, i.op_str, bytes(i.bytes), list(i.operands))
+        require(not any(i.group(g) for g in (CS_GRP_CALL,CS_GRP_JUMP,CS_GRP_RET)) or
+                insn.is_call or insn.is_jump or insn.is_ret, f'Unsupported supplement control flow at {pc:08X}')
+        require(pc not in merged or merged[pc].bytes == data, f'Supplement replaces site {pc:08X}')
+        merged.setdefault(pc,insn)
+    entries = supplement['entries']
+    require(entries == sorted(set(entries)) and set(entries) <= merged.keys(),
+            'Invalid supplement entry list')
+    edges = [tuple(pair) for pair in supplement['edges']]
+    require(all(a in merged and b in merged for a,b in edges), 'Supplement edge without bytes')
+    combined = dict(graph, static_supplement_entries=entries,
+                    edges=sorted({tuple(pair) for pair in graph['edges']} | set(edges)),
+                    static_supplement_coverage=supplement.get('coverage', {}))
+    return combined, merged
+
+
 def make_blocks(sites, entries, edges):
     leaders = set(entries)
     require(leaders <= sites.keys(), 'Resolver entry without instruction bytes')
@@ -153,7 +193,8 @@ def graph_entries(graph):
     return (graph['entries'] + graph.get('device_missing_continuations', []) +
             graph.get('static_return_continuations', []) +
             graph.get('static_helper_entries', {}).get('entries', []) +
-            graph.get('static_switch_entries', []))
+            graph.get('static_switch_entries', []) +
+            graph.get('static_supplement_entries', []))
 
 
 def emit_divide(i, lifter):
@@ -382,6 +423,9 @@ def main():
     graph, sites, image, text = read_graph(module, args.image or ROOT / module['file'])
     blocks = make_blocks(sites, graph_entries(graph), graph['edges'])
     require(len(blocks) == graph['coverage']['basic_blocks'], 'Block count differs from resolver metadata')
+    graph, sites = apply_supplement(module, graph, sites, args.image or ROOT/module['file'])
+    if module.get('resolver_supplement'):
+        blocks = make_blocks(sites, graph_entries(graph), graph['edges'])
     pure_sccs, near_misses = pure_data_loop_sccs(blocks)
     pure_blocks = set().union(*pure_sccs) if pure_sccs else set()
     body = emit_blocks(blocks, set(graph.get('static_native_tail_loop_coverage', {}).get('sites', [])))

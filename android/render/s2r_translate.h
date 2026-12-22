@@ -9,6 +9,7 @@
 #define S2R_TRANSLATE_H
 #include <stddef.h>
 #include <stdint.h>
+#include "s2_support.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,9 +34,9 @@ typedef struct s2r_translation {
  * ps_1_x shader, whose bytecode does not declare them (the bound texture
  * decides); ignored for other shaders. 1 on success; on failure 0 with a
  * reason in `error`. */
-int s2r_translate(int pixel, const uint8_t *code, uint32_t size, uint32_t sampler_types, s2r_translation *out,
+S2_SHADER_API int s2r_translate(int pixel, const uint8_t *code, uint32_t size, uint32_t sampler_types, s2r_translation *out,
     char *error, size_t error_cap);
-void s2r_translation_free(s2r_translation *t);
+S2_SHADER_API void s2r_translation_free(s2r_translation *t);
 
 #ifdef __cplusplus
 }

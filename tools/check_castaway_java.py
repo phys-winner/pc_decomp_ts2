@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from check_game_assets import CHECK as ASSETS_CHECK, STUB as ASSET_MANAGER
-from check_game_preferences import STUBS
+from check_game_preferences import STUBS, global_control_stubs
 from check_touch import JDK, ROOT, method
 
 JAVA = ROOT / 'android/app/src/org/sims2/port'
@@ -45,7 +45,9 @@ def main():
     assert 'new NeighborhoodBackup(data, castaway)' in activity
     # Both editions' save/background/foreground contracts run in check_castaway_save.py.
     assert 'if(castaway)android.system.Os.setenv("PORT_OPTION_GAME_LANGUAGE",castawayLanguage' in activity
-    assert 'NativeLibrary.load(this,"sims2")' in activity
+    assert 'NativeLibrary.load(this,GamePreferences.edition(castaway?GamePreferences.CASTAWAY:GamePreferences.LEGACY).library)' in activity
+    preferences = (JAVA / "GamePreferences.java").read_text(encoding="utf-8")
+    assert 'new Edition(id,"CastawayActivity","simscs","castaway"' in preferences
 
     activity_slice = '''package org.sims2.port;
 import java.io.File;
@@ -105,7 +107,7 @@ public class CastawayCheck {
             assert a.neighborhoodSession.holdReason(false)==null;
         }
         GamePreferences prefs=new GamePreferences(); TouchLayer.old="german";
-        prefs.migrate(new CastawayActivity()); assert Launch.choices.isEmpty();
+        prefs.migrate(new CastawayActivity()); assert Launch.choices.get("option.game_language").equals("german");
         android.content.Context context=new android.content.Context();
         prefs.migrate(context); assert Launch.choices.get("option.game_language").equals("german");
         assert !Launch.choices.containsKey("option.castaway_language");
@@ -116,20 +118,23 @@ public class CastawayCheck {
         java.io.File flags=new java.io.File(context.getFilesDir(),"launcher");
         java.io.File asked=new java.io.File(flags,GamePreferences.MINIMAL_GRAPHICS_ASKED);
         java.io.File once=new java.io.File(flags,GamePreferences.MINIMAL_GRAPHICS_ONCE);
-        assert prefs.startOffer(context,"castaway")==null;
-        assert prefs.startOfferEtc2(context,"castaway")==null;
-        assert !prefs.offerEtc2(context,"castaway",true,true,true,false,true);
-        assert prefs.startOfferAnswer(context,"castaway",true);
+        assert prefs.startOffer(context,"unknown")==null;
+        assert prefs.startOfferAnswer(context,"unknown",true);
         assert !asked.exists()&&!once.exists();
-        assert prefs.startOffer(context,"legacy")!=null;
-        assert prefs.startOfferEtc2(context,"legacy")!=null;
-        assert prefs.offerEtc2(context,"legacy",true,true,true,false,true);
-        assert prefs.startOfferAnswer(context,"legacy",true);
+        for(String id:new String[]{"legacy","castaway","petstories","lifestories"}){
+            assert prefs.startOffer(context,id)!=null;
+            assert prefs.startOfferEtc2(context,id)!=null;
+            assert prefs.offerEtc2(context,id,true,true,true,false,true);
+        }
+        assert prefs.startOfferAnswer(context,"castaway",true);
         assert asked.isFile()&&once.isFile();
-        assert prefs.startOfferAnswer(context,"castaway",false);
-        assert asked.isFile()&&once.isFile();
-        assert prefs.startOffer(context,"legacy")==null;
-        System.out.println("PASS Castaway profile names, title-specific exit/recovery, and isolation from Legacy migration and graphics/ETC2 offers");
+        for(String id:new String[]{"legacy","castaway","petstories","lifestories"}){
+            assert prefs.startOffer(context,id)==null&&prefs.startOfferEtc2(context,id)==null;
+            assert !prefs.offerEtc2(context,id,true,true,true,false,true);
+        }
+        assert prefs.startOfferAnswer(context,"lifestories",false);
+        assert asked.isFile()&&!once.exists();
+        System.out.println("PASS Castaway profile names, title-specific exit/recovery, shared language adoption and one four-edition graphics/ETC2 offer acknowledgement");
     }
 }'''
     extra_archive_cases = '''
@@ -150,6 +155,7 @@ public class CastawayCheck {
   System.out.println("PASS Castaway executable/overlay paths coexist with Legacy and shaders; rejected unknown paths and traversal");
 '''
     stubs = {name: text for name, text in STUBS.items() if not name.endswith('/PreferencesCheck.java')}
+    stubs[PKG+'GalleryHygiene.java'] = 'package org.sims2.port; final class GalleryHygiene {static void runGameData(android.content.Context c,java.util.List<java.io.File> roots){}}'
     stubs.update({PKG + 'GameActivity.java': activity_slice, PKG + 'CastawayCheck.java': profiles_check,
                   'android/content/res/AssetManager.java': ASSET_MANAGER,
                   PKG + 'AssetsCheck.java': ASSETS_CHECK.replace('  System.out.println(', extra_archive_cases + '  System.out.println(', 1),
@@ -168,6 +174,7 @@ final class NeighborhoodRecovery {
     backup=(ROOT/'android/launcher/android/src/port/launcher/NeighborhoodBackup.java').read_text(encoding='utf-8')
     stubs[PKG+'launcher/NeighborhoodBackup.java']=backup.replace('package port.launcher;','package org.sims2.port.launcher;',1)
     stubs['android/util/Log.java']='package android.util; public class Log {public static int e(String t,String m){return 0;}public static int w(String t,String m,Throwable e){return 0;}}'
+    stubs.update(global_control_stubs())
     with tempfile.TemporaryDirectory(prefix='s2-castaway-java-') as directory:
         out = Path(directory)
         for name, text in stubs.items():

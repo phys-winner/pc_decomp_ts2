@@ -14,8 +14,10 @@ public final class PortOptions {
     /** FSR 3.1 left the port (too slow on phones): a saved choice of it ("3") becomes FSR 1, which
      *  the game also takes "3" for (sims2_settings.c), so the option shows what the game uses. */
     public static void migrateUpscaler(Context context) {
-        if ("3".equals(State.get(context, State.CHOICES, "option.render_upscaler", null)))
-            State.put(context, State.CHOICES, "option.render_upscaler", "1");
+        State.update(context, State.CHOICES, values -> {
+            if ("3".equals(values.getProperty("option.render_upscaler")))
+                values.setProperty("option.render_upscaler", "1");
+        });
     }
 
     public static void append(Context context, LinearLayout content, Launch launch, String backupSummary) {
@@ -29,8 +31,9 @@ public final class PortOptions {
                 String value = Launch.option(context, option);
                 check.setChecked("1".equals(value) || "true".equals(value));
                 check.setOnClickListener(v -> {
-                    if (!State.put(context, State.CHOICES, "option." + option.key, check.isChecked() ? "1" : "0")) {
-                        check.setChecked(!check.isChecked());
+                    if (!State.put(context, State.CHOICES, EditionChoices.optionKey(option), check.isChecked() ? "1" : "0")) {
+                        String saved=Launch.option(context,option);
+                        check.setChecked("1".equals(saved)||"true".equals(saved));
                         Toast.makeText(context, context.getString(org.sims2.port.R.string.settings_save_failed), Toast.LENGTH_LONG).show();
                     }
                 });
@@ -64,7 +67,8 @@ public final class PortOptions {
                             String value = option.choices.get(which);
                             Runnable save = () -> {
                                 String problem = PortHooks.of(context).optionProblem(context, option.key, value);
-                                if (problem != null || !State.put(context, State.CHOICES, "option." + option.key, value)) {
+                                if (problem != null || !State.put(context, State.CHOICES, EditionChoices.optionKey(option), value)) {
+                                    refresh.run();
                                     Toast.makeText(context, problem != null ? problem : context.getString(org.sims2.port.R.string.settings_save_failed), Toast.LENGTH_LONG).show();
                                     return;
                                 }
@@ -85,6 +89,11 @@ public final class PortOptions {
                 if(android.os.Build.VERSION.SDK_INT>=29)dialog.getWindow().getDecorView().setForceDarkAllowed(false);
             });
             content.addView(button);
+        }
+        String summary=PortHooks.of(context).settingsSummary(context,launch.distribution());
+        String language=launch.gameLanguageNotice();
+        for(String value:new String[]{summary,language})if(value!=null){
+            android.widget.TextView note=new android.widget.TextView(context);note.setTextColor(Color.BLACK);note.setText(value);content.addView(note);
         }
     }
 }

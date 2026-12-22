@@ -135,6 +135,7 @@ typedef struct gl_ring {
     GLuint name;
     GLenum target;
     uint32_t size, used, align, chunk_size, chunk, chunks;
+    uint32_t draw_chunks; /* chunks referenced by the draw being assembled */
     uint8_t *ptr;
     GLsync fence[RING_CHUNKS];
 } gl_ring;
@@ -193,6 +194,7 @@ typedef struct gl_state {
     uint32_t target_w, target_h;
     float target_scale;           /* stored pixels per Direct3D pixel of the bound targets (render scale) */
     uint32_t target_colors;       /* colour attachments bound (MRT) */
+    GLenum target_status;         /* cached completeness, including the 1x retry */
     GLuint read_fbo;
     /* scene MSAA (EXT_multisampled_render_to_texture) */
     s2r_msaa_texture_fn msaa_texture;
@@ -243,13 +245,44 @@ void s2r_gles_cache_stats(uint64_t *entries, uint64_t *creates, uint64_t *delete
     *stages = atomic_load_explicit(&gles_stage_entries, memory_order_relaxed);
 }
 
-static void gl_check(const char *where)
+
+/* Per-call diagnostics are enabled only for the current gl_draw when drawdiag=3.
+ * The wrappers poll after each GL command in the draw setup/draw/fence helpers. */
+static int draw_diag_active;
+static uint32_t draw_diag_frame, draw_diag_index;
+static GLenum draw_diag_error;
+static const char *draw_diag_error_label;
+static void draw_diag_poll(const char *label)
+{
+    if (!draw_diag_active) return;
+    GLenum error = glGetError();
+    if (!error) return;
+    if (!draw_diag_error) { draw_diag_error = error; draw_diag_error_label = label; }
+    static struct { const char *label; uint32_t draw, frame; } seen[128];
+    static unsigned next;
+    for (unsigned i = 0; i < sizeof seen / sizeof seen[0]; ++i) {
+        if (seen[i].label && seen[i].draw == draw_diag_index && !strcmp(seen[i].label, label)) {
+            if ((uint32_t)(draw_diag_frame - seen[i].frame) < 300) return;
+            seen[i].frame = draw_diag_frame;
+            LOGGL("draw-error 0x%04x after %s draw=%u", (unsigned)error, label, draw_diag_index);
+            return;
+        }
+    }
+    unsigned slot = next++ % (unsigned)(sizeof seen / sizeof seen[0]);
+    seen[slot].label = label; seen[slot].draw = draw_diag_index; seen[slot].frame = draw_diag_frame;
+    LOGGL("draw-error 0x%04x after %s draw=%u", (unsigned)error, label, draw_diag_index);
+}
+#define DRAW_GL(label, call) do { call; if (draw_diag_active) draw_diag_poll(label); } while (0)
+#define DRAW_GL_RET(label, call) ({ __typeof__(call) draw_diag_result = (call); if (draw_diag_active) draw_diag_poll(label); draw_diag_result; })
+
+static GLenum gl_check(const char *where)
 {
     GLenum e = glGetError();
     if (e) {
         static int n;
         if (n++ < 40) LOGGL("GL error %04X at %s", e, where);
     }
+    return e;
 }
 
 /* ------------------------------------------------------------- EGL */
@@ -352,17 +385,17 @@ static int ring_create(gl_ring *r, GLenum target, uint32_t chunk_size, uint32_t 
 static void ring_next_chunk(gl_ring *r)
 {
     uint32_t chunk = r->chunk, next = (chunk + 1) % r->chunks;
-    if (r->fence[chunk]) glDeleteSync(r->fence[chunk]);
-    r->fence[chunk] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (r->fence[chunk]) DRAW_GL("glDeleteSync@358", glDeleteSync(r->fence[chunk]));
+    r->fence[chunk] = DRAW_GL_RET("glFenceSync@359", glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
     if (r->fence[next]) {
-        GLenum res = glClientWaitSync(r->fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+        GLenum res = DRAW_GL_RET("glClientWaitSync@361", glClientWaitSync(r->fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 0));
         if (res == GL_TIMEOUT_EXPIRED) {
             d3d_rt_wait_begin();
-            do res = glClientWaitSync(r->fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
+            do res = DRAW_GL_RET("glClientWaitSync@364", glClientWaitSync(r->fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull));
             while (res == GL_TIMEOUT_EXPIRED);
             d3d_rt_wait_end();
         }
-        glDeleteSync(r->fence[next]);
+        DRAW_GL("glDeleteSync@368", glDeleteSync(r->fence[next]));
         r->fence[next] = 0;
     }
     r->chunk = next;
@@ -398,16 +431,37 @@ static uint32_t ring_put(gl_ring *r, const void *data, uint32_t size)
     if (at + aligned > (r->chunk + 1) * r->chunk_size) { ring_next_chunk(r); at = r->used; }
     if (r->ptr) memcpy(r->ptr + at, data, size);
     else {
-        glBindBuffer(GL_COPY_WRITE_BUFFER, r->name);
+        DRAW_GL("glBindBuffer@404", glBindBuffer(GL_COPY_WRITE_BUFFER, r->name));
         /* No GL_MAP_INVALIDATE_RANGE_BIT (see gl_buffer_write). */
-        void *dst = glMapBufferRange(GL_COPY_WRITE_BUFFER, (GLintptr)at, (GLsizeiptr)size,
-            GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+        void *dst = DRAW_GL_RET("glMapBufferRange@406", glMapBufferRange(GL_COPY_WRITE_BUFFER, (GLintptr)at, (GLsizeiptr)size,
+            GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT));
         if (!dst) return UINT32_MAX;
         memcpy(dst, data, size);
-        glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+        DRAW_GL("glUnmapBuffer@410", glUnmapBuffer(GL_COPY_WRITE_BUFFER));
     }
     r->used = at + aligned;
+    r->draw_chunks |= 1u << r->chunk;
     return at;
+}
+
+static void ring_draw_begin(gl_ring *r) { r->draw_chunks = 0; }
+
+/* A draw can upload VS constants in chunk N, then PS constants in N+1.
+ * ring_next_chunk's fence precedes that draw, so it does not protect its last
+ * read of N. Replace retired chunks' fences after the consuming command.
+ * Each draw uses at most four uniform chunks / two UP chunks; both rings
+ * have eight chunks, so assembly cannot wrap onto its own live allocations. */
+static uint32_t ring_draw_finish(gl_ring *r)
+{
+    uint32_t retired = r->draw_chunks & ~(1u << r->chunk), used = retired;
+    for (uint32_t i = 0; retired && i < r->chunks; ++i) {
+        if (!(retired & (1u << i))) continue;
+        if (r->fence[i]) DRAW_GL("glDeleteSync@429", glDeleteSync(r->fence[i]));
+        r->fence[i] = DRAW_GL_RET("glFenceSync@430", glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
+        retired &= ~(1u << i);
+    }
+    r->draw_chunks = 0;
+    return used;
 }
 
 static void linkers_stop(void);
@@ -707,7 +761,7 @@ static GLint gl_swizzle(uint8_t s)
 static void set_active_unit(GLuint unit)
 {
     if (G.active_unit == unit) return;
-    glActiveTexture(GL_TEXTURE0 + unit);
+    DRAW_GL("glActiveTexture@734", glActiveTexture(GL_TEXTURE0 + unit));
     G.active_unit = unit;
 }
 
@@ -715,8 +769,8 @@ static void bind_unit_texture(GLuint unit, GLenum target, GLuint name)
 {
     if (G.tex_unit[unit] == name && G.tex_target[unit] == target) return;
     set_active_unit(unit);
-    if (G.tex_target[unit] && G.tex_target[unit] != target && G.tex_unit[unit]) glBindTexture(G.tex_target[unit], 0);
-    glBindTexture(target, name);
+    if (G.tex_target[unit] && G.tex_target[unit] != target && G.tex_unit[unit]) DRAW_GL("glBindTexture@742", glBindTexture(G.tex_target[unit], 0));
+    DRAW_GL("glBindTexture@743", glBindTexture(target, name));
     G.tex_unit[unit] = name;
     G.tex_target[unit] = target;
 }
@@ -888,9 +942,9 @@ static void gl_image_mips(s2r_device *d, s2r_image *img)
     if (!t || !t->name || t->compressed) return;
     own_thread();
     bind_scratch(t);
-    if (s2r_tilesafe) glFinish();
-    glGenerateMipmap(t->target);
-    if (s2r_tilesafe) glFinish();
+    if (s2r_tilesafe) DRAW_GL("glFinish@gl_image_mips-before", glFinish());
+    DRAW_GL("glGenerateMipmap@943", glGenerateMipmap(t->target));
+    if (s2r_tilesafe) DRAW_GL("glFinish@gl_image_mips-after", glFinish());
     gl_check("mipmap");
 }
 
@@ -912,27 +966,27 @@ static GLuint fbo_for(const gl_fbo_key *k, GLenum *status_out)
             return fbo;
         }
     if (G.fbo_count == 64) {
-        if (G.cur_fbo == G.fbos[0].fbo) { glBindFramebuffer(GL_FRAMEBUFFER, 0); G.cur_fbo = (GLuint)-1; }
-        glDeleteFramebuffers(1, &G.fbos[0].fbo);
+        if (G.cur_fbo == G.fbos[0].fbo) { DRAW_GL("glBindFramebuffer@939", glBindFramebuffer(GL_FRAMEBUFFER, 0)); G.cur_fbo = (GLuint)-1; }
+        DRAW_GL("glDeleteFramebuffers@940", glDeleteFramebuffers(1, &G.fbos[0].fbo));
         G.fbos[0] = G.fbos[--G.fbo_count];
     }
     GLuint fbo;
-    glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    DRAW_GL("glGenFramebuffers@944", glGenFramebuffers(1, &fbo));
+    DRAW_GL("glBindFramebuffer@945", glBindFramebuffer(GL_FRAMEBUFFER, fbo));
     GLenum draws[4] = { GL_NONE, GL_NONE, GL_NONE, GL_NONE };
     GLsizei count = 1;
     for (int i = 0; i < 4; ++i) {
         if (!k->color[i]) continue;
         GLenum target = k->ctarget[i] == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + k->face[i] : GL_TEXTURE_2D;
         if (i == 0 && k->samples)
-            G.msaa_texture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, k->color[0], (GLint)k->level[0], (GLsizei)k->samples);
-        else glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + (GLenum)i, target, k->color[i], (GLint)k->level[i]);
+            DRAW_GL("msaa_texture@fbo_for", G.msaa_texture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, k->color[0], (GLint)k->level[0], (GLsizei)k->samples));
+        else DRAW_GL("glFramebufferTexture2D@953", glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + (GLenum)i, target, k->color[i], (GLint)k->level[i]));
         draws[i] = GL_COLOR_ATTACHMENT0 + (GLenum)i;
         count = i + 1;
     }
-    if (k->depth_rb) glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, k->depth_rb);
-    glDrawBuffers(count, draws);
-    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (k->depth_rb) DRAW_GL("glFramebufferRenderbuffer@957", glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, k->depth_rb));
+    DRAW_GL("glDrawBuffers@958", glDrawBuffers(count, draws));
+    GLenum status = DRAW_GL_RET("glCheckFramebufferStatus@959", glCheckFramebufferStatus(GL_FRAMEBUFFER));
     if (status_out) *status_out = status;
     if (status != GL_FRAMEBUFFER_COMPLETE)
         LOGGL("framebuffer incomplete %04X (colors %u %u %u %u face %u depth %u samples %u)", status, k->color[0], k->color[1],
@@ -966,9 +1020,9 @@ static GLuint target_fbo(const s2r_target *c, uint32_t *w, uint32_t *h)
 static GLuint depth_ms(gl_tex *t, uint32_t samples)
 {
     if (t->ms_rb && t->ms_samples == samples) return t->ms_rb;
-    if (t->ms_rb) { forget_texture(0, t->ms_rb); glDeleteRenderbuffers(1, &t->ms_rb); }
-    glGenRenderbuffers(1, &t->ms_rb);
-    glBindRenderbuffer(GL_RENDERBUFFER, t->ms_rb);
+    if (t->ms_rb) { forget_texture(0, t->ms_rb); DRAW_GL("glDeleteRenderbuffers@993", glDeleteRenderbuffers(1, &t->ms_rb)); }
+    DRAW_GL("glGenRenderbuffers@994", glGenRenderbuffers(1, &t->ms_rb));
+    DRAW_GL("glBindRenderbuffer@995", glBindRenderbuffer(GL_RENDERBUFFER, t->ms_rb));
     G.msaa_storage(GL_RENDERBUFFER, (GLsizei)samples, t->internal, (GLsizei)t->width, (GLsizei)t->height);
     t->ms_samples = samples;
     return t->ms_rb;
@@ -986,7 +1040,7 @@ static void tilesafe_target(const gl_fbo_key *key)
     if (!s2r_tilesafe) return;
     for (int i = 0; i < G.fbo_count; ++i)
         if (G.fbos[i].fbo == G.cur_fbo && !memcmp(&G.fbos[i].key, key, sizeof *key)) return;
-    glFinish();
+    DRAW_GL("glFinish@1013", glFinish());
 }
 
 /* Same switch as Vulkan msaa_cs_fallback_on: debug.s2.options="msaa_cs_fallback=0". */
@@ -1007,10 +1061,10 @@ static void finish_ms_target(void)
 {
     if (!G.cur_fbo) return;
     static GLuint breaker;
-    if (!breaker) glGenFramebuffers(1, &breaker);
+    if (!breaker) DRAW_GL("glGenFramebuffers@1034", glGenFramebuffers(1, &breaker));
     GLuint back = G.cur_fbo;
-    glBindFramebuffer(GL_FRAMEBUFFER, breaker ? breaker : 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, back);
+    DRAW_GL("glBindFramebuffer@1036", glBindFramebuffer(GL_FRAMEBUFFER, breaker ? breaker : 0));
+    DRAW_GL("glBindFramebuffer@1037", glBindFramebuffer(GL_FRAMEBUFFER, back));
     G.cur_fbo = back;
 }
 
@@ -1107,7 +1161,7 @@ static void bind_targets(s2r_device *d)
         /* The old multisampled depth is not a 1x attachment. Leave it for a later matching pass. */
         if (zt && zt->ms_samples > 1) { k.depth_rb = 0; zt = NULL; }
         else if (zt) k.depth_rb = zt->rb;
-        fbo = fbo_for(&k, NULL);
+        fbo = fbo_for(&k, &status);
     }
     {
         int bb = one_color && c[0].img ? c[0].img->is_backbuffer : 0;
@@ -1122,7 +1176,7 @@ static void bind_targets(s2r_device *d)
     }
     if (G.cur_fbo != fbo) {
         GLuint old_fbo = G.cur_fbo;
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        DRAW_GL("glBindFramebuffer@1149", glBindFramebuffer(GL_FRAMEBUFFER, fbo));
         G.cur_fbo = fbo;
         G.raster_valid = 0;
         ++d->frame_passes;
@@ -1142,11 +1196,12 @@ static void bind_targets(s2r_device *d)
         extern int s2r_trace_frame;
         if (s2r_trace_frame) LOGGL("trace fbo-bind frame=%u old=%u new=%u colors=%u/%u/%u/%u depth_rb=%u size=%ux%u samples=%u", d->frame,
             old_fbo, fbo, k.color[0], k.color[1], k.color[2], k.color[3], k.depth_rb, tw, th, samples);
-        if (passflush) glFlush();
+        if (passflush) DRAW_GL("glFlush@1169", glFlush());
     }
     G.target_w = tw; G.target_h = th;
     G.target_scale = scale;
     G.target_colors = colors;
+    G.target_status = status;
 }
 
 /* ------------------------------------------------------------- frame fences */
@@ -1258,7 +1313,13 @@ static void persistent_discard(gl_buf *g)
         persistent_store(g, &name, &map);
         if (!name) {   /* mapping failed: this buffer becomes a plain one */
             if (fence) glDeleteSync(fence);
+            /* The previous store is immutable and still mapped: BufferData on it
+             * is INVALID_OPERATION. Retire it and create genuinely mutable storage. */
+            forget_buffer(g->name);
+            glDeleteBuffers(1, &g->name);
+            glGenBuffers(1, &g->name);
             glBindBuffer(GL_COPY_WRITE_BUFFER, g->name);
+            glBufferData(GL_COPY_WRITE_BUFFER, g->size, NULL, GL_DYNAMIC_DRAW);
             g->map = NULL;
             return;
         }
@@ -1279,7 +1340,7 @@ static void gl_buffer_write(s2r_device *d, s2r_buffer *b, uint32_t offset, uint3
         if (mode == S2R_WRITE_DISCARD) persistent_discard(g);
         if (!data || offset >= g->size) return;
         if (offset + size > g->size) size = g->size - offset;
-        if (g->map && mode != S2R_WRITE_PLAIN) {
+        if (g->map && mode != S2R_WRITE_PLAIN && !(mode == S2R_WRITE_NOOVERWRITE && G.nooverwrite_subdata)) {
             memcpy(g->map + offset, data, size);
             /* Keeps PowerVR's vertex and index fetch in step with the persistent CPU writes (without it
                the old layer drew stale Sim portraits, 2026-11-13). */
@@ -1326,19 +1387,19 @@ static void gl_buffer_destroy(s2r_device *d, s2r_buffer *b)
 /* ------------------------------------------------------------- programs */
 static GLuint compile(GLenum type, const char *src)
 {
-    GLuint sh = glCreateShader(type);
-    glShaderSource(sh, 1, &src, NULL);
+    GLuint sh = DRAW_GL_RET("glCreateShader@1387", glCreateShader(type));
+    DRAW_GL("glShaderSource@1388", glShaderSource(sh, 1, &src, NULL));
     d3d_rt_wait_begin();
-    glCompileShader(sh);
+    DRAW_GL("glCompileShader@1390", glCompileShader(sh));
     GLint ok = 0;
-    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    DRAW_GL("glGetShaderiv@1392", glGetShaderiv(sh, GL_COMPILE_STATUS, &ok));
     d3d_rt_wait_end();
     if (!ok) {
         char log[2048];
-        glGetShaderInfoLog(sh, sizeof log, NULL, log);
+        DRAW_GL("glGetShaderInfoLog@1396", glGetShaderInfoLog(sh, sizeof log, NULL, log));
         LOGGL("GLSL compile failed: %s", log);
         LOGGL("source:\n%s", src);
-        glDeleteShader(sh);
+        DRAW_GL("glDeleteShader@1399", glDeleteShader(sh));
         return 0;
     }
     return sh;
@@ -1402,12 +1463,11 @@ static int stage_compile(gl_stage *s)
  * thread inside the draw that first needed it: on a Mali-T830 about 100 ms a program, and zooming a lot
  * out to the neighbourhood view needs 40 new ones at once (a 6.3 s frame; 12 at the next zoom level,
  * 33 at a floor change; Honor 9 Lite, 2026-11-22). Now linkers (threads with contexts sharing this one)
- * compile and link them while the frame goes on. A draw into the screen-sized scene waits for its
- * program a little (LINK_WAIT_NS a frame in all), then is left out of this frame and drawn once the
- * program is there; a draw into any other target (thumbnails, imposters, reflections, what the game may
- * read back) waits for it, as before. debug.s2.asynclink=0 links on the render thread again. */
+ * compile and link them on shared contexts. Every draw now waits for its program:
+ * dropping scene draws after a frame budget made Sims disappear when a new material/declaration
+ * variant was encountered. debug.s2.asynclink=0 links on the render thread again. */
 #define LINKERS_MAX 3
-#define LINK_WAIT_NS 12000000ull
+#define LINK_NOTE_NS 12000000ull
 typedef struct link_job { gl_program *p; const char *vs, *ps; d3d_program_key key; struct link_job *next; } link_job;
 static struct {
     pthread_mutex_t lock;
@@ -1417,7 +1477,6 @@ static struct {
     pthread_t thread[LINKERS_MAX];
     EGLContext context[LINKERS_MAX];
     EGLSurface surface[LINKERS_MAX];
-    uint64_t frame_wait_ns;                 /* render thread: this frame's waits for linkers */
     _Atomic uint64_t links, link_ns;
 } L = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER };
 static pthread_mutex_t program_store_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1499,7 +1558,7 @@ static int linkers_ready(void)
     char v[92] = "";
     __system_property_get("debug.s2.asynclink", v);
     if (v[0] == '0') { LOGGL("programs link on the render thread (debug.s2.asynclink=0)"); return 0; }
-    pthread_condattr_t monotonic;                 /* program_wait's deadlines are CLOCK_MONOTONIC */
+    pthread_condattr_t monotonic;
     pthread_condattr_init(&monotonic);
     pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC);
     pthread_cond_destroy(&L.done);
@@ -1550,28 +1609,15 @@ static void linkers_stop(void)
     L.state = 0;
 }
 
-/* A program the linkers are working on: once done it is the program (or NULL, failed). `wait`: until it
- * is done (draws into targets other than the scene), else for what is left of this frame's budget. */
-static gl_program *program_wait(gl_program *p, int wait)
+/* A pending program must finish before its draw. A failed program remains unavailable. */
+static gl_program *program_wait(gl_program *p)
 {
     if (atomic_load(&p->link_state) == LINK_PENDING) {
-        uint64_t start = s2r_now_ns();
-        if (!wait && L.frame_wait_ns >= LINK_WAIT_NS) return NULL;
-        uint64_t until = wait ? UINT64_MAX : start + (LINK_WAIT_NS - L.frame_wait_ns);
         d3d_rt_wait_begin();
         pthread_mutex_lock(&L.lock);
-        while (atomic_load(&p->link_state) == LINK_PENDING) {
-            if (until == UINT64_MAX) { pthread_cond_wait(&L.done, &L.lock); continue; }
-            uint64_t now = s2r_now_ns();
-            if (now >= until) break;
-            uint64_t at = now + (until - now);
-            struct timespec ts = { (time_t)(at / 1000000000ull), (long)(at % 1000000000ull) };
-            pthread_cond_timedwait(&L.done, &L.lock, &ts);
-        }
+        while (atomic_load(&p->link_state) == LINK_PENDING) pthread_cond_wait(&L.done, &L.lock);
         pthread_mutex_unlock(&L.lock);
         d3d_rt_wait_end();
-        L.frame_wait_ns += s2r_now_ns() - start;
-        if (atomic_load(&p->link_state) == LINK_PENDING) return NULL;
     }
     if (atomic_load(&p->link_state) == LINK_DONE) {
         p->name = atomic_load(&p->linked);
@@ -1582,7 +1628,7 @@ static gl_program *program_wait(gl_program *p, int wait)
     return p->name ? p : NULL;
 }
 
-static gl_program *program_get(s2r_device *d, const s2r_draw *draw, int wait)
+static gl_program *program_get(s2r_device *d, const s2r_draw *draw)
 {
     uint8_t modes[16];
     uint64_t decode = s2r_decode_modes(d, draw->vs, 0, modes) | (uint64_t)draw->fog_depth << 48;
@@ -1597,8 +1643,7 @@ static gl_program *program_get(s2r_device *d, const s2r_draw *draw, int wait)
         if (p->vs_uid == vs->uid && p->ps_uid == ps->uid) {
             if (p->name) return p;
             if (atomic_load(&p->link_state) == LINK_NONE) return NULL;     /* failed */
-            gl_program *ready = program_wait(p, wait);
-            if (!ready) ++d->frame_skipped;
+            gl_program *ready = program_wait(p);
             return ready;
         }
     gl_program *p = (gl_program *)calloc(1, sizeof *p);
@@ -1626,21 +1671,20 @@ static gl_program *program_get(s2r_device *d, const s2r_draw *draw, int wait)
             L.tail = job;
             pthread_cond_signal(&L.wake);
             pthread_mutex_unlock(&L.lock);
-            gl_program *ready = program_wait(p, wait);
-            if (!ready) ++d->frame_skipped;
+            gl_program *ready = program_wait(p);
             return ready;
         }
     }
     uint64_t link_start = s2r_now_ns();
     if (!stage_compile(vs) || !stage_compile(ps)) { p->next = G.programs[slot]; G.programs[slot] = p; atomic_fetch_add_explicit(&gles_program_entries, 1, memory_order_relaxed); return NULL; }
-    prog = glCreateProgram();
-    glAttachShader(prog, vs->name);
-    glAttachShader(prog, ps->name);
-    glProgramParameteri(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+    prog = DRAW_GL_RET("glCreateProgram@1677", glCreateProgram());
+    DRAW_GL("glAttachShader@1678", glAttachShader(prog, vs->name));
+    DRAW_GL("glAttachShader@1679", glAttachShader(prog, ps->name));
+    DRAW_GL("glProgramParameteri@1680", glProgramParameteri(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE));
     d3d_rt_wait_begin();
-    glLinkProgram(prog);
+    DRAW_GL("glLinkProgram@1682", glLinkProgram(prog));
     GLint ok = 0;
-    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    DRAW_GL("glGetProgramiv@1684", glGetProgramiv(prog, GL_LINK_STATUS, &ok));
     d3d_rt_wait_end();
     ++d->program_links;
     d->program_link_ns += s2r_now_ns() - link_start;
@@ -1651,9 +1695,9 @@ static gl_program *program_get(s2r_device *d, const s2r_draw *draw, int wait)
     }
     if (!ok) {
         char log[2048];
-        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        DRAW_GL("glGetProgramInfoLog@1695", glGetProgramInfoLog(prog, sizeof log, NULL, log));
         LOGGL("link failed (vs %s ps %s): %s", draw->vs ? draw->vs->name : "ff", draw->ps ? draw->ps->name : "ff", log);
-        glDeleteProgram(prog);
+        DRAW_GL("glDeleteProgram@1697", glDeleteProgram(prog));
         prog = 0;
     }
     p->name = prog;
@@ -1663,15 +1707,21 @@ static gl_program *program_get(s2r_device *d, const s2r_draw *draw, int wait)
 }
 
 /* ------------------------------------------------------------- uniforms */
-static void upload_block(int binding, const void *data, uint32_t size)
+static int upload_block(int binding, const void *data, uint32_t size)
 {
-    if (!size) return;
-    if (size <= sizeof G.last_block[0] && size == G.last_block_size[binding] && !memcmp(G.last_block[binding], data, size)) return;
+    if (!size) return 1;
+    if (size <= sizeof G.last_block[0] && size == G.last_block_size[binding] && !memcmp(G.last_block[binding], data, size)) {
+        /* Cached bindings are in the current chunk: rollover invalidates all
+         * sizes. Still record this read if a later block rolls this draw over. */
+        G.uniforms.draw_chunks |= 1u << G.uniforms.chunk;
+        return 1;
+    }
     uint32_t at = ring_put(&G.uniforms, data, size);
-    if (at == UINT32_MAX) return;
-    glBindBufferRange(GL_UNIFORM_BUFFER, (GLuint)binding, G.uniforms.name, (GLintptr)at, size);
+    if (at == UINT32_MAX) return 0;
+    DRAW_GL("glBindBufferRange@1691", glBindBufferRange(GL_UNIFORM_BUFFER, (GLuint)binding, G.uniforms.name, (GLintptr)at, size));
     if (size <= sizeof G.last_block[0]) { memcpy(G.last_block[binding], data, size); G.last_block_size[binding] = size; }
     else G.last_block_size[binding] = 0;
+    return 1;
 }
 
 /* ------------------------------------------------------------- vertex input */
@@ -1707,9 +1757,9 @@ static void setup_vertices(s2r_device *d, const s2r_draw *draw, int32_t base_shi
     for (uint32_t loc = 0; loc < 16; ++loc) {
         if (!(inputs & (1u << loc))) continue;
         const d3d_vertex_element *e = s2r_input_element(d, draw->vs, loc);
-        if (!e) continue;
+        if (!e) { if (draw->vs) s2r_draw_note(d, "gles_vertex_element_missing"); continue; }
         GLint size; GLenum type; GLboolean norm;
-        if (!gl_vertex_format(e->type, &size, &type, &norm)) continue;
+        if (!gl_vertex_format(e->type, &size, &type, &norm)) { s2r_draw_note(d, "gles_vertex_format_unsupported"); continue; }
         GLuint buffer;
         uint32_t stride;
         uintptr_t offset;
@@ -1721,7 +1771,7 @@ static void setup_vertices(s2r_device *d, const s2r_draw *draw, int32_t base_shi
         } else {
             s2r_buffer *b = e->stream < 16 ? s2r_buffer_of((d3d_buffer *)d->dev->st.streams[e->stream]) : NULL;
             gl_buf *g = b ? (gl_buf *)b->backend : NULL;
-            if (!g) continue;
+            if (!g) { s2r_draw_note(d, "gles_vertex_storage_missing"); continue; }
             buffer = g->name;
             stride = d->dev->st.stream_stride[e->stream];
             offset = d->dev->st.stream_offset[e->stream] + e->offset;
@@ -1730,11 +1780,11 @@ static void setup_vertices(s2r_device *d, const s2r_draw *draw, int32_t base_shi
         GLuint divisor = draw->instances && e->stream < 16 && (d->dev->st.stream_freq[e->stream] & 0x80000000u) ? 1u : 0u;
         /* a base vertex moves the per-vertex data only (an instance stream is read by instance) */
         if (!draw->up_vertices && !divisor) offset += (uintptr_t)((int64_t)base_shift * stride);
-        if (G.attr[loc].divisor != divisor) { glVertexAttribDivisor(loc, divisor); G.attr[loc].divisor = divisor; }
+        if (G.attr[loc].divisor != divisor) { DRAW_GL("glVertexAttribDivisor@1753", glVertexAttribDivisor(loc, divisor)); G.attr[loc].divisor = divisor; }
         if (G.attr[loc].buf != buffer || G.attr[loc].size != size || G.attr[loc].type != type ||
             G.attr[loc].norm != norm || G.attr[loc].stride != (GLsizei)stride || G.attr[loc].offset != offset) {
-            glBindBuffer(GL_ARRAY_BUFFER, buffer);
-            glVertexAttribPointer(loc, size, type, norm, (GLsizei)stride, (const void *)offset);
+            DRAW_GL("glBindBuffer@1756", glBindBuffer(GL_ARRAY_BUFFER, buffer));
+            DRAW_GL("glVertexAttribPointer@1757", glVertexAttribPointer(loc, size, type, norm, (GLsizei)stride, (const void *)offset));
             G.attr[loc].buf = buffer; G.attr[loc].size = size; G.attr[loc].type = type;
             G.attr[loc].norm = norm; G.attr[loc].stride = (GLsizei)stride; G.attr[loc].offset = offset;
         }
@@ -1742,8 +1792,8 @@ static void setup_vertices(s2r_device *d, const s2r_draw *draw, int32_t base_shi
     uint32_t change = wanted ^ G.enabled_attribs;
     for (uint32_t loc = 0; loc < 16; ++loc) {
         if (!(change & (1u << loc))) continue;
-        if (wanted & (1u << loc)) glEnableVertexAttribArray(loc);
-        else { glDisableVertexAttribArray(loc); glVertexAttrib4f(loc, 0, 0, 0, 1); }
+        if (wanted & (1u << loc)) DRAW_GL("glEnableVertexAttribArray@1765", glEnableVertexAttribArray(loc));
+        else { DRAW_GL("glDisableVertexAttribArray@1766", glDisableVertexAttribArray(loc)); DRAW_GL("glVertexAttrib4f@1766", glVertexAttrib4f(loc, 0, 0, 0, 1)); }
     }
     G.enabled_attribs = wanted;
 }
@@ -1773,7 +1823,7 @@ static GLuint sampler_for(const uint32_t *ss, uint32_t levels, uint32_t first_le
     }
     if (G.sampler_count == (int)(sizeof G.samplers / sizeof G.samplers[0])) {
         GLuint retired = G.samplers[0].name;
-        glDeleteSamplers(1, &retired);
+        DRAW_GL("glDeleteSamplers@1796", glDeleteSamplers(1, &retired));
         for (unsigned unit = 0; unit < sizeof G.sampler_unit / sizeof G.sampler_unit[0]; ++unit)
             if (G.sampler_unit[unit] == retired) G.sampler_unit[unit] = 0;
         memmove(&G.samplers[0], &G.samplers[1], (size_t)(--G.sampler_count) * sizeof G.samplers[0]);
@@ -1782,26 +1832,26 @@ static GLuint sampler_for(const uint32_t *ss, uint32_t levels, uint32_t first_le
         atomic_fetch_add_explicit(&sampler_overflow, 1, memory_order_relaxed);
     }
     GLuint s;
-    glGenSamplers(1, &s);
+    DRAW_GL("glGenSamplers@1805", glGenSamplers(1, &s));
     if (!s) return 0;
     atomic_fetch_add_explicit(&sampler_creates, 1, memory_order_relaxed);
-    glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, mag == 1 ? GL_NEAREST : GL_LINEAR);
+    DRAW_GL("glSamplerParameteri@1808", glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, mag == 1 ? GL_NEAREST : GL_LINEAR));
     GLenum minf;
     int lin = min != 1;
     if (mip == 0) minf = lin ? GL_LINEAR : GL_NEAREST;
     else if (mip == 1) minf = lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
     else minf = lin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
-    glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, (GLint)minf);
+    DRAW_GL("glSamplerParameteri@1814", glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, (GLint)minf));
     static const GLint wraps[6] = { GL_REPEAT, GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_MIRRORED_REPEAT };
-    glSamplerParameteri(s, GL_TEXTURE_WRAP_S, wraps[au < 6 ? au : 1]);
-    glSamplerParameteri(s, GL_TEXTURE_WRAP_T, wraps[av < 6 ? av : 1]);
-    glSamplerParameteri(s, GL_TEXTURE_WRAP_R, wraps[aw < 6 ? aw : 1]);
-    glSamplerParameterf(s, GL_TEXTURE_MIN_LOD, (float)max_level);
+    DRAW_GL("glSamplerParameteri@1816", glSamplerParameteri(s, GL_TEXTURE_WRAP_S, wraps[au < 6 ? au : 1]));
+    DRAW_GL("glSamplerParameteri@1817", glSamplerParameteri(s, GL_TEXTURE_WRAP_T, wraps[av < 6 ? av : 1]));
+    DRAW_GL("glSamplerParameteri@1818", glSamplerParameteri(s, GL_TEXTURE_WRAP_R, wraps[aw < 6 ? aw : 1]));
+    DRAW_GL("glSamplerParameterf@1819", glSamplerParameterf(s, GL_TEXTURE_MIN_LOD, (float)max_level));
     if (bias != 0.0f) {
         static int logged;
         if (!logged++) LOGGL("mip LOD bias %.2f is not applied (no GL ES sampler parameter)", bias);
     }
-    if (G.has_aniso && aniso > 1) glSamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)aniso < G.max_aniso ? (float)aniso : G.max_aniso);
+    if (G.has_aniso && aniso > 1) DRAW_GL("glSamplerParameterf@1824", glSamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)aniso < G.max_aniso ? (float)aniso : G.max_aniso));
     G.samplers[G.sampler_count].key = key; G.samplers[G.sampler_count].name = s; ++G.sampler_count;
     atomic_fetch_add_explicit(&sampler_entries, 1, memory_order_relaxed);
     return s;
@@ -1814,29 +1864,35 @@ static int feedback_snapshot(s2r_image *img, gl_tex *g)
     if (!img || !g || !g->name || g->depth || g->compressed || g->target != GL_TEXTURE_2D || !img->render_target) return 0;
     if (G.feedback_tex && (G.feedback_w != img->width || G.feedback_h != img->height || G.feedback_internal != g->internal)) {
         forget_texture(G.feedback_tex, 0);
-        glDeleteTextures(1, &G.feedback_tex);
+        DRAW_GL("glDeleteTextures@1837", glDeleteTextures(1, &G.feedback_tex));
         G.feedback_tex = 0;
         G.feedback_img = NULL;
     }
     if (!G.feedback_tex) {
-        glGenTextures(1, &G.feedback_tex);
+        DRAW_GL("glGenTextures@1842", glGenTextures(1, &G.feedback_tex));
         if (!G.feedback_tex) return 0;
         bind_unit_texture(31, GL_TEXTURE_2D, G.feedback_tex);
         set_active_unit(31);
-        glTexStorage2D(GL_TEXTURE_2D, 1, g->internal, (GLsizei)img->width, (GLsizei)img->height);
+        DRAW_GL("glTexStorage2D@1846", glTexStorage2D(GL_TEXTURE_2D, 1, g->internal, (GLsizei)img->width, (GLsizei)img->height));
         G.feedback_w = img->width; G.feedback_h = img->height; G.feedback_internal = g->internal;
         G.feedback_img = NULL;
     } else {
         bind_unit_texture(31, GL_TEXTURE_2D, G.feedback_tex);
         set_active_unit(31);
     }
+    /* Copies preserve physical channels, not the source texture's sampling swizzle.
+     * In particular X8 render targets must still sample alpha=1 after a snapshot. */
+    DRAW_GL("glTexParameteri@1855", glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, gl_swizzle(img->swizzle[0])));
+    DRAW_GL("glTexParameteri@1856", glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, gl_swizzle(img->swizzle[1])));
+    DRAW_GL("glTexParameteri@1857", glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, gl_swizzle(img->swizzle[2])));
+    DRAW_GL("glTexParameteri@1858", glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, gl_swizzle(img->swizzle[3])));
     if (G.feedback_img != img || G.feedback_serial != g->write_serial) {
         extern int s2r_trace_frame;
         if (s2r_trace_frame) LOGGL("trace feedback-copy frame=%u read_fbo=%u source_tex=%u snapshot_tex=%u size=%ux%u write_serial=%llu",
-            G.frame, G.cur_fbo, g->name, G.feedback_tex, img->width, img->height, (unsigned long long)g->write_serial);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (GLsizei)img->width, (GLsizei)img->height);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
+            (unsigned)G.frame, G.cur_fbo, g->name, G.feedback_tex, img->width, img->height, (unsigned long long)g->write_serial);
+        DRAW_GL("glReadBuffer@1863", glReadBuffer(GL_COLOR_ATTACHMENT0));
+        DRAW_GL("glCopyTexSubImage2D@1864", glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (GLsizei)img->width, (GLsizei)img->height));
+        DRAW_GL("glReadBuffer@1865", glReadBuffer(GL_COLOR_ATTACHMENT0));
         G.feedback_img = img; G.feedback_serial = g->write_serial;
         if (!G.feedback_logged) {
             LOGGL("feedback snapshot %ux%u for sampled render target", img->width, img->height);
@@ -1851,6 +1907,7 @@ static void bind_textures(s2r_device *d, const s2r_draw *draw, const s2r_target 
 {
     /* a texture bound as a render target reads as black (Direct3D: undefined) */
     uint32_t ps_mask = draw->ps ? draw->ps->samplers : 0xFFu;
+    uint32_t diagnostic_ps_mask = draw->ps ? ps_mask : s2r_ff_sampler_mask(&draw->ff);
     uint32_t vs_mask = draw->vs ? draw->vs->samplers & 15u : 0;
     int ms_finished = 0;
     static char feedback_last[PROP_VALUE_MAX];
@@ -1908,22 +1965,26 @@ static void bind_textures(s2r_device *d, const s2r_draw *draw, const s2r_target 
             if (!ms_finished) { finish_ms_target(); ms_finished = 1; }
             bind_unit_texture(unit, g->target, g->name);
             GLuint sampler = sampler_for(d->dev->st.ss[stage], img->levels, s2r_stage_first_level(d, stage, img->levels));
-            if (G.sampler_unit[unit] != sampler) { glBindSampler(unit, sampler); G.sampler_unit[unit] = sampler; }
+            if (G.sampler_unit[unit] != sampler) { DRAW_GL("glBindSampler@1938", glBindSampler(unit, sampler)); G.sampler_unit[unit] = sampler; }
             continue;
         }
         if (bound && color0_bound && color[0].level == 0 && !(depth_img == img && img->depth_stencil) && pass_samples <= 1 && want == GL_TEXTURE_2D && !feedback_disabled && feedback_snapshot(img, g)) {
             bind_unit_texture(unit, GL_TEXTURE_2D, G.feedback_tex);
             GLuint sampler = sampler_for(d->dev->st.ss[stage], img->levels, s2r_stage_first_level(d, stage, img->levels));
-            if (G.sampler_unit[unit] != sampler) { glBindSampler(unit, sampler); G.sampler_unit[unit] = sampler; }
+            if (G.sampler_unit[unit] != sampler) { DRAW_GL("glBindSampler@1944", glBindSampler(unit, sampler)); G.sampler_unit[unit] = sampler; }
             continue;
         }
         if (!g || !g->name || g->target != want || bound) {
+            /* FF binds dummy units for disabled stages; those are normal defaults. */
+            if (!pixel || (diagnostic_ps_mask & (1u << i)))
+                s2r_draw_note(d, bound ? "gles_texture_feedback_dummy" : !img ? "gles_texture_unbound" :
+                    !g || !g->name ? "gles_texture_storage_missing" : "gles_texture_kind_mismatch");
             bind_unit_texture(unit, want, G.dummy[want_kind > 2 ? 0 : want_kind]);
             continue;
         }
         bind_unit_texture(unit, g->target, g->name);
         GLuint sampler = sampler_for(d->dev->st.ss[stage], img->levels, s2r_stage_first_level(d, stage, img->levels));
-        if (G.sampler_unit[unit] != sampler) { glBindSampler(unit, sampler); G.sampler_unit[unit] = sampler; }
+        if (G.sampler_unit[unit] != sampler) { DRAW_GL("glBindSampler@1957", glBindSampler(unit, sampler)); G.sampler_unit[unit] = sampler; }
     }
 }
 
@@ -1974,64 +2035,64 @@ static void apply_raster(s2r_device *d, int has_depth)
     memcpy(G.raster_cache, key, n * 4);
     G.raster_valid = 1;
     int ztest = has_depth && rs[7] != 0;
-    if (ztest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-    glDepthFunc(gl_cmp(rs[23]));
-    glDepthMask(has_depth && rs[14] ? GL_TRUE : GL_FALSE);
+    if (ztest) DRAW_GL("glEnable@2008", glEnable(GL_DEPTH_TEST)); else DRAW_GL("glDisable@2008", glDisable(GL_DEPTH_TEST));
+    DRAW_GL("glDepthFunc@2009", glDepthFunc(gl_cmp(rs[23])));
+    DRAW_GL("glDepthMask@2010", glDepthMask(has_depth && rs[14] ? GL_TRUE : GL_FALSE));
     if (has_depth && rs[52]) {
-        glEnable(GL_STENCIL_TEST);
+        DRAW_GL("glEnable@2012", glEnable(GL_STENCIL_TEST));
         /* GL's front faces are D3D's clockwise ones (glFrontFace(GL_CCW) on the flipped image). */
-        glStencilFuncSeparate(GL_FRONT, gl_cmp(rs[56]), (GLint)(rs[57] & 0xFF), rs[58]);
-        glStencilOpSeparate(GL_FRONT, gl_stencil_op(rs[53]), gl_stencil_op(rs[54]), gl_stencil_op(rs[55]));
+        DRAW_GL("glStencilFuncSeparate@2014", glStencilFuncSeparate(GL_FRONT, gl_cmp(rs[56]), (GLint)(rs[57] & 0xFF), rs[58]));
+        DRAW_GL("glStencilOpSeparate@2015", glStencilOpSeparate(GL_FRONT, gl_stencil_op(rs[53]), gl_stencil_op(rs[54]), gl_stencil_op(rs[55])));
         if (rs[185]) {
-            glStencilFuncSeparate(GL_BACK, gl_cmp(rs[189]), (GLint)(rs[57] & 0xFF), rs[58]);
-            glStencilOpSeparate(GL_BACK, gl_stencil_op(rs[186]), gl_stencil_op(rs[187]), gl_stencil_op(rs[188]));
+            DRAW_GL("glStencilFuncSeparate@2017", glStencilFuncSeparate(GL_BACK, gl_cmp(rs[189]), (GLint)(rs[57] & 0xFF), rs[58]));
+            DRAW_GL("glStencilOpSeparate@2018", glStencilOpSeparate(GL_BACK, gl_stencil_op(rs[186]), gl_stencil_op(rs[187]), gl_stencil_op(rs[188])));
         } else {
-            glStencilFuncSeparate(GL_BACK, gl_cmp(rs[56]), (GLint)(rs[57] & 0xFF), rs[58]);
-            glStencilOpSeparate(GL_BACK, gl_stencil_op(rs[53]), gl_stencil_op(rs[54]), gl_stencil_op(rs[55]));
+            DRAW_GL("glStencilFuncSeparate@2020", glStencilFuncSeparate(GL_BACK, gl_cmp(rs[56]), (GLint)(rs[57] & 0xFF), rs[58]));
+            DRAW_GL("glStencilOpSeparate@2021", glStencilOpSeparate(GL_BACK, gl_stencil_op(rs[53]), gl_stencil_op(rs[54]), gl_stencil_op(rs[55])));
         }
-        glStencilMask(rs[59]);
-    } else glDisable(GL_STENCIL_TEST);
+        DRAW_GL("glStencilMask@2023", glStencilMask(rs[59]));
+    } else DRAW_GL("glDisable@2024", glDisable(GL_STENCIL_TEST));
     if (rs[27]) {
-        glEnable(GL_BLEND);
+        DRAW_GL("glEnable@2026", glEnable(GL_BLEND));
         if (rs[206]) {
-            glBlendFuncSeparate(gl_blend(rs[19]), gl_blend(rs[20]), gl_blend(rs[207]), gl_blend(rs[208]));
-            glBlendEquationSeparate(gl_blend_op(rs[171]), gl_blend_op(rs[209]));
+            DRAW_GL("glBlendFuncSeparate@2028", glBlendFuncSeparate(gl_blend(rs[19]), gl_blend(rs[20]), gl_blend(rs[207]), gl_blend(rs[208])));
+            DRAW_GL("glBlendEquationSeparate@2029", glBlendEquationSeparate(gl_blend_op(rs[171]), gl_blend_op(rs[209])));
         } else {
-            glBlendFunc(gl_blend(rs[19]), gl_blend(rs[20]));
-            glBlendEquation(gl_blend_op(rs[171]));
+            DRAW_GL("glBlendFunc@2031", glBlendFunc(gl_blend(rs[19]), gl_blend(rs[20])));
+            DRAW_GL("glBlendEquation@2032", glBlendEquation(gl_blend_op(rs[171])));
         }
         uint32_t bf = rs[193];
-        glBlendColor((float)((bf >> 16) & 255) / 255.0f, (float)((bf >> 8) & 255) / 255.0f, (float)(bf & 255) / 255.0f,
-            (float)(bf >> 24) / 255.0f);
-    } else glDisable(GL_BLEND);
+        DRAW_GL("glBlendColor@2035", glBlendColor((float)((bf >> 16) & 255) / 255.0f, (float)((bf >> 8) & 255) / 255.0f, (float)(bf & 255) / 255.0f,
+            (float)(bf >> 24) / 255.0f));
+    } else DRAW_GL("glDisable@2037", glDisable(GL_BLEND));
     uint32_t cw = rs[168];
-    glColorMask((cw & 1) != 0, (cw & 2) != 0, (cw & 4) != 0, (cw & 8) != 0);
+    DRAW_GL("glColorMask@2039", glColorMask((cw & 1) != 0, (cw & 2) != 0, (cw & 4) != 0, (cw & 8) != 0));
     /* D3DRS_COLORWRITEENABLE1-3 for render targets 1-3 (MRT; glColorMaski is OpenGL ES 3.2) */
     for (uint32_t i = 1; G.gles_minor >= 2 && i < G.target_colors && i < 4; ++i) {
         uint32_t m = rs[189 + i];
-        glColorMaski(i, (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0);
+        DRAW_GL("glColorMaski@2043", glColorMaski(i, (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0));
     }
     /* cull: targets are stored top-down, so D3D's clockwise front is GL's CCW */
-    if (rs[22] == 1) glDisable(GL_CULL_FACE);
-    else { glEnable(GL_CULL_FACE); glFrontFace(GL_CCW); glCullFace(rs[22] == 2 ? GL_FRONT : GL_BACK); }
+    if (rs[22] == 1) DRAW_GL("glDisable@2046", glDisable(GL_CULL_FACE));
+    else { DRAW_GL("glEnable@2047", glEnable(GL_CULL_FACE)); DRAW_GL("glFrontFace@2047", glFrontFace(GL_CCW)); DRAW_GL("glCullFace@2047", glCullFace(rs[22] == 2 ? GL_FRONT : GL_BACK)); }
     float bias, slope;
     memcpy(&bias, &rs[195], 4);
     memcpy(&slope, &rs[175], 4);
     if (has_depth && (bias != 0.0f || slope != 0.0f)) {
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(slope, bias * 16777215.0f);
-    } else glDisable(GL_POLYGON_OFFSET_FILL);
+        DRAW_GL("glEnable@2052", glEnable(GL_POLYGON_OFFSET_FILL));
+        DRAW_GL("glPolygonOffset@2053", glPolygonOffset(slope, bias * 16777215.0f));
+    } else DRAW_GL("glDisable@2054", glDisable(GL_POLYGON_OFFSET_FILL));
     /* Direct3D pixels in the target's stored pixels (the render scale), edges scaled alike */
     float k = raster_scale;
     int32_t vx = s2r_scaled((int32_t)viewport[0], k), vy = s2r_scaled((int32_t)viewport[1], k);
-    glViewport(vx, vy, s2r_scaled((int32_t)(viewport[0] + viewport[2]), k) - vx,
-        s2r_scaled((int32_t)(viewport[1] + viewport[3]), k) - vy);
-    glDepthRangef(d->dev->st.viewport_z[0], d->dev->st.viewport_z[1]);
+    DRAW_GL("glViewport@2058", glViewport(vx, vy, s2r_scaled((int32_t)(viewport[0] + viewport[2]), k) - vx,
+        s2r_scaled((int32_t)(viewport[1] + viewport[3]), k) - vy));
+    DRAW_GL("glDepthRangef@2060", glDepthRangef(d->dev->st.viewport_z[0], d->dev->st.viewport_z[1]));
     if (rs[174]) {
-        glEnable(GL_SCISSOR_TEST);
+        DRAW_GL("glEnable@2062", glEnable(GL_SCISSOR_TEST));
         int32_t sx = s2r_scaled((int32_t)scissor[0], k), sy = s2r_scaled((int32_t)scissor[1], k);
-        glScissor(sx, sy, s2r_scaled((int32_t)(scissor[0] + scissor[2]), k) - sx, s2r_scaled((int32_t)(scissor[1] + scissor[3]), k) - sy);
-    } else glDisable(GL_SCISSOR_TEST);
+        DRAW_GL("glScissor@2064", glScissor(sx, sy, s2r_scaled((int32_t)(scissor[0] + scissor[2]), k) - sx, s2r_scaled((int32_t)(scissor[1] + scissor[3]), k) - sy));
+    } else DRAW_GL("glDisable@2065", glDisable(GL_SCISSOR_TEST));
 }
 
 /* ------------------------------------------------------------- clear, draw */
@@ -2052,7 +2113,7 @@ static void clear_rects(uint32_t flags, const int32_t *rects, uint32_t count, ui
     if (flags & 2) { glDepthMask(GL_TRUE); glClearDepthf(z); bits |= GL_DEPTH_BUFFER_BIT; }
     if (flags & 4) { glStencilMask(0xFF); glClearStencil((GLint)stencil); bits |= GL_STENCIL_BUFFER_BIT; }
     extern int s2r_trace_frame;
-    if (s2r_trace_frame) LOGGL("trace clear frame=%u fbo=%u bits=%X rects=%u size=%ux%u", G.frame, G.cur_fbo, bits, count, G.target_w, G.target_h);
+    if (s2r_trace_frame) LOGGL("trace clear frame=%u fbo=%u bits=%X rects=%u size=%ux%u color=%08X z=%.9g stencil=%u", (unsigned)G.frame, G.cur_fbo, bits, count, G.target_w, G.target_h, color, z, stencil);
     for (uint32_t i = 0; i < count; ++i) {
         int32_t x0 = rects[4 * i], y0 = rects[4 * i + 1], x1 = rects[4 * i + 2], y1 = rects[4 * i + 3];
         if (x0 < 0) x0 = 0;
@@ -2167,7 +2228,7 @@ static void gpusync_wait(void)
     }
     uint64_t start = s2r_now_ns();
     atomic_store(&gpusync_since, start);
-    glFinish();
+    DRAW_GL("glFinish@2228", glFinish());
     atomic_store(&gpusync_since, 0);
     uint64_t ns = s2r_now_ns() - start;
     if (ns > 50000000ull) LOGGL("gpusync: %.1f ms for %s", (double)ns / 1e6, gpusync_what);
@@ -2214,8 +2275,8 @@ static void dump_vertex_fetch(s2r_device *d, const s2r_draw *draw)
     uint32_t ibytes = itype == GL_UNSIGNED_INT ? 4u : 2u;
     uintptr_t ioffset = (uintptr_t)draw->start * ibytes;
     if (draw->indexed && ig && ioffset + (uintptr_t)draw->count * ibytes <= ig->size) {
-        glBindBuffer(GL_COPY_READ_BUFFER, ig->name);
-        const uint8_t *indices = glMapBufferRange(GL_COPY_READ_BUFFER, ioffset, (GLsizeiptr)draw->count * ibytes, GL_MAP_READ_BIT);
+        DRAW_GL("glBindBuffer@2275", glBindBuffer(GL_COPY_READ_BUFFER, ig->name));
+        const uint8_t *indices = DRAW_GL_RET("glMapBufferRange@2276", glMapBufferRange(GL_COPY_READ_BUFFER, ioffset, (GLsizeiptr)draw->count * ibytes, GL_MAP_READ_BIT));
         if (indices) {
             min_index = UINT32_MAX;
             for (uint32_t i = 0; i < draw->count; ++i) {
@@ -2225,7 +2286,7 @@ static void dump_vertex_fetch(s2r_device *d, const s2r_draw *draw)
                 if (v < min_index) min_index = v;
                 if (v > max_index) max_index = v;
             }
-            glUnmapBuffer(GL_COPY_READ_BUFFER);
+            DRAW_GL("glUnmapBuffer@2286", glUnmapBuffer(GL_COPY_READ_BUFFER));
         } else LOGGL("dumpvs %s IB map failed", actual);
     }
     LOGGL("dumpvs %s frame %u base %d start %u count %u indexed %d ib=%u fmt=%u ioffset=%llu min=%u max=%u", actual,
@@ -2236,16 +2297,16 @@ static void dump_vertex_fetch(s2r_device *d, const s2r_draw *draw)
         LOGGL("dumpvs IB cpu first bytes %02x %02x %02x %02x; fetched min/max %u/%u", cpu[0], cpu[1], cpu[2], cpu[3], min_index, max_index);
     }
     for (GLuint loc = 0; loc < 16; ++loc) {
-        GLint enabled = 0; glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled);
+        GLint enabled = 0; DRAW_GL("glGetVertexAttribiv@2297", glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled));
         if (!enabled) continue;
         GLint size = 0, type = 0, norm = 0, stride = 0, bound = 0;
         void *ptr = NULL;
-        glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size);
-        glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
-        glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &norm);
-        glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
-        glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &bound);
-        glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+        DRAW_GL("glGetVertexAttribiv@2301", glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size));
+        DRAW_GL("glGetVertexAttribiv@2302", glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type));
+        DRAW_GL("glGetVertexAttribiv@2303", glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &norm));
+        DRAW_GL("glGetVertexAttribiv@2304", glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride));
+        DRAW_GL("glGetVertexAttribiv@2305", glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &bound));
+        DRAW_GL("glGetVertexAttribPointerv@2306", glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr));
         const d3d_vertex_element *e = s2r_input_element(d, draw->vs, loc);
         d3d_buffer *vb = e && e->stream < 16 ? (d3d_buffer *)d->dev->st.streams[e->stream] : NULL;
         s2r_buffer *hb = vb ? s2r_buffer_of(vb) : NULL;
@@ -2261,8 +2322,8 @@ static void dump_vertex_fetch(s2r_device *d, const s2r_draw *draw)
         uintptr_t attr_off = (uintptr_t)ptr;
         uintptr_t lo = attr_off + (uintptr_t)lo_v * step, hi = attr_off + ((uintptr_t)hi_v + 1) * step;
         if (lo > gb->size || hi > gb->size || hi < lo) { LOGGL("dumpvs attr%u range out of bounds %llu..%llu size=%u", loc,(unsigned long long)lo,(unsigned long long)hi,gb->size); continue; }
-        glBindBuffer(GL_COPY_READ_BUFFER, gb->name);
-        uint8_t *gpu = glMapBufferRange(GL_COPY_READ_BUFFER, (GLintptr)lo, (GLsizeiptr)(hi-lo), GL_MAP_READ_BIT);
+        DRAW_GL("glBindBuffer@2322", glBindBuffer(GL_COPY_READ_BUFFER, gb->name));
+        uint8_t *gpu = DRAW_GL_RET("glMapBufferRange@2323", glMapBufferRange(GL_COPY_READ_BUFFER, (GLintptr)lo, (GLsizeiptr)(hi-lo), GL_MAP_READ_BIT));
         uintptr_t cpu_off = (uintptr_t)d->dev->st.stream_offset[e->stream] + e->offset + (uintptr_t)lo_v * step;
         const uint8_t *cpu = (const uint8_t *)GPTR(vb->shadow) + cpu_off;
         if (!gpu) { LOGGL("dumpvs attr%u read-map failed", loc); continue; }
@@ -2283,7 +2344,7 @@ static void dump_vertex_fetch(s2r_device *d, const s2r_draw *draw)
                     (double)gw[0],(double)gw[1],(double)gw[2],(double)cw[0],(double)cw[1],(double)cw[2]);
             }
         }
-        glUnmapBuffer(GL_COPY_READ_BUFFER);
+        DRAW_GL("glUnmapBuffer@2344", glUnmapBuffer(GL_COPY_READ_BUFFER));
     }
     const d3d_vertex_element *be = s2r_input_element(d, draw->vs, 2);
     const d3d_vertex_element *we = s2r_input_element(d, draw->vs, 3);
@@ -2313,23 +2374,130 @@ static void dump_vertex_fetch(s2r_device *d, const s2r_draw *draw)
     }
 }
 
+/* One traced draw only: raw storage readback for diagnosing composition. This
+ * synchronizes GPU work; leave debug.s2.pixel empty during timing/race tests.
+ * Syntax: zero-based-draw,x,y, in stored render-target pixels. */
+static void trace_pixel(s2r_device *d, const s2r_target *target, const char *phase, int source)
+{
+    if (!s2r_trace_frame) return;
+    char prop[92]; unsigned ordinal, x, y;
+    __system_property_get("debug.s2.pixel", prop);
+    if (sscanf(prop, "%u,%u,%u", &ordinal, &x, &y) != 3 || ordinal != d->frame_draws) return;
+    s2r_image *img = target->img;
+    gl_tex *t = img ? (gl_tex *)img->backend : NULL;
+    if (!t || !t->name || t->depth || t->compressed || img->gpu != S2R_GPU_RGBA8 || t->target != GL_TEXTURE_2D) return;
+    unsigned w = 1, h = 1;
+    if (source) {
+        if (img->width > 128 || img->height > 128 || target->level) return;
+        x = y = 0; w = img->width; h = img->height;
+    }
+    if (!img->width || !img->height || x + w > img->width || y + h > img->height) return;
+    uint8_t pixels[128 * 128 * 4] = {0};
+    GLint saved, alignment, rows, pack, skip_pixels, skip_rows;
+    DRAW_GL("glGetIntegerv@2394", glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &saved));
+    DRAW_GL("glGetIntegerv@2395", glGetIntegerv(GL_PACK_ALIGNMENT, &alignment));
+    DRAW_GL("glGetIntegerv@2396", glGetIntegerv(GL_PACK_ROW_LENGTH, &rows));
+    DRAW_GL("glGetIntegerv@2397", glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_pixels));
+    DRAW_GL("glGetIntegerv@2398", glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows));
+    DRAW_GL("glGetIntegerv@2399", glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack));
+    DRAW_GL("glBindFramebuffer@2400", glBindFramebuffer(GL_READ_FRAMEBUFFER, G.read_fbo));
+    DRAW_GL("glFramebufferTexture2D@2401", glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->name, (GLint)target->level));
+    if (DRAW_GL_RET("glCheckFramebufferStatus@2402", glCheckFramebufferStatus(GL_READ_FRAMEBUFFER)) == GL_FRAMEBUFFER_COMPLETE) {
+        DRAW_GL("glBindBuffer@2403", glBindBuffer(GL_PIXEL_PACK_BUFFER, 0));
+        DRAW_GL("glPixelStorei@2404", glPixelStorei(GL_PACK_ALIGNMENT, 1)); DRAW_GL("glPixelStorei@2404", glPixelStorei(GL_PACK_ROW_LENGTH, 0));
+        DRAW_GL("glPixelStorei@2405", glPixelStorei(GL_PACK_SKIP_PIXELS, 0)); DRAW_GL("glPixelStorei@2405", glPixelStorei(GL_PACK_SKIP_ROWS, 0));
+        DRAW_GL("glReadPixels@2406", glReadPixels((GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, pixels));
+        unsigned best = 0, covered = 0;
+        for (unsigned i = 0; i < w * h; ++i) {
+            if (pixels[4*i+3]) ++covered;
+            if (pixels[4*i+3] > pixels[4*best+3]) best = i;
+        }
+        const uint8_t *raw = pixels + 4*best;
+        uint8_t channel[6] = {raw[0],raw[1],raw[2],raw[3],0,255};
+        LOGGL("trace pixel %s frame=%u draw=%u image=%p fmt=%u sample=%u,%u area=%ux%u covered=%u raw=%u,%u,%u,%u logical=%u,%u,%u,%u",
+            phase, d->frame, d->frame_draws, (void *)img, img->d3dfmt, x + best % w, y + best / w, w, h, covered,
+            raw[0],raw[1],raw[2],raw[3], channel[img->swizzle[0]],channel[img->swizzle[1]],channel[img->swizzle[2]],channel[img->swizzle[3]]);
+        DRAW_GL("glPixelStorei@2417", glPixelStorei(GL_PACK_ALIGNMENT, alignment)); DRAW_GL("glPixelStorei@2417", glPixelStorei(GL_PACK_ROW_LENGTH, rows));
+        DRAW_GL("glPixelStorei@2418", glPixelStorei(GL_PACK_SKIP_PIXELS, skip_pixels)); DRAW_GL("glPixelStorei@2418", glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows));
+        DRAW_GL("glBindBuffer@2419", glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack));
+    }
+    DRAW_GL("glBindFramebuffer@2421", glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)saved));
+}
+
+/* A draw that ends in a GL error: say which program, targets and sampled textures it used, so a
+ * device log can tell a rejected draw call from a stale error of earlier setup calls (R1b64: two
+ * Base-game lot draws per frame, ps=0x0, GL_INVALID_OPERATION on Mali-G76). Failure path only. */
+static void draw_error_context(s2r_device *d, const s2r_draw *draw, const s2r_target *c, const s2r_target *zt, GLenum err, int setup)
+{
+    static unsigned reported;
+    if (reported++ >= 12 && reported % 600) return;
+    uint32_t mask = draw->ps ? draw->ps->samplers : s2r_ff_sampler_mask(&draw->ff);
+    char tex[640];
+    int n = 0;
+    tex[0] = 0;
+    for (uint32_t i = 0; i < 16 && n < 560; ++i) {
+        if (!(mask & (1u << i))) continue;
+        s2r_image *img = s2r_stage_image(d, i);
+        gl_tex *g = img ? (gl_tex *)img->backend : NULL;
+        int bound = img && ((c[0].img == img) || (c[1].img == img) || (c[2].img == img) || (c[3].img == img) || (zt && zt->img == img));
+        n += snprintf(tex + n, sizeof tex - (size_t)n, " s%u(kind=%d tgt=%04X int=%04X %ux%u lv=%u rt=%d)", i, img ? (int)img->kind : -1,
+            g ? (unsigned)g->target : 0u, g ? (unsigned)g->internal : 0u, img ? img->width : 0u, img ? img->height : 0u, img ? img->levels : 0u, bound);
+    }
+    LOGGL("draw-error %04X %s frame=%u draw=%u vs=%016llx ps=%016llx ff_samplers=%02X indexed=%d start=%u count=%u base=%d inst=%u up=%d/%d prim=%u "
+        "fbo=%u target0=%ux%u depth=%d samplers:%s",
+        (unsigned)err, setup ? "before-draw-call(setup)" : "at-draw-call", d->frame, d->frame_draws,
+        (unsigned long long)(draw->vs ? draw->vs->hash : 0), (unsigned long long)(draw->ps ? draw->ps->hash : 0), (unsigned)mask,
+        draw->indexed, draw->start, draw->count, (int)draw->base_vertex, draw->instances, draw->up_vertices != NULL, draw->up_indices != NULL,
+        draw->primitive, G.cur_fbo, c[0].img ? c[0].img->width : 0u, c[0].img ? c[0].img->height : 0u, zt && zt->img ? 1 : 0, tex);
+}
+
 static void gl_draw(s2r_device *d, const s2r_draw *draw)
 {
+    draw_diag_active = s2r_draw_diag() >= 3;
+    draw_diag_frame = d->frame;
+    draw_diag_index = d->frame_draws;
+    if (draw_diag_active) {
+        draw_diag_error = GL_NO_ERROR;
+        draw_diag_error_label = NULL;
+        GLenum stale;
+        while ((stale = glGetError()) != GL_NO_ERROR)
+            LOGGL("draw-error 0x%04x after pre-draw draw=%u", (unsigned)stale, draw_diag_index);
+    }
     own_thread();
     bind_targets(d);
     s2r_target c[4], zt;
     s2r_targets(d, c, &zt);
-    /* the screen-sized scene may go without a program for a frame or two; other targets may not */
-    gl_program *p = program_get(d, draw, !(c[0].img && c[0].img->screen_sized));
-    if (!p) return;
-    if (G.cur_program != p->name) { glUseProgram(p->name); G.cur_program = p->name; }
+    if (G.target_status != GL_FRAMEBUFFER_COMPLETE) { s2r_draw_skip(d, "gles_incomplete_framebuffer"); draw_diag_active = 0; return; }
+    /* A pending link is a CPU wait, never permission to omit geometry from a frame. */
+    uint64_t link_start = s2r_draw_diag() >= 2 ? s2r_now_ns() : 0;
+    gl_program *p = program_get(d, draw);
+    if (link_start) {
+        uint64_t elapsed = s2r_now_ns() - link_start;
+        if (elapsed >= LINK_NOTE_NS) {
+            static uint64_t count, longest;
+            static uint32_t reported_frame;
+            ++count;
+            if (elapsed > longest) longest = elapsed;
+            s2r_draw_note(d, "gles_program_wait_over_12ms");
+            if (count <= 4 || (uint32_t)(d->frame - reported_frame) >= 300) {
+                reported_frame = d->frame;
+                LOGGL("program-ready wait frame=%u draw=%u elapsed_ms=%.3f longest_ms=%.3f slow_waits=%llu vs=%016llx ps=%016llx ready=%d",
+                    d->frame, d->frame_draws, (double)elapsed / 1e6, (double)longest / 1e6, (unsigned long long)count,
+                    (unsigned long long)(draw->vs ? draw->vs->hash : 0), (unsigned long long)(draw->ps ? draw->ps->hash : 0), p != NULL);
+            }
+        }
+    }
+    if (!p) { s2r_draw_skip(d, "gles_program_unavailable"); draw_diag_active = 0; return; }
+    if (G.cur_program != p->name) { DRAW_GL("glUseProgram@2451", glUseProgram(p->name)); G.cur_program = p->name; }
+    ring_draw_begin(&G.uniforms);
+    ring_draw_begin(&G.stream);
     uint32_t up = 0, up_index = 0;
     if (draw->up_vertices) {
         up = ring_put(&G.stream, draw->up_vertices, draw->up_vertex_bytes);
-        if (up == UINT32_MAX) return;
+        if (up == UINT32_MAX) { s2r_draw_skip(d, "gles_vertex_ring_failed"); draw_diag_active = 0; return; }
         if (draw->up_indices) {
             up_index = ring_put(&G.stream, draw->up_indices, draw->up_index_bytes);
-            if (up_index == UINT32_MAX) return;
+            if (up_index == UINT32_MAX) { s2r_draw_skip(d, "gles_index_ring_failed"); draw_diag_active = 0; return; }
         }
     }
     /* Move per-vertex attributes before drawing on affected Mali drivers. */
@@ -2355,19 +2523,39 @@ static void gl_draw(s2r_device *d, const s2r_draw *draw)
             }
             LOGGL("  %s constants %016llx:%s", stage ? "ps" : "vs", (unsigned long long)x->hash, line);
         }
-        upload_block(stage, constants, bytes);
+        if (!upload_block(stage, constants, bytes)) { s2r_draw_skip(d, "gles_uniform_ring_failed"); draw_diag_active = 0; return; }
     }
     if (!draw->vs || !draw->ps) {
         static s2r_ff_uniforms ff;
         s2r_ff_uniforms_fill(d, draw, &ff);
-        upload_block(2, &ff, sizeof ff);
+        if (!upload_block(2, &ff, sizeof ff)) { s2r_draw_skip(d, "gles_uniform_ring_failed"); draw_diag_active = 0; return; }
     }
     s2r_port_block port;
     s2r_port_block_fill(d, draw, G.target_scale, G.target_h, &port);
-    upload_block(3, &port, sizeof port);
+    if (!upload_block(3, &port, sizeof port)) { s2r_draw_skip(d, "gles_uniform_ring_failed"); draw_diag_active = 0; return; }
     bind_textures(d, draw, c);
     gl_tex *zt_gl = zt.img ? (gl_tex *)zt.img->backend : NULL;
     apply_raster(d, zt_gl != NULL);
+    if (s2r_trace_frame) {
+        d3d_texture *tex = (d3d_texture *)d->dev->st.textures[0];
+        s2r_target sampled = {0};
+        sampled.img = tex ? s2r_texture_image(tex) : NULL;
+        trace_pixel(d, &sampled, "source", 1);
+        trace_pixel(d, &c[0], "before", 0);
+    }
+    /* debug.s2.drawdiag=2: a GL error raised by setup calls is told apart from one raised by the draw call. */
+    int setup_diag = s2r_draw_diag() >= 2;
+    if (setup_diag) {
+        GLenum pre = glGetError();
+        int polled = draw_diag_active && draw_diag_error != GL_NO_ERROR;
+        const char *label = polled ? draw_diag_error_label : NULL;
+        if (polled) pre = draw_diag_error;
+        if (polled) { draw_diag_error = GL_NO_ERROR; draw_diag_error_label = NULL; }
+        if (pre) {
+            draw_error_context(d, draw, c, &zt, pre, 1);
+            if (label) LOGGL("draw-error 0x%04x after %s draw=%u", (unsigned)pre, label, draw_diag_index);
+        }
+    }
     GLenum prim = gl_prim(draw->primitive);
     if (draw->indexed) {
         GLuint ebo;
@@ -2382,25 +2570,41 @@ static void gl_draw(s2r_device *d, const s2r_draw *draw)
         } else {
             s2r_buffer *ib = s2r_buffer_of((d3d_buffer *)d->dev->st.indices);
             gl_buf *g = ib ? (gl_buf *)ib->backend : NULL;
-            if (!g) return;
+            if (!g) { s2r_draw_skip(d, "gles_index_storage_missing"); draw_diag_active = 0; return; }
             ebo = g->name;
             type = ib->format == 102 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
             offset = (uintptr_t)draw->start * (ib->format == 102 ? 4u : 2u);
         }
-        if (G.cur_ebo != ebo) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo); G.cur_ebo = ebo; }
+        if (G.cur_ebo != ebo) { DRAW_GL("glBindBuffer@2531", glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo)); G.cur_ebo = ebo; }
         if (draw->instances && base)
-            glDrawElementsInstancedBaseVertex(prim, (GLsizei)draw->count, type, (const void *)offset, (GLsizei)draw->instances, base);
+            DRAW_GL("glDrawElementsInstancedBaseVertex@2533", glDrawElementsInstancedBaseVertex(prim, (GLsizei)draw->count, type, (const void *)offset, (GLsizei)draw->instances, base));
         else if (draw->instances)
-            glDrawElementsInstanced(prim, (GLsizei)draw->count, type, (const void *)offset, (GLsizei)draw->instances);
-        else if (base) glDrawElementsBaseVertex(prim, (GLsizei)draw->count, type, (const void *)offset, base);
-        else glDrawElements(prim, (GLsizei)draw->count, type, (const void *)offset);
+            DRAW_GL("glDrawElementsInstanced@2535", glDrawElementsInstanced(prim, (GLsizei)draw->count, type, (const void *)offset, (GLsizei)draw->instances));
+        else if (base) DRAW_GL("glDrawElementsBaseVertex@2536", glDrawElementsBaseVertex(prim, (GLsizei)draw->count, type, (const void *)offset, base));
+        else DRAW_GL("glDrawElements@2537", glDrawElements(prim, (GLsizei)draw->count, type, (const void *)offset));
     } else if (draw->instances)
-        glDrawArraysInstanced(prim, draw->up_vertices ? 0 : (GLint)draw->start, (GLsizei)draw->count, (GLsizei)draw->instances);
-    else glDrawArrays(prim, draw->up_vertices ? 0 : (GLint)draw->start, (GLsizei)draw->count);
-    gl_check("draw");
+        DRAW_GL("glDrawArraysInstanced@2539", glDrawArraysInstanced(prim, draw->up_vertices ? 0 : (GLint)draw->start, (GLsizei)draw->count, (GLsizei)draw->instances));
+    else DRAW_GL("glDrawArrays@2540", glDrawArrays(prim, draw->up_vertices ? 0 : (GLint)draw->start, (GLsizei)draw->count));
+    if (ring_draw_finish(&G.uniforms)) s2r_draw_note(d, "gles_uniform_draw_spans_chunks");
+    if (ring_draw_finish(&G.stream)) s2r_draw_note(d, "gles_up_draw_spans_chunks");
+    GLenum draw_err = gl_check("draw");
+    const char *draw_err_label = NULL;
+    if (draw_diag_active && draw_diag_error != GL_NO_ERROR) {
+        draw_err = draw_diag_error;
+        draw_err_label = draw_diag_error_label;
+        draw_diag_error = GL_NO_ERROR;
+        draw_diag_error_label = NULL;
+    }
+    if (draw_err) {
+        draw_error_context(d, draw, c, &zt, draw_err, 0);
+        if (draw_err_label) LOGGL("draw-error 0x%04x after %s draw=%u", (unsigned)draw_err, draw_err_label, draw_diag_index);
+        s2r_draw_skip(d, "gles_draw_error");
+    }
+    if (s2r_trace_frame) trace_pixel(d, &c[0], "after", 0);
     gl_tex *written = c[0].img ? (gl_tex *)c[0].img->backend : NULL;
     if (written) ++written->write_serial;
     if (gpusync) gpusync_draw(d, draw, c);
+    draw_diag_active = 0;
 }
 
 /* ------------------------------------------------------------- copies */
@@ -2503,7 +2707,7 @@ static int gl_blit(s2r_device *d, const s2r_target *src, const uint32_t *sr, con
         GLint read_fbo = 0, draw_fbo = 0;
         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
-        LOGGL("trace blit frame=%u read_fbo=%d draw_fbo=%d src=%d,%d-%d,%d dst=%d,%d-%d,%d mask=%X", G.frame,
+        LOGGL("trace blit frame=%u read_fbo=%d draw_fbo=%d src=%d,%d-%d,%d dst=%d,%d-%d,%d mask=%X", (unsigned)G.frame,
             read_fbo, draw_fbo, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
             s->depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_COLOR_BUFFER_BIT);
     }
@@ -2597,17 +2801,17 @@ static void gpu_timer_begin(s2r_device *d)
         if (prop[0]) env = prop;
         G.gpu_u64 = (s2r_query_u64_fn)eglGetProcAddress("glGetQueryObjectui64vEXT");
         G.gpu_state = (!env || *env != '0') && has_ext("GL_EXT_disjoint_timer_query") && G.gpu_u64 ? 1 : -1;
-        const char *renderer = (const char *)glGetString(GL_RENDERER), *version = (const char *)glGetString(GL_VERSION);
+        const char *renderer = (const char *)DRAW_GL_RET("glGetString@2779", glGetString(GL_RENDERER)), *version = (const char *)DRAW_GL_RET("glGetString@2779", glGetString(GL_VERSION));
         if (mali_g51_r18(renderer, version)) G.gpu_state = -1;
-        if (G.gpu_state > 0) glGenQueries(6, G.gpu_query);
+        if (G.gpu_state > 0) DRAW_GL("glGenQueries@2781", glGenQueries(6, G.gpu_query));
         LOGGL("GPU frame timer %s", G.gpu_state > 0 ? "on" : "unavailable");
     }
     if (G.gpu_state <= 0) return;
     GLint disjoint = 0;
-    glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
+    DRAW_GL("glGetIntegerv@2786", glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint));
     while (G.gpu_tail != G.gpu_head) {
         GLuint id = G.gpu_query[G.gpu_tail % 6u], available = 0;
-        glGetQueryObjectuiv(id, GL_QUERY_RESULT_AVAILABLE, &available);
+        DRAW_GL("glGetQueryObjectuiv@2789", glGetQueryObjectuiv(id, GL_QUERY_RESULT_AVAILABLE, &available));
         if (!available && !disjoint) break;
         if (available && !disjoint) {
             GLuint64 ns = 0;
@@ -2627,7 +2831,7 @@ static void gpu_timer_begin(s2r_device *d)
     }
     if (G.gpu_head - G.gpu_tail >= 6u) return;
     G.gpu_query_issued[G.gpu_head % 6u] = s2r_now_ns();
-    glBeginQuery(GL_TIME_ELAPSED_EXT, G.gpu_query[G.gpu_head % 6u]);
+    DRAW_GL("glBeginQuery@2809", glBeginQuery(GL_TIME_ELAPSED_EXT, G.gpu_query[G.gpu_head % 6u]));
     G.gpu_open = 1;
 }
 
@@ -2777,7 +2981,6 @@ static void gl_present(s2r_device *d)
         gpusync_wait();
     }
     gpusync_follow();
-    L.frame_wait_ns = 0;
     d->async_links = atomic_load(&L.links);
     d->async_link_ns = atomic_load(&L.link_ns);
     follow_window();
@@ -2925,6 +3128,7 @@ static int gl_query_result(s2r_device *d, s2r_query *hq, uint32_t *value, int fl
     glGetQueryObjectuiv(q->name, GL_QUERY_RESULT_AVAILABLE, &ready);
     if (!ready) { if (flush) glFlush(); return 0; }
     glGetQueryObjectuiv(q->name, GL_QUERY_RESULT, &any);
+    s2r_draw_note(d, any ? "gles_occlusion_visible" : "gles_occlusion_zero");
     /* GLES reports only "any samples": the viewport's pixel count stands for visible */
     *value = any ? d->dev->st.viewport[2] * d->dev->st.viewport[3] : 0;
     return 1;

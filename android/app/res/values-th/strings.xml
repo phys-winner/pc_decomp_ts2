@@ -3,7 +3,7 @@
   <string name="rotate">หมุน</string>
   <string name="place">วาง</string>
   <string name="cancel">ยกเลิก</string>
-  <string name="loading">กำลังโหลด The Sims 2…</string>
+  <string name="loading">กำลังโหลด %1$s…</string>
   <string name="scale_busy">เกมกำลังทำงาน ขนาดยังไม่เปลี่ยน โปรดเลือกอีกครั้ง</string>
   <string name="interface_settings">การตั้งค่าเวอร์ชัน Android</string>
   <string name="close">ปิด</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">ไฟล์นี้ไม่ใช่ Sims2Pack ที่ถูกต้อง</string>
   <string name="s2pack_no_siblings">ไม่พบไฟล์ Sims2Pack อื่น</string>
   <string name="s2pack_no_selected">ไม่ได้เลือกแพ็กใดไว้</string>
+  <string name="verbose_logging">บันทึกเกมโดยละเอียด (ต้องเริ่มใหม่)</string>
+  <string name="single_core">ใช้ CPU หนึ่งคอร์ (ต้องเริ่มใหม่)</string>
+    <string name="camera_sensitivity">ความไวกล้องสัมผัส: %1$d%%</string>
+    <string name="camera_inertia">ความเฉื่อยกล้องสัมผัส: %1$d%%</string>
+    <string name="camera_inertia_summary">กล้องจะเคลื่อนต่อสั้น ๆ หลังยกนิ้ว ตั้งเป็น 0%% เพื่อหยุดทันที</string>
 </resources>

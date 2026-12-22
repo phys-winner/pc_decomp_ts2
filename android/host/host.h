@@ -181,7 +181,8 @@ typedef struct void_regs {
     double st[8];
     int64_t st_i64[8];
     int fp_top, fpu_cmp;
-    uint16_t fpu_cw;
+    uint16_t fpu_cw, fpu_sw, fpu_tw;
+    unsigned fpu_top_bias;
     uint32_t flag_ac_id;
     uint64_t mm[8];
     xmm_t xmm[8];
@@ -381,6 +382,7 @@ int void_files_init(const char *game_root, const char *data_root);
 /* Called with the guest machine held, after guest process detach. */
 int void_files_flush_on_exit(void);
 void void_files_neighborhood_save_result(int success);
+int void_files_neighborhood_active(int interaction);
 void void_files_flush_for_pause(void);
 void void_files_overlay(const char *dir);
 const char *void_overlay_path(const char *windows_path);

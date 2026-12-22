@@ -74,6 +74,29 @@ public final class NeighborhoodBackup {
         ready = backups.resolve("Neighborhoods.restore-ready");
     }
 
+    public NeighborhoodBackup(File profile, String edition) {
+        this.profile = profile.toPath();
+        String documents;
+        switch (edition) {
+            case "legacy": documents = "Documents/EA Games/The Sims 2 Legacy"; break;
+            case "castaway": documents = "Documents/Electronic Arts/The Sims Castaway Stories"; break;
+            case "petstories": documents = "Documents/Electronic Arts/The Sims Pet Stories"; break;
+            case "lifestories": documents = "Documents/Electronic Arts/The Sims Life Stories"; break;
+            default: throw new IllegalArgumentException("Unknown backup edition");
+        }
+        live = this.profile.resolve(documents + "/Neighborhoods");
+        backups = this.profile.resolve("Backups");
+        mirror = backups.resolve("Neighborhoods");
+        previous = backups.resolve("Neighborhoods.previous");
+        rotating = backups.resolve("Neighborhoods.rotating");
+        manifest = backups.resolve("Neighborhoods.manifest");
+        pending = backups.resolve("Neighborhoods.manifest.tmp");
+        part = backups.resolve("Neighborhoods.copy");
+        replaced = backups.resolve("Neighborhoods.replaced");
+        staging = backups.resolve("Neighborhoods.restoring");
+        ready = backups.resolve("Neighborhoods.restore-ready");
+    }
+
     public static final class Guard implements AutoCloseable {
         private final FileChannel channel;
 
@@ -283,7 +306,13 @@ public final class NeighborhoodBackup {
         if (progress.planned > space.toFile().getUsableSpace() / 2) return Status.LOW_SPACE;
 
         Files.createDirectories(backups);
-        if (previous != null) rotate(previous, existing, source, deadline);
+        if (previous != null) {
+            long oldFiles = 0, oldBytes = 0;
+            for (BasicFileAttributes old : existing.values())
+                if (!old.isDirectory()) { oldFiles++; oldBytes += old.size(); }
+            if (oldFiles == previous.files && oldBytes == previous.bytes) rotate(previous, existing, source, deadline);
+            else if (complete(true) == null) deleteTree(this.previous); // Neither generation is restorable: rebuild.
+        }
         activeDelta = delta();
         if (activeDelta != null) {
             // Retries may discover additional source files. Publish their exclusion before I/O.
@@ -502,7 +531,8 @@ public final class NeighborhoodBackup {
         data.setProperty("mtime", Long.toString(original.lastModifiedTime().toMillis()));
         try {
             long offset = exists(temp) ? Files.size(temp) : 0;
-            store(sidecar, data); // Durable source identity before writing any file bytes.
+            // No sidecar yet: only a clean interruption below authorizes a resume, and a killed copy
+            // never matches an older sidecar's length. One durable write less for every file.
             try (FileInputStream in = new FileInputStream(source.toFile());
                     FileOutputStream out = new FileOutputStream(temp.toFile(), true)) {
                 try {
@@ -517,6 +547,10 @@ public final class NeighborhoodBackup {
                         update.run();
                     }
                     checkTime(deadline);
+                    BasicFileAttributes now = Files.readAttributes(source, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                    if (Files.size(temp) != original.size() || now.size() != original.size()
+                            || !now.lastModifiedTime().equals(original.lastModifiedTime()))
+                        throw new IOException("Save changed while it was copied: " + source);
                     Files.setLastModifiedTime(temp, original.lastModifiedTime());
                     out.flush();
                     out.getFD().sync();
@@ -531,7 +565,8 @@ public final class NeighborhoodBackup {
             checkTime(deadline);
             if (target.startsWith(mirror)) preserve(mirror.relativize(target));
             move(temp, target);
-            Files.delete(sidecar);
+            Files.deleteIfExists(sidecar);
+            if (target.startsWith(mirror)) return; // mirror() deletes the whole scratch tree at its end.
             // Restore still requires Files.delete(part) to see an empty scratch root.
             for (Path dir = temp.getParent(); !dir.equals(part); dir = dir.getParent()) {
                 try (java.nio.file.DirectoryStream<Path> entries = Files.newDirectoryStream(dir)) {

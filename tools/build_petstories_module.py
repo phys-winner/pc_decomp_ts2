@@ -1,0 +1,267 @@
+"""Isolated ARM64/ARMv7 compile of the PS lift using build_android's NDK machinery.
+
+ARM64 compatibility entry: build_android.py --module SimsPS --compile-only --abi arm64.
+The PS-only CLI also accepts --abi arm32.
+Produces an archive of lifted objects, not a runnable engine. No CS/Legacy
+address overrides, host sources, protected resolver, PGO, or shared dispatch.
+"""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+import os
+
+
+def copied_data_flag_sites(text):
+    sites = {
+        b"0xA0C412BF": (b"sub_A0C3FD0E", b"MEM32(ebp + 0x5C)"),
+        b"0x00E8999F": (b"sub_00E87FF9", b"MEM32(ebp + (-0x130))"),
+        b"0x00E1C29F": (b"sub_00E1A042", b"MEM32(ebp + (-0x1A0))"),
+        b"0x00DAA8F2": (b"sub_00DA90E6", b"MEM32(ebp + (-0x124))"),
+    }
+    lines = text.splitlines(keepends=True)
+    newline = b"\r\n" if b"\r\n" in text else b"\n"
+    current_function = b""
+    count = 0
+    for index, line in enumerate(lines):
+        function = re.match(rb"\s*void (sub_[0-9A-Fa-f]+)(?:_lifted)?\(void\) \{", line)
+        if function:
+            current_function = function.group(1)
+        pc = next((key for key in sites if key in line), None)
+        if not pc or b"RECOMP_ICALL" not in line or current_function != sites[pc][0]:
+            continue
+        if index + 1 >= len(lines) or b"RECOMP_FLAGS_IN();" not in lines[index + 1]:
+            raise ValueError("copied-data setter hook moved from its post-call boundary: " + pc.decode())
+        lines.insert(index + 2, b"    s2_copied_data_flag_capture(" + sites[pc][1] + b");" + newline)
+        count += 1
+    if count:
+        text = b"void s2_copied_data_flag_capture(unsigned int);" + newline + b"".join(lines)
+    return text, count
+
+
+def compile_module(build, args):
+    import share_lifted_build
+    share_lifted_build.module_ready(build,args,'PS')
+    root = build.ROOT
+    generated = root / "generated/petstories"
+    directory = generated / "petstories-x86"
+    report = json.loads((directory / "report.json").read_text())
+    spec = json.loads((root / "config/PetStories.json").read_text())
+    if report.get("status") != "GENERATED" or not report.get("sources"):
+        raise SystemExit("Complete the SimsPS lift first")
+    image_path = root / report["input_image"]
+    if report["sha256"] != spec["sha256"] or build.sha_file(image_path) != spec["sha256"]:
+        raise SystemExit("SimsPS generated input/report/config SHA-256 mismatch")
+    out = args.output or root / ("build/" + getattr(args, "abi", "arm64") + "-petstories")
+    out = (root / out).resolve() if not out.is_absolute() else out.resolve()
+    build_root = (root / "build").resolve()
+    if out == build_root or not out.is_relative_to(build_root):
+        raise SystemExit("PS --output must be a strict descendant of build/")
+    if not out.relative_to(build_root).parts[0].endswith("-petstories") and not share_lifted_build.owned_output(out):
+        raise SystemExit("PS output must stay under build/*-petstories; Legacy/Castaway directories are forbidden")
+    out.mkdir(parents=True, exist_ok=True)
+    cache_path = out / "objects.json"
+    cache = json.loads(cache_path.read_text()) if cache_path.is_file() else {}
+    sources = [directory / name for name in report["sources"]]
+    dispatch = generated / "dispatch/recomp_dispatch.c"
+    if not dispatch.is_file():
+        raise SystemExit("Missing isolated PS dispatch; finish the SimsPS lift first")
+    entries = json.loads((directory / "functions.json").read_text())
+    dispatch_text = dispatch.read_text()
+    dispatch_rows = re.findall(r"\{0x([0-9A-F]{8})u, sub_([0-9A-F]{8})\}", dispatch_text)
+    if (len(entries) != report["functions"] or
+            [(int(va, 16), int(symbol, 16)) for va, symbol in dispatch_rows] != [(va, va) for va in entries] or
+            '#include "../petstories-x86/petstories_funcs.h"' not in dispatch_text):
+        raise SystemExit("PS dispatch does not match the isolated lifted function set")
+    sources.append(dispatch)
+    debug_line_sources = set(filter(None, os.environ.get("PS_DEBUG_LINES_SOURCES", "").split(",")))
+    if debug_line_sources - {source.name for source in sources}:
+        raise SystemExit("PS_DEBUG_LINES_SOURCES must name existing isolated PS translation units")
+    image = build.Image(image_path)
+    import pefile
+    ps_pe = pefile.PE(str(image_path))
+    iat_slots = {item.address for dll in ps_pe.DIRECTORY_ENTRY_IMPORT for item in dll.imports}
+    flags = list(build.GENERATED_FLAGS) + [
+        "-DRECOMP_LOCAL_REGS", "-DRECOMP_PLAIN_MEMORY",
+        "-DVOID_PETSTORIES", "-include", "android/host/petstories_runtime.h",
+        "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+    ]
+    flags += share_lifted_build.compile_flags(args.abi)
+    runtime_headers = sorted((root / "android/runtime").glob("*.h")) + [root / "android/host/petstories_runtime.h"]
+    headers = runtime_headers + sorted(directory.glob("*.h"))
+    digest = build.header_digest(runtime_headers)
+    dispatch_digest = build.header_digest(headers)
+    compiler = build.sha_file(build.CLANG)
+    jobs = []
+    transformed = 0
+    instrumented_calls = sorted({int(value, 16) for value in os.environ.get("PS_INSTRUMENT_CALLS", "").split(",") if value.strip()})
+    transform_path = out / "transforms.json"
+    transform_cache = json.loads(transform_path.read_text()) if transform_path.is_file() else {}
+    audio_header = root / "android/host/petstories_audio.h"
+    audio_overrides = re.findall(r"^#define sub_[0-9A-F]{8} sub_([0-9A-F]{8})$", audio_header.read_text(encoding="utf-8"), re.M) if audio_header.is_file() else []
+    feature_header = root / "android/host/stories_features.h"
+    feature_text = feature_header.read_text(encoding="utf-8").split("#elif")[0].split("#else")[0]
+    audio_overrides += re.findall(r"^#define sub_[0-9A-F]{8} sub_([0-9A-F]{8})$", feature_text, re.M)
+    native_names = {"sub_" + pc for pc in audio_overrides}
+    from density import transform, fingerprint as density_fingerprint
+    transform_digest = hashlib.sha256(json.dumps([build.sha_file(audio_header) if audio_header.is_file() else None,build.sha_file(Path(build.__file__)),
+        build.sha_file(Path(__file__)),build.sha_file(feature_header),spec["sha256"],instrumented_calls,flags,density_fingerprint()]).encode()).hexdigest()
+    transforms_reused = 0
+    for source in sources:
+        original = text = source.read_bytes()
+        key = source.relative_to(root).as_posix()
+        previous = transform_cache.get(key, {})
+        original_digest = hashlib.sha256(original).hexdigest()
+        candidate = out / "patched" / source.parent.name / source.name
+        reuse_transform = (source != dispatch and previous.get("source_sha256") == original_digest and
+            previous.get("transformer_sha256") == transform_digest and candidate.is_file() and
+            build.sha_file(candidate) == previous.get("actual_sha256"))
+        if source != dispatch and not reuse_transform:
+            text = build.direct_jump_tables(text, image)
+            text = build.localize_registers(text)
+            for pc in audio_overrides:
+                text = text.replace(f"void sub_{pc}(void) {{".encode(), f"void sub_{pc}_lifted(void) {{".encode())
+            # The lifter's known-IAT block resumes its own saved return PC.
+            # Other PS tail transfers use the general host continuation bridge.
+            def raw_iat(match):
+                if int(match.group(1),16) in iat_slots:
+                    return match.group(0).replace(b"RECOMP_ITAIL",b"PETSTORIES_ITAIL_RAW",1)
+                return match.group(0)
+            text = re.sub(rb"RECOMP_ITAIL\(MEM32\(0x([0-9A-Fa-f]+)u\)\);",raw_iat,text)
+            # Optional PS diagnosis only: route selected direct calls through the
+            # existing dispatch observer, preserving the same guest call frame.
+            for address in instrumented_calls:
+                text = text.replace(f"RECOMP_CALL(sub_{address:08X})".encode(), f"RECOMP_ICALL(0x{address:08X}u)".encode())
+            text, hooked = copied_data_flag_sites(text)
+            if source.name == "petstories_00E18000.c" and hooked != 1:
+                raise ValueError("PS copied-data setter hook site missing or duplicated")
+        if not reuse_transform:
+            text = transform(text)
+            if source != dispatch:
+                text = share_lifted_build.filter_source(args.abi, 'PS', text)
+        actual = source
+        extra = []
+        if reuse_transform or text != original:
+            actual = candidate
+            actual.parent.mkdir(parents=True, exist_ok=True)
+            if not reuse_transform and (not actual.is_file() or actual.read_bytes() != text):
+                actual.write_bytes(text)
+            extra = ["-I" + source.parent.relative_to(root).as_posix()]
+            transformed += 1
+            transforms_reused += reuse_transform
+            transform_cache[key] = {"source_sha256":original_digest,"transformer_sha256":transform_digest,
+                "actual_sha256":build.sha_file(actual)}
+        obj = out / "obj" / source.parent.name / (source.stem + ".o")
+        options = flags + extra
+        if source.name in debug_line_sources:
+            options += ["-gline-tables-only"]
+        fingerprint = hashlib.sha256(json.dumps([
+            build.sha_file(actual), dispatch_digest if source == dispatch else digest, compiler, options,
+        ]).encode()).hexdigest()
+        jobs.append((actual, obj, options, fingerprint))
+    transform_path.write_text(json.dumps(transform_cache,indent=1)+"\n")
+    jobs.sort(key=lambda job: -job[0].stat().st_size)
+    failures = []
+    compiled = reused = 0
+    start = time.time()
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        pending = [pool.submit(build.compile_one, s, o, f, fp, cache) for s, o, f, fp in jobs]
+        for future in as_completed(pending):
+            try:
+                rel, status, elapsed, entry = future.result()
+            except RuntimeError as error:
+                failures.append(str(error))
+                print(str(error), flush=True)
+                continue
+            cache[rel] = entry
+            compiled += status == "compiled"
+            reused += status == "reused"
+            if (compiled + reused) % 25 == 0:
+                print(f"[PS] {compiled + reused}/{len(jobs)} in {time.time() - start:.0f}s", flush=True)
+                cache_path.write_text(json.dumps(cache, indent=1) + "\n")
+    cache_path.write_text(json.dumps(cache, indent=1) + "\n")
+    archive = out / "libpetstories-lifted.a"
+    summary = {
+        "stage": "lifted_module_compile", "abi": "armeabi-v7a" if getattr(args, "abi", "arm64") == "arm32" else "arm64-v8a", "runnable_engine": False,
+        "jobs": args.jobs,
+        "source_sha256": spec["sha256"], "functions": report["functions"],
+        "translation_units": len(jobs), "transformed_units": transformed,
+        "compiled": compiled, "reused": reused, "failed": len(failures),
+        "errors": failures, "seconds": round(time.time() - start, 1),
+        "compiler_sha256": compiler, "flags": flags,
+        "instrumented_calls": [f"0x{address:08X}" for address in instrumented_calls],
+        "debug_line_sources": sorted(debug_line_sources),
+        "transforms_reused": transforms_reused,
+    }
+    if not failures:
+        response = out / "archive.rsp"
+        response.write_text("\n".join('"' + job[1].as_posix() + '"' for job in jobs) + "\n")
+        # A fresh archive never retains stale members after catalog changes.
+        with tempfile.TemporaryDirectory(prefix="ps-archive-", dir=out) as temporary:
+            staged_archive = Path(temporary) / archive.name
+            result = subprocess.run([str(build.TOOLCHAIN / "bin/llvm-ar.exe"), "rcs",
+                                     str(staged_archive), "@" + str(response)], cwd=root,
+                                    capture_output=True, text=True)
+            if result.returncode:
+                summary["archive_error"] = result.stderr
+                print("PS archive failed:\n" + result.stderr, flush=True)
+            else:
+                staged_archive.replace(archive)
+                summary["archive"] = str(archive.relative_to(root))
+                summary["archive_bytes"] = archive.stat().st_size
+                summary["archive_sha256"] = build.sha_file(archive)
+        # Resolve all lifted chunks against one another without providing a fake
+        # host. This detects duplicate definitions and exposes any missing lifted
+        # entries; runtime/HLE symbols deliberately remain undefined at this stage.
+        if "archive_error" not in summary:
+            partial = out / "petstories-lifted.o"
+            result = subprocess.run([str(build.TOOLCHAIN / "bin/ld.lld.exe"), "-r",
+                                     "@" + str(response), "-o", str(partial)],
+                                    cwd=root, capture_output=True, text=True)
+            if result.returncode:
+                summary["partial_link_error"] = result.stderr
+                print("PS partial link failed:\n" + result.stderr, flush=True)
+            else:
+                summary["partial_link"] = str(partial.relative_to(root))
+                symbols = subprocess.run([str(build.TOOLCHAIN / "bin/llvm-nm.exe"),
+                                          "--undefined-only", "--format=posix", str(partial)],
+                                         cwd=root, capture_output=True, text=True, check=True)
+                undefined = [line.split()[0] for line in symbols.stdout.splitlines() if line.strip()]
+                summary["undefined_host_symbols"] = sorted(undefined)
+                shared_names = share_lifted_build.selection(args.abi, 'PS') if share_lifted_build.enabled() else {}
+                summary["undefined_shared_dispatch_symbols"] = sorted(set(undefined) & set(shared_names))
+                summary["undefined_lifted_symbols"] = sorted(s for s in undefined if s.startswith("sub_") and s not in native_names and s not in shared_names)
+                summary["native_audio_overrides"] = sorted(native_names)
+                summary["undefined_native_overrides"] = sorted(set(undefined) & native_names)
+                if summary["undefined_lifted_symbols"]:
+                    print("PS undefined lifted symbols: " + ", ".join(summary["undefined_lifted_symbols"]), flush=True)
+    if not failures and 'partial_link' in summary and not summary.get('undefined_lifted_symbols'):
+        share_lifted_build.module_written(args.abi, 'PS', partial)
+    summary["seconds"] = round(time.time() - start, 1)
+    (out / "petstories-build.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps({key: summary[key] for key in ("compiled", "reused", "failed", "seconds")}), flush=True)
+    if (failures or "archive_error" in summary or "partial_link_error" in summary or
+            summary.get("undefined_lifted_symbols")):
+        raise SystemExit(1)
+    print(f"PS lifted module archive: {archive} (host integration/link still required)", flush=True)
+
+
+def main():
+    import argparse,sys
+    sys.path.insert(0,str(Path(__file__).resolve().parent))
+    import build_android as build
+    from petstories_build import configure_abi
+    parser=argparse.ArgumentParser(description="PS-only lifted module for ARM64 or Thumb-2")
+    parser.add_argument('--abi',choices=('arm64','arm32'),default='arm64')
+    parser.add_argument('--jobs',type=int,default=8)
+    parser.add_argument('--output',type=Path)
+    args=parser.parse_args()
+    if not 1<=args.jobs<=12:parser.error('PS builds allow 1..12 jobs')
+    configure_abi(build,args.abi)
+    compile_module(build,args)
+
+if __name__=='__main__':main()

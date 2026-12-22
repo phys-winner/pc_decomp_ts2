@@ -110,12 +110,12 @@ STUBS = {'android/content/Context.java': 'package android.content; public class 
 STUBS.update({
 'android/view/DisplayCutout.java':'''package android.view;public class DisplayCutout {int l,t,r,b;public DisplayCutout(int a,int c,int d,int e){l=a;t=c;r=d;b=e;}public int getSafeInsetLeft(){return l;}public int getSafeInsetTop(){return t;}public int getSafeInsetRight(){return r;}public int getSafeInsetBottom(){return b;}}''',
 'android/content/res/ColorStateList.java':'''package android.content.res;public class ColorStateList {public static ColorStateList valueOf(int color){return new ColorStateList();}}''',
-'android/widget/CheckBox.java':'''package android.widget;public class CheckBox extends TextView {public boolean checked;public interface Changed {void change(Object button,boolean value);}public Changed changed;public CheckBox(android.content.Context c){super(c);}public void setChecked(boolean v){checked=v;if(changed!=null)changed.change(this,v);}public boolean isChecked(){return checked;}public void setMinHeight(int h){}public void setPadding(int a,int b,int c,int d){}public void setButtonTintList(android.content.res.ColorStateList c){}public void setOnCheckedChangeListener(Changed c){changed=c;}}''',
-'org/sims2/port/GamePreferences.java':'''package org.sims2.port;class GamePreferences {static final int MIN_TARGET_RADIUS=4,MAX_TARGET_RADIUS=48;static int radius=16;static boolean targetHint;static boolean targetRadiusHintShown(){return targetHint;}static void markTargetRadiusHintShown(){targetHint=true;}static int targetRadius(){return radius;}static void targetRadius(int r){radius=r;}static boolean swipes=true,hintShown=true;static boolean uiSwipeControls(){return swipes;}static void uiSwipeControls(boolean b){swipes=b;}static boolean timeHintShown(){return hintShown;}static void markTimeHintShown(){hintShown=true;}static boolean testingHint;static boolean takeTestingCheatsHint(boolean qa){if(testingHint)return false;testingHint=true;return true;}}''',
+'android/widget/CheckBox.java':'''package android.widget;public class CheckBox extends TextView {public boolean checked;public interface Changed {void change(Object button,boolean value);}public Changed changed;public CheckBox(android.content.Context c){super(c);}public void setChecked(boolean v){checked=v;if(changed!=null)changed.change(this,v);}public boolean isChecked(){return checked;}public void setMinHeight(int h){}public void setPadding(int a,int b,int c,int d){}public void setButtonTintList(android.content.res.ColorStateList c){}public interface Click {void click(android.view.View v);}public void setOnClickListener(Click c){}public void setOnCheckedChangeListener(Changed c){changed=c;}}''',
+'org/sims2/port/GamePreferences.java':'''package org.sims2.port;class GamePreferences {static final int MIN_TARGET_RADIUS=4,MAX_TARGET_RADIUS=48;static int radius=16;static boolean targetHint;static boolean targetRadiusHintShown(){return targetHint;}static void markTargetRadiusHintShown(){targetHint=true;}static int targetRadius(){return radius;}static void targetRadius(int r){radius=r;}static boolean swipes=true,hintShown=true;static boolean uiSwipeControls(){return swipes;}static boolean uiSwipeControls(boolean b){swipes=b;return true;}static boolean timeHintShown(){return hintShown;}static void markTimeHintShown(){hintShown=true;}static boolean testingHint;static boolean takeTestingCheatsHint(boolean qa){if(testingHint)return false;testingHint=true;return true;}}''',
 'android/graphics/Rect.java':'''package android.graphics;public class Rect {public int left,top,right,bottom;public Rect(int l,int t,int r,int b){left=l;top=t;right=r;bottom=b;}}''',
 'android/graphics/Color.java':'''package android.graphics;public class Color {public static final int WHITE=-1,BLACK=0xff000000;public static int rgb(int r,int g,int b){return (255<<24)|(r<<16)|(g<<8)|b;}}''',
 'android/graphics/drawable/GradientDrawable.java':'''package android.graphics.drawable;public class GradientDrawable {public int color,stroke,strokeColor;public float radius;public void setColor(int c){color=c;}public void setCornerRadius(float r){radius=r;}public void setStroke(int w,int c){stroke=w;strokeColor=c;}}''',
-'android/view/Gravity.java':'''package android.view;public class Gravity {public static final int TOP=48,BOTTOM=80,RIGHT=5,CENTER=17,CENTER_VERTICAL=16,CENTER_HORIZONTAL=1;}''',
+'android/view/Gravity.java':'''package android.view;public class Gravity {public static final int TOP=48,BOTTOM=80,LEFT=3,RIGHT=5,CENTER=17,CENTER_VERTICAL=16,CENTER_HORIZONTAL=1;}''',
 'android/widget/FrameLayout.java':'''package android.widget;public class FrameLayout extends android.view.View {public interface Click {void click(Object v);}public Click click;public void setOnClickListener(Click c){click=c;}public java.util.List<Object> children=new java.util.ArrayList<>();public FrameLayout(android.content.Context c){super(c);}public void setClipChildren(boolean b){}public void addView(Object v,Object p){children.add(v);if(v instanceof android.view.View)((android.view.View)v).setLayoutParams(p);}public void removeView(Object v){children.remove(v);}public static class LayoutParams {public int width,height,gravity,topMargin,leftMargin,rightMargin,bottomMargin;public LayoutParams(int w,int h){this(w,h,0);}public LayoutParams(int w,int h,int g){width=w;height=h;gravity=g;}}}''',
 'android/graphics/Insets.java':'''package android.graphics;public class Insets {public int left,top,right,bottom;public Insets(int l,int t,int r,int b){left=l;top=t;right=r;bottom=b;}}''',
 'android/view/RoundedCorner.java':'''package android.view;public class RoundedCorner {int radius;public RoundedCorner(int r){radius=r;}public int getRadius(){return radius;}}''',
@@ -159,8 +159,8 @@ STUBS.update({
 STUBS['android/view/View.java']=STUBS['android/view/View.java'].replace('protected void onDraw(', 'public void announceForAccessibility(CharSequence text){} protected void onDraw(')
 STUBS['android/view/View.java']=STUBS['android/view/View.java'].replace('protected void onDraw(', 'public static final int IMPORTANT_FOR_ACCESSIBILITY_NO=2;public void setImportantForAccessibility(int mode){} protected void onDraw(')
 STUBS['org/sims2/port/GamePreferences.java']=STUBS['org/sims2/port/GamePreferences.java'].replace('static boolean swipes=', '''static boolean tools,floorHint;
-static boolean heightButtons=true;static boolean objectHeightButtons(){return heightButtons;}static void objectHeightButtons(boolean value){heightButtons=value;}
-static boolean showGameTools(){return tools;}static void showGameTools(boolean value){tools=value;}
+static boolean heightButtons=true;static boolean objectHeightButtons(){return heightButtons;}static boolean objectHeightButtons(boolean value){heightButtons=value;return true;}
+static boolean showGameTools(){return tools;}static boolean showGameTools(boolean value){tools=value;return true;}
 static boolean floorHintShown(){return floorHint;}static void markFloorHintShown(){floorHint=true;}
 static boolean swipes=''')
 
@@ -180,6 +180,7 @@ class ActivityBase extends Context {
 }
 public class GameActivity extends ActivityBase {
  static class Launch {static void openLauncher(GameActivity a,String id){}String distribution(){return "legacy";}}
+ File galleryProfile; DamagedPackageNotice damagedPackageNotice;
  Launch launch=new Launch();
  static int context,kind=2,tool=1,picks,clicks,wheel,moves,warps,settingsRequests,textRequests,notices;
  static boolean cheatHint;static void touchCheatMenuHint(){if(!cheatHint){cheatHint=true;touchNotice(text(R.string.cheat_menu_hint));}}
@@ -293,7 +294,7 @@ public class GameActivity extends ActivityBase {
  static void nativePreviewContact(boolean active){}
  static GameActivity active;boolean started=true,firstFrame;float preferredRefreshRate=120;
  GamepadLayer gamepad;TouchLayer touch=new TouchLayer(this,false);android.os.Handler controlHandler=new android.os.Handler(android.os.Looper.getMainLooper());Runnable updateControls=()->{};
- AlertDialog settingsDialog,textDialog,languageDialog,cheatDialog;EditText textEditor;TextView scaleStatus;int textSerial,desiredScale,lastSubmittedScale,cheatSerial;boolean scaleRequested;String textDraft="";
+ AlertDialog settingsDialog,textDialog,languageDialog,cheatDialog;EditText textEditor;TextView scaleStatus;SeekBar scaleControl;int textSerial,desiredScale,lastSubmittedScale,cheatSerial;boolean scaleRequested;String textDraft="";
  LinearLayout heightControls;Button raiseButton,lowerButton;Runnable heightRepeat;
  LinearLayout objectControls,targetRadiusTextPanel;TextView objectCost,targetRadiusHint;Button rotateButton,placeButton,cancelButton,helpButton,toolsButton;FrameLayout root=new FrameLayout(this),toolMenu,targetRadiusPanel;int toolMenuContext;long toolMenuSize,toolMenuEpoch;
  CheckBox testingCheats;
@@ -451,6 +452,15 @@ public class TouchCheck {
   tap(area,820,450);Handler.advance(50);GameActivity.layoutEpoch++;
   GameActivity.chooseTarget.accept(second);assert GameActivity.csClicks==before+1;
   GameActivity.worldTargets=null;GameActivity.layoutEpoch=0;noExtra(area);
+  for(String edition:new String[]{"petstories","lifestories"}){
+   GameActivity.context=TouchLayer.BUILD;GameActivity.kind=2;GameActivity.tool=0;GameActivity.generation++;
+   TouchLayer editing=new TouchLayer(new android.content.Context(),true);editing.syncContext(TouchLayer.BUILD);
+   GameActivity.worldTargets=new GameActivity.WorldTarget[]{first,second};int editsBefore=GameActivity.csClicks;
+   tap(editing,820,450);Handler.advance(50);assert GameActivity.shownTargets==GameActivity.worldTargets;
+   GameActivity.generation++;GameActivity.chooseTarget.accept(first);
+   assert GameActivity.csClicks==editsBefore:edition+" unknown-kind tool nonce invalidates chooser";
+   GameActivity.worldTargets=null;noExtra(editing);
+  }
  }
  static void touchUx(){
   TouchLayer t=layer(128,1,0);GameActivity.events.clear();GameActivity.pickX=.5f;GameActivity.pickY=.5f;
@@ -708,6 +718,8 @@ public class TouchCheck {
   noExtra(held);GameActivity.worldTargets=null;GameActivity.layoutEpoch=0;GameActivity.context=128;
   for(int mode:new int[]{2,66,3,1026,4,64}){
    TouchLayer back=layer(mode,1,0);GameActivity.events.clear();back.back();
+   // In the town Back asks once for a button that closes the drawer, then sends its key.
+   if(mode==66||mode==64)assert GameActivity.events.remove(0).equals("pick")&&!GameActivity.events.contains("pick"):GameActivity.events;
    int expected=mode==2?0x70:27;assert GameActivity.events.get(0).equals("key:"+expected+":true");
    Handler.advance(89);assert GameActivity.keys[expected];Handler.advance(1);assert !GameActivity.keys[expected];noExtra(back);
   }
@@ -1010,6 +1022,32 @@ public class TouchCheck {
   assert GameActivity.events.contains("button:true:240:216")&&!GameActivity.events.contains("key:27:true"):GameActivity.events;noExtra(t);
   t=layer(128,1,1);GameActivity.events.clear();t.back();Handler.advance(200);
   assert GameActivity.events.contains("key:27:true")&&!GameActivity.events.contains("button:true:240:216"):GameActivity.events;noExtra(t);
+  // Back with the "..." drawer open: the button that closes it where the native side names one, else the mode's key.
+  t=layer(2|128,1|131072,1);GameActivity.events.clear();t.back();Handler.advance(200);
+  assert GameActivity.events.contains("button:true:240:216")&&!GameActivity.events.contains("key:112:true")&&!GameActivity.events.contains("key:27:true"):GameActivity.events;noExtra(t);
+  t=layer(2|64,1|131072,1);GameActivity.events.clear();t.back();Handler.advance(200);
+  assert GameActivity.events.contains("button:true:240:216")&&!GameActivity.events.contains("key:27:true"):GameActivity.events;noExtra(t);
+  // A second Back while that click is still held adds nothing: no Escape, no second click.
+  t=layer(2|64,1|131072,1);GameActivity.events.clear();t.back();t.back();Handler.advance(200);
+  assert java.util.Collections.frequency(GameActivity.events,"button:true:240:216")==1&&!GameActivity.events.contains("key:27:true"):GameActivity.events;noExtra(t);
+  t=layer(2|64,1,1);GameActivity.events.clear();t.back();Handler.advance(200);
+  assert GameActivity.events.contains("key:27:true")&&!GameActivity.events.contains("button:true:240:216"):GameActivity.events;noExtra(t);
+  // The Legacy town does not report its drawer: Back asks there each time. No button named: Escape. A dialog or a focused field: no question.
+  for(int mode:new int[]{64,64|1,64|16,64|1024})for(boolean named:new boolean[]{true,false}){
+   t=layer(mode,named?1|131072:1,1);GameActivity.events.clear();t.back();Handler.advance(200);boolean click=named&&mode==64;
+   assert GameActivity.events.contains("pick")==(mode==64)&&GameActivity.events.contains("button:true:240:216")==click&&GameActivity.events.contains("key:27:true")!=click:mode+" "+GameActivity.events;noExtra(t);
+  }
+  t=layer(64,1|4|131072,1);GameActivity.events.clear();t.back();Handler.advance(200); // a drag source under the corner is no exit
+  assert GameActivity.events.contains("key:27:true")&&!GameActivity.events.contains("button:true:240:216"):GameActivity.events;noExtra(t);
+  // The same in a Castaway lot; on its map (no button named) and under a dialog Back stays Escape.
+  for(int mode:new int[]{128,256,512})for(boolean named:new boolean[]{true,false}){
+   layer(2|mode,named?1|131072:1,1);t=new TouchLayer(new android.content.Context(),true);t.syncContext(2|mode);GameActivity.events.clear();t.back();Handler.advance(200);
+   assert GameActivity.events.contains("button:true:240:216")==named&&GameActivity.events.contains("key:27:true")!=named:mode+" "+GameActivity.events;noExtra(t);
+  }
+  layer(1|2|128,1|131072,1);t=new TouchLayer(new android.content.Context(),true);t.syncContext(1|2|128);GameActivity.events.clear();t.back();Handler.advance(200);
+  assert GameActivity.events.contains("key:27:true")&&!GameActivity.events.contains("button:true:240:216"):GameActivity.events;noExtra(t);
+  t=layer(2|128,1|16384,1);GameActivity.events.clear();t.back();Handler.advance(200);
+  assert GameActivity.events.contains("key:112:true")&&!GameActivity.events.contains("button:true:240:216"):GameActivity.events;noExtra(t);
   GameActivity.pickX=GameActivity.pickY=-1;
  }
  static void radialMenu(){
@@ -1080,6 +1118,12 @@ public class TouchCheck {
    assert Math.round(GameActivity.fillX*2400)==600&&Math.round(GameActivity.fillY*1080)==500;
    t.onTouchEvent(one(1,650,550));clean();assert GameActivity.fillCalls==calls+1&&GameActivity.clicks==clicks;
    assert GameActivity.events.stream().noneMatch(s->s.startsWith("button:")||s.startsWith("key:"));
+  }
+  for(String edition:new String[]{"castaway","petstories","lifestories"}){
+   GameActivity.context=512;GameActivity.kind=2;GameActivity.tool=3;GameActivity.generation++;GameActivity.fillKind=1;
+   TouchLayer shared=new TouchLayer(new android.content.Context(),true);shared.syncContext(512);
+   int prior=GameActivity.fillCalls;shared.onTouchEvent(one(0,600,500));Handler.advance(450);assert GameActivity.fillCalls==prior:edition;
+   shared.onTouchEvent(one(1,600,500));clean();assert GameActivity.fillCalls==prior+1:edition;
   }
   // A drag before the hold threshold retains the native stroke, rather than area fill.
   TouchLayer t=fillLayer(1);int calls=GameActivity.fillCalls,clicks=GameActivity.clicks;
@@ -1570,8 +1614,131 @@ public class TouchCheck {
   GameActivity.context=256;a.refreshObjectControls();assert a.ctrlButton.visibility==8&&!a.ctrlLatched&&!GameActivity.keys[0x11];
   GameActivity.context=512;a.refreshObjectControls();a.ctrlButton.performClick();assert GameActivity.keys[0x11];
   a.onWindowFocusChanged(false);assert !a.ctrlLatched&&!GameActivity.keys[0x11];
+  a.onWindowFocusChanged(true);a.refreshObjectControls();a.ctrlButton.performClick();GameActivity.context=0;a.refreshObjectControls();assert a.ctrlButton.visibility==8&&!GameActivity.keys[0x11];
+  castawayCtrl();castawayWall();castawayWidget();
  }
- public static void main(String[] args)throws Exception {heightPickup();heightButtons();cafGestures();castawayPoints();catalogInfoParity();touchUx();world();targetMenu();navigationMouseMoves();cameraContacts();pieDismiss();directTools();ui();multi();contextHold();widgetSwipes();cancelTap();settingsChord();floorGestures();gestureSafety();actualActivity();radialMenu();controller();objectPreview();objectRotation();catalogDrag();areaFill();commandHandoff();platform();System.out.println("Native-first touch PASS: guarded objectpreview/buttons/commit-once, kind6click-only, camera/tap2 distinction, mixed HUD/world pinches, pie off-item dismissal and slow item taps, held original buttons, remaining finger/rejoined pinch, UI hold right click and balanced cancellation, natural yaw, Escape order, pinned UI, Town0, Base/CS CAF native drag/pan/3xzoom, batched motion, chooser swipes, three-finger floors, no gesture clicks, full text/scale, held-object twist/fill serial, Activity ownership, safe insets/rotation, QA profile validation and display rates");}
+ /** Castaway, Pet and Life Stories: the manager takes the mouse for a wall drag, so the mode and the tool read 0 until the finger lifts. */
+ static void castawayWall(){
+  for(int end=0;end<4;end++){
+   GameActivity.context=512;GameActivity.kind=2;GameActivity.tool=3;GameActivity.generation=77;GameActivity.mouse=false;
+   TouchLayer t=new TouchLayer(new android.content.Context(),true);t.syncContext(512);t.syncToolToken(GameActivity.nativeTouchToolToken());
+   GameActivity.events.clear();int pans=GameActivity.cameraCommands;
+   t.onTouchEvent(one(0,600,500));t.onTouchEvent(one(2,800,550));
+   assert GameActivity.mouse&&GameActivity.events.contains("button:true:600:500")&&GameActivity.cameraCommands==pans:"a wall drag must draw, not pan "+GameActivity.events;
+   GameActivity.context=0;GameActivity.tool=0;GameActivity.generation=0;
+   for(int n=0;n<20;n++){t.syncContext(0);t.syncToolToken(0);Handler.advance(32);}
+   assert GameActivity.mouse&&GameActivity.events.stream().noneMatch(s->s.startsWith("key:27:")):"the own press must not cancel the wall "+GameActivity.events;
+   t.onTouchEvent(one(2,900,600));assert GameActivity.events.get(GameActivity.events.size()-1).equals("move:900:600");
+   if(end==0){
+    t.onTouchEvent(one(1,900,600));assert !GameActivity.mouse&&GameActivity.events.get(GameActivity.events.size()-1).equals("button:false:900:600");
+    t.syncContext(0);t.syncToolToken(0);assert GameActivity.events.stream().noneMatch(s->s.startsWith("key:27:"));
+   }else{
+    if(end==1){GameActivity.context=16;t.syncContext(16);}
+    else if(end==2)t.onTouchEvent(two(5,1,900,600,1100,600));
+    else t.setBlocked(true);
+    assert !GameActivity.mouse&&GameActivity.events.contains("key:27:true"):"end "+end+" "+GameActivity.events;
+   }
+   Handler.advance(200);assert !GameActivity.mouse&&!GameActivity.keys[27];
+  }
+  GameActivity.context=512;GameActivity.tool=0;GameActivity.generation=78;TouchLayer t=new TouchLayer(new android.content.Context(),true);t.syncContext(512);
+  int pans=GameActivity.cameraCommands;t.onTouchEvent(one(0,600,500));t.onTouchEvent(one(2,800,550));assert !GameActivity.mouse&&GameActivity.cameraCommands>pans:"tool 0 still pans";
+  t.onTouchEvent(one(1,800,550));Handler.advance(200);GameActivity.tool=1;GameActivity.generation=1;clean();
+ }
+ /** The same report while the manager holds the mouse for a scroll bar of the catalog or for a held original button. */
+ static void castawayWidget(){
+  for(int kind:new int[]{45,65537})for(int end=0;end<3;end++){
+   GameActivity.context=256;GameActivity.kind=kind;GameActivity.tool=1;GameActivity.generation=79;GameActivity.mouse=false;
+   TouchLayer t=new TouchLayer(new android.content.Context(),true);t.syncContext(256);t.syncToolToken(GameActivity.nativeTouchToolToken());
+   GameActivity.events.clear();t.onTouchEvent(one(0,600,500));
+   if(kind==45)t.onTouchEvent(one(2,700,500));else Handler.advance(700);
+   assert GameActivity.mouse&&GameActivity.events.contains("button:true:600:500"):"kind "+kind+" "+GameActivity.events;
+   GameActivity.context=0;GameActivity.tool=0;GameActivity.generation=0;
+   for(int n=0;n<20;n++){t.syncContext(0);t.syncToolToken(0);Handler.advance(32);}
+   assert GameActivity.mouse:"the own press on a widget must last, kind "+kind+" "+GameActivity.events;
+   if(kind==45){t.onTouchEvent(one(2,900,500));assert GameActivity.events.get(GameActivity.events.size()-1).equals("move:900:500"):GameActivity.events;}
+   int x=kind==45?900:600;
+   if(end==0){t.onTouchEvent(one(1,x,500));assert GameActivity.events.get(GameActivity.events.size()-1).equals("button:false:"+x+":500"):GameActivity.events;}
+   else if(end==1){GameActivity.context=16;t.syncContext(16);}
+   else t.setBlocked(true);
+   assert !GameActivity.mouse:"kind "+kind+" end "+end+" "+GameActivity.events;
+   Handler.advance(200);assert !GameActivity.mouse&&!GameActivity.keys[27];
+  }
+  GameActivity.context=512;GameActivity.kind=2;GameActivity.tool=1;GameActivity.generation=1;clean();
+ }
+ static void castawayCtrl(){
+  GameActivity.castaway=true;GameActivity a=new GameActivity();GameActivity.active=a;a.touch=new TouchLayer(a,true);a.createObjectControls(new FrameLayout(a));a.firstFrame=true;
+  GameActivity.context=512;a.refreshObjectControls();assert a.ctrlButton.visibility==0:"Castaway has no Ctrl button in Build mode";
+  a.ctrlButton.performClick();assert GameActivity.keys[0x11];
+  GameInput.nativeMouseButton(0,true);GameActivity.context=0;for(int n=0;n<8;n++){Handler.advance(250);a.refreshObjectControls();}assert GameActivity.keys[0x11]:"a press must not drop Ctrl";
+  GameInput.nativeMouseButton(0,false);GameActivity.context=512;Handler.advance(250);a.refreshObjectControls();assert GameActivity.keys[0x11]&&a.ctrlButton.visibility==0;
+  for(int mode:new int[]{64,128,256,2|512,1,16}){GameActivity.context=mode;a.refreshObjectControls();assert a.ctrlButton.visibility==8&&!GameActivity.keys[0x11]:"mode "+mode;
+   GameActivity.context=512;a.refreshObjectControls();a.ctrlButton.performClick();assert GameActivity.keys[0x11];}
+  GameActivity.context=0;Handler.advance(600);a.refreshObjectControls();assert a.ctrlButton.visibility==8&&!GameActivity.keys[0x11]:"lot exit";
+  GameActivity.context=512;a.refreshObjectControls();a.ctrlButton.performClick();a.settingsDialog=new android.app.AlertDialog();a.refreshObjectControls();assert !GameActivity.keys[0x11]:"dialog";a.settingsDialog=null;
+  a.refreshObjectControls();a.ctrlButton.performClick();a.onPause();assert !GameActivity.keys[0x11]:"pause";
+  a.refreshObjectControls();a.ctrlButton.performClick();a.onDestroy();assert !GameActivity.keys[0x11]:"exit";GameActivity.castaway=false;
+ }
+ static void cheatsButton(){
+  for(boolean castaway:new boolean[]{false,true}){
+   GameActivity.castaway=castaway;GameActivity a=new GameActivity();GameActivity.active=a;a.touch=new TouchLayer(a,castaway);a.showTouchSettings();
+   android.widget.Button cheats=null;for(Object child:((LinearLayout)((ScrollView)a.settingsDialog.view).child).children)
+    if(child instanceof android.widget.Button&&(((TextView)child).text.equals("Game cheats")||((TextView)child).text.equals("Читы игры")))cheats=(android.widget.Button)child;
+   assert cheats!=null:"no Game cheats button in the port dialog, castaway="+castaway;
+   int before=GameActivity.cheatRequests;cheats.performClick();assert a.settingsDialog==null&&GameActivity.cheatRequests==before:"the list refuses while the dialog is open";
+   Handler.advance(1);assert GameActivity.cheatRequests==before+1;
+  }
+  GameActivity.castaway=false;
+ }
+ static void cameraSettings()throws Exception{
+  for(boolean stories:new boolean[]{false,true})for(int stop=0;stop<15;stop++){
+   TouchLayer previous=layer(128,2,1);previous.releaseAll();
+   GamePreferences.cameraGain=150;GamePreferences.cameraCoast=80;
+   TouchLayer t=new TouchLayer(new android.content.Context(),stories);t.syncContext(128);
+   float startDx=GameActivity.cameraDx;
+   t.onTouchEvent(one(0,600,500));Handler.advance(16);t.onTouchEvent(one(2,700,500));
+   assert Math.abs(GameActivity.cameraDx-startDx-150f/2400)<.00001f:"shared saved camera gain";
+   Handler.advance(16);t.onTouchEvent(one(2,800,500));t.onTouchEvent(one(1,800,500));
+   int before=GameActivity.cameraCommands;Handler.advance(16);
+   if(GameActivity.cameraCommands<=before){
+    String detail="stories="+stories+" stop="+stop+" serial="+GameInput.inputSerial()+" context="+GameActivity.context;
+    for(String name:new String[]{"cameraInputStamp","cameraToolStamp","originToken","pointer","stream","originContext","originEpoch"}){
+     java.lang.reflect.Field f=TouchLayer.class.getDeclaredField(name);f.setAccessible(true);detail+=" "+name+"="+f.get(t);
+    }
+    detail+=" events="+GameActivity.events.subList(Math.max(0,GameActivity.events.size()-12),GameActivity.events.size());throw new AssertionError(detail);
+   }
+   if(stop==0)t.onTouchEvent(one(0,900,500));
+   if(stop==1)t.setBlocked(true);if(stop==2)GameActivity.layoutEpoch++;
+   if(stop==3)GameActivity.generation++;if(stop==4)GameActivity.nativePause(true);
+   if(stop==5)GameInput.nativeKey(0x50,true);if(stop==6)t.releaseLocal();
+   if(stop==7)t.onSizeChanged(2400,1080,2400,1080);
+   if(stop==8)GameInput.nativeTouchToolMenu(0,128,GameActivity.gameSize,GameActivity.layoutEpoch);
+   if(stop==9)GameInput.nativeMouseWarp(.5f,.5f);if(stop==10)GameInput.nativeMouseWheel(120);
+   if(stop==11)GameInput.nativeTouchObjectPreview(GameActivity.nativeTouchToolToken());
+   if(stop==12){java.lang.reflect.Field field=GameInput.class.getDeclaredField("backend");field.setAccessible(true);GameInput.Backend owner=(GameInput.Backend)field.get(null);GameInput.Backend next=(GameInput.Backend)java.lang.reflect.Proxy.newProxyInstance(GameInput.Backend.class.getClassLoader(),new Class[]{GameInput.Backend.class},(a,b,c)->null);GameInput.attach(next);GameInput.detach(next);GameInput.attach(owner);}
+   if(stop==13){GameActivity a=new GameActivity();a.started=true;a.setCtrlLatched(true);a.setCtrlLatched(false);}
+   if(stop==14){
+    java.lang.reflect.Field field=GameInput.class.getDeclaredField("backend");field.setAccessible(true);GameInput.Backend owner=(GameInput.Backend)field.get(null);
+    GameInput.Backend next=(GameInput.Backend)java.lang.reflect.Proxy.newProxyInstance(GameInput.Backend.class.getClassLoader(),new Class[]{GameInput.Backend.class},(a,b,c)->{throw new AssertionError("old coast queried replacement backend");});
+    GameInput.attach(next);java.lang.reflect.Field tick=TouchLayer.class.getDeclaredField("cameraTick");tick.setAccessible(true);((Runnable)tick.get(t)).run();GameInput.attach(owner);
+   }
+   before=GameActivity.cameraCommands;Handler.advance(48);assert GameActivity.cameraCommands==before:"camera inertia cancellation "+stop;
+   t.releaseAll();GameInput.nativeKey(0x50,false);GameActivity.paused=false;noExtra(t);
+  }
+  for(boolean stories:new boolean[]{false,true}){
+   TouchLayer previous=layer(128,2,1);previous.releaseAll();
+   TouchLayer t=new TouchLayer(new android.content.Context(),stories);t.syncContext(128);
+   t.onTouchEvent(one(0,700,500));t.onTouchEvent(two(5,1,700,500,1100,500));
+   Handler.advance(16);t.onTouchEvent(two(2,0,650,480,1200,550));
+   Handler.advance(16);t.onTouchEvent(two(2,0,600,460,1300,600));
+   t.onTouchEvent(two(6,1,600,460,1300,600));t.onTouchEvent(one(1,600,460));
+   int before=GameActivity.cameraCommands;float turn=GameActivity.cameraTurn,zoom=GameActivity.cameraZoom;
+   Handler.advance(16);assert GameActivity.cameraCommands>before&&GameActivity.cameraTurn!=turn&&GameActivity.cameraZoom!=zoom:"pinch and twist inertia";
+   t.onTouchEvent(one(0,800,500));before=GameActivity.cameraCommands;Handler.advance(48);assert GameActivity.cameraCommands==before;
+   noExtra(t);
+  }
+  GamePreferences.cameraGain=100;GamePreferences.cameraCoast=0;
+ }
+ public static void main(String[] args)throws Exception {heightPickup();heightButtons();cafGestures();castawayPoints();catalogInfoParity();touchUx();world();targetMenu();navigationMouseMoves();cameraContacts();pieDismiss();directTools();ui();multi();contextHold();widgetSwipes();cancelTap();settingsChord();floorGestures();gestureSafety();actualActivity();radialMenu();controller();objectPreview();objectRotation();catalogDrag();areaFill();commandHandoff();platform();cheatsButton();cameraSettings();System.out.println("Native-first touch PASS: guarded objectpreview/buttons/commit-once, kind6click-only, camera/tap2 distinction, mixed HUD/world pinches, pie off-item dismissal and slow item taps, held original buttons, remaining finger/rejoined pinch, UI hold right click and balanced cancellation, natural yaw, Escape order, pinned UI, Town0, Base/CS CAF native drag/pan/3xzoom, batched motion, chooser swipes, three-finger floors, no gesture clicks, full text/scale, held-object twist/fill serial, Activity ownership, safe insets/rotation, QA profile validation and display rates");}
 }
 '''
 
@@ -1673,6 +1840,41 @@ int main(void){
     zig_build.run([*shlex.split(cc),'-std=c11','-O0',str(path),'-o',str(binary)],env=env,check=True)
     subprocess.run([str(binary)],check=True)
 
+STORIES_CTRL=r'''package org.sims2.port;
+import android.graphics.Color;import android.os.Handler;import android.view.*;import android.widget.*;
+/** The actual Ctrl button, tick, focus and pause code of StoriesControls over the real TouchLayer. */
+public class StoriesCtrlCheck {
+ static class Owner extends android.content.Context {boolean hasWindowFocus(){return true;}}
+ static class Part {void close(){}void dismiss(){}void cancel(){}void stop(){}void release(){}void setEnabledInput(boolean b){}}
+ final Owner activity=new Owner();final Part gamepad=new Part(),desktop=new Part(),cameraDrag=new Part(),popup=new Part();
+ Part cheats,textEditor,fps;boolean running=true,dialog,closed;CheckBox testingCheats;Button ctrlButton;boolean ctrlLatched;
+ final FrameLayout root=new FrameLayout(activity);final TouchLayer touch=new TouchLayer(activity,true);
+ final Handler handler=new Handler(android.os.Looper.getMainLooper());
+ static int nativeTouchContext(){return GameActivity.context;}static long nativeTouchToolToken(){return GameActivity.nativeTouchToolToken();}
+ static boolean nativeTestingCheats(){return false;}void updateFps(){}
+ static class Hud {void refresh(){}}final Hud hud=new Hud();boolean attached(){return true;}
+/* PRODUCTION */
+ void mode(int context){GameActivity.context=context;Handler.advance(32);}
+ boolean shown(){return ctrlButton.visibility==View.VISIBLE;}
+ static boolean down(){return GameActivity.keys[0x11];}
+ void latch(){mode(512);assert shown()&&!ctrlLatched;ctrlButton.performClick();assert ctrlLatched&&down();}
+ public static void main(String[] args){
+  StoriesCtrlCheck s=new StoriesCtrlCheck();s.handler.post(s.tick);
+  for(int mode:new int[]{0,64,128,256,1,2,4,16,512|1,512|2,512|1024}){s.mode(mode);assert !s.shown():"Ctrl outside Build mode "+mode;}
+  s.latch();s.ctrlButton.performClick();assert !down()&&s.shown();
+  for(int mode:new int[]{64,128,256,2,4,16,512|1,512|1024}){s.latch();s.mode(mode);assert !s.shown()&&!down():"Ctrl kept in mode "+mode;}
+  s.latch();GameInput.nativeMouseButton(0,true);s.mode(0);Handler.advance(3000);assert s.shown()&&down():"a press must not drop Ctrl";
+  GameInput.nativeMouseButton(0,false);Handler.advance(200);assert down();s.mode(512);assert s.shown()&&down();
+  GameInput.nativeMouseButton(0,true);s.mode(0);GameInput.nativeMouseButton(0,false);s.mode(128);assert !s.shown()&&!down():"Live button";
+  s.latch();s.mode(0);Handler.advance(600);assert !s.shown()&&!down():"lot exit";
+  s.latch();s.dialog=true;Handler.advance(32);assert !s.shown()&&!down():"dialog";s.dialog=false;
+  s.latch();s.focus(false);assert !down():"focus loss";s.focus(true);
+  s.latch();s.pause();assert !down()&&!s.running:"pause and exit";
+  System.out.println("PASS Pet/Life Stories Ctrl button: Build mode only, lasts through a press, released on mode change, lot exit, dialog, focus loss and pause");
+ }
+}'''
+
+
 def main():
     touch_source=(ROOT/'android/host/sims2_touch.c').read_text(encoding='utf-8')
     if os.environ.get('TOUCH_CAF_CC'): native_caf_checks(touch_source,os.environ['TOUCH_CAF_CC'])
@@ -1735,8 +1937,52 @@ final class WorldTargetMenu extends FrameLayout {
     STUBS['org/sims2/port/launcher/PortOptions.java']='package org.sims2.port.launcher;public class PortOptions{public static void append(android.content.Context c,android.widget.LinearLayout l,Object launch,String summary){}}'
     STUBS['android/view/View.java']=STUBS['android/view/View.java'].replace('public void setEnabled(', 'public int getVisibility(){return visibility;}public boolean pressed;public void setPressed(boolean value){pressed=value;}public interface Touch{boolean touch(View v,android.view.MotionEvent e);}public Touch touchListener;public void setOnTouchListener(Touch listener){touchListener=listener;}public void setEnabled(')
     STUBS['android/text/format/Formatter.java']='package android.text.format;public class Formatter{public static String formatFileSize(android.content.Context c,long n){return Long.toString(n);}}'
-    native=native.replace(' LinearLayout heightControls;', ' Object neighborhoodSession;static boolean nativeNeighborhoodActive(boolean interaction){return true;}android.content.Context strings=this;static class NeighborhoodBackup{static class Manifest{long bytes,time;}}java.util.List<NeighborhoodBackup.Manifest> neighborhoodGenerations=java.util.Collections.emptyList();boolean isCastaway(){return false;}android.widget.Button ctrlButton;boolean ctrlLatched; LinearLayout heightControls;')
+    native=native.replace(' LinearLayout heightControls;', ' Object neighborhoodSession;static boolean nativeNeighborhoodActive(boolean interaction){return true;}android.content.Context strings=this;static class NeighborhoodBackup{static class Manifest{long bytes,time;}}java.util.List<NeighborhoodBackup.Manifest> neighborhoodGenerations=java.util.Collections.emptyList();static boolean castaway;boolean isCastaway(){return castaway;}android.widget.Button ctrlButton;boolean ctrlLatched; LinearLayout heightControls;')
+    # Filesystem hygiene and package reporting are outside this touch fixture.
+    STUBS['org/sims2/port/GalleryHygiene.java']='package org.sims2.port;final class GalleryHygiene{static void run(android.content.Context c,java.io.File profile){}}'
+    STUBS['org/sims2/port/DamagedPackageNotice.java']='package org.sims2.port;final class DamagedPackageNotice{void close(){}}'
     sources={**STUBS,'org/sims2/port/GameActivity.java':native,'org/sims2/port/TouchCheck.java':CHECK}
+    sources['org/sims2/port/SafeInsets.java']=(ROOT/'android/app/src/org/sims2/port/SafeInsets.java').read_text(encoding='utf-8')
+    sources['org/sims2/port/GameInput.java']=(ROOT/'android/app/src/org/sims2/port/GameInput.java').read_text(encoding='utf-8')
+    sources['org/sims2/port/TouchControlSettings.java']=(ROOT/'android/app/src/org/sims2/port/TouchControlSettings.java').read_text(encoding='utf-8')
+    sources['org/sims2/port/EditionTouchCheck.java']='''package org.sims2.port;
+public class EditionTouchCheck {private static int backMark=-1;public static void main(String[] args)throws Throwable {
+ final int[] calls={0},backs={0};
+ GameInput.Backend recording=(GameInput.Backend)java.lang.reflect.Proxy.newProxyInstance(GameInput.class.getClassLoader(),new Class[]{GameInput.Backend.class},(proxy,method,values)->{
+  calls[0]++;
+  if(method.getName().equals("nativeKey")&&(int)values[0]==0x11B){ // GameInput.backEscape: a mark for the Escape that follows, not a key
+   assert (boolean)values[1];backs[0]++;backMark=GameActivity.events.size();return null;
+  }
+  if(method.getName().equals("nativeKey")&&backMark>=0){assert (int)values[0]==27&&(boolean)values[1]&&backMark==GameActivity.events.size();backMark=-1;}
+  java.lang.reflect.Method target=GameActivity.class.getDeclaredMethod(method.getName(),method.getParameterTypes());target.setAccessible(true);
+  try{return target.invoke(null,values);}catch(java.lang.reflect.InvocationTargetException e){throw e.getCause();}
+ });
+ GameInput.attach(recording);TouchCheck.main(new String[0]);assert calls[0]>100&&backMark==-1;
+ // The Stories run the touch layer in its Castaway mode: there Back marks the Escape it sends.
+ android.os.Handler.advance(1000);GameActivity.kind=GameActivity.context=128;GameActivity.pickX=GameActivity.pickY=-1;
+ TouchLayer stories=new TouchLayer(new android.content.Context(),true);stories.syncContext(128);int before=backs[0];
+ GameActivity.events.clear();stories.back();android.os.Handler.advance(200);
+ assert backs[0]==before+1&&backMark==-1&&GameActivity.events.toString().equals("[pick, key:27:true, key:27:false]"):backs[0]+" "+GameActivity.events;GameInput.detach(recording);
+ System.out.println("PASS shared owner bridge gestures: "+args[0]+" calls="+calls[0]);
+}}'''
+    sources['org/sims2/port/GameActivity.java']=sources['org/sims2/port/GameActivity.java'].replace('public class GameActivity extends ActivityBase {','public class GameActivity extends ActivityBase {static long nativeTouchCursor(){return 0;}')
+    sources['org/sims2/port/GamePreferences.java']=sources['org/sims2/port/GamePreferences.java'].replace('class GamePreferences {','class GamePreferences {static int cameraGain=100,cameraCoast;static int cameraSensitivity(){return cameraGain;}static boolean cameraSensitivity(int v){cameraGain=v;return true;}static int cameraInertia(){return cameraCoast;}static boolean cameraInertia(int v){cameraCoast=v;return true;}static int scale;static int uiScaleChoice(){return scale;}static boolean uiScaleChoice(int value){scale=value;return true;}static boolean verboseLogging(){return false;}static boolean verboseLogging(boolean value){return true;}static boolean singleCore(){return false;}static boolean singleCore(boolean value){return true;}')
+    # Select the UI-scale control by its range: the shared panel also has a radius slider.
+    scale_helper='''static SeekBar settingsScale(GameActivity a){
+      LinearLayout content=(LinearLayout)((ScrollView)a.settingsDialog.view).child;
+      for(Object child:content.children)if(child instanceof SeekBar&&((SeekBar)child).max==200)return (SeekBar)child;
+      throw new AssertionError("UI scale slider missing");
+    }
+    '''
+    part_start=CHECK.index('static void actualActivity(){')
+    part_end=CHECK.index('static void ',part_start+10)
+    sources['org/sims2/port/TouchCheck.java']=CHECK[:part_start]+scale_helper+CHECK[part_start:part_end].replace('SeekBar.latest','settingsScale(a)')+CHECK[part_end:]
+    controls=(ROOT/'android/app/src/org/sims2/port/StoriesControls.java').read_text(encoding='utf-8')
+    assert 'private void setCtrlLatched(' in controls,'Pet and Life Stories have no Ctrl button in Build mode'
+    tick=controls.index('    private final Runnable tick=');tick=controls[tick:controls.index('    }};\n',tick)+8]
+    button=controls[controls.index('        ctrlButton=new Button(activity);'):controls.index('        testingCheats=new CheckBox(activity);')]
+    sources['org/sims2/port/StoriesCtrlCheck.java']=STORIES_CTRL.replace('/* PRODUCTION */',tick+'    StoriesCtrlCheck(){float density=activity.getResources().getDisplayMetrics().density;'+button+'}\n'
+        +''.join(method(controls,s)+'\n' for s in ('void focus(','void pause(','private void setCtrlLatched('))).replace('GameInput.attached(this)','attached()')
     style=ET.parse(ROOT/'android/app/res/values/styles.xml').getroot().find("style[@name='PortDialog']")
     assert style is not None and style.attrib['parent']=='android:style/Theme.Material.Light.Dialog.Alert'
     colors={item.attrib['name']:item.text for item in style}
@@ -1755,6 +2001,9 @@ final class WorldTargetMenu extends FrameLayout {
             p=base/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(source,encoding='utf-8');paths.append(str(p))
         subprocess.run([str(JDK/'bin/javac.exe'),'--release','8','-encoding','UTF-8','-d',str(base),*paths,str(ROOT/'android/app/src/org/sims2/port/TouchLayer.java')],check=True)
         subprocess.run([str(JDK/'bin/java.exe'),'-ea','-cp',str(base),'org.sims2.port.TouchCheck'],check=True)
+        subprocess.run([str(JDK/'bin/java.exe'),'-ea','-cp',str(base),'org.sims2.port.StoriesCtrlCheck'],check=True)
+        for edition in ('PS','LS'):
+            subprocess.run([str(JDK/'bin/java.exe'),'-ea','-cp',str(base),'org.sims2.port.EditionTouchCheck',edition],check=True)
     print('Selected-object-only controls, actual Activity styling/settings/text/lifecycle methods PASS')
 
 if __name__=='__main__':main()

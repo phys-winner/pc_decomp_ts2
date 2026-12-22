@@ -270,7 +270,32 @@ int main(void) {
     assert(scan(&out, 100, 100, 12, 0) && out.count == 3);
     assert(out.items[0].x == 104 && out.items[1].x == 106 && out.items[2].key == UINT64_MAX);
     test_cost_ns = 120000000; tested = 0;
-    assert(scan(&out, 100, 100, 12, 0) && tested == 1 && out.count == 1 && out.items[0].x == 100);
+    assert(scan(&out, 100, 100, 12, 0) && tested == 1 && out.count == 4);
+    assert(out.items[0].x == 100 && !out.items[0].untested);
+    assert(out.items[1].x == 104 && out.items[1].untested);
+    assert(out.items[2].x == 106 && out.items[2].untested);
+    assert(out.items[3].key == UINT64_MAX && !out.items[3].untested);
+    /* A rejected nearest hit does not start the soft budget. */
+    unavailable = 2; tested = 0;
+    assert(scan(&out, 100, 100, 12, 0) && tested == 2 && out.count == 3);
+    assert(out.items[0].x == 104 && !out.items[0].untested);
+    assert(out.items[1].x == 106 && out.items[1].untested && out.items[2].key == UINT64_MAX);
+    /* Even without confirmation, the hard cap stops new guest calls. */
+    test_cost_ns = 600000000; tested = 0; unavailable = 3;
+    assert(scan(&out, 100, 100, 12, 0) && tested == 1 && out.count == 3);
+    assert(out.items[0].x == 104 && out.items[0].untested);
+    assert(out.items[1].x == 106 && out.items[1].untested && out.items[2].key == UINT64_MAX);
+    /* An untested base cannot suppress its confirmed handset. */
+    MEM32(0xB1E0) = 3; unavailable = 0; tested = 0;
+    test_cost_ns = 120000000;
+    assert(scan(&out, 100, 100, 12, 0) && tested == 1 && out.count == 3);
+    assert(out.items[0].x == 100 && !out.items[0].untested);
+    assert(out.items[1].x == 104 && out.items[1].untested && out.items[2].key == UINT64_MAX);
+    /* A lone untested survivor still offers terrain last in the chooser. */
+    boxes[0][0] = boxes[0][2] = -1; unavailable = 2; tested = 0;
+    test_cost_ns = 600000000;
+    assert(scan(&out, 100, 100, 12, 0) && tested == 1 && out.count == 2);
+    assert(out.items[0].untested && out.items[0].x == 104 && out.items[1].key == UINT64_MAX);
     puts("PASS live tap radius, native action filtering and budget, paired handsets, independent phones, ground order, model centers and stale selection");
 
     /* Buy empty hand and Build sledge: counter plus the next pixel's plate. Live availability must not run. */
@@ -345,6 +370,13 @@ int main(void) {
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
     source = (root / "android/host/sims2_touch.c").read_text(encoding="utf-8")
+    assert "TOUCH_WORLD_QUERY_TIMEOUT_MS = 1200" in source
+    touch = (root / "android/app/src/org/sims2/port/TouchLayer.java").read_text(encoding="utf-8")
+    choice = function(touch, "static boolean needsWorldTargetChoice(")
+    assert "targets.length > 1" in choice and "untested.containsKey(target)" in choice
+    assert "if(needsWorldTargetChoice(targets))" in touch
+    menu = (root / "android/app/src/org/sims2/port/WorldTargetMenu.java").read_text(encoding="utf-8")
+    assert "target.key == -1 ? 1 : 0" in menu
     actual = "\n".join(function(source, sig) for sig in (
         "int s2_touch_world_targets(", "static int touch_object_kind(", "static int touch_world_pick_tool(",
         "static int touch_world_owner(",

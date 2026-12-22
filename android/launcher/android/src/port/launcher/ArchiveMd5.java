@@ -43,10 +43,12 @@ final class ArchiveMd5 {
             progress.update(done, size);
         }
         if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
-        if (file.size() != size) throw new EOFException();
-        byte[] actual = digest.digest();
-        for (int i = 0; i < actual.length; ++i)
-            if ((actual[i] & 255) != Integer.parseInt(expected.substring(2 * i, 2 * i + 2), 16)) return false;
+        if (file.size() != size) throw new Failure(Failure.CHANGED, null);
+        byte[] bytes = digest.digest();
+        StringBuilder actual = new StringBuilder(32);
+        for (byte value : bytes) actual.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
+        if (!actual.toString().equalsIgnoreCase(expected))
+            throw new Failure(Failure.MD5_MISMATCH, expected + ":" + actual);
         return true;
     }
 }

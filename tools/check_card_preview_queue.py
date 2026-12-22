@@ -122,6 +122,8 @@ int main(void) {
 }
 '''
 scheduler = (root / 'android/host/sims2_previews.c').read_text(encoding='utf-8').split('#include "host.h"', 1)[1]
+from preview_budget_fixture import insert
+scheduler=insert(scheduler)
 card = (root / 'android/host/sims2_card_preview.c').read_text(encoding='utf-8').split('#include "host.h"', 1)[1]
 compile_probe('card-preview-queue', host + scheduler + card + cases, {}, ('/DVOID_ANDROID_APP',))
 

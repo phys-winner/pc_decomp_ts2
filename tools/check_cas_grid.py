@@ -11,6 +11,7 @@ from check_virtual_query import function
 def main():
     layout = (ROOT / 'android/host/sims2_cas_layout.c').read_text()
     aspect = (ROOT / 'android/host/sims2_aspect.c').read_text()
+    frame = (ROOT / 'android/host/caf_frame.h').read_text()
     activity = (ROOT / 'android/app/src/org/sims2/port/GameActivity.java').read_text()
     assert 'if (!qa_layout || qa_layout[0]!=\'1\' || qa_layout[1]) return;' in layout
     assert 'if (option && option[0]==\'0\' && !option[1]) return 0;' in aspect
@@ -18,10 +19,11 @@ def main():
     assert 'return cs;' in aspect
     assert 'if (cas && !cas_horplus_enabled(aspect_off==0xF8)) { lifted(); return; }' in aspect
     assert 'if (apply && aspect_off==0xF8 && cas) cs_cas_shift(viewer,slot,aspect_off,k);' in aspect
-    assert 'float delta=onscreen ? k-1.f : 0.f;' in aspect and 'if (!onscreen) return;' in aspect
-    assert 'MEM32(slot+0x74+4*i)=f_to_bits(x+delta*w);' in aspect
+    assert 'if (s2_cas_view_editor(1)) s2_caf_frame_shift("cs",viewer,slot,aspect_off,k);' in aspect
+    assert 'float delta=onscreen ? k-1.f : 0.f;' in frame and 'if (!onscreen) return;' in frame
+    assert 's2_caf_frame_store(slot+0x74+4*i,x+delta*w);' in frame
     assert 'if (editor && cas_reports++<4)' in aspect
-    assert 'if (notes++<12) void_log("[cas-shift] cs view=%ux%u screen=%dx%d k=%.3f delta=%.3f",' in aspect
+    assert 'if (notes++<12) void_log("[cas-shift] %s view=%ux%u screen=%dx%d k=%.3f delta=%.3f",' in frame
     assert 'getStringExtra("qa_cas_layout")' in activity and 'setenv("PORT_OPTION_CAS_LAYOUT",qaCasLayout,true)' in activity
     assert 'getStringExtra("qa_cas_horplus")' in activity and 'setenv("PORT_OPTION_CAS_HORPLUS",qaCasHorplus,true)' in activity
     source = (ROOT / 'android/host/sims2_touch.c').read_text()

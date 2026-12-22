@@ -1,13 +1,13 @@
 """Execute the production logical-canvas and GLES target-size formulas on the host."""
-import ctypes
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 
 from build_android import CLANG, ROOT
+import audio_probe
 from audio_probe import compile_probe
 from check_virtual_query import function
+from check_touch import method
 
 
 def check_castaway_backbuffer(settings, renderer):
@@ -15,7 +15,15 @@ def check_castaway_backbuffer(settings, renderer):
     presenter = (ROOT / 'android/render/s2r_present.c').read_text(encoding='utf-8')
     functions = [function(settings, signature) for signature in (
         'static double ui_bounded_factor(', 'void s2_game_resolution(',
-        'static char *read_text(', 'static const char *xml_property_value(', 'static char *xml_set(')]
+        'static char *read_text(', 'static char *xml_set(')]
+    xml=(ROOT/'android/host/settings_xml.c').read_text(encoding='utf-8')
+    functions.insert(0,'#include <ctype.h>\n#include <stddef.h>\n#define XML_LIMIT (4u*1024u*1024u)\n'+
+        '\n'.join(method(xml,name) for name in ('static int namestart(', 'static int namechar(',
+            'static int xmlspace(', 'static int xmlchar(', 'static int utf8(',
+            'static const char *sequence(', 'static int entity(', 'static int declaration(',
+            'int s2_xml_valid(', 'char *s2_xml_read(')))
+    functions += [function((ROOT/'android/host/settings_policy.c').read_text(encoding='utf-8'), 'const char *s2_policy_xml_property('),
+        settings[settings.index('static const char *xml_property_value('):settings.index('/* <AnyUint32',settings.index('static const char *xml_property_value('))]]
     functions += [line for line in settings.splitlines() if line.startswith(
         ('int s2_render_scale(', 'void s2_physical_size('))]
     functions += [function(renderer, signature) for signature in (
@@ -26,7 +34,9 @@ def check_castaway_backbuffer(settings, renderer):
         'static void make_backbuffer(', 'COM_METHOD(dev, Reset, 2)',
         'uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, uint32_t pp, uint32_t *out)\n{')]
     fixture = (ROOT / 'tools/fixtures/castaway_backbuffer.c').read_text(encoding='utf-8')
-    fixture = fixture.replace('/* INSERT PRODUCTION FUNCTIONS */', '\n'.join(functions))
+    # MSVC's recording boundary models the optional weak symbol as a nullable callback.
+    production='\n'.join(functions).replace('    extern void s2_stories_input_backbuffer(uint32_t, uint32_t) __attribute__((weak));\n','')
+    fixture = fixture.replace('/* INSERT PRODUCTION FUNCTIONS */', production)
     with tempfile.TemporaryDirectory(prefix='sims2-cs-profile-') as directory:
         base = Path(directory)
         suffix = 'Documents/Electronic Arts/The Sims Castaway Stories/Config/userProps.xml'
@@ -45,11 +55,11 @@ def check_castaway_backbuffer(settings, renderer):
 
 
 def main():
+    audio_probe.ROOT=ROOT/'build/gen114/parityport/out/host-fixtures'
     settings = (ROOT / 'android/host/sims2_settings.c').read_text(encoding='utf-8')
     renderer = (ROOT / 'android/host/d3d9_gl.c').read_text(encoding='utf-8')
     prelude = '''
 typedef unsigned int uint32_t;
-int _fltused;
 static int phys_w,phys_h,render_scale,ui_scale;
 static struct {uint32_t max_texture;} d3d_gl_limits;
 '''
@@ -60,7 +70,7 @@ static struct {uint32_t max_texture;} d3d_gl_limits;
         'float d3d_screen_scale(', 'uint32_t d3d_scaled_size('))
     source += r'''
 #define REQUIRE(c) do{if(!(c))return __LINE__;}while(0)
-__declspec(dllexport) unsigned check(void){
+static unsigned check(void){
  phys_w=2424;phys_h=1080;ui_scale=300;render_scale=33;
  int w,h;s2_game_resolution(&w,&h);REQUIRE(w==2424&&h==1080);
  float k=d3d_screen_scale(w);
@@ -89,21 +99,11 @@ __declspec(dllexport) unsigned check(void){
  return 0;
 }
 '''
-    with tempfile.TemporaryDirectory(prefix='sims2-render-size-') as directory:
-        base = Path(directory)
-        c, obj, dll = base / 'check.c', base / 'check.obj', base / 'check.dll'
-        c.write_text(source, encoding='utf-8')
-        subprocess.run([str(CLANG), '--target=x86_64-pc-windows-msvc', '-O2', '-fno-builtin',
-                        '-fno-stack-protector', '-c', str(c), '-o', str(obj)], check=True)
-        subprocess.run([str(CLANG.with_name('ld.lld.exe')), '-flavor', 'link', '/dll', '/noentry',
-                        '/out:' + str(dll), str(obj)], check=True)
-        loaded = ctypes.CDLL(str(dll))
-        try:
-            result = loaded.check()
-            assert not result, ('C line', result, source.splitlines()[result - 1])
-        finally:
-            ctypes.windll.kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
-            ctypes.windll.kernel32.FreeLibrary(loaded._handle)
+    # A standalone fixture executable preserves every production-formula check
+    # without creating or loading a library during PC-only verification.
+    source+='\n#include <stdio.h>\nint main(void){unsigned line=check();if(line)fprintf(stderr,"render formula C line %u\\n",line);return line?1:0;}\n'
+    compile_probe('render-formulas',source,{},compiler_override=CLANG.with_name('clang-cl.exe'),
+                  extra_flags=('/O2','/clang:--target=x86_64-pc-windows-msvc','/clang:-fno-builtin'))
     check_castaway_backbuffer(settings, renderer)
     print('PASS production logical/UI and GLES pixel formulas: render 25..200%, UI 100..300%, stable minimum, small-screen floor regression, GL limit')
 

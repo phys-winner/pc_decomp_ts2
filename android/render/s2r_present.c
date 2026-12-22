@@ -53,7 +53,21 @@ static uint64_t thread_cpu_ns(void)
     return (uint64_t)cpu.tv_sec * 1000000000ull + (uint64_t)cpu.tv_nsec;
 }
 
-/* QA profiles ([castaway-]userdata-qa-*) only: a frame whose present came over 100 ms after the previous one,
+/* Keep frame diagnostics available to every edition's QA profiles. */
+static int qa_profile(const char *data)
+{
+    const char *profile = data ? strrchr(data, '/') : NULL;
+    profile = profile ? profile + 1 : data;
+    if (!profile) return 0;
+    static const char *prefixes[] = { "castaway-", "petstories-", "lifestories-" };
+    for (unsigned i = 0; i < sizeof prefixes / sizeof prefixes[0]; ++i) {
+        size_t n = strlen(prefixes[i]);
+        if (!strncmp(profile, prefixes[i], n)) { profile += n; break; }
+    }
+    return !strncmp(profile, "userdata-qa-", 12) && profile[12];
+}
+
+/* QA profiles (all editions) only: a frame whose present came over 100 ms after the previous one,
  * with what the frame did (d3d9_gl.c long_frame_log for the native renderers): the game thread's CPU
  * and its machine wait, the render thread's CPU and waits, draws, uploads, programs compiled and
  * linked, shaders translated on the device. The mono stamp joins CPU profiles. */
@@ -65,10 +79,8 @@ static void long_frame_log(s2r_device *d, uint64_t now, uint64_t game_cpu_ns, ui
     static uint64_t threshold_ns = 100000000ull;
     static uint32_t lib_last;
     if (enabled < 0) {
-        const char *data = void_data_dir(), *profile = data ? strrchr(data, '/') : NULL;
-        profile = profile ? profile + 1 : data;
-        if (profile && !strncmp(profile, "castaway-", 9)) profile += 9;
-        enabled = profile && !strncmp(profile, "userdata-qa-", 12) && profile[12];
+        const char *data = void_data_dir();
+        enabled = qa_profile(data);
         /* QA can record every frame in a tap window; absence keeps the usual
          * 100 ms outlier threshold. Never enable this for an owner profile. */
         if (enabled) {
@@ -90,7 +102,7 @@ static void long_frame_log(s2r_device *d, uint64_t now, uint64_t game_cpu_ns, ui
     s2r_lib_stats(&hits, &lib, &lib_ns);
     if (last && now - last > threshold_ns)
         void_log("[s2r-frame] frame %u mono %llu cadence %.1f ms: game cpu %.1f machine wait %.1f, render cpu %.1f waits %.1f; "
-            "%u draws (%u left for linking), %.0f KiB uploads (%.0f KiB textures, %llu texture writes), %llu programs linked %.1f ms (%llu in the background "
+            "%u draws (%u skipped), %.0f KiB uploads (%.0f KiB textures, %llu texture writes), %llu programs linked %.1f ms (%llu in the background "
             "%.1f ms), %u shaders translated %.1f ms, present %.1f ms",
             d->frame, (unsigned long long)now, (double)(now - last) / 1e6, (double)(game_cpu_ns - game_last) / 1e6,
             (double)(game_wait_ns - wait_last) / 1e6, (double)(cpu - cpu_last) / 1e6, (double)(rt_wait_ns - rt_wait_last) / 1e6,

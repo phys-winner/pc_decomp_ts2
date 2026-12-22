@@ -3,7 +3,7 @@
   <string name="rotate">Otočit</string>
   <string name="place">Umístit</string>
   <string name="cancel">Zrušit</string>
-  <string name="loading">Načítání The Sims 2…</string>
+  <string name="loading">Načítání %1$s…</string>
   <string name="scale_busy">Hra je zaneprázdněna. Měřítko se nezměnilo; vyberte ho znovu.</string>
   <string name="interface_settings">Nastavení verze pro Android</string>
   <string name="close">Zavřít</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">Tento soubor není platný Sims2Pack.</string>
   <string name="s2pack_no_siblings">Nebyly nalezeny žádné další soubory Sims2Pack.</string>
   <string name="s2pack_no_selected">Nebyly vybrány žádné balíčky.</string>
+  <string name="verbose_logging">Podrobný herní protokol (vyžaduje restart)</string>
+  <string name="single_core">Používat jedno jádro CPU (vyžaduje restart)</string>
+    <string name="camera_sensitivity">Citlivost dotykové kamery: %1$d%%</string>
+    <string name="camera_inertia">Setrvačnost dotykové kamery: %1$d%%</string>
+    <string name="camera_inertia_summary">Kamera se po zvednutí prstů krátce pohybuje dál. Při 0%% se zastaví ihned.</string>
 </resources>

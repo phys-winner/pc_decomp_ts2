@@ -16,7 +16,11 @@ final class MountTransaction {
     interface Rename { boolean move(File from, File to); }
 
     static final class Corrupt extends IOException {
-        Corrupt(String path) { super(path); }
+        final boolean crcMismatch;
+        Corrupt(String path, boolean crcMismatch) {
+            super(path);
+            this.crcMismatch = crcMismatch;
+        }
     }
 
     private final File sidecar, index, stagedSidecar, stagedIndex, oldSidecar, oldIndex;
@@ -108,7 +112,8 @@ final class MountTransaction {
             }
             stream.getFD().sync();
         }
-        if (written != size || crc.getValue() != expectedCrc) throw new Corrupt(out.getPath());
+        if (written != size) throw new Corrupt(out.getPath(), false);
+        if (crc.getValue() != expectedCrc) throw new Corrupt(out.getPath(), true);
     }
 
     private void restore(File old, File live) throws IOException {

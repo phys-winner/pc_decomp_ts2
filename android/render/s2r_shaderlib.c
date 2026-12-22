@@ -390,7 +390,7 @@ void s2r_lib_forget_modules(void)
  * SPIR-V the build compiled with glslc), else the copy tools/build_android.py
  * embeds (android/render/shaders), whose Vulkan form glslang compiles once. */
 #include "s2r_builtins.inc"
-extern int s2r_glslang_compile(int pixel, const char *source, uint32_t **words, uint32_t *count, char *log, size_t log_cap);
+extern S2_SHADER_API int s2r_glslang_compile(int pixel, const char *source, uint32_t **words, uint32_t *count, char *log, size_t log_cap);
 
 const char *s2r_builtin_gles(int which)
 {

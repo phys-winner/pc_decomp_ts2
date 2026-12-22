@@ -31,6 +31,8 @@ static double s2_ui_factor(void) { return 1.0; }
 recomp_machine_t g_m;
 x87_window_t g_x87;
 int g_fp_bias;
+uint16_t g_fpu_sw, g_fpu_tw = 0xFFFF;
+unsigned g_fpu_top_bias;
 uint32_t g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE], g_icall_trace_idx;
 void (*recomp_yield_hook)(void);
 #define pthread_mutex_t int

@@ -7,9 +7,15 @@
 #include "host.h"
 #include "input.h"
 #include "sims2_settings.h"
+#if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+/* Pet Stories and Life Stories run the same original font code as Castaway.
+ * stories_features.h gives the hooks below their addresses in the linked edition. */
+#include "stories_features.h"
+#define FONT_STORIES 1
+#endif
 
-/* One clone implementation. Base and Castaway share the method slots; the
- * object fields and the map helpers differ and are selected here. */
+/* One clone implementation. All editions share the method slots; the object
+ * fields and the map helpers differ and are selected here. */
 typedef struct {
     uint32_t font_vt, renderer_vt, canvas_vt, font_bytes;
     uint32_t f_size, f_style, f_mode, f_cp, f_gamma, f_contrast, f_xs, f_ys, f_rend, f_info, f_dim;
@@ -23,6 +29,7 @@ typedef struct {
     unsigned atlas_density_floor;
     int enhance_atlas;
 } font_abi;
+#ifndef FONT_STORIES
 static const font_abi font_base = {
     0xA0E507ECu, 0xA0E4F09Cu, 0xA0E4ED70u, 0x190,
     0x50, 0x58, 0x64, 0x94, 0x6C, 0x70, 0x80, 0x84, 0xA4, 0x104, 0xFC,
@@ -35,13 +42,42 @@ static const font_abi font_cs = {
     0x444, 0x440, 0x448, 0x44C, 0x34, 0, 0x38,
     4, 0x00CFEE2Bu, 0x00E27E14u, 0x00785090u, 0x00933C50u, 0x00933795u, 0x00933420u, 1, 0x00932D00u, 3, 1
 };
+#else
+/* Field offsets are Castaway's: the constructor, every font, renderer and map
+ * method used here are the same instructions apart from image addresses.
+ * draw_site 0: the only slot-0x78 call of Draw needs no return-address tag. */
+static const font_abi font_stories = {
+#ifdef VOID_PETSTORIES
+    0x011E7E30u, 0x01179FB4u, 0x0117A1C0u, 0x15C,
+#else
+    0x011331C0u, 0x010C8C2Cu, 0x010C8E10u, 0x15C,
+#endif
+    0x38, 0x40, 0x4C, 0x7C, 0x54, 0x58, 0x68, 0x6C, 0x8C, 0xEC, 0xE4,
+    0x444, 0x440, 0x448, 0x44C, 0x34, 0, 0x38,
+#ifdef VOID_PETSTORIES
+    4, 0x00C8DF9Bu, 0x00DBB756u, 0x00901A80u, 0x00901FB0u, 0, 0x00901650u, 1, 0x00900F30u, 3, 1
+#else
+    4, 0x00C21EFBu, 0x00D4A7D5u, 0x00F86B80u, 0x008BA810u, 0, 0x008B9FE0u, 1, 0x008B98C0u, 3, 1
+#endif
+};
+#endif
 static const font_abi *font_use(void)
 {
+#ifdef FONT_STORIES
+    return &font_stories;
+#else
 #ifdef VOID_HAS_CASTAWAY
     if (s2_is_castaway()) return &font_cs;
 #endif
     return &font_base;
+#endif
 }
+#ifdef FONT_STORIES
+/* A new logical canvas or panel size already ends a scope (font_scope_current). */
+static unsigned font_layout_epoch(void) { return 0; }
+#else
+static unsigned font_layout_epoch(void) { return s2_touch_layout_epoch(); }
+#endif
 
 #define FONT_CLONE_CAPACITY 16
 typedef struct {
@@ -323,7 +359,7 @@ static int font_scope_current(font_scope *scope)
     if(!scope->lease||scope->lease>FONT_CLONE_CAPACITY)return 0;
     font_clone_entry *entry=font_clones+scope->lease-1;font_clone_config config;
     return entry->pins&&!entry->dead&&entry->original==scope->original&&entry->clone==scope->clone&&
-        font_renderer_valid(scope->renderer)&&scope->epoch==s2_touch_layout_epoch()&&
+        font_renderer_valid(scope->renderer)&&scope->epoch==font_layout_epoch()&&
         w==scope->width&&h==scope->height&&pw==scope->physical_width&&ph==scope->physical_height&&
         font_clone_configure(scope->original,scope->renderer,entry->density,&config)&&!memcmp(&config,&entry->config,sizeof config);
 }
@@ -371,13 +407,13 @@ static unsigned font_density_for(int width,int height,int pw,int ph)
 }
 static void font_cs_installed(unsigned density,const char *reason)
 {
-#ifdef VOID_HAS_CASTAWAY
+#if defined(VOID_HAS_CASTAWAY) || defined(FONT_STORIES)
     static int once;
-    if(!s2_is_castaway()||once)return;
+    if(s2_edition()->id==S2_EDITION_BASE||once)return;
     /* A software or not-yet-scaled Begin is not the attempt that clones. */
     if(density<2)return;
     once=1;
-    void_log("[ui-font] cs binding installed density=%u reason=%s",density,reason);
+    void_log("[ui-font] %s binding installed density=%u reason=%s",s2_is_castaway()?"cs":"stories",density,reason);
 #else
     (void)density;(void)reason;
 #endif
@@ -395,6 +431,9 @@ static uint32_t font_existing_cache(uint32_t renderer,uint32_t font)
         int valid=result==scratch&&node&&void_vm_readable(node,12)&&MEM32(node+abi->node_key)==font&&font_renderer_valid(renderer);
         memcpy(GPTR(scratch),previous,12);g_esp=stack;return valid?node:0;
     }
+#ifdef FONT_STORIES
+    return 0;
+#else
     uint32_t stack=g_esp;if(stack<0x1000Cu||!void_vm_writable(stack-12,12))return 0;
     uint32_t scratch=stack-12,previous[3];memcpy(previous,GPTR(scratch),12);g_esp=scratch;
     MEM32(scratch+8)=font;uint32_t args[3]={scratch,scratch+8,font};
@@ -402,6 +441,7 @@ static uint32_t font_existing_cache(uint32_t renderer,uint32_t font)
     uint32_t node=MEM32(scratch+4);
     int valid=result==scratch&&node&&void_vm_readable(node,0x2C)&&MEM32(node+8)==font&&font_renderer_valid(renderer);
     memcpy(GPTR(scratch),previous,12);g_esp=stack;return valid?node:0;
+#endif
 }
 static uint32_t font_select_cache(uint32_t renderer,uint32_t font)
 {
@@ -421,6 +461,9 @@ static uint32_t font_select_cache(uint32_t renderer,uint32_t font)
         if(abi->r_aux)MEM32(renderer+abi->r_aux)=renderer+0x20;
         return node;
     }
+#ifdef FONT_STORIES
+    return 0;
+#else
     uint32_t stack=g_esp;if(stack<0x1000Cu||!void_vm_writable(stack-12,12))return 0;
     uint32_t scratch=stack-12,previous[3];memcpy(previous,GPTR(scratch),12);g_esp=scratch;
     MEM32(scratch+8)=font;uint32_t args[2]={scratch,scratch+8};
@@ -431,6 +474,7 @@ static uint32_t font_select_cache(uint32_t renderer,uint32_t font)
     if(!valid||font_existing_cache(renderer,font)!=node)return 0;
     MEM32(renderer+abi->r_node)=node; /* exact original Begin selection field, fresh map membership */
     return node;
+#endif
 }
 
 void sub_A08C2670(void)
@@ -470,7 +514,7 @@ void sub_A08C2670(void)
     const char *cs_reason=NULL;
     unsigned cs_density=0;
     if(font_renderer_valid(renderer)&&!MEM8(renderer+abi->r_soft)){
-        scope->canvas=MEM32(renderer+abi->r_canvas);scope->epoch=s2_touch_layout_epoch();
+        scope->canvas=MEM32(renderer+abi->r_canvas);scope->epoch=font_layout_epoch();
         void_input_screen_size(&scope->width,&scope->height);s2_physical_size(&scope->physical_width,&scope->physical_height);
         unsigned density=font_density_for(scope->width,scope->height,scope->physical_width,scope->physical_height);
         cs_density=density;
@@ -632,7 +676,7 @@ void sub_A08BB970(void)
     font_draw_scope *draw=font_draw_count?font_draw_scopes+font_draw_count-1:NULL;
     const font_abi *abi=font_use();
     uint32_t record=abi->record_esi?g_esi:g_edi;
-    if(draw&&MEM32(sp)==abi->draw_site&&g_cur_func==abi->draw_fn&&g_ecx==draw->canvas&&
+    if(draw&&MEM32(sp)==(abi->draw_site?abi->draw_site:0xDEAD0000u)&&g_cur_func==abi->draw_fn&&g_ecx==draw->canvas&&
         font_renderer_valid(draw->renderer)&&MEM32(draw->renderer+abi->r_canvas)==draw->canvas&&
         void_vm_readable(draw->canvas,4)&&MEM32(draw->canvas)==abi->canvas_vt&&ARG(0)==MEM32(draw->renderer+16)&&
         record>=draw->records&&(record-draw->records)%36==0&&(record-draw->records)/36<draw->count){
@@ -684,6 +728,7 @@ void sub_009367D0(void) { sub_A08BB970(); }
 void sub_00E26408(void) { sub_A090A94E(); }
 #endif
 
+#ifndef FONT_STORIES
 /* Observe both the direct CPU renderer and hardware's offscreen fallback.
  * This also records the owning renderer, which distinguishes those paths. */
 static void font_software_trace(void)
@@ -708,6 +753,7 @@ void sub_A090C0AF(void) { font_software_trace();sub_A090C0AF_lifted(); }
 #ifdef VOID_HAS_CASTAWAY
 void sub_00E25114_lifted(void);
 void sub_00E25114(void) { font_software_trace();sub_00E25114_lifted(); }
+#endif
 #endif
 
 /* GZ's font atlas initializer requests RGBA4444 even for supersampled fonts.

@@ -12,6 +12,7 @@ PRELUDE = r'''
 #include <stdio.h>
 static uint32_t memory[16384];
 #define MEM32(p) memory[(p)/4]
+#define GPTR(p) ((unsigned char*)memory+(uint32_t)(p))
 enum { S2_TOUCH_MODAL=1,S2_TOUCH_OPTIONS=2,S2_TOUCH_LOT_INFO=32 };
 static uint32_t scene_window=0x2900;
 static unsigned fixture_context=128,fixture_epoch=3,fixture_flags=8,reenter;
@@ -32,7 +33,7 @@ typedef void (*void_fn)(void);
 static uint32_t g_esp=0x9000;
 static int void_vm_writable(uint32_t p,uint32_t n){return void_vm_readable(p,n);}
 static void stub_fn(void){}
-static void_fn void_dispatch_find(uint32_t va){return va==0xA093282Au?stub_fn:NULL;}
+static void_fn void_dispatch_find(uint32_t va){return va==0xA093282Au||va==0xA05C929Eu?stub_fn:NULL;}
 /* Model of the menu: ids map to item windows; A05C929E hits when a visible,
  * mouse-visible descendant (A0931458) of the item window holds the point. */
 static uint32_t model_ids[4]={0xFFFFFFFEu,0x3E8u,0x3E9u},model_windows[4]={0x2600,0x2000,0x2A00};
@@ -230,6 +231,12 @@ int main(void){
 if __name__ == '__main__':
     source=Path(__file__).resolve().parents[1].joinpath('android/host/sims2_touch.c').read_text(encoding='utf-8')
     actual='\n'.join(function(source,name) for name in ['static int touch_ui_button(', 'static int touch_live_hud_background(', 'static uint32_t touch_pie_owner(',
-        'static int touch_pie_item(', 'static uint32_t touch_pie_label(', 'static uint32_t touch_open_pie(', 'static int touch_pie_rect(', 'static int touch_pie_direct(', 'static int touch_pie_hits(', 'static void touch_window_center(', 'static int touch_pie_pick(', 'static uint32_t touch_pie_release_hit(', 'static int touch_pie_outside(',
+        'static int touch_pie_item(', 'static uint32_t touch_pie_label(', 'static uint32_t touch_open_pie(', 'static int touch_pie_hits(', 'static void touch_window_center(', 'static int touch_pie_pick(', 'static uint32_t touch_pie_release_hit(', 'static int touch_pie_release_scene(', 'static int touch_pie_outside(',
         'static int touch_overlay_widget(', 'static uint32_t touch_pick_under_overlay(', 'static uint32_t touch_input_pick(', 'static uint32_t touch_ui_target(', 'int s2_touch_wheel_send(', 'static int touch_fling_apply('])
-    compile_probe('touch-ux',PRELUDE+actual+CHECK,{})
+    root=Path(__file__).resolve().parents[1]
+    pie=(root/'android/host/pie_hit.c').read_text(encoding='utf-8')
+    pie='\n'.join(line for line in pie.splitlines() if not line.startswith('#include "'))
+    ui=(root/'android/host/ui_targets.h').read_text(encoding='utf-8')+'\n'+(root/'android/host/ui_targets.c').read_text(encoding='utf-8')
+    ui='\n'.join(line for line in ui.splitlines() if not line.startswith('#include "'))
+    helpers=source[source.index('struct touch_ui_scope {'):source.index('static uint32_t touch_ui_target(')]
+    compile_probe('touch-ux',PRELUDE+ui+pie+'static int touch_ui_button(uint32_t);\n'+helpers+actual+CHECK,{})

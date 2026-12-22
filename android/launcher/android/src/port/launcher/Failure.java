@@ -30,7 +30,7 @@ import java.util.Properties;
 /** Import and cleanup errors (Texts.failure), plus explanations of recorded launch failures. */
 final class Failure extends IOException {
     static final int NOT_ZIP = 1, SPLIT = 2, NOT_FOUND = 3, UNSAFE = 4, METHOD = 5, ENCRYPTED = 6, CORRUPT = 7,
-        FULL = 8, READ_ONLY = 9, IO = 10, CANCELLED = 11, REMOTE = 12, CHANGED = 13, MD5_MISMATCH = 14;
+        FULL = 8, READ_ONLY = 9, IO = 10, CANCELLED = 11, REMOTE = 12, CHANGED = 13, MD5_MISMATCH = 14, ARCHIVE_EOF = 15, CRC_MISMATCH = 16, SIZE_MISMATCH = 17;
 
     final int code;
     final String detail;
@@ -50,11 +50,34 @@ final class Failure extends IOException {
 
     static Failure of(Throwable error) {
         if (error instanceof Failure) return (Failure) error;
+        if (error instanceof MountTransaction.Corrupt) {
+            MountTransaction.Corrupt corrupt = (MountTransaction.Corrupt) error;
+            return new Failure(corrupt.crcMismatch ? CRC_MISMATCH : SIZE_MISMATCH, corrupt.getMessage());
+        }
+        if (error instanceof java.io.EOFException) return new Failure(ARCHIVE_EOF, error.getMessage());
+        if (error instanceof java.util.zip.ZipException) return new Failure(CORRUPT, error.getMessage());
         String message = error.getMessage();
         if (message != null && (message.contains("ENOSPC") || message.contains("No space left"))) return new Failure(FULL, null);
         if (message != null && (message.contains("EACCES") || message.contains("EROFS") || message.contains("Permission denied")))
             return new Failure(READ_ONLY, message);
         return new Failure(IO, message != null ? message : error.toString());
+    }
+
+    boolean damagedArchive() {
+        return code == MD5_MISMATCH || code == NOT_ZIP || code == CORRUPT
+            || code == ARCHIVE_EOF || code == CRC_MISMATCH || code == SIZE_MISMATCH;
+    }
+
+    String archiveReason(Context context) {
+        if (code == MD5_MISMATCH && detail != null && detail.contains(":")) {
+            String[] hashes = detail.split(":", 2);
+            return Texts.fmt(context, Texts.ARCHIVE_MD5_REASON, hashes[0], hashes[1]);
+        }
+        if (code == ARCHIVE_EOF) return Texts.t(context, Texts.ARCHIVE_EOF_REASON);
+        if (code == CRC_MISMATCH) return Texts.fmt(context, Texts.ARCHIVE_CRC_REASON, detail);
+        if (code == SIZE_MISMATCH) return Texts.fmt(context, Texts.ARCHIVE_SIZE_REASON, detail);
+        if (code == NOT_ZIP || detail == null || detail.isEmpty()) return Texts.t(context, Texts.ARCHIVE_STRUCTURE_REASON);
+        return Texts.fmt(context, Texts.ARCHIVE_ENTRY_REASON, detail);
     }
 
     /*

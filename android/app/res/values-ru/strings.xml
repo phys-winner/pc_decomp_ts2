@@ -3,7 +3,7 @@
   <string name="rotate">Повернуть</string>
   <string name="place">Поставить</string>
   <string name="cancel">Отмена</string>
-  <string name="loading">Загрузка The Sims 2…</string>
+  <string name="loading">Загрузка %1$s…</string>
   <string name="scale_busy">Игра занята. Размер не изменён; выберите его ещё раз.</string>
   <string name="interface_settings">Настройки порта</string>
   <string name="close">Закрыть</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">Этот файл не является корректным Sims2Pack.</string>
   <string name="s2pack_no_siblings">Другие файлы Sims2Pack не найдены.</string>
   <string name="s2pack_no_selected">Пакеты не выбраны.</string>
+    <string name="verbose_logging">Подробный журнал игры (нужен перезапуск)</string>
+    <string name="single_core">Использовать одно ядро CPU (нужен перезапуск)</string>
+    <string name="camera_sensitivity">Чувствительность сенсорной камеры: %1$d%%</string>
+    <string name="camera_inertia">Инерция сенсорной камеры: %1$d%%</string>
+    <string name="camera_inertia_summary">Камера ненадолго продолжает движение после отпускания пальцев. При 0%% она останавливается сразу.</string>
 </resources>

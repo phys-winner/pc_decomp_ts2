@@ -29,6 +29,30 @@ The launcher and game editions share one Android task and one Recents card. Game
 `singleTop` and inherit the application's task affinity; native libraries still run in their separate
 processes. Opening the launcher or game removes duplicate tasks left by earlier APKs.
 
+Ports can opt into one persisted renderer and intro-video choice for all editions with
+`app.sharedEditionSettings: true`. Renderer/driver variants remain separate rows in every edition;
+failed or pending checks disable rows with a reason. The global renderer choice is retained when a
+particular installation needs a fallback. Custom driver paths were already global.
+In this mode, `distribution.renderers` is the edition's supported startup subset;
+the list still displays every build-wide mode, with an explicit reason for modes
+outside that subset. B/CS and both Stories native owners configure mode, driver,
+failure recording and private caches through the same startup function before
+the game thread starts; PS/LS support the same renderer variants.
+
+Options with `sharedKey` read/write `option.<sharedKey>` from both launcher and in-game settings.
+The one-time migration considers explicit choices from `last` first, then distribution order; absent
+defaults never win over explicit values. Existing global choices win, and old keys remain for rollback.
+The Sims language aliases use `sharedKey: "global_game_language"`. A distribution's `languageResource`
+points at its original DBPF `Options.package`; available STR# languages are checked in the file worker
+(or read from a mounted ZIP). An absent language uses English, then the first available picker entry.
+Unknown/unreadable data uses English and shows a notice. Each affected edition card names its fallback,
+while the stored shared choice stays intact. The UI also shows that notice beside the language setting.
+
+The `paws` and `stories` particle styles supply their own Canvas outlines and ripple masks. All styles
+randomize their field per button instance. `tools/check_play_buttons.py` in the game repository renders
+the production paths/motifs through a Java2D adapter for host previews; Android layout and ripples still
+need device verification.
+
 The base's Java sources live in the template package `port.launcher` and are rewritten into the game's own
 package (`<application id>.launcher`) at build time; a game describes itself in `android/port.json`.
 

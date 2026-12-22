@@ -4,6 +4,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Arrays;
+import java.util.zip.ZipException;
 
 /** A Deflate64 decoder (ZIP method 9, "enhanced deflate"): Deflate with a
  *  64 KiB window, length code 285 meaning 3 plus 16 extra bits, and the
@@ -84,7 +85,7 @@ final class Deflate64 extends InputStream {
 
     @Override public void close() throws IOException { in.close(); }
 
-    private static IOException bad(String what) { return new IOException("Deflate64: " + what); }
+    private static ZipException bad(String what) { return new ZipException("Deflate64: " + what); }
 
     /* ---------------------------------------------------------------- bits */
 

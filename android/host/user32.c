@@ -183,6 +183,7 @@ static __thread int ui_scale_resize_active;
 static __thread int ui_scale_material_resize;
 int s2_ui_only_resize(void) { return ui_scale_resize_active; }
 void s2_ui_device_reset(int dimensions_only) { ui_scale_material_resize = ui_scale_resize_active && dimensions_only; }
+int s2_stories_recent_pixel(int32_t lx, int32_t ly, int32_t *x, int32_t *y);
 int s2_ui_take_material_resize(void)
 {
     int pending = ui_scale_material_resize;
@@ -397,35 +398,33 @@ int void_cs_queue_point(unsigned serial, int x, int y, int detents)
 }
 #endif
 
+/* Check/queue geometry before acknowledging a live logical scale. */
+int s2_ui_scale_resize(int scale)
+{
+    int width,height;s2_game_resolution(&width,&height);
+    if(width<1||height<1||width>65535||height>65535)return 0;
+    window_t *w=find_window(main_window);if(!w)return 0;
+    if(w->w==width&&w->h==height){void_input_set_screen_size(width,height);return 1;}
+    uint32_t size=((uint32_t)height<<16)|(uint32_t)width;
+    pthread_mutex_lock(&user_lock);queue_t *q=queue_for(w->thread);int queued=0;
+    for(int i=q?q->count-1:-1;i>=0;--i){
+        qmsg_t *m=&q->items[(q->head+i)%1024];
+        if(m->hwnd==w->hwnd&&m->msg==WM_SIZE&&!m->wparam){m->lparam=size;queued=1;break;}
+    }
+    if(!queued&&q&&q->count<1024){
+        qmsg_t *m=&q->items[(q->head+q->count++)%1024];
+        *m=(qmsg_t){.hwnd=w->hwnd,.msg=WM_SIZE,.lparam=size,.time=void_tick_ms()};queued=1;
+    }
+    if(queued){w->w=width;w->h=height;ui_scale_resize_size=size;}
+    pthread_mutex_unlock(&user_lock);
+    if(!queued){void_log("[settings] live UI scale rejected: no resize queue space");return 0;}
+    void_input_set_screen_size(width,height);void_wait_broadcast();
+    void_log("[settings] UI scale %d%% -> game %dx%d (live)",scale,width,height);return 1;
+}
 void s2_ui_scale_requested(int scale)
 {
-    int width, height;
-    s2_game_resolution(&width, &height);
-    void_input_set_screen_size(width, height);
-    window_t *w = find_window(main_window);
-    if (w) {
-        if (w->w == width && w->h == height) return;
-        w->w = width;
-        w->h = height;
-        /* Defer the game's canvas re-layout until the property callback returns. */
-        uint32_t size = ((uint32_t)height << 16) | (uint32_t)width;
-        ui_scale_resize_size = size;
-        int queued = 0;
-        pthread_mutex_lock(&user_lock);
-        queue_t *q = queue_for(w->thread);
-        for (int i = q ? q->count - 1 : -1; i >= 0; --i) {
-            qmsg_t *m = &q->items[(q->head + i) % 1024];
-            if (m->hwnd == w->hwnd && m->msg == WM_SIZE) {
-                /* Nested fit transitions supersede a pending layout, not each other. */
-                m->lparam = size;
-                queued = 1;
-                break;
-            }
-        }
-        pthread_mutex_unlock(&user_lock);
-        if (!queued) void_post_message(w->hwnd, WM_SIZE, 0, size);
-    }
-    void_log("[settings] UI scale %d%% -> game %dx%d (live)", scale, width, height);
+    if(!find_window(main_window)){int w,h;s2_game_resolution(&w,&h);void_input_set_screen_size(w,h);return;}
+    (void)s2_ui_scale_resize(scale);
 }
 
 static int matches(const qmsg_t *m, uint32_t hwnd, uint32_t lo, uint32_t hi)
@@ -892,6 +891,19 @@ WINAPI_EXPORT(U32, DefWindowProcW, 4) { return def_window_proc(ARG(0), ARG(1), A
 
 static void notify_geometry(window_t *w)
 {
+#if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+    if (w->hwnd == main_window) {
+        /* Stories subtracts a PC window margin even for this borderless
+         * Android window. Publish the selected client extent consistently
+         * to GetClientRect, zero-sized D3D presentation parameters and UI. */
+        int width, height; s2_game_resolution(&width, &height);
+        if (w->w != width || w->h != height) {
+            void_log("[stories-display] borderless client %dx%d -> %dx%d", w->w, w->h, width, height);
+            w->w = width; w->h = height;
+        }
+        w->x = w->y = 0;
+    }
+#endif
     uint32_t pos = void_galloc(28);
     MEM32(pos) = w->hwnd; MEM32(pos + 8) = (uint32_t)w->x; MEM32(pos + 12) = (uint32_t)w->y;
     MEM32(pos + 16) = (uint32_t)w->w; MEM32(pos + 20) = (uint32_t)w->h;
@@ -1249,6 +1261,15 @@ WINAPI_EXPORT(U32, SetCursorPos, 2)
             void_log("[cs-warp] func=%08X in=%d,%d out=%d,%d factor=%.4f", g_cur_func, (int32_t)ARG(0), (int32_t)ARG(1), x, y, f);
         void_input_set_cursor(x, y);
         return 1;
+    }
+#endif
+#if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+    {   /* The game restores its stored, logical mouse point: give the finger pixel back (CS item 10). */
+        int32_t x, y;
+        if (s2_stories_recent_pixel((int32_t)ARG(0), (int32_t)ARG(1), &x, &y)) {
+            void_input_set_cursor(x, y);
+            return 1;
+        }
     }
 #endif
     void_input_set_cursor((int)ARG(0), (int)ARG(1));

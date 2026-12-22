@@ -1,7 +1,15 @@
 /* Read-only UI picks and explicit native commands on the game's pump thread. */
 #include "host.h"
+#include "stories_preview.h"
+#include "stories_fill.h"
+#include "stories_caf.h"
+#include "controls_binding.h"
 #include "input.h"
 #include "sims2_settings.h"
+#include "camera_motion.h"
+#include "controls_binding.h"
+#include "pie_hit.h"
+#include "ui_targets.h"
 #include "sims2_extender.h"
 #include "sims2_cheats.h"
 #ifdef VOID_HAS_CASTAWAY
@@ -20,6 +28,8 @@
 #endif
 
 enum { TOUCH_DRAG_FILTER = 1 << 17, TOUCH_DRAG_STEP_SHIFT = 18 };
+/* TouchLayer.back clicks the returned point only on exactly this result; a drag source adds more bits. */
+enum { TOUCH_DRAWER_EXIT = 1 | 1 << 17 };
 
 uint32_t s2_reward_thumbnail(uint32_t window, uint32_t manager);
 int s2_reward_info(uint32_t thumbnail, uint32_t manager);
@@ -86,13 +96,18 @@ int s2_ui_scale_apply(int scale) __attribute__((weak));
 unsigned s2_cs_controls_context(uint32_t manager, uint32_t root) __attribute__((weak));
 void s2_cheats_owner(unsigned serial, uint32_t manager) __attribute__((weak));
 int s2_cheats_testing_shift(void) __attribute__((weak));
-static struct { int x, y, amount; unsigned epoch; } cs_menu_scroll;
+static struct { int x, y, amount; unsigned epoch; uint64_t owner; } cs_menu_scroll;
+uint64_t s2_cs_scroll_owner(void) __attribute__((weak));
+void s2_cs_scroll_cancel(void) __attribute__((weak));
+void s2_cs_scroll_tick(void) __attribute__((weak));
+void s2_cs_scroll_offer(uint32_t,uint32_t,uint32_t,uint32_t,int,int) __attribute__((weak));
+int s2_cs_menu_fling(uint32_t,uint32_t,int,uint64_t) __attribute__((weak));
 int s2_cs_menu_scroll(uint32_t manager, uint32_t root, int x, int y, int amount) __attribute__((weak));
 int s2_cs_menu_kind(uint32_t hit, uint32_t manager, uint32_t root) __attribute__((weak));
 int s2_cs_scroll_hit(uint32_t hit, uint32_t manager, uint32_t root, uint32_t modal) __attribute__((weak));
 int s2_cs_scroll_near(uint32_t hit, uint32_t manager, uint32_t root, uint32_t modal, int x, int y, uint32_t *editor) __attribute__((weak));
 int s2_touch_time_index(void) __attribute__((weak));
-static int __attribute__((unused)) cs_menu_queue(int x, int y, int amount, unsigned context, uint64_t size, unsigned epoch);
+static int __attribute__((unused)) cs_menu_queue(int x, int y, int amount, unsigned context, uint64_t size, unsigned epoch,uint64_t owner);
 static int cs_text_running;
 static _Atomic unsigned cs_text_native_epoch;
 static struct {
@@ -185,6 +200,7 @@ static _Atomic unsigned cas_pan_epoch;
 #ifdef VOID_HAS_CASTAWAY
 static void cs_touch_transition(void)
 {
+    s2_fill_cancel();
     s2_touch_cancel_text(); /* atomic only; text producers take text_lock before pick_lock */
     atomic_fetch_add(&cas_pan_epoch, 1);
     atomic_store(&cs_packet_context, 0);
@@ -617,18 +633,24 @@ static int touch_catalog_queue(int x, int y, int amount, unsigned context, uint6
 int s2_touch_scroll(int x, int y, int amount, unsigned context, uint64_t size, unsigned epoch)
 {
 #ifdef VOID_HAS_CASTAWAY
-    if (s2_is_castaway()) return cs_menu_queue(x, y, amount, context, size, epoch);
+    if (s2_is_castaway()) return cs_menu_queue(x, y, amount, context, size, epoch,0);
 #endif
     return amount && touch_catalog_queue(x, y, amount, context, size, epoch, 0, 0);
 }
 
 int s2_touch_fling(int x, int y, int amount, unsigned context, uint64_t size, unsigned epoch, uint64_t owner)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if(s2_is_castaway())return owner&&s2_cs_menu_fling&&cs_menu_queue(x,y,amount,context,size,epoch,owner);
+#endif
     return amount && touch_catalog_queue(x, y, amount, context, size, epoch, 3, owner);
 }
 
 uint64_t s2_touch_scroll_owner(void)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if(s2_is_castaway())return s2_cs_scroll_owner?s2_cs_scroll_owner():0;
+#endif
     pthread_mutex_lock(&pick_lock);
     uint64_t owner = pick_done == pick_serial ? (uint64_t)pick_owner_root << 32 | pick_owner_hit : 0;
     pthread_mutex_unlock(&pick_lock);
@@ -637,6 +659,9 @@ uint64_t s2_touch_scroll_owner(void)
 
 void s2_touch_cancel_fling(void)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if(s2_is_castaway()){if(s2_cs_scroll_cancel)s2_cs_scroll_cancel();return;}
+#endif
     pthread_mutex_lock(&pick_lock);
     if (ui_command_kind == S2_UI_CATALOG && catalog_request.info == 3) {
         ui_command_kind = 0; pick_pending = 0;
@@ -848,18 +873,7 @@ static int touch_camera_basis(uint32_t camera, float distance, float eye[3], flo
 static int touch_camera_ground_delta(const float matrix[9], float fov, float distance,
                                      float dx, float dy, uint64_t size, float movement[2])
 {
-    float span = 2 * distance * tanf(fov * .5f);
-    float aspect = (float)(uint32_t)size / (float)(uint32_t)(size >> 32);
-    /* Use the ground-plane derivative at the center of the view. A ray through the finger changes scale with position and terrain. */
-    float down = matrix[7] < -.20f ? matrix[7] : -.20f;
-    for (unsigned k = 0; k < 2; ++k) {
-        float forward = matrix[k * 3 + 1];
-        float right = matrix[k * 3] - forward * matrix[6] / down;
-        float up = matrix[k * 3 + 2] - forward * matrix[8] / down;
-        movement[k] = span * (-dx * right + dy / aspect * up);
-        if (!isfinite(movement[k])) return 0;
-    }
-    return 1;
+    return s2_camera_ground_delta(matrix, fov, distance, dx, dy, size, movement);
 }
 
 static int touch_camera_translation(uint32_t camera, float distance, float dx, float dy, uint64_t size, float movement[2])
@@ -1659,6 +1673,30 @@ static uint32_t touch_guest_pick(uint32_t root, int x, int y, unsigned slot, int
     return void_call_guest_this(MEM32(table + slot), root, 2, point);
 }
 
+/* Back asks with a one-pixel pick for the button that closes the "..." drawer (TouchLayer.back);
+ * a finger's target is 48 dp. */
+static int touch_drawer_query(int radius) { return radius < 0 && radius >= -2; }
+/* The window with this id in a visible subtree: the panel or the HUD of another mode can stay in the
+ * tree, hidden. flag_at is the flag dword, as in touch_guest_pick. */
+static uint32_t touch_visible_window(uint32_t manager, uint32_t parent, unsigned flag_at, uint32_t id,
+    unsigned depth, unsigned *budget)
+{
+    uint32_t list = void_vm_readable(parent, 0x58) ? MEM32(parent + 0x54) : 0;
+    uint32_t head = list && void_vm_readable(list, 4) ? MEM32(list) : 0;
+    uint32_t node = head && void_vm_readable(head, 12) ? MEM32(head) : 0;
+    while (node && node != head && *budget && void_vm_readable(node, 12)) {
+        --*budget;
+        uint32_t child = MEM32(node + 8);
+        node = MEM32(node);
+        if (!child || !void_vm_readable(child, flag_at + 4) || MEM32(child + 4) != manager ||
+            MEM32(child + 0x58) != parent || !(MEM32(child + flag_at) & 1)) continue;
+        if (MEM32(child + 0x10) == id) return child;
+        uint32_t found = depth < 8 ? touch_visible_window(manager, child, flag_at, id, depth + 1, budget) : 0;
+        if (found) return found;
+    }
+    return 0;
+}
+
 static int touch_overlay_widget(uint32_t widget)
 {
     return touch_ui_button(widget) || (touch_widget(widget) & (4 | 8 | 16));
@@ -1711,18 +1749,7 @@ static uint32_t touch_pie_label(uint32_t row)
 {
     uint32_t menu = MEM32(row + 0x58);
     unsigned flags = menu && void_vm_readable(menu, 4) && MEM32(menu) == 0x011B4A10u ? 0xD8 : 0xE8;
-    uint32_t list = MEM32(row + 0x54);
-    if (!list || !void_vm_readable(list, 12)) return 0;
-    uint32_t head = MEM32(list);
-    if (!head || !void_vm_readable(head, 12)) return 0;
-    uint32_t node = MEM32(head);
-    for (unsigned n = 0; node && node != head && n < 32 && void_vm_readable(node, 12); ++n) {
-        uint32_t child = MEM32(node + 8);
-        if (void_vm_readable(child, 0xEC) && MEM32(child + 0x58) == row &&
-            MEM32(child + 0x10) == 0xCB93E6FCu && (MEM32(child + flags) & 1)) return child;
-        node = MEM32(node);
-    }
-    return 0;
+    return s2_pie_label(row,flags);
 }
 
 /* cTSWinPieMenu (A05C88C0) highlights the item nearest the cursor's direction
@@ -1734,92 +1761,45 @@ static uint32_t touch_pie_label(uint32_t row)
  * own item windows (A05C929E: a child of the item window at the point), not the
  * global z-order. Escape (A05C8148) also closes it but then loses the next
  * click; a right press (message 8, A05C818D) always cancels it. */
-static uint32_t touch_open_pie(uint32_t manager, uint32_t root)
+static uint32_t touch_open_pie(uint32_t manager,uint32_t root)
 {
-    int cs = MEM32(root) == 0x011CA0D0u || MEM32(root) == 0x011CC088u;
-    unsigned flags = cs ? 0xD8 : 0xE8;
-    uint32_t modal = cs ? MEM32(manager + 0x38) : s2_touch_modal_window();
-    if (modal) return touch_pie_owner(modal);
-    uint32_t capture = MEM32(manager + (cs ? 0x30 : 0x34));
-    if (capture) return touch_pie_owner(capture);
-    /* Live mode opens the pie without mouse capture: find it among the visible windows. */
-    uint32_t stack[512] = {root};
-    unsigned pending = 1, visited = 0;
-    while (pending && ++visited <= 4096) {
-        uint32_t window = stack[--pending];
-        if (!void_vm_readable(window, 0xEC) || MEM32(window + 4) != manager || !(MEM32(window + flags) & 1)) continue;
-        if (MEM32(window) == (cs ? 0x011B4A10u : 0xA0DDA24Cu)) {
-            if ((MEM32(window + flags) & 3) == 3) return window;
-            continue;
-        }
-        uint32_t list = MEM32(window + 0x54);
-        if (!list || !void_vm_readable(list, 12)) continue;
-        uint32_t head = MEM32(list), node = head && void_vm_readable(head, 12) ? MEM32(head) : 0;
-        for (unsigned n = 0; node && node != head && n < 4096 && void_vm_readable(node, 12); ++n) {
-            uint32_t child = MEM32(node + 8);
-            if (child && void_vm_readable(child, 0xEC) && MEM32(child + 0x58) == window) {
-                if (pending == 512) return 0;
-                stack[pending++] = child;
-            }
-            node = MEM32(node);
-        }
-    }
-    return 0;
-}
-
-static int touch_pie_rect(uint32_t window, double px, double py, double grow)
-{
-    int left = (int)MEM32(window + 0x24), top = (int)MEM32(window + 0x28);
-    int right = (int)MEM32(window + 0x2C), bottom = (int)MEM32(window + 0x30);
-    return left <= right && top <= bottom && right - left <= 8192 && bottom - top <= 8192 &&
-        px >= left - grow && px < right + grow && py >= top - grow && py < bottom + grow;
+    int cs=MEM32(root)==0x011CA0D0u||MEM32(root)==0x011CC088u;
+    return s2_pie_open(manager,root,cs?MEM32(manager+0x38):s2_touch_modal_window(),
+        MEM32(manager+(cs?0x30:0x34)),cs?0x011B4A10u:0xA0DDA24Cu,cs?0xD8:0xE8);
 }
 
 /* The menu's own direct hit (A05C929E) for an item id at a logical point, after
  * the conversion A05C88C0 applies (the parent's vtable +128). */
-static int touch_pie_direct(uint32_t pie, uint32_t id, int lx, int ly)
-{
-    uint32_t parent = MEM32(pie + 0x58);
-    if (!parent || !void_vm_readable(parent, 4) || !void_vm_readable(MEM32(parent), 0x12C)) return 0;
-    uint32_t convert = MEM32(MEM32(parent) + 0x128);
-    if (!void_dispatch_find(convert)) return 0;
-    uint32_t stack = g_esp, scratch = stack - 64;
-    if (!void_vm_writable(scratch, 64)) return 0;
-    MEM32(scratch) = (uint32_t)lx;
-    MEM32(scratch + 4) = (uint32_t)ly;
-    g_esp = scratch;
-    uint32_t points[2] = { scratch, scratch + 4 };
-    void_call_guest_this(convert, parent, 2, points);
-    uint32_t args[3] = { id, MEM32(scratch), MEM32(scratch + 4) };
-    g_esp = stack;
-    /* CS 00586F9C uses the same conversion and child-only test (00585F12). */
-    return (void_call_guest_this(MEM32(pie) == 0x011B4A10u ? 0x00585F12u : 0xA05C929Eu, pie, 3, args) & 255) != 0;
-}
-
 /* Any item (or the head) the menu hits directly at a game pixel. */
 static int touch_pie_hits(uint32_t pie, double factor, int x, int y)
 {
-    int lx = (int)(x / factor), ly = (int)(y / factor);
-    int cs = MEM32(pie) == 0x011B4A10u;
-    if (touch_pie_direct(pie, MEM32(pie + (cs ? 0x160 : 0x1A0)), lx, ly)) return 1;
-    uint32_t sentinel = MEM32(pie + (cs ? 0x204 : 0x254));
-    if (!sentinel || !void_vm_readable(sentinel, 4)) return 0;
-    uint32_t node = MEM32(sentinel);
-    for (unsigned n = 0; node && node != sentinel && n < 64 && void_vm_readable(node, cs ? 0x48 : 0x6C); ++n) {
-        if (touch_pie_direct(pie, MEM32(node + (cs ? 0x44 : 0x68)), lx, ly)) return 1;
-        node = MEM32(node);
-    }
-    return 0;
+    return s2_pie_hits(pie,factor,x,y);
 }
 
 static void touch_window_center(uint32_t window, double factor, int *x, int *y)
 {
-    int left = (int)MEM32(window + 0x24), top = (int)MEM32(window + 0x28);
-    float sx = (left + ((int)MEM32(window + 0x2C) - left) / 2) * (float)factor;
-    float sy = (top + ((int)MEM32(window + 0x30) - top) / 2) * (float)factor;
-    /* The inverse input transform truncates to an integer logical pixel. */
-    *x = (int)sx; *y = (int)sy;
-    *x += *x < sx; *y += *y < sy;
+    s2_pie_center(window,factor,x,y);
+}
+
+/* Legacy: the town ignores Escape while the drawer is open, only its "..." button closes it. The town's
+ * context does not report the drawer, so look for its panel (UI script A99D8A11/49001028). In a lot
+ * F1/F2/F3 close it. A window above the button takes its pick: then no exit, and Java sends Escape. */
+static uint32_t touch_drawer_exit(unsigned context, uint32_t manager, uint32_t root, int *x, int *y)
+{
+    if (context != S2_TOUCH_TOWN || s2_touch_context() != context || !manager || manager != s2_touch_owner_manager() ||
+        !void_vm_readable(manager, 0x48) || MEM32(manager + 0x44) != root || MEM32(manager + 0x34)) return 0;
+    unsigned budget = 2048, epoch = s2_touch_layout_epoch();
+    if (!touch_visible_window(manager, root, 0xE8, 0xA240u, 0, &budget)) return 0;
+    budget = 2048;
+    uint32_t button = touch_visible_window(manager, root, 0xE8, 0x2BF08BECu, 0, &budget);
+    if (!button || !touch_ui_button(button)) return 0;
+    int width, height, bx, by;
+    void_input_screen_size(&width, &height);
+    touch_window_center(button, s2_ui_factor(), &bx, &by);
+    if (bx < 0 || by < 0 || bx >= width || by >= height || s2_ui_mouse_pick(root, bx, by) != button ||
+        s2_touch_context() != context || s2_touch_layout_epoch() != epoch) return 0;
+    *x = bx; *y = by;
+    return button;
 }
 
 static unsigned pie_pick_logs;
@@ -1872,50 +1852,7 @@ static void touch_pie_describe(uint32_t pie, uint32_t manager)
  * `side` is the touch target in game pixels. */
 static int touch_pie_pick(uint32_t pie, uint32_t manager, int *x, int *y, int side)
 {
-    double factor = s2_ui_factor();
-    if (factor < 1 || factor > 8 || side < 1 || side > 512) return 0;
-    if (touch_pie_hits(pie, factor, *x, *y)) return 1;
-    unsigned flags = MEM32(pie) == 0x011B4A10u ? 0xD8 : 0xE8;
-    double px = *x / factor, py = *y / factor, minimum = side / factor;
-    uint32_t labels[8];
-    double scores[8];
-    unsigned count = 0;
-    uint32_t list = MEM32(pie + 0x54);
-    if (!list || !void_vm_readable(list, 12)) return 0;
-    uint32_t head = MEM32(list), node = head && void_vm_readable(head, 12) ? MEM32(head) : 0;
-    for (unsigned n = 0; node && node != head && n < 64 && void_vm_readable(node, 12); ++n) {
-        uint32_t child = MEM32(node + 8);
-        node = MEM32(node);
-        if (!child || !void_vm_readable(child, 0xEC) || MEM32(child + 0x58) != pie || MEM32(child + 4) != manager ||
-            (MEM32(child + flags) & 3) != 3 || (MEM32(child + flags) & 0x200000)) continue;
-        uint32_t label = touch_pie_label(child);
-        if (!label || MEM32(label + 4) != manager) continue;
-        int left = (int)MEM32(label + 0x24), top = (int)MEM32(label + 0x28);
-        int right = (int)MEM32(label + 0x2C), bottom = (int)MEM32(label + 0x30);
-        int width = right - left, height = bottom - top;
-        if (width <= 0 || height <= 0 || width > 8192 || height > 8192) continue;
-        double cx = left + width * .5, cy = top + height * .5;
-        double half_w = fmax(width, minimum) * .5 + minimum / 8, half_h = fmax(height, minimum) * .5 + minimum / 8;
-        if (!touch_pie_rect(child, px, py, 0) && (fabs(px - cx) > half_w || fabs(py - cy) > half_h)) continue;
-        double dx = px < left ? left - px : px > right ? px - right : 0;
-        double dy = py < top ? top - py : py > bottom ? py - bottom : 0;
-        double score = dx * dx + dy * dy;
-        unsigned at = count < 8 ? count++ : 8;
-        while (at > 0 && scores[at - 1] > score) {
-            if (at < 8) { scores[at] = scores[at - 1]; labels[at] = labels[at - 1]; }
-            --at;
-        }
-        if (at < 8) { scores[at] = score; labels[at] = label; }
-    }
-    for (unsigned i = 0; i < count; ++i) {
-        int tx, ty;
-        touch_window_center(labels[i], factor, &tx, &ty);
-        /* Only a point the menu itself resolves to an item. */
-        if (!touch_pie_hits(pie, factor, tx, ty)) continue;
-        *x = tx; *y = ty;
-        return 2;
-    }
-    return 0;
+    return s2_pie_pick(pie,manager,s2_ui_factor(),x,y,side);
 }
 
 /* The pie's virtual picker returns the pie even outside its rectangle. Query
@@ -1945,64 +1882,17 @@ static uint32_t touch_pie_release_hit(uint32_t pie, uint32_t root, int x, int y)
  * window under the cursor. Over Live HUD controls that release swallows the next
  * tap, so the point is the nearest on-screen one over the lot (the scene) when
  * there is one. Never fall back to an unqualified UI release. */
-static int touch_pie_outside(uint32_t pie, uint32_t root, int *x, int *y)
+static int touch_pie_release_scene(uint32_t pie,uint32_t root,int x,int y,void *scope)
 {
-    double factor = s2_ui_factor();
-    int width, height;
-    void_input_screen_size(&width, &height);
-    if (factor < 1 || factor > 8 || width < 1 || height < 1 || !void_vm_readable(pie, 0x104)) return 0;
-    int cs = MEM32(pie) == 0x011B4A10u;
-    int boundary = (int)MEM32(pie + (cs ? 0xF0 : 0x100));
-    if (boundary < 0 || boundary > 512) return 0;
-    /* Logical pixels, as the menu sees the cursor; a margin absorbs rounding. */
-    double grow = boundary + 4;
-    double left = (int)MEM32(pie + 0x24) - grow, top = (int)MEM32(pie + 0x28) - grow;
-    double right = (int)MEM32(pie + 0x2C) + grow, bottom = (int)MEM32(pie + 0x30) + grow;
-    double px = *x / factor, py = *y / factor, w = (width - 1) / factor, h = (height - 1) / factor;
-    if (!(left < right && top < bottom)) return 0;
-    double cx[64], cy[64], cd[64];
-    unsigned count = 0;
-    if (px < left || px > right || py < top || py > bottom) { cx[0] = px; cy[0] = py; cd[0] = 0; count = 1; }
-    static const double steps[4] = { 0, 40, 100, 200 };
-    for (unsigned step = 0; step < 4; ++step) {
-        double ex[4] = { left - steps[step], right + steps[step], px, px };
-        double ey[4] = { py, py, top - steps[step], bottom + steps[step] };
-        for (unsigned i = 0; i < 4; ++i) {
-            if (ex[i] < 0 || ey[i] < 0 || ex[i] > w || ey[i] > h) continue;
-            double d = fabs(ex[i] - px) + fabs(ey[i] - py);
-            unsigned at = count++;
-            while (at > 0 && cd[at - 1] > d) { cx[at] = cx[at - 1]; cy[at] = cy[at - 1]; cd[at] = cd[at - 1]; --at; }
-            cx[at] = ex[i]; cy[at] = ey[i]; cd[at] = d;
-        }
-    }
-    /* Axis candidates can all lie in the HUD/tutorial. Add a bounded screen
-     * grid, retaining only points outside the cancellation boundary. */
-    for (unsigned row = 0; row < 5; ++row) for (unsigned col = 0; col < 9; ++col) {
-        double ex = w * col / 8, ey = h * row / 4;
-        if (ex >= left && ex <= right && ey >= top && ey <= bottom) continue;
-        double d = fabs(ex - px) + fabs(ey - py);
-        unsigned at = count++;
-        while (at > 0 && cd[at - 1] > d) { cx[at] = cx[at - 1]; cy[at] = cy[at - 1]; cd[at] = cd[at - 1]; --at; }
-        cx[at] = ex; cy[at] = ey; cd[at] = d;
-    }
-    if (!count) return 0;
-    unsigned chosen = count;
-    for (unsigned i = 0; i < count; ++i) {
-        /* Both coordinates are on screen (non-negative): truncation is floor. */
-        int gx = (int)(cx[i] * factor + (cx[i] < px ? 0 : cx[i] > px ? 1 : .5));
-        int gy = (int)(cy[i] * factor + (cy[i] < py ? 0 : cy[i] > py ? 1 : .5));
-        if (gx >= width) gx = width - 1;
-        if (gy >= height) gy = height - 1;
-        uint32_t hit = touch_pie_release_hit(pie, root, gx, gy);
-        if (hit && (cs ? void_vm_readable(hit, 4) && MEM32(hit) == 0x011B6290u :
-            hit == scene_window || !strcmp(touch_type(hit), ".?AVcTSWinSceneGraph@@"))) { chosen = i; break; }
-    }
-    if (chosen == count) return 0;
-    int gx = (int)(cx[chosen] * factor + (cx[chosen] < px ? 0 : cx[chosen] > px ? 1 : .5));
-    int gy = (int)(cy[chosen] * factor + (cy[chosen] < py ? 0 : cy[chosen] > py ? 1 : .5));
-    *x = gx < 0 ? 0 : gx >= width ? width - 1 : gx;
-    *y = gy < 0 ? 0 : gy >= height ? height - 1 : gy;
-    return 1;
+    (void)scope;uint32_t hit=touch_pie_release_hit(pie,root,x,y);
+    int cs=MEM32(pie)==0x011B4A10u;
+    return hit&&(cs?void_vm_readable(hit,4)&&MEM32(hit)==0x011B6290u:
+        hit==scene_window||!strcmp(touch_type(hit),".?AVcTSWinSceneGraph@@"));
+}
+static int touch_pie_outside(uint32_t pie,uint32_t root,int *x,int *y)
+{
+    int width,height;void_input_screen_size(&width,&height);
+    return s2_pie_outside(pie,root,s2_ui_factor(),width,height,x,y,touch_pie_release_scene,NULL);
 }
 
 /* Want/fear panel is cGZWinGen id 480E8304; its raw thumbnail hits
@@ -2019,6 +1909,24 @@ static int touch_live_want_fear_point(uint32_t root, int x, int y)
     return 0;
 }
 
+struct touch_ui_scope { uint32_t manager,root,capture;unsigned context,epoch; };
+static int touch_ui_current(void *scope)
+{
+    struct touch_ui_scope *s=scope;
+    return s2_touch_context()==s->context&&s2_touch_layout_epoch()==s->epoch&&s2_touch_owner_manager()==s->manager&&
+        void_vm_readable(s->manager,0x48)&&MEM32(s->manager+0x44)==s->root&&MEM32(s->manager+0x34)==s->capture;
+}
+static int touch_ui_eligible(uint32_t window,void *scope)
+{(void)scope;return touch_ui_button(window);}
+static uint32_t touch_ui_pick_shared(int x,int y,void *scope)
+{return s2_ui_pick(((struct touch_ui_scope*)scope)->root,x,y);}
+static int touch_ui_equivalent(uint32_t window,uint32_t picked,int x,int y,void *scope)
+{
+    (void)picked;uint32_t target_parent=0,band_parent=0;
+    const uint32_t *set=touch_vertical_set(window,&target_parent);
+    uint32_t band=set?touch_vertical_band(((struct touch_ui_scope*)scope)->root,x,y):0;
+    return band&&touch_vertical_set(band,&band_parent)==set&&target_parent==band_parent;
+}
 static uint32_t touch_ui_target(uint32_t root, uint32_t hit, int *x, int *y, int side)
 {
     double factor = s2_ui_factor();
@@ -2028,12 +1936,20 @@ static uint32_t touch_ui_target(uint32_t root, uint32_t hit, int *x, int *y, int
         MEM32(manager + 0x44) != root) return 0;
     uint32_t capture = MEM32(manager + 0x34), pie = touch_pie_owner(capture ? capture : hit);
     if (capture && !pie) return 0;
+    if(!pie&&!(context&(S2_TOUCH_MODAL|S2_TOUCH_OPTIONS|S2_TOUCH_LOT_INFO))&&
+       (!hit||hit==root||hit==scene_window))pie=touch_open_pie(manager,root);
     for (uint32_t parent = hit, depth = 0; parent && depth < 16 && void_vm_readable(parent, 0xEC); ++depth) {
         if (pie ? parent != hit && touch_pie_item(parent, pie) && touch_pie_label(parent) == hit
                 : touch_ui_button(parent)) return 0;
         parent = MEM32(parent + 0x58);
     }
     if (!pie && hit && (touch_widget(hit) & (4 | 8 | 16))) return 0;
+    if(!pie){
+        struct touch_ui_scope scope={manager,root,capture,context,epoch};int width,height;void_input_screen_size(&width,&height);
+        const s2_ui_target_access access={manager,root,root,0xE8,factor,width,height,&scope,touch_ui_current,
+            touch_ui_eligible,touch_ui_pick_shared,touch_ui_equivalent};
+        return s2_ui_target_find(&access,x,y,side,0);
+    }
     int px = (int)(*x / factor), py = (int)(*y / factor);
     double minimum = side / factor, best_distance = 1e30;
     uint32_t stack[512] = {pie ? pie : root}, best = 0;
@@ -2574,7 +2490,7 @@ static int cs_scroll_context_ok(unsigned context)
     return (context & ~(unsigned)S2_TOUCH_MODAL) == (live & ~(unsigned)S2_TOUCH_MODAL);
 }
 
-static int __attribute__((unused)) cs_menu_queue(int x, int y, int amount, unsigned context, uint64_t size, unsigned epoch)
+static int __attribute__((unused)) cs_menu_queue(int x, int y, int amount, unsigned context, uint64_t size, unsigned epoch,uint64_t owner)
 {
     if (!s2_cs_menu_scroll || !amount || amount < -8 || amount > 8) return 0;
     if (!cs_scroll_context_ok(context)) {
@@ -2601,6 +2517,7 @@ static int __attribute__((unused)) cs_menu_queue(int x, int y, int amount, unsig
         if ((accepted = void_input_touch_barrier(serial))) {
             pick_serial = serial;
             cs_menu_scroll.x = x; cs_menu_scroll.y = y; cs_menu_scroll.amount = amount; cs_menu_scroll.epoch = epoch;
+            cs_menu_scroll.owner=owner;
             cs_text_command.marker = serial; cs_text_command.kind = CS_MENU_SCROLL; cs_text_command.expiry = expiry;
         }
     }
@@ -2629,6 +2546,10 @@ void s2_touch_request_pick(int x, int y)
     pthread_mutex_unlock(&pick_lock);
 }
 
+enum {
+    TOUCH_WORLD_QUERY_TIMEOUT_MS = 1200
+};
+
 static int touch_query(int x, int y, int radius, uint64_t *point, uint64_t key, s2_world_targets *targets)
 {
 #ifdef VOID_HAS_CASTAWAY
@@ -2641,8 +2562,12 @@ static int touch_query(int x, int y, int radius, uint64_t *point, uint64_t key, 
     struct timespec until, started = {0};
     int timed = clock_gettime(CLOCK_MONOTONIC, &started) == 0;
     if (clock_gettime(CLOCK_REALTIME, &until)) return 0;
-    /* A fresh owner pick can take two frames at 5 FPS; expiry still only cancels. */
-    until.tv_nsec += 500000000;
+    /* Live target queries also cover slow availability tests plus anchors/names.
+     * Expiry cancels the serial below and is reported by the touch-query zero log. */
+    int timeout_ms = radius > 0 && !key && s2_touch_context() == S2_TOUCH_LIVE
+        ? TOUCH_WORLD_QUERY_TIMEOUT_MS : 500;
+    until.tv_sec += timeout_ms / 1000;
+    until.tv_nsec += (timeout_ms % 1000) * 1000000L;
     if (until.tv_nsec >= 1000000000) { ++until.tv_sec; until.tv_nsec -= 1000000000; }
     pthread_mutex_lock(&pick_lock);
     ui_command_expire();
@@ -2806,8 +2731,9 @@ static int touch_world_phone_base(uint32_t object)
     }
 }
 
-static int touch_world_phone_duplicate(const s2_world_targets *targets, uint32_t object)
+static int touch_world_phone_duplicate(const s2_world_targets *targets, unsigned index)
 {
+    uint32_t object = (uint32_t)targets->items[index].key;
     uint32_t guid = touch_world_guid(object);
     if (guid != 0x6C734DB3u && guid != 0xCCA8324Cu && guid != 0x112437F8u && guid != 0x342B59C8u) return 0;
     uint32_t holder = touch_world_member(object, 0x11C);
@@ -2816,6 +2742,8 @@ static int touch_world_phone_duplicate(const s2_world_targets *targets, uint32_t
     uint16_t base = attribute && guid != 0xCCA8324Cu
         ? (uint16_t)void_call_guest_this(attribute, object, 1, (uint32_t[]){0}) : 0;
     for (unsigned i = 0; i < targets->count; ++i) {
+        /* An untested base cannot hide a confirmed handset. */
+        if (targets->items[i].untested && !targets->items[index].untested) continue;
         uint64_t key = targets->items[i].key;
         uint32_t candidate = (uint32_t)key;
         if (candidate != object && (candidate == holder || (base && base == (uint16_t)(key >> 32))) &&
@@ -2883,6 +2811,7 @@ static void touch_world_anchor(s2_world_target *target, uint32_t node, uint32_t 
 static int touch_world_scan(uint32_t manager, uint32_t tool, uint32_t root, int x, int y,
     int radius, uint64_t expected, s2_world_targets *out)
 {
+    enum { TOUCH_ACTION_SOFT_BUDGET_MS = 120, TOUCH_ACTION_HARD_BUDGET_MS = 600 };
     unsigned epoch = s2_touch_layout_epoch(), origin = s2_touch_context();
     uint32_t stack = g_esp, scratch = stack - 64;
     if (!touch_world_pick_tool(tool) ||
@@ -3003,33 +2932,48 @@ static int touch_world_scan(uint32_t manager, uint32_t tool, uint32_t root, int 
         uint32_t actor = touch_world_member(touch_world_member(simulator, 104), 156);
         uint32_t service = actor ? touch_world_member(simulator, 60) : 0;
         uint32_t test = touch_scene_method(service, 72);
-        struct timespec started;
-        int timed = !clock_gettime(CLOCK_MONOTONIC, &started);
-        unsigned count = 0;
-        for (unsigned i = 0; test && i < out->count; ++i) {
-            struct timespec now;
-            /* shortcut: show confirmed options only, until action testing can be spread across frames. */
-            if (i && timed && !clock_gettime(CLOCK_MONOTONIC, &now) &&
-                (now.tv_sec - started.tv_sec) * 1000000000LL + now.tv_nsec - started.tv_nsec >= 120000000) break;
-            uint32_t args[] = { actor, (uint32_t)out->items[i].key };
-            int available = void_call_guest_this(test, service, 2, args) & 255;
-            if (!touch_world_owner(manager, tool, root, epoch, origin)) goto stale;
-            if (!available) continue;
+        uint64_t started = void_monotonic_ns();
+        unsigned hits = out->count, count = 0, untested = 0, confirmed = 0, tested = 0;
+        for (unsigned i = 0; test && i < hits; ++i) {
+            uint64_t elapsed_ms = (void_monotonic_ns() - started) / 1000000;
+            /* Guest calls cannot be preempted safely. Stop starting new tests at
+             * the hard cap; the soft budget starts only after a confirmed hit. */
+            int over = elapsed_ms >= TOUCH_ACTION_HARD_BUDGET_MS ||
+                (confirmed && elapsed_ms >= TOUCH_ACTION_SOFT_BUDGET_MS);
+            out->items[i].untested = over;
+            if (over) {
+                ++untested;
+            } else {
+                uint32_t args[] = { actor, (uint32_t)out->items[i].key };
+                int available = void_call_guest_this(test, service, 2, args) & 255;
+                ++tested;
+                if (!touch_world_owner(manager, tool, root, epoch, origin)) goto stale;
+                if (!available) continue;
+                ++confirmed;
+            }
             out->items[count] = out->items[i];
             nodes[count++] = nodes[i];
         }
         if (test) out->count = count;
+        if (untested && target_logs < 32)
+            void_log("[touch-target] action budget: kept %u untested of %u hits (confirmed %u, tested %u, %llu ms)",
+                untested, hits, confirmed, tested, (unsigned long long)((void_monotonic_ns() - started) / 1000000));
     }
     actions_done = void_monotonic_ns();
-    unsigned count = 0;
+    unsigned count = 0, untested = 0;
+    unsigned char duplicate[S2_WORLD_TARGET_LIMIT];
+    /* Decide against the original list before compaction overwrites any entries. */
+    for (unsigned i = 0; i < out->count; ++i)
+        duplicate[i] = live_action && out->count > 1 && touch_world_phone_duplicate(out, i);
     for (unsigned i = 0; i < out->count; ++i) {
-        if (live_action && out->count > 1 && touch_world_phone_duplicate(out, (uint32_t)out->items[i].key)) continue;
+        if (duplicate[i]) continue;
+        untested += out->items[i].untested != 0;
         out->items[count] = out->items[i];
         nodes[count++] = nodes[i];
     }
     out->count = count;
     if (!touch_world_owner(manager, tool, root, epoch, origin)) goto stale;
-    if (out->count > 1) {
+    if (out->count > 1 || untested) {
         uint32_t view = MEM32(tool + 4);
         for (unsigned i = 0; i < out->count; ++i) {
             touch_world_anchor(&out->items[i], nodes[i], view, scratch, width, height);
@@ -3038,8 +2982,8 @@ static int touch_world_scan(uint32_t manager, uint32_t tool, uint32_t root, int 
             if (!touch_world_owner(manager, tool, root, epoch, origin)) goto stale;
         }
     }
-    /* A separate target choice is needed only when at least two objects were hit. */
-    if (out->count == 0 || (out->count > 1 && ground.key)) out->items[out->count++] = ground.key ? ground :
+    /* Untested objects require an explicit choice, including a sole survivor. */
+    if (out->count == 0 || ((out->count > 1 || untested) && ground.key)) out->items[out->count++] = ground.key ? ground :
         (s2_world_target){ .x = x, .y = y, .anchor_x = x, .anchor_y = y };
     if (target_logs < 32) void_log("[touch-target-cost] rays=%u sparse=%d scan=%.3f actions=%.3f finish=%.3f ms",
         rays, coarse, (scan_done - began) / 1000000.0,
@@ -3152,6 +3096,7 @@ int s2_touch_object_height_capable(uint64_t token)
 
 uint64_t s2_touch_fill_room(int x, int y, uint64_t tool, unsigned context, uint64_t size, unsigned epoch)
 {
+    if(s2_is_castaway())return s2_fill_request(x,y,tool,context,size,epoch);
     if (context != S2_TOUCH_BUILD || !tool || (uint32_t)tool != 3 ||
         !touch_layout_matches(context, size, epoch)) return S2_SLIDER_REJECTED;
     return touch_begin_command(x, y, 2, tool, context, size, epoch);
@@ -3369,7 +3314,7 @@ int s2_touch_object_preview(uint64_t token)
 #endif
         return 0;
     }
-    atomic_store(&preview_object,object);return 1;
+    s2_preview_approve(object);atomic_store(&preview_object,object);return 1;
 }
 
 static int touch_object_preview_frozen(uint32_t tool)
@@ -3377,7 +3322,7 @@ static int touch_object_preview_frozen(uint32_t tool)
     unsigned context=s2_touch_context();
     if ((context!=S2_TOUCH_BUY && context!=S2_TOUCH_BUILD) || touch_object_kind(tool)!=2) return 0;
     uint32_t selected=MEM32(tool+(MEM8(tool+0xFC)?0x68:0x64));
-    return MEM32(selected+0x54)==3 && MEM32(selected+0x5C)!=atomic_load(&preview_object);
+    return s2_preview_frozen_state(MEM32(selected+0x54),MEM32(selected+0x5C),atomic_load(&preview_object));
 }
 
 void sub_A06815D7_lifted(void);
@@ -3506,11 +3451,23 @@ void s2_touch_pump(void)
         s2_cheats_sample_testing();
         cs_publish_lot();
         if (cs_publish_on_owner()) {
+            if(s2_cs_scroll_tick)s2_cs_scroll_tick();
             unsigned lot = atomic_load(&cs_lot_context);
             if ((lot == S2_TOUCH_LIVE || lot == S2_TOUCH_BUY || lot == S2_TOUCH_BUILD) && cs_publish_tool)
                 cs_publish_tool();
             else if (lot != S2_TOUCH_LIVE && lot != S2_TOUCH_BUY && lot != S2_TOUCH_BUILD)
                 s2_touch_publish_sample(0, 0, 0, 0, 0, -1, 0);
+            const s2_control_binding *fill_binding=s2_controls_binding();
+            uint32_t fill_manager=cs_touch.manager,fill_root=cs_touch.root,fill_scene=0;
+            if(fill_binding&&void_vm_readable(fill_binding->owner_global,4)){
+                uint32_t owner=MEM32(fill_binding->owner_global);
+                if(owner&&void_vm_readable(owner,0x74)&&MEM32(owner)==fill_binding->owner_vt){uint32_t scene=MEM32(owner+fill_binding->owner_scene);if(scene>=fill_binding->scene_interface)fill_scene=scene-fill_binding->scene_interface;}
+            }
+            unsigned fill_context=atomic_load(&cs_lot_context);
+            if(fill_context!=S2_TOUCH_BUILD)s2_fill_publish(0,0);
+            s2_fill_pump(fill_binding,fill_manager,fill_root,fill_scene,fill_context,s2_touch_tool_token(),s2_touch_layout_epoch(),s2_touch_layout_epoch);
+
+
         }
         return;
     }
@@ -3851,32 +3808,14 @@ static uint32_t cs_caf_editor(void)
     if (cs_touch.thread != void_thread_id() || cs_touch.modal || !cs_cas_mode() ||
         !s2_cas_view_editor || (s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT)) return 0;
     uint32_t editor = s2_cas_view_editor(1), manager = cs_touch.manager, root = cs_touch.root;
-    if (!editor || !void_vm_readable(editor, 0x5D4) ||
-        !manager || !void_vm_readable(manager, 0x180) || cs_manager_root(manager) != root ||
-        !root || !void_vm_readable(root, 0xDC) || !(MEM32(root + 0xD8) & 1u) ||
-        MEM32(editor + 4) != manager || MEM32(editor + 0x58) != root ||
-        !MEM32(editor + 0x29C) || MEM32(editor + 0x5B0) ||
-        MEM32(manager + 0x38) || MEM32(manager + 0x17C)) return 0;
+    if(cs_manager_root(manager)!=root||!s2_caf_ready(s2_controls_binding(),editor,manager,root))return 0;
     return editor;
 }
 
 /* CS has no RTTI locator here. Match the editor's exact registered WinProc
  * interface in the native +98 procedure ring (Base stores its ring at +A0). */
-static int cs_caf_rotation_window(uint32_t window, uint32_t editor)
-{
-    if (!editor || !void_vm_readable(window, 0xDC) ||
-        MEM32(window + 4) != cs_touch.manager || MEM32(window + 0x10) != 0x4D097B6Du) return 0;
-    uint32_t head = MEM32(window + 0x98);
-    if (!head || !void_vm_readable(head, 8)) return 0;
-    uint32_t node = MEM32(head), prev = head;
-    int found = 0;
-    for (unsigned n = 0; node != head; ++n) {
-        if (!node || n == 64 || !void_vm_readable(node, 12) || MEM32(node + 4) != prev) return 0;
-        if (MEM32(node + 8) == editor + 0x164 && MEM32(editor + 0x164) == 0x011B37F4u) found = 1;
-        prev = node; node = MEM32(node);
-    }
-    return found && MEM32(head + 4) == prev;
-}
+static int cs_caf_rotation_window(uint32_t window,uint32_t editor)
+{ return s2_caf_rotation(s2_caf_binding_for(S2_EDITION_CS),window,editor,cs_touch.manager); }
 
 uint32_t s2_touch_cs_owner_manager(void)
 {
@@ -4575,24 +4514,7 @@ static uint32_t cs_camera_vcall(uint32_t object, unsigned slot)
 
 static uint32_t cs_camera_base(uint32_t entry, unsigned context, uint32_t *setter)
 {
-    static const struct { uint32_t entry, base, layout, adjustment, setter; } types[] = {
-        {0x011F7390u, 0x011F7418u, 0x011F7458u, 0x4BC, 0x009DEEA0u},
-        {0x011F70E8u, 0x011F7180u, 0x011F71B0u, 0x468, 0x009DDE60u},
-        {0x011F6EF8u, 0x011F6F90u, 0x011F6FC0u, 0x484, 0x009DD300u},
-    };
-    if (!entry || !void_vm_readable(entry, 4)) return 0;
-    for (unsigned i = 0; i < sizeof types / sizeof types[0]; ++i) {
-        if (MEM32(entry) != types[i].entry || (i == 2) != (context == S2_TOUCH_TOWN)) continue;
-        if (entry <= types[i].adjustment) return 0;
-        uint32_t camera = entry - types[i].adjustment;
-        if (!void_vm_writable(camera, types[i].adjustment) || MEM32(camera) != types[i].base ||
-            MEM32(camera + 4) != types[i].layout || !void_vm_readable(types[i].layout + 8, 4) ||
-            MEM32(types[i].layout + 8) != types[i].adjustment - 4 ||
-            cs_camera_vcall(camera, 0x0C) != types[i].setter) return 0;
-        *setter = types[i].setter;
-        return camera;
-    }
-    return 0;
+    return s2_controls_camera_base(s2_controls_binding(),entry,context==S2_TOUCH_TOWN,setter);
 }
 
 #ifdef VOID_ANDROID_APP
@@ -4831,7 +4753,8 @@ static int cs_camera_snapshot_live(const struct cs_camera_anchor *a)
             setter == a->selected.setter;
     }
 #endif
-    return cs_camera_service(a) == a->selected.service && cs_camera_entry(a->selected.view) == a->selected.entry &&
+    return cs_camera_service(a) == a->selected.service && void_vm_readable(a->selected.view, 0x24) &&
+        !MEM32(a->selected.view + 0xC) && cs_camera_entry(a->selected.view) == a->selected.entry &&
         MEM32(a->selected.view + 0x1C) == a->selected.index;
 }
 
@@ -4858,12 +4781,11 @@ static int cs_camera_basis(uint32_t camera, float distance, float matrix[9])
     return 1;
 }
 
-static void cs_camera_pair(uint32_t field, float value)
-{
-    memcpy(GPTR(field), &value, 4);
-    memcpy(GPTR(field + 4), &value, 4);
-    MEM8(field + 8) = 1;
-}
+static int cs_motion_refresh(void *scope) { return cs_camera_refresh(scope); }
+static int cs_motion_snapshot(void *scope)
+{ return cs_camera_snapshot_live(&((const struct cs_camera_command *)scope)->anchor); }
+static int cs_motion_basis(void *scope, float distance, float matrix[9])
+{ return cs_camera_basis(((const struct cs_camera_command *)scope)->anchor.selected.camera, distance, matrix); }
 
 static int cs_camera_apply(const struct cs_camera_command *cmd)
 {
@@ -4882,61 +4804,13 @@ static int cs_camera_apply(const struct cs_camera_command *cmd)
         #endif
         if (hit != a->scope.scene || !cs_camera_refresh(cmd)) return 0;
     }
-    uint32_t c = a->selected.camera;
-    int zoom = cmd->absolute || cmd->zoom, pitch = cmd->absolute || cmd->pitch;
-    float angle = cmd->absolute ? cmd->pose[3] : touch_float(c + 0xC0) + cmd->yaw;
-    float distance = cmd->absolute ? cmd->pose[4] : touch_float(c + 0xDC);
-    float tilt = cmd->absolute ? cmd->pose[5] : touch_float(c + 0x14C) + cmd->pitch;
-    if (!isfinite(angle) || !isfinite(distance) || distance <= 0 || distance > 10000 || (pitch && !isfinite(tilt))) return 0;
-    if (zoom) {
-        uint32_t levels = MEM32(c + 0x6C), end = MEM32(c + 0x70);
-        if (!levels || end <= levels || end - levels > 256 || (end - levels) % 4 || !void_vm_readable(levels, end - levels)) return 0;
-        float max = touch_float(levels), min = touch_float(end - 4);
-        if (!isfinite(max) || !isfinite(min) || min <= 0 || max < min) return 0;
-        distance = fmaxf(min, fminf(max, distance * expf(-cmd->zoom)));
-    }
-    angle = fmodf(angle, 6.283185307f);
-    if (angle < 0) angle += 6.283185307f;
-    /* CD8D56-CD8D98 stores a normalized pitch parameter, bounded by 0/1. */
-    tilt = fmaxf(0, fminf(1, tilt));
-    if (cmd->absolute || cmd->dx || cmd->dy) {
-        float position[3];
-        if (cmd->absolute) memcpy(position, cmd->pose, sizeof position);
-        else {
-            float matrix[9], move[2], fov = touch_float(c + 0x130);
-            memcpy(position, GPTR(c + 0x168), sizeof position);
-            if (!isfinite(fov) || fov <= 0 || fov >= 3.141593f || !cs_camera_basis(c, distance, matrix) ||
-                !touch_camera_ground_delta(matrix, fov, distance, cmd->dx, cmd->dy, a->size, move)) return 0;
-            position[0] += move[0]; position[1] += move[1];
-        }
-        for (unsigned i = 0; i < 3; ++i) if (!isfinite(position[i])) return 0;
-        uint32_t sp = g_esp, scratch = sp - 16;
-        if (sp < 16 || !void_vm_writable(scratch, 12) || !cs_camera_refresh(cmd)) return 0;
-        pthread_mutex_lock(&pick_lock);
-        if (!cs_camera_snapshot_live(a)) { pthread_mutex_unlock(&pick_lock); return 0; }
-        memcpy(GPTR(scratch), position, 12);
-        MEM8(c + 0x180) = 0; /* CD4BD0 adopts this position immediately. */
-        pthread_mutex_unlock(&pick_lock);
-        g_esp = scratch;
-        void_call_guest_this(a->selected.setter, c, 1, &scratch);
-        g_esp = sp;
-        if (!cs_camera_refresh(cmd)) return 0;
-    }
-    pthread_mutex_lock(&pick_lock);
-    int live = cs_camera_snapshot_live(a);
-    if (live) {
-        cs_camera_pair(c + 0xC0, angle);
-        if (cmd->absolute || cmd->yaw) MEM8(c + 0x1F1) = 1; /* CD8D2E */
-        if (pitch) cs_camera_pair(c + 0x14C, tilt);
-        memset(GPTR(c + 0x1A4), 0, 12); /* XY drag velocity, CD87EA–CD8804 */
-        if (zoom) {
-            MEM8(c + 0x1F0) = 1; /* continuous zoom, CD88F1/CD899E */
-            memcpy(GPTR(c + 0x68), &distance, 4); /* +6C is vector begin */
-            cs_camera_pair(c + 0xDC, distance);
-        }
-    }
-    pthread_mutex_unlock(&pick_lock);
-    return live;
+    s2_camera_motion motion = {.dx=cmd->dx, .dy=cmd->dy, .yaw=cmd->yaw,
+        .zoom=cmd->zoom, .pitch=cmd->pitch, .absolute=cmd->absolute, .size=a->size};
+    memcpy(motion.pose,cmd->pose,sizeof motion.pose);
+    const s2_camera_access access = {.camera=a->selected.camera, .setter=a->selected.setter,
+        .layout=&s2_stories_camera_layout, .lock=&pick_lock, .scope=(void *)cmd,
+        .refresh=cs_motion_refresh, .snapshot=cs_motion_snapshot, .basis=cs_motion_basis};
+    return s2_camera_motion_apply(&access,&motion);
 }
 
 static int cs_camera_queue(float dx, float dy, float yaw, float zoom, float pitch, const float *pose)
@@ -5066,6 +4940,7 @@ static int cs_text_barrier(unsigned serial)
     if (kind == CS_REWARD_INFO_COMMAND) cs_reward_offer.thumbnail = 0;
     uint32_t manager = cs_touch.manager, root = cs_touch.root;
     int x = cs_menu_scroll.x, y = cs_menu_scroll.y, amount = cs_menu_scroll.amount;
+    uint64_t scroll_owner=cs_menu_scroll.owner;
     int run = cs_touch.thread == void_thread_id() && !cs_text_running && !cs_touch.running && !cs_touch.waiting;
     int scroll_ready = kind == CS_MENU_SCROLL && cs_pick_ready(manager, root);
     if (kind == CS_MENU_SCROLL) run = run && s2_cs_menu_scroll && cs_text_command_expire() &&
@@ -5109,7 +4984,10 @@ static int cs_text_barrier(unsigned serial)
                 void_vm_readable(thumb, 0x28) && MEM32(thumb + 0x20) == reward.product &&
                 MEM32(thumb + 0x24) == reward.cell) s2_reward_info(thumb, manager);
         }
-        else if (kind == CS_MENU_SCROLL) s2_cs_menu_scroll(manager, root, x, y, amount);
+        else if (kind == CS_MENU_SCROLL) {
+            if(scroll_owner){if(s2_cs_menu_fling)s2_cs_menu_fling(manager,root,amount,scroll_owner);}
+            else s2_cs_menu_scroll(manager, root, x, y, amount);
+        }
         else if (kind == CS_TARGET_COMMAND) s2_cs_targets_owner(request, manager);
         else if (kind == CS_CHEAT_COMMAND) s2_cheats_owner(request, manager);
         else if (kind == CS_SCALE_COMMAND) s2_ui_scale_apply((int)request);
@@ -5197,14 +5075,6 @@ static int cs_screen_rect(uint32_t window, int *left, int *top, int *right, int 
     return 1;
 }
 
-static int cs_screen_covers_root(int left, int top, int right, int bottom, uint32_t root)
-{
-    int rw, rh;
-    if (!void_vm_readable(root, 0x34)) return 0;
-    rw = (int)MEM32(root + 0x2C); rh = (int)MEM32(root + 0x30);
-    if (rw < 100 || rh < 100) return 0;
-    return (right - left) * 10 > rw * 7 && (bottom - top) * 10 > rh * 7;
-}
 
 static int cs_in_pie(uint32_t hit, uint32_t root)
 {
@@ -5344,64 +5214,57 @@ static int cs_catalog_tile(uint32_t hit, uint32_t grid)
 /* Smallest real button whose global rect contains the logical point.
  * Starts at `from` (the root, so a plate cannot hide a sibling button).
  * No slop: a miss stays a world pick. */
-static uint32_t cs_touch_child(uint32_t from, uint32_t manager, uint32_t root, uint32_t modal,
-    int px, int py, int *sx, int *sy)
+struct cs_ui_scope {uint32_t manager,root,modal;unsigned epoch;};
+static int cs_ui_current(void *scope)
 {
-    uint32_t stack[128];
-    unsigned count = 0, guard = 0;
-    cs_push_children(modal ? modal : from, stack, &count, 128);
-    if (!count) return 0;
+    struct cs_ui_scope *s=scope;
+    return s2_touch_layout_epoch()==s->epoch&&cs_manager_root(s->manager)==s->root;
+}
+static int cs_ui_eligible(uint32_t window,void *scope)
+{
+    struct cs_ui_scope *s=scope;
+    return cs_owned_window(window,s->manager)&&MEM32(window)!=CS_SCENE_VT&&cs_walk_button(window);
+}
+static uint32_t cs_ui_pick(int x,int y,void *scope)
+{
+    struct cs_ui_scope *s=scope;double factor=s2_ui_factor();
+    return touch_guest_pick(s->root,(int)(x/factor),(int)(y/factor),0xC0,1);
+}
+static uint32_t cs_ui_target_shared(uint32_t from,uint32_t manager,uint32_t root,uint32_t modal,int *x,int *y,int side,int exact)
+{
+    double factor=s2_ui_factor();if(factor<1||factor>8)factor=1;
+    struct cs_ui_scope scope={manager,root,modal,s2_touch_layout_epoch()};int width,height;void_input_screen_size(&width,&height);
+    const s2_ui_target_access access={manager,root,modal?modal:from,0xD8,factor,width,height,&scope,
+        cs_ui_current,cs_ui_eligible,cs_ui_pick,NULL};
+    return s2_ui_target_find(&access,x,y,side,exact);
+}
+static uint32_t cs_touch_child(uint32_t from,uint32_t manager,uint32_t root,uint32_t modal,int px,int py,int *sx,int *sy)
+{
+    double factor=s2_ui_factor();if(factor<1||factor>8)factor=1;
+    int x=(int)ceil(px*factor),y=(int)ceil(py*factor);
+    uint32_t result=cs_ui_target_shared(from,manager,root,modal,&x,&y,0,1);
+    if(result){*sx=x;*sy=y;}return result;
+}
+
+/* In a Castaway lot Escape leaves the drawer open; the button of the current mode closes it and keeps
+ * the mode. The ids are those of the lot HUD (UI script A99D8A11/4905F85B). On the map the context has
+ * no lot mode, and Escape closes the drawer there. */
+static int cs_drawer_exit(uint32_t manager, uint32_t root, uint32_t modal, int *x, int *y)
+{
+    unsigned context = !modal && s2_cs_controls_context ? s2_cs_controls_context(manager, root) : 0;
+    uint32_t id = !(context & S2_TOUCH_OPTIONS) ? 0 : context & S2_TOUCH_BUY ? 0x67D97B2Au :
+        context & S2_TOUCH_BUILD ? 0x77D97B28u : context & S2_TOUCH_LIVE ? 0x37D97B25u : 0;
+    unsigned budget = 2048;
+    uint32_t button = id ? touch_visible_window(manager, root, 0xD8, id, 0, &budget) : 0;
+    if (!button || !cs_owned_window(button, manager) || !cs_walk_button(button) || !(MEM32(button + 0xD8) & 2)) return 0;
+    int width, height, bx, by;
     double factor = s2_ui_factor();
-    if (factor < 1.0 || factor > 8.0) factor = 1.0;
-    uint32_t best = 0;
-    int best_area = 0x7fffffff;
-    int bl = 0, bt = 0, br = 0, bb = 0;
-    while (count && ++guard <= 1024) {
-        uint32_t window = stack[--count];
-        /* Hidden menu/CAS parents retain visible children and stale rectangles.
-         * They must never redirect a live queue/HUD tap. */
-        if (!void_vm_readable(window, 0xDC) || !(MEM32(window + 0xD8) & 1u)) continue;
-        if (!cs_owned_window(window, manager) || MEM32(window) == CS_SCENE_VT) {
-            cs_push_children(window, stack, &count, 128);
-            continue;
-        }
-        int left, top, right, bottom;
-        /* CAS check/X sit under vt=011B3540, which is visible but not
-         * winflag_enabled, so cs_button_hit rejects them. A real button
-         * table with a small rect is still the click. */
-        int glyph = cs_walk_button(window);
-        if (cs_screen_rect(window, &left, &top, &right, &bottom) &&
-            !cs_screen_covers_root(left, top, right, bottom, root) &&
-            glyph) {
-            int width = right - left, height = bottom - top, area = width * height;
-            int inside = px >= left && py >= top && px < right && py < bottom;
-            /* A panel that covers the finger and most of the root (CAS
-             * vt=011B3540, center 240,180 -> screen 720,540 at factor 3)
-             * must not beat the field or button the guest picker returned. */
-            int rw = (int)MEM32(root + 0x2C), rh = (int)MEM32(root + 0x30);
-            int huge = rw > 0 && rh > 0 && area * 5 > rw * rh;
-            if (inside && area > 0 && area < best_area && !huge) {
-                best = window; best_area = area; bl = left; bt = top; br = right; bb = bottom;
-            }
-        }
-        cs_push_children(window, stack, &count, 128);
-    }
-    uint32_t chosen = best;
-    int left = bl, top = bt, right = br, bottom = bb;
-    if (!chosen) return 0;
-    double cx = (left + right) * 0.5, cy = (top + bottom) * 0.5;
-    double fx = cx * factor, fy = cy * factor;
-    int tx = (int)fx, ty = (int)fy;
-    if ((double)tx < fx) ++tx;
-    if ((double)ty < fy) ++ty;
-    int sw, sh;
-    void_input_screen_size(&sw, &sh);
-    if (tx < 0) tx = 0;
-    if (ty < 0) ty = 0;
-    if (sw > 0 && tx >= sw) tx = sw - 1;
-    if (sh > 0 && ty >= sh) ty = sh - 1;
-    *sx = tx; *sy = ty;
-    return chosen;
+    void_input_screen_size(&width, &height);
+    s2_pie_center(button, factor, &bx, &by);
+    if (bx < 0 || by < 0 || bx >= width || by >= height ||
+        touch_guest_pick(root, (int)(bx / factor), (int)(by / factor), 0xC0, 1) != button) return 0;
+    *x = bx; *y = by;
+    return 1;
 }
 
 static void cs_touch_barrier(unsigned serial)
@@ -5469,6 +5332,19 @@ static void cs_touch_barrier(unsigned serial)
         pthread_mutex_unlock(&pick_lock);
         return;
     }
+    int exit_x, exit_y;
+    if (touch_drawer_query(pick_radius) && cs_drawer_exit(manager, root, modal, &exit_x, &exit_y)) {
+        void_regs_load(&saved);
+        pthread_mutex_lock(&pick_lock);
+        cs_touch.running = 0;
+        if (cs_touch.waiting && pick_serial == serial && pick_done != serial) {
+            int ready = epoch == s2_touch_layout_epoch() && cs_pick_ready(manager, root);
+            if (ready) { pick_x = exit_x; pick_y = exit_y; }
+            cs_finish_pick(serial, ready ? TOUCH_DRAWER_EXIT : 0);
+        }
+        pthread_mutex_unlock(&pick_lock);
+        return;
+    }
     /* This walk only locates a Buy catalog for the bounded diagnostic dump.
      * Tile classification already validates the committed mode and native ID. */
     uint32_t catalog_grid = log_tree ? cs_log_tree(root, manager, pick_x, pick_y, (int)args[0], (int)args[1], 1) : 0;
@@ -5532,12 +5408,18 @@ static void cs_touch_barrier(unsigned serial)
         descended = child;
         playable = 0;
     } else child = 0;
+    if(!child&&pick_radius<0&&!cs_in_pie(hit,root)&&!cs_text_plate(hit)&&!s2_touch_cs_text_editable(hit)){
+        child_x=pick_x;child_y=pick_y;
+        uint32_t near=cs_ui_target_shared(root,manager,root,modal,&child_x,&child_y,-pick_radius,0);
+        if(near){child=hit=descended=near;playable=0;}
+    }
     /* The FIFO pick fence follows the catalog's queued button-up. Publish
      * its resulting held-object state before Java snapshots this lot tap;
      * waiting until the next render pump can misclassify it as an empty Hand
      * and buy immediately instead of opening the preview controls. */
     extern void cs_publish_tool(void) __attribute__((weak));
     if (playable && cs_publish_tool) cs_publish_tool();
+    if(s2_cs_scroll_offer)s2_cs_scroll_offer(hit,manager,root,modal,(int)args[0],(int)args[1]);
     void_regs_load(&saved);
 
     pthread_mutex_lock(&pick_lock);
@@ -5616,6 +5498,9 @@ static void cs_touch_barrier(unsigned serial)
             if (!scroll_hit && s2_cs_scroll_near)
                 scroll_hit = s2_cs_scroll_near(hit, manager, root, modal, (int)args[0], (int)args[1], NULL);
             if (scroll_hit) result |= 1 | 8;
+            /* Sliders and scroll bars follow the finger with the button held, as in Legacy. */
+            extern int s2_cs_bar_hit(uint32_t, uint32_t, uint32_t, uint32_t) __attribute__((weak));
+            if (s2_cs_bar_hit && s2_cs_bar_hit(hit, manager, root, modal)) result |= 1 | 4;
         }
         {
             uint32_t vt = hit && void_vm_readable(hit, 0x14) ? MEM32(hit) : 0;
@@ -5876,6 +5761,10 @@ void s2_touch_barrier(unsigned serial)
     }
     /* A second finger on the HUD's transparent container is a world finger for a pinch. */
     else if (!step && !radius && touch_pan_background(context, manager, root, hit, result)) result |= 8192;
+    if (!step && !pie && touch_drawer_query(radius)) {
+        uint32_t button = touch_drawer_exit(context, manager, root, &target_x, &target_y);
+        if (button) { hit = button; result = TOUCH_DRAWER_EXIT; }
+    }
 #ifdef VOID_ANDROID_APP
     if (radius < 0 && (context & S2_TOUCH_MODAL)) {
         static int modal_trace = -1;

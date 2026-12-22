@@ -139,6 +139,10 @@ def build_probe(functions, deep):
 
 
 def main():
+    if sys.argv[1:]==['--offline-return-contract']:
+        from share_return_contract import run
+        run()
+        return
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("start")
     parser.add_argument("end")
@@ -146,7 +150,7 @@ def main():
     parser.add_argument("--deep", type=int, default=3)
     parser.add_argument("--only", default="")
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--serial", default="192.168.1.103:5555")
+    parser.add_argument("--serial", required=True, help="adb serial of the test device")
     args = parser.parse_args()
     img = Image()
     lo, hi = int(args.start, 16), int(args.end, 16)

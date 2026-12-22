@@ -3,7 +3,7 @@
   <string name="rotate">Draaien</string>
   <string name="place">Plaatsen</string>
   <string name="cancel">Annuleren</string>
-  <string name="loading">The Sims 2 laden…</string>
+  <string name="loading">%1$s laden…</string>
   <string name="scale_busy">Het spel is bezig. De schaal is niet gewijzigd; kies deze opnieuw.</string>
   <string name="interface_settings">Instellingen van de Android-versie</string>
   <string name="close">Sluiten</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">Dit bestand is geen geldige Sims2Pack.</string>
   <string name="s2pack_no_siblings">Geen andere Sims2Pack-bestanden gevonden.</string>
   <string name="s2pack_no_selected">Geen pakketten geselecteerd.</string>
+  <string name="verbose_logging">Gedetailleerd spellogboek (herstart vereist)</string>
+  <string name="single_core">Eén CPU-kern gebruiken (herstart vereist)</string>
+    <string name="camera_sensitivity">Gevoeligheid aanraakcamera: %1$d%%</string>
+    <string name="camera_inertia">Traagheid aanraakcamera: %1$d%%</string>
+    <string name="camera_inertia_summary">De camera beweegt kort verder nadat je je vingers optilt. Bij 0%% stopt hij direct.</string>
 </resources>

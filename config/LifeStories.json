@@ -1,0 +1,14 @@
+{
+  "name": "SimsLS",
+  "prefix": "lifestories",
+  "file": "original/SimsLS.exe",
+  "source": "TSBin/SimsLS.exe",
+  "sha256": "279ec7aff8858ae1eccb637bff9f757f2a0de4021c7262d09f81647f348e56f5",
+  "base": "0x00400000",
+  "entry": "0x00C225AA",
+  "ida_catalog": "research/ida/SimsLS.ida.json",
+  "ida_switches": "research/ida/SimsLS.switches.json",
+  "bound_function_tails": true,
+  "computed_ret": true,
+  "call_pop": []
+}

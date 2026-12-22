@@ -40,7 +40,7 @@ public final class Launch {
     /** The choices an earlier launcher of the game may hand over (adopt). */
     private static final Pattern ADOPTABLE = Pattern.compile("(part|option|intro|renderer)\\.[a-z0-9_.]+|last");
 
-    private final Activity activity;
+    private Activity activity;
     private final Spec spec;
     private final Spec.Distribution distribution;
     private boolean reached;
@@ -50,6 +50,28 @@ public final class Launch {
     /** The distribution this process attached, or null before {@link #attach}. SessionLog reads it
      *  when the activity intent has no launcher.distribution extra. */
     public static String currentEdition() { return monitoredEdition; }
+
+    /** A verified edition boundary and the single installation part which owns it. */
+    public static final class GameDataTarget {
+        public final String distribution, partId, relative;
+        public final File part, folder;
+        GameDataTarget(String distribution, String partId, File part, String relative, File folder) {
+            this.distribution = distribution; this.partId = partId; this.part = part;
+            this.relative = relative; this.folder = folder;
+        }
+    }
+
+    public static List<File> gameDataFolders(Context context) {
+        return Install.gameDataRoots(context, Spec.get(context));
+    }
+
+    public static List<GameDataTarget> gameDataFolders(Context context, List<File> candidates) {
+        return Install.verifiedGameData(context, Spec.get(context), candidates);
+    }
+
+    public static boolean markGameData(Context context, GameDataTarget target) {
+        return Install.revalidateGameData(context, Spec.get(context), target);
+    }
     /** SystemClock.elapsedRealtime of this process's first presented frame (firstFrame); 0: none yet. */
     private static volatile long presentedAt;
 
@@ -79,7 +101,7 @@ public final class Launch {
         Spec.Distribution d = id != null ? spec.distribution(id) : null;
         if (d == null) {
             for (Spec.Distribution each : spec.distributions)
-                if (each.activity.equals(activity.getClass().getName())) { d = each; break; }
+                if (each.activity.equals(activity.getClass().getName()) || taskActivity(each).equals(activity.getClass().getName())) { d = each; break; }
         }
         return d != null ? d : spec.distributions.get(0);
     }
@@ -135,8 +157,42 @@ public final class Launch {
         return chosen.isEmpty() ? null : chosen;
     }
 
-    /** The renderer the launcher chose for this start; null when started without the launcher. */
-    public String renderer() { return activity.getIntent().getStringExtra(EXTRA_RENDERER); }
+    /** A configured edition limit is visible both in the list and at an explicit activity handoff. */
+    public static String rendererProblem(Context context, String edition, String renderer) {
+        Spec spec = Spec.get(context); Spec.Distribution d = spec.distribution(edition);
+        return d == null ? null : Renderers.editionProblem(context, spec, d, renderer);
+    }
+
+    private boolean rendererResolved;
+    private String resolvedRenderer;
+    /** A launch freezes its renderer. Direct activity starts read the same global choice. */
+    public String renderer() {
+        if (rendererResolved) return resolvedRenderer;
+        rendererResolved = true;
+        String override = activity.getIntent().getStringExtra(EXTRA_RENDERER);
+        if (override != null || !spec.sharedEditionSettings) return resolvedRenderer = override;
+        String chosen = Renderers.explicitChoice(activity, spec, distribution, PortHooks.of(activity));
+        return resolvedRenderer = Renderers.effective(spec.defaultMode,
+            Renderers.evaluate(activity, spec, distribution, Gpu.get(activity), false, false, true),
+            chosen == null ? spec.defaultMode : chosen, chosen != null);
+    }
+
+    private List<String> availableLanguages;
+    private String gameLanguage(String requested) {
+        if (availableLanguages == null) availableLanguages = DbpfLanguages.available(activity, spec, distribution);
+        return EditionChoices.language(DbpfLanguages.resolveSystem(requested), availableLanguages);
+    }
+    /** Same data-fallback notice as the launcher, without changing shared language intent. */
+    public String gameLanguageNotice() {
+        for(Spec.Option option:spec.options(distribution.id))if(EditionChoices.LANGUAGE.equals(EditionChoices.optionKey(option))){
+            String requested=DbpfLanguages.resolveSystem(option(activity,option)),used=gameLanguage(requested);
+            if(availableLanguages.isEmpty())return Texts.t(activity,Texts.GAME_LANGUAGE_UNCHECKED);
+            if(requested.equals(used))return null;
+            int a=option.choices.indexOf(requested),b=option.choices.indexOf(used);
+            return Texts.fmt(activity,Texts.GAME_LANGUAGE_FALLBACK,Texts.of(activity,distribution.title),
+                a<0?requested:Texts.of(activity,option.choiceTitles.get(a)),b<0?used:Texts.of(activity,option.choiceTitles.get(b)));
+        }return null;
+    }
 
     public boolean mightNeedTextureConversion() {
         Spec.Mode mode = spec.mode(renderer() != null ? renderer() : spec.defaultMode);
@@ -149,6 +205,15 @@ public final class Launch {
         if (!(context instanceof Activity) || !qaBuild(context)) return false;
         Intent intent = ((Activity)context).getIntent();
         return intent != null && intent.getBooleanExtra("qa_no_bc", false);
+    }
+
+    /** Optional intent-only QA profile for every edition; never persisted, so a QA start from the
+     *  launcher cannot write the player's own saves. */
+    public static void forwardQaProfile(Context context, Intent target) {
+        if (!(context instanceof Activity) || !qaBuild(context)) return;
+        Intent source = ((Activity)context).getIntent();
+        String requested = source == null ? null : source.getStringExtra("userdata");
+        if (requested != null && requested.matches("userdata-qa-[A-Za-z0-9_-]{1,64}")) target.putExtra("userdata", requested);
     }
 
     private static boolean qaBuild(Context context) {
@@ -185,7 +250,11 @@ public final class Launch {
 
     /** An option of port.json as the player set it, else its default. */
     public String option(String key) {
-        return option(activity, key);
+        String value = option(activity, key);
+        Spec.Option option = spec.option(key);
+        if (option != null && EditionChoices.LANGUAGE.equals(EditionChoices.optionKey(option)))
+            return gameLanguage(value);
+        return value;
     }
 
     public static String option(Context context, String key) {
@@ -196,7 +265,7 @@ public final class Launch {
 
     static String option(Context context, Spec.Option option) {
         if (option.arm64Only && !android.os.Process.is64Bit()) return "0";
-        String saved = State.get(context, State.CHOICES, "option." + option.key, null);
+        String saved = State.get(context, State.CHOICES, EditionChoices.optionKey(option), null);
         if (saved != null) return saved;
         if (option.defaultMinRamGiB <= 0) return option.value;
         ActivityManager manager = (ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);
@@ -210,7 +279,7 @@ public final class Launch {
     }
 
     public boolean skipIntro() {
-        return "1".equals(State.get(activity, State.CHOICES, "intro." + distribution.id, distribution.introDefault ? "1" : "0"));
+        return "1".equals(State.get(activity, State.CHOICES, EditionChoices.introKey(spec, distribution), distribution.introDefault ? "1" : "0"));
     }
 
     private boolean archiveUnavailable;
@@ -221,6 +290,8 @@ public final class Launch {
         set("PORT_CRASH_JOURNAL", crashFile(State.folder(activity), distribution.id).getAbsolutePath());
         /* native/replacements/renderer_failure.h writes the failed renderer's record here (RendererFailure). */
         set("PORT_RENDERER_FAILURE", RendererFailure.file(State.folder(activity), distribution.id).getAbsolutePath());
+        set("PORT_NATIVE_LIBRARY_DIR", activity.getApplicationInfo().nativeLibraryDir);
+        set("PORT_CACHE_DIR", activity.getCacheDir().getAbsolutePath());
         set("PORT_DISTRIBUTION", distribution.id);
         set("PORT_VERSION_NAME", Updates.installedName(activity));
         set("PORT_VERSION_CODE", Long.toString(Updates.installedCode(activity)));
@@ -275,6 +346,216 @@ public final class Launch {
             Os.setenv(name, value != null ? value : "", true);
         } catch (ErrnoException e) {
             android.util.Log.w("Launcher", "setenv " + name + ": " + e);
+        }
+    }
+
+    private List<Integer> storiesDescriptors;
+    private String storiesEpoch;
+    private Map<String, String> storiesParts;
+    private boolean storiesReleased;
+    private java.io.RandomAccessFile storiesOwnerFile;
+    private java.nio.channels.FileLock storiesOwnerLock;
+    private static volatile Launch storiesLive;
+
+    /** Stories only: called on the request worker, opening each mounted archive exactly once. */
+    public static Launch attachStories(Activity activity) {
+        Spec spec = Spec.get(activity);
+        migrate(activity, PortHooks.of(activity));
+        Spec.Distribution d = distributionOf(activity, spec);
+        if (!Install.stories(d.id)) throw new IllegalArgumentException("Not a Stories edition");
+        Launch launch = new Launch(activity, spec, d);
+        monitor(activity.getApplicationContext(), d, launch.renderer());
+        launch.storiesDescriptors = new ArrayList<>();
+        launch.storiesParts = new java.util.HashMap<>();
+        launch.storiesEpoch = State.get(activity, "stories-pending", "epoch", "");
+        try { launch.storiesEnvironment(); return launch; }
+        catch (RuntimeException | Error error) { launch.releaseStories(); throw error; }
+    }
+
+    private int keepStoriesDescriptor(int descriptor) { storiesDescriptors.add(descriptor); return descriptor; }
+    public void transferStories(Activity owner) { activity = owner; }
+    public static String storiesRequestEpoch(Context context) { return State.get(context, "stories-pending", "epoch", ""); }
+    public void bindStoriesRequest(String epoch) { storiesEpoch = epoch; }
+
+    /** The kernel releases this lock on process death; a cached entry process never holds it. */
+    public synchronized void claimStoriesOwner() throws java.io.IOException {
+        // Use the existing choices lock, matching launcher switch/import invalidation.
+        synchronized (State.class) {
+            try (java.io.RandomAccessFile choices = new java.io.RandomAccessFile(new File(State.folder(activity), State.CHOICES + ".lock"), "rw");
+                 java.nio.channels.FileLock guard = choices.getChannel().lock()) {
+                String problem = storiesProblem(State.read(activity, "stories-pending"));
+                if (problem != null) throw new java.io.IOException(problem);
+                synchronized (Launch.class) {
+                    try (java.io.RandomAccessFile probe = new java.io.RandomAccessFile(new File(State.folder(activity), "stories-" + distribution.id + ".probe"), "rw");
+                         java.nio.channels.FileLock serial = probe.getChannel().lock()) {
+                        storiesOwnerFile = new java.io.RandomAccessFile(new File(State.folder(activity), "stories-" + distribution.id + ".owner"), "rw");
+                        for (int attempt = 0; attempt < 20; ++attempt) {
+                            try { storiesOwnerLock = storiesOwnerFile.getChannel().tryLock(); }
+                            catch (java.nio.channels.OverlappingFileLockException transientProbe) { storiesOwnerLock = null; }
+                            if (storiesOwnerLock != null) { storiesLive = this; return; }
+                            try { Thread.sleep(10); }
+                            catch (InterruptedException stopped) { Thread.currentThread().interrupt(); throw new java.io.IOException("Stories claim cancelled", stopped); }
+                        }
+                        throw new java.io.IOException("Stories already has a live native owner");
+                    }
+                }
+            } catch (java.io.IOException error) { releaseStories(); throw error; }
+        }
+    }
+
+    public static boolean storiesOwnerAlive(Context context, String edition) {
+        synchronized (Launch.class) {
+            Launch local = storiesLive;
+            if (local != null && edition.equals(local.distribution.id) && local.storiesOwnerLock != null && local.storiesOwnerLock.isValid()) return true;
+            File path = new File(State.folder(context), "stories-" + edition + ".owner");
+            if (!path.isFile()) return false;
+            // Probes serialize across launcher/process threads and never masquerade as an owner.
+            try (java.io.RandomAccessFile probe = new java.io.RandomAccessFile(new File(State.folder(context), "stories-" + edition + ".probe"), "rw");
+                 java.nio.channels.FileLock serial = probe.getChannel().lock();
+                 java.io.RandomAccessFile file = new java.io.RandomAccessFile(path, "rw")) {
+                try (java.nio.channels.FileLock lock = file.getChannel().tryLock()) { return lock == null; }
+                catch (java.nio.channels.OverlappingFileLockException liveHere) { return true; }
+            } catch (java.io.IOException | RuntimeException unavailable) { return false; }
+        }
+    }
+
+    /** Refusal/cancel/exit release the mounted ZIP and the live-owner capability exactly once. */
+    public synchronized void releaseStories() {
+        storiesReleased = true;
+        if (storiesLive == this) storiesLive = null;
+        if (storiesOwnerLock != null) try { storiesOwnerLock.close(); } catch (java.io.IOException ignored) { }
+        storiesOwnerLock = null;
+        if (storiesOwnerFile != null) try { storiesOwnerFile.close(); } catch (java.io.IOException ignored) { }
+        storiesOwnerFile = null;
+        if (storiesDescriptors == null) return;
+        for (int descriptor : storiesDescriptors) {
+            try { android.os.ParcelFileDescriptor.adoptFd(descriptor).close(); } catch (java.io.IOException ignored) { }
+        }
+        storiesDescriptors.clear();
+    }
+
+    static boolean storiesAvailable(Context context) {
+        Spec spec = Spec.get(context);
+        return spec.distribution("petstories") != null || spec.distribution("lifestories") != null;
+    }
+
+    /** Existing choice-file lock serializes invalidation with the final native claim. */
+    static boolean invalidateStoriesPreparations(Context context, String starting, boolean mutating) {
+        if (!storiesAvailable(context)) return true;
+        synchronized (State.class) {
+            try (java.io.RandomAccessFile choices = new java.io.RandomAccessFile(new File(State.folder(context), State.CHOICES + ".lock"), "rw");
+                 java.nio.channels.FileLock guard = choices.getChannel().lock()) {
+                if ("1".equals(State.get(context, "stories-pending", "workPending", ""))) return false;
+                for (String id : new String[]{"petstories", "lifestories"}) if (storiesOwnerAlive(context, id)) return false;
+                if (!State.put(context, "stories-pending", "epoch", java.util.UUID.randomUUID().toString())) return false;
+                if (mutating && !State.put(context, "stories-pending", "workPending", "1")) return false;
+                return starting == null || State.put(context, "stories-pending", "starting", starting + "\t" + System.currentTimeMillis());
+            } catch (java.io.IOException error) { return false; }
+        }
+    }
+
+    static void finishStoriesWork(Context context) {
+        if (!storiesAvailable(context) || !"1".equals(State.get(context, "stories-pending", "workPending", ""))) return;
+        synchronized (State.class) {
+            try (java.io.RandomAccessFile choices = new java.io.RandomAccessFile(new File(State.folder(context), State.CHOICES + ".lock"), "rw");
+                 java.nio.channels.FileLock guard = choices.getChannel().lock()) {
+                if (Work.busy()) return;
+                if (State.put(context, "stories-pending", "epoch", java.util.UUID.randomUUID().toString()))
+                    State.put(context, "stories-pending", "workPending", null);
+            } catch (java.io.IOException error) { Work.warn("Stories pending work needs retry", error); }
+        }
+    }
+
+    private String storiesPartIdentity(Spec.Part part) throws java.io.IOException {
+        String mount = Install.mount(activity, distribution, part);
+        String identity = Install.folder(activity, spec, distribution, part).getCanonicalPath() + "\n" + mount;
+        if (mount.isEmpty()) return identity;
+        File index = Install.archiveIndex(activity, distribution, part);
+        java.nio.file.attribute.BasicFileAttributes info = java.nio.file.Files.readAttributes(index.toPath(),
+                java.nio.file.attribute.BasicFileAttributes.class, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if (!info.isRegularFile()) throw new java.io.IOException("Mounted Stories index is unavailable");
+        return identity + "\n" + index.getCanonicalPath() + ":" + info.fileKey() + ":" + info.size() + ":" + info.lastModifiedTime();
+    }
+
+    private String storiesProblem(Properties choices) {
+        if (storiesReleased || !storiesEpoch.equals(choices.getProperty("epoch", ""))) return "Stories request was invalidated; launch again.";
+        if ("1".equals(choices.getProperty("workPending"))) return "Finish the launcher file operation before starting Stories.";
+        String[] starting = choices.getProperty("starting", "").split("\t", -1);
+        if (starting.length == 2 && !distribution.id.equals(starting[0])) try {
+            long age = System.currentTimeMillis() - Long.parseLong(starting[1]);
+            if (age >= 0 && age < 5000) return "Another game is starting.";
+        } catch (NumberFormatException ignored) { }
+        for (Spec.Distribution other : spec.distributions) {
+            if (other.id.equals(distribution.id)) continue;
+            boolean live = "petstories".equals(other.id) || "lifestories".equals(other.id)
+                    ? storiesOwnerAlive(activity, other.id) : processRunning(activity, other);
+            if (live) return "Another game is running.";
+        }
+        for (Spec.Part part : distribution.parts) try {
+            if (!storiesPartIdentity(part).equals(storiesParts.get(part.id))) return "Mounted Stories data changed; launch again.";
+            if (Install.mount(activity, distribution, part).isEmpty()
+                    && !Install.storiesReplacement(Install.folder(activity, spec, distribution, part), distribution.id)) return "Stories game data is incomplete.";
+        } catch (java.io.IOException error) { return "Mounted Stories data is unavailable."; }
+        return archiveProblem();
+    }
+
+    public String storiesHandoffProblem() { return storiesProblem(State.read(activity, "stories-pending")); }
+
+    private void storiesEnvironment() {
+        set("S2_QA_NO_BC", qaNoBc(activity) ? "1" : "0");
+        set("PORT_CRASH_JOURNAL", crashFile(State.folder(activity), distribution.id).getAbsolutePath());
+        /* native/replacements/renderer_failure.h writes the failed renderer's record here (RendererFailure). */
+        set("PORT_RENDERER_FAILURE", RendererFailure.file(State.folder(activity), distribution.id).getAbsolutePath());
+        set("PORT_NATIVE_LIBRARY_DIR", activity.getApplicationInfo().nativeLibraryDir);
+        set("PORT_CACHE_DIR", activity.getCacheDir().getAbsolutePath());
+        set("PORT_DISTRIBUTION", distribution.id);
+        set("PORT_VERSION_NAME", Updates.installedName(activity));
+        set("PORT_VERSION_CODE", Long.toString(Updates.installedCode(activity)));
+        set("PORT_LANGUAGE", Texts.language(activity));
+        String mode = renderer();
+        if (mode != null) set("PORT_RENDERER", mode);
+        if (distribution.intro) set("PORT_SKIP_INTRO", skipIntro() ? "1" : "0");
+        for (Spec.Part p : distribution.parts) {
+            try { storiesParts.put(p.id, storiesPartIdentity(p)); }
+            catch (java.io.IOException error) { archiveUnavailable = true; continue; }
+            File folder = Install.folder(activity, spec, distribution, p);
+            set("PORT_PART_" + p.id.toUpperCase(Locale.ROOT), folder.getAbsolutePath());
+            String mount = Install.mount(activity, distribution, p);
+            String id = p.id.toUpperCase(Locale.ROOT);
+            set("PORT_MOUNT_" + id, "");
+            set("PORT_MOUNT_FD_" + id, "");
+            if (!mount.isEmpty()) {
+                /* The archive's descriptor, opened here and left open for the process: the game's file
+                   layer (native/zipmount.c) reads it in place, whatever provider the archive came from. */
+                File index = Install.archiveIndex(activity, distribution, p);
+                try (android.os.ParcelFileDescriptor fd = Install.openArchive(activity, mount)) {
+                    if (!index.isFile() || !Storage.seekable(fd)) {
+                        archiveUnavailable = true;
+                        continue;
+                    }
+                    set("PORT_MOUNT_" + id, index.getAbsolutePath());
+                    set("PORT_MOUNT_FD_" + id, Integer.toString(keepStoriesDescriptor(fd.detachFd())));
+                } catch (java.io.IOException | RuntimeException e) {
+                    archiveUnavailable = true;
+                    android.util.Log.w("Launcher", "archive " + mount + ": " + e);
+                }
+            }
+        }
+        for (Spec.Option o : spec.options(distribution.id))
+            set("PORT_OPTION_" + o.key.toUpperCase(Locale.ROOT), option(o.key));
+        if (spec.separateTextureCache) {
+            File game = folder(distribution.parts.get(0).id);
+            set("PORT_TEXTURE_CACHE_ROOT", Install.textureCacheRoot(activity, spec, distribution, game).getAbsolutePath());
+        }
+        /* Empty for the port's own Turnip driver: an earlier start's choice must not linger. */
+        File turnip = VulkanDriver.TURNIP.chosen(activity);
+        set("PORT_TURNIP_DRIVER", turnip != null ? turnip.getAbsolutePath() : "");
+        File panvk = VulkanDriver.PANVK.chosen(activity);
+        set("PORT_PANVK_DRIVER", panvk != null ? panvk.getAbsolutePath() : "");
+        Updates.Info update = Updates.available(activity);
+        if (update != null) {
+            set("PORT_UPDATE_VERSION", update.versionName);
+            set("PORT_UPDATE_PAGE", update.page);
         }
     }
 
@@ -406,10 +687,12 @@ public final class Launch {
     /** The launcher, from the game; play: start that distribution at once, as its Play button would
      *  (a game's own "switch game" menu), when it can start, else the launcher shows what it lacks. */
     public static void openLauncher(Activity activity, String distribution, boolean play) {
-        activity.startActivity(new Intent(activity, LauncherActivity.class)
+        Intent launcher = new Intent(activity, LauncherActivity.class)
             .putExtra(LauncherActivity.EXTRA_SHOW, true).putExtra(EXTRA_DISTRIBUTION, distribution)
             .putExtra(EXTRA_PLAY, play).putExtra("qa_no_bc", qaNoBc(activity))
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        forwardQaProfile(activity, launcher);
+        activity.startActivity(launcher);
     }
 
     /** The distributions this build can start now, their files in place, in port.json's order: what a
@@ -452,6 +735,9 @@ public final class Launch {
         } catch (RuntimeException e) {
             android.util.Log.w("Launcher", "hooks migrate: " + e, e);
         }
+        if (Spec.get(context).sharedEditionSettings && !State.update(context, State.CHOICES,
+                values -> EditionChoices.migrate(values, Spec.get(context)))) return;
+        if (!LegacyIntro.migrate(context, Spec.get(context))) return;
         migrated = true;
     }
 
@@ -540,7 +826,7 @@ public final class Launch {
         Intent intent = new Intent().setClassName(launcher.getPackageName(), d.activity)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(EXTRA_DISTRIBUTION, d.id);
         if (renderer != null && !renderer.isEmpty()) intent.putExtra(EXTRA_RENDERER, renderer);
-        if (d.intro) intent.putExtra(EXTRA_SKIP_INTRO, "1".equals(State.get(launcher, State.CHOICES, "intro." + d.id, d.introDefault ? "1" : "0")));
+        if (d.intro) intent.putExtra(EXTRA_SKIP_INTRO, "1".equals(State.get(launcher, State.CHOICES, EditionChoices.introKey(Spec.get(launcher), d), d.introDefault ? "1" : "0")));
         if (qaNoBc(launcher)) intent.putExtra("qa_no_bc", true);
         hooks.prepare(launcher, d.id, intent);
         launcher.startActivity(intent);
@@ -550,6 +836,7 @@ public final class Launch {
     static boolean processRunning(Context context, Spec.Distribution d) {
         ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
         String process = process(context, d);
+        if (("petstories".equals(d.id) || "lifestories".equals(d.id)) && !storiesOwnerAlive(context, d.id)) return false;
         return manager != null && process != null && alive(manager, process);
     }
 
@@ -563,13 +850,17 @@ public final class Launch {
             && activity.equals(component.getClassName());
     }
 
+    static String taskActivity(Spec.Distribution d) {
+        return d.nativeActivity == null || d.nativeActivity.isEmpty() ? d.activity : d.nativeActivity;
+    }
+
     /** Whether a live game still has an activity; an empty recent task must not restart it. */
     static boolean running(Context context, Spec.Distribution d) {
         if (!processRunning(context, d)) return false;
         ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
         try {
             for (ActivityManager.AppTask task : manager.getAppTasks())
-                if (gameTask(context, task.getTaskInfo(), d.activity)) return true;
+                if (gameTask(context, task.getTaskInfo(), taskActivity(d))) return true;
         } catch (RuntimeException e) {
             android.util.Log.w("Launcher", "tasks: " + e);
         }
@@ -611,6 +902,6 @@ public final class Launch {
     }
 
     static boolean resume(Activity launcher, Spec.Distribution d) {
-        return processRunning(launcher, d) && moveGameTaskToFront(launcher, d.activity, -1);
+        return processRunning(launcher, d) && moveGameTaskToFront(launcher, taskActivity(d), -1);
     }
 }

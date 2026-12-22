@@ -33,14 +33,15 @@ final class Spec {
     }
 
     static final class Distribution {
-        String id, version, activity;
-        Object title;
+        String id, version, activity, nativeActivity;
+        Object title, gameFilesHint;
         JSONObject theme;
         List<Part> parts = new ArrayList<>();
         List<String> renderers = new ArrayList<>();
         List<String> textureFormats;
         List<String> originalTextureRenderers = new ArrayList<>();
         boolean intro, introDefault;
+        String languageResource = "";
 
         boolean readsCache(Mode mode) { return mode.readsCache() && !originalTextureRenderers.contains(mode.id); }
 
@@ -97,7 +98,7 @@ final class Spec {
     }
 
     static final class Option {
-        String key, type, value, extra, presentFolder;
+        String key, type, value, extra, presentFolder, storageKey;
         Object groupTitle, groupHint;
         int defaultMinRamGiB;
         boolean arm64Only, rendererSetting, launcherOnly;
@@ -123,13 +124,14 @@ final class Spec {
 
     final JSONObject json;
     final String label, logTag, storage, github, hooks, textureBackend, gogInstaller, downloadArchivePrefix;
+    final Map<String, String> downloadArchivePrefixes = new LinkedHashMap<>();
     final boolean separateTextureCache, performanceHud, textureSection;
     /** port.json textures.conversionRequired: a renderer that lacks an original format starts only after the
      *  conversion (no "Not now"; owner's decision of 24 November 2026 for Prey, as Frostpunk's own launcher). */
     final boolean conversionRequired;
     final List<String> textureFormats = new ArrayList<>(), etc2Formats = new ArrayList<>(), astcFormats = new ArrayList<>();
     final Object title, subtitle, gameFilesHint, optionsHint, textureHint;
-    final boolean allFilesAccess, localNetwork, updates, autoLaunch, hyperosNotice;
+    final boolean allFilesAccess, localNetwork, updates, autoLaunch, hyperosNotice, sharedEditionSettings;
     final List<String> languages = new ArrayList<>();
     final List<Distribution> distributions = new ArrayList<>();
     final List<Mode> modes = new ArrayList<>();
@@ -143,6 +145,12 @@ final class Spec {
     final List<Category> categories = new ArrayList<>();
     final List<License> licenses = new ArrayList<>();
     final JSONObject theme, build;
+
+    boolean hasDownloadArchivePrefixes() { return !downloadArchivePrefix.isEmpty() || !downloadArchivePrefixes.isEmpty(); }
+
+    String downloadArchivePrefix(String edition) {
+        return downloadArchivePrefixes.isEmpty() ? downloadArchivePrefix : downloadArchivePrefixes.getOrDefault(edition, "");
+    }
 
     private static Spec loaded;
 
@@ -170,10 +178,19 @@ final class Spec {
         logTag = app.optString("logTag", "Launcher");
         storage = app.optString("storage", "");
         downloadArchivePrefix = app.optString("downloadArchivePrefix", "");
+        JSONObject prefixes = app.optJSONObject("downloadArchivePrefixes");
+        if (prefixes != null) {
+            Iterator<String> keys = prefixes.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                downloadArchivePrefixes.put(key, prefixes.getString(key));
+            }
+        }
         github = app.optString("github", "").trim();
         hooks = app.optString("hooks", "");
         performanceHud = app.optBoolean("performanceHud", false);
         gogInstaller = app.optString("gogInstaller", "");
+        sharedEditionSettings = app.optBoolean("sharedEditionSettings", false);
         allFilesAccess = app.optBoolean("allFilesAccess", true);
         localNetwork = app.optBoolean("localNetwork", false);
         updates = app.optBoolean("updates", true) && !github.isEmpty();
@@ -238,6 +255,8 @@ final class Spec {
             dist.title = d.opt("title") != null ? d.opt("title") : label;
             dist.version = d.optString("version", "");
             dist.activity = d.getString("activity");
+            dist.nativeActivity = d.optString("nativeActivity", dist.activity);
+            dist.gameFilesHint = d.opt("gameFilesHint");
             if (d.has("textureFormats")) {
                 dist.textureFormats = new ArrayList<>();
                 strings(d.getJSONArray("textureFormats"), dist.textureFormats);
@@ -245,6 +264,7 @@ final class Spec {
             dist.theme = d.optJSONObject("theme");
             JSONObject intro = d.optJSONObject("intro");
             dist.intro = intro != null;
+            dist.languageResource = d.optString("languageResource", "");
             dist.introDefault = intro != null && intro.optBoolean("default", true);
             strings(d.optJSONArray("renderers"), dist.renderers);
             strings(d.optJSONArray("originalTextureRenderers"), dist.originalTextureRenderers);
@@ -293,6 +313,7 @@ final class Spec {
             JSONObject o = opts.getJSONObject(i);
             Option option = new Option();
             option.key = o.getString("key");
+            option.storageKey = o.optString("sharedKey", option.key);
             option.type = o.optString("type", "bool");
             option.value = String.valueOf(o.opt("default") != null ? o.opt("default") : "");
             option.defaultMinRamGiB = o.optInt("defaultMinRamGiB", 0);

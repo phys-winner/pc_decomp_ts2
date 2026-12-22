@@ -51,6 +51,10 @@ void void_input_mouse_move(int dx, int dy);
 void void_input_mouse_warp(int x, int y);   /* cursor only: no DirectInput motion */
 void void_input_mouse_button(int button, int down);
 void void_input_mouse_wheel(int delta);
+/* Value stamp: event sequence plus cursor. The owner may commit one whole
+ * original point only while the producer snapshot still matches. */
+uint64_t void_input_generation(void);
+int void_input_point_if_generation(int x,int y,int detents,uint64_t generation);
 
 /* DirectInput snapshots. */
 void void_input_keyboard_snapshot(uint8_t keys[256]);

@@ -22,6 +22,15 @@ final class GamepadLayer extends View implements InputManager.InputDeviceListene
     private int cameraDrag,cameraButton;
     private float dragX,dragY,zoomRest;
     private boolean ticking,enabled=true;
+    private final CafController cafController=new CafController(new CafController.Owner(){
+        public int context(){return GameInput.nativeTouchContext();}
+        public long epoch(){return GameInput.nativeTouchLayoutEpoch();}
+        public long size(){return GameInput.nativeTouchGameSize();}
+        public int hit(float x,float y){return GameInput.nativeTouchHitKind(x,y);}
+        public void move(float x,float y){GameInput.nativeMouseMove(x,y,false);}
+        public void button(boolean down){GameInput.nativeMouseButton(0,down);}
+        public void wheel(int delta){GameInput.nativeMouseWheel(delta);}
+    });
     private static final class Pad {float x,y,rx,ry,lt,rt;boolean left,right,tilt,slow,leftTrigger,rightTrigger;int hx,hy;long scrolled;}
     GamepadLayer(Context context,TouchLayer touch){super(context);this.touch=touch;setVisibility(GONE);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);}
     static float normalize(float value,float flat){
@@ -38,10 +47,10 @@ final class GamepadLayer extends View implements InputManager.InputDeviceListene
     private void start(){if(!enabled)return;setVisibility(VISIBLE);if(!ticking){ticking=true;lastTick=SystemClock.uptimeMillis();postDelayed(tick,16);}}
     void setEnabledInput(boolean value){enabled=value;if(!value)release();}
     void hidePointer(){setVisibility(GONE);}
-    void release(){endCamera(TouchLayer.CS_CANCEL);zoomRest=0;pads.clear();removeCallbacks(tick);ticking=false;setVisibility(GONE);}
+    void release(){cafController.cancel();endCamera(TouchLayer.CS_CANCEL);zoomRest=0;pads.clear();removeCallbacks(tick);ticking=false;setVisibility(GONE);}
     @Override public void onInputDeviceAdded(int id){}
     @Override public void onInputDeviceChanged(int id){onInputDeviceRemoved(id);}
-    @Override public void onInputDeviceRemoved(int id){pads.remove(id);endCamera(TouchLayer.CS_CANCEL);if(pads.isEmpty())release();}
+    @Override public void onInputDeviceRemoved(int id){pads.remove(id);cafController.cancel();endCamera(TouchLayer.CS_CANCEL);if(pads.isEmpty())release();}
     boolean key(KeyEvent event){
         if(!enabled||(!event.isFromSource(InputDevice.SOURCE_GAMEPAD)&&!event.isFromSource(InputDevice.SOURCE_JOYSTICK)&&!event.isFromSource(InputDevice.SOURCE_DPAD)))return false;
         if(event.getAction()!=KeyEvent.ACTION_DOWN&&event.getAction()!=KeyEvent.ACTION_UP)return false;
@@ -52,8 +61,8 @@ final class GamepadLayer extends View implements InputManager.InputDeviceListene
         case KeyEvent.KEYCODE_BUTTON_X:if(down)touch.controllerClick(x,y,true);break;
         case KeyEvent.KEYCODE_BUTTON_B:if(down)touch.back();break;
         case KeyEvent.KEYCODE_BUTTON_Y:if(down)touch.controllerKey(0x50);break;
-        case KeyEvent.KEYCODE_BUTTON_START:if(down)GameActivity.touchSettingsRequested();break;
-        case KeyEvent.KEYCODE_BUTTON_SELECT:if(down)GameActivity.touchNotice(GameActivity.text(R.string.gamepad_help));break;
+        case KeyEvent.KEYCODE_BUTTON_START:if(down)GameInput.touchSettingsRequested();break;
+        case KeyEvent.KEYCODE_BUTTON_SELECT:if(down)GameInput.touchNotice(GameInput.text(R.string.gamepad_help));break;
         case KeyEvent.KEYCODE_BUTTON_L1:case KeyEvent.KEYCODE_BUTTON_R1:
             if(down&&touch.canUseObjectPreview())touch.controllerRotate(event.getKeyCode()==KeyEvent.KEYCODE_BUTTON_L1?-1:1);
             else if(event.getKeyCode()==KeyEvent.KEYCODE_BUTTON_L1)p.left=down;else p.right=down;
@@ -71,15 +80,15 @@ final class GamepadLayer extends View implements InputManager.InputDeviceListene
         return true;
     }
     private void direction(Pad p,int dx,int dy){
-        int kind=GameActivity.nativeTouchHitKind(x,y);
+        int kind=GameInput.nativeTouchHitKind(x,y);
         if((kind&(32|64))!=0){scroll(p,-(dx+dy));return;}
         endCamera(TouchLayer.CS_UP);
         x=bound(x+.025f*dx);y=bound(y+.025f*dy);
-        GameActivity.nativeMouseMove(x,y,false);invalidate();
+        GameInput.nativeMouseMove(x,y,false);invalidate();
     }
     private static float bound(float v){return Math.max(.002f,Math.min(.998f,v));}
     private void endCamera(int phase){
-        if(cameraDrag!=0)GameActivity.nativeCsDragSample(cameraDrag,phase,0,0,0,0);
+        if(cameraDrag!=0)GameInput.nativeCsDragSample(cameraDrag,phase,0,0,0,0);
         cameraButton=cameraDrag=0;
     }
     private void csCamera(float dx,float dy,float yaw,float pitch,float zoom){
@@ -88,22 +97,22 @@ final class GamepadLayer extends View implements InputManager.InputDeviceListene
         if(button==0){
             zoomRest=Math.max(-8,Math.min(8,zoomRest+zoom*7));
             int steps=(int)zoomRest;
-            if(steps!=0&&(GameActivity.nativeTouchHitKind(x,y)&3)==2
-                    &&GameActivity.nativeCsPoint(x,y,steps,GameActivity.nativeTouchLayoutEpoch()))zoomRest-=steps;
+            if(steps!=0&&(GameInput.nativeTouchHitKind(x,y)&3)==2
+                    &&GameInput.nativeCsPoint(x,y,steps,GameInput.nativeTouchLayoutEpoch()))zoomRest-=steps;
             if(zoom==0)zoomRest=0;
             return;
         }
         if(cameraDrag==0){
-            if((GameActivity.nativeTouchHitKind(x,y)&3)!=2)return;
-            cameraDrag=GameActivity.nativeCsDragBegin(button,x,y,GameActivity.nativeTouchLayoutEpoch());
+            if((GameInput.nativeTouchHitKind(x,y)&3)!=2)return;
+            cameraDrag=GameInput.nativeCsDragBegin(button,x,y,GameInput.nativeTouchLayoutEpoch());
             if(cameraDrag==0)return;
             cameraButton=button;dragX=x;dragY=y;
         }
         if(button==2){
             dragX+=dx;dragY+=dy;
-            GameActivity.nativeCsDragSample(cameraDrag,TouchLayer.CS_MOVE,bound(dragX),bound(dragY),0,0);
+            GameInput.nativeCsDragSample(cameraDrag,TouchLayer.CS_MOVE,bound(dragX),bound(dragY),0,0);
             if(bound(dragX)!=dragX||bound(dragY)!=dragY)endCamera(TouchLayer.CS_UP);
-        }else GameActivity.nativeCsDragSample(cameraDrag,TouchLayer.CS_MOVE,x,y,yaw,pitch);
+        }else GameInput.nativeCsDragSample(cameraDrag,TouchLayer.CS_MOVE,x,y,yaw,pitch);
     }
     private void scroll(Pad p,int amount){long now=SystemClock.uptimeMillis();if(now-p.scrolled<150)return;p.scrolled=now;touch.controllerScroll(x,y,amount);}
     boolean motion(MotionEvent event){
@@ -121,24 +130,26 @@ final class GamepadLayer extends View implements InputManager.InputDeviceListene
     }
     private final Runnable tick=new Runnable(){public void run(){
         if(!enabled){release();return;}long now=SystemClock.uptimeMillis();float dt=Math.min(.05f,Math.max(0,(now-lastTick)/1000f));lastTick=now;
-        boolean moving=false,pointerMoved=false;
+        boolean moving=false,pointerMoved=false;boolean caf=(GameInput.nativeTouchContext()&TouchLayer.CAS)!=0;
         float dx=0,dy=0,yaw=0,pitch=0,wheel=0;
         for(Pad p:pads.values()){
             float speed=p.slow?.12f:.55f;
             x=Math.max(.002f,Math.min(.998f,x+p.x*speed*dt));y=Math.max(.002f,Math.min(.998f,y+p.y*speed*dt));
             float turn=((p.right?1:0)-(p.left?1:0))*.9f*dt,zoom=(Math.max(p.rt,p.rightTrigger?1:0)-Math.max(p.lt,p.leftTrigger?1:0))*1.2f*dt;
-            if(touch.castaway){
+            if(caf||touch.castaway){
                 if(p.tilt)pitch+=p.ry*dt;
                 else{dx-=p.rx*.45f*dt;dy-=p.ry*.45f*dt;}
                 yaw+=turn;wheel+=zoom;
-            }else if(p.rx!=0||p.ry!=0||turn!=0||zoom!=0)GameActivity.nativeTouchCamera(p.tilt?0:-p.rx*.45f*dt,p.tilt?0:-p.ry*.45f*dt,turn,zoom,p.tilt?p.ry*dt:0);
+            }else if(p.rx!=0||p.ry!=0||turn!=0||zoom!=0)GameInput.nativeTouchCamera(p.tilt?0:-p.rx*.45f*dt,p.tilt?0:-p.ry*.45f*dt,turn,zoom,p.tilt?p.ry*dt:0);
             pointerMoved|=p.x!=0||p.y!=0;
             moving|=p.x!=0||p.y!=0||p.rx!=0||p.ry!=0||p.left||p.right||p.lt!=0||p.rt!=0||p.leftTrigger||p.rightTrigger;
         }
-        if(touch.castaway){
-            csCamera(dx,dy,yaw,pitch,wheel);
-            if(pointerMoved&&cameraDrag==0&&wheel==0)GameActivity.nativeMouseMove(x,y,false);
-        }else if(moving)GameActivity.nativeMouseWarp(x,y);
+        if(caf){
+            endCamera(TouchLayer.CS_CANCEL);cafController.step(dx+yaw*.3f,wheel,x,y);
+        }else if(touch.castaway){
+            cafController.cancel();csCamera(dx,dy,yaw,pitch,wheel);
+            if(pointerMoved&&cameraDrag==0&&wheel==0)GameInput.nativeMouseMove(x,y,false);
+        }else{cafController.cancel();if(moving)GameInput.nativeMouseWarp(x,y);}
         invalidate();ticking=moving;if(moving)postDelayed(this,16);
     }};
     @Override protected void onDraw(Canvas canvas){

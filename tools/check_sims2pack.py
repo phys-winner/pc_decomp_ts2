@@ -48,6 +48,18 @@ public final class Sims2PackSelfTest {
     requireBytes(new File(docs, "SavedSims/character.package"), "DBPF character".getBytes("UTF-8"));
     if (!new File(relative.getPath()+".installed").isFile() || !new File(absolute.getPath()+".installed").isFile()) throw new AssertionError("sources not marked");
     if (!invalid.isFile() || new File(docs,"Downloads/invalid.package").exists()) throw new AssertionError("invalid DBPF accepted");
+    for(String[] edition:new String[][]{{"castaway","The Sims Castaway Stories"},{"petstories","The Sims Pet Stories"},{"lifestories","The Sims Life Stories"}}){
+      File target=new File(root,edition[0]+"-userdata-qa-content");target.mkdirs();
+      Sims2PackInstaller.installFile(new File(fixtures,"relative.pack"),target,new File(root,"stories.log"));
+      File folder=new File(target,"Documents/Electronic Arts/"+edition[1]);
+      requireBytes(new File(folder,"Downloads/object.package"),"DBPF object".getBytes("UTF-8"));
+      requireBytes(new File(folder,"SavedSims/sim.package"),"DBPF sim".getBytes("UTF-8"));
+      if(new File(target,"Documents/EA Games").exists())throw new AssertionError("cross-edition profile write");
+      Sims2PackInstaller.installFile(new File(fixtures,"stories-data.pack"),target,new File(root,"stories.log"));
+      requireBytes(new File(root,edition[0]+"/TSData/Res/fixture.package"),"DBPF fixture".getBytes("UTF-8"));
+      boolean refused=false;try{Sims2PackInstaller.installFile(new File(fixtures,"legacy-data.pack"),target,new File(root,"stories.log"));}catch(IOException expected){refused=true;}
+      if(!refused)throw new AssertionError("Legacy GameData was accepted for Stories");
+    }
     System.out.println("Sims2Pack synthetic real-header offsets, DBPF validation and routing passed");
     for (int i=2; i<args.length; i++) {
       File pack = new File(args[i]), realProfile = new File(root, "real-"+i); realProfile.mkdirs();
@@ -94,6 +106,8 @@ real_packs = sorted((ROOT / "build/gen56/w53/mods2").rglob("*.Sims2Pack"))
 with tempfile.TemporaryDirectory(prefix="sims2pack-test-") as temporary:
     temp = Path(temporary); fixtures = temp / "fixtures"; fixtures.mkdir()
     (fixtures / "relative.pack").write_bytes(make_pack([("lot.package","Lot",b"DBPF lot"),("family.package","Family",b"DBPF family"),("sim.package","Sim",b"DBPF sim"),("object.package","Object",b"DBPF object")], True))
+    (fixtures / "stories-data.pack").write_bytes(make_pack([("TSData/Res/fixture.package","GameData",b"DBPF fixture")],True))
+    (fixtures / "legacy-data.pack").write_bytes(make_pack([("Base/TSData/Res/fixture.package","GameData",b"DBPF fixture")],True))
     (fixtures / "absolute.pack").write_bytes(make_pack([("character.package","Character",b"DBPF character")], False))
     (fixtures / "invalid.pack").write_bytes(make_pack([("invalid.package","Object",b"not a DBPF package")], True))
     harness = temp / "Sims2PackSelfTest.java"; harness.write_text(HARNESS, encoding="utf-8")

@@ -18,6 +18,10 @@ void s2r_fit(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, int32_t *x, int
 int s2r_on(void);
 /* The device's context on the render thread (CreateDevice); 0 fails device creation. */
 int s2r_init(d3d_device *mirror);
+/* One startup path for every edition, before creating the game/render threads.
+ * Inputs are Launch's frozen renderer, app-local driver directory and private cache.
+ * Returns 0 without changing selection when invalid or a game/backend already runs. */
+int s2r_configure_startup(const char *renderer, const char *libraries, const char *cache);
 void s2r_set_mode(int backend);                 /* the launcher's choice (JNI), before the game starts */
 int s2r_selected_backend(void);
 

@@ -3,7 +3,7 @@
   <string name="rotate">Rotera</string>
   <string name="place">Placera</string>
   <string name="cancel">Avbryt</string>
-  <string name="loading">Laddar The Sims 2…</string>
+  <string name="loading">Laddar %1$s…</string>
   <string name="scale_busy">Spelet är upptaget. Skalan ändrades inte; välj den igen.</string>
   <string name="interface_settings">Portinställningar</string>
   <string name="close">Stäng</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">Den här filen är inte en giltig Sims2Pack.</string>
   <string name="s2pack_no_siblings">Hittade inga andra Sims2Pack-filer.</string>
   <string name="s2pack_no_selected">Inga paket har valts.</string>
+  <string name="verbose_logging">Detaljerad spellogg (kräver omstart)</string>
+  <string name="single_core">Använd en CPU-kärna (kräver omstart)</string>
+    <string name="camera_sensitivity">Pekkamerans känslighet: %1$d%%</string>
+    <string name="camera_inertia">Pekkamerans tröghet: %1$d%%</string>
+    <string name="camera_inertia_summary">Kameran fortsätter rörelsen en kort stund när fingrarna lyfts. Vid 0%% stannar den direkt.</string>
 </resources>

@@ -260,7 +260,7 @@ struct s2r_device {
     uint64_t upload_texture_calls;            /* writes, separately from their byte volume */
     uint64_t program_links, program_link_ns;  /* programs the backend compiled and linked (not from a cache) */
     uint64_t async_links, async_link_ns;      /* of them, by background linkers (totals, read at present) */
-    uint32_t frame_skipped;                   /* draws left out of this frame: their program was still linking */
+    uint32_t frame_skipped;                   /* draws rejected by the front end or backend */
     double present_ms;                /* the backend's last present call */
 };
 
@@ -279,6 +279,13 @@ void s2r_texture_generate_mips(d3d_texture *t);
  * 1 when it went up here, 0 leaves it to the decode (the texture's image may have been created again). */
 int s2r_texcache_upload(d3d_texture *t, uint32_t face, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     const uint8_t *data, uint32_t pitch);
+
+/* s2r_draw.c: rate-limited counters for rejected draws and diagnostic events.
+ * PORT_OPTION_RENDER_DIAG / debug.s2.drawdiag: 0 off, 1 skips (default), 2 events too.
+ * Skip counters always advance; logging prints the first four and at most once per 300 frames thereafter. */
+int s2r_draw_diag(void);
+void s2r_draw_skip(s2r_device *d, const char *reason);
+void s2r_draw_note(s2r_device *d, const char *reason);
 
 /* s2r_draw.c: the draw packet from the device state */
 void s2r_draw_primitive(s2r_device *d, uint32_t type, uint32_t start, uint32_t vertex_count, uint32_t prims, int indexed,
@@ -304,6 +311,7 @@ int s2r_ff_input_location(uint8_t usage, uint8_t usage_index);
 char *s2r_gles_program_text(const char *body, const char *defines);
 void s2r_shader_defines(char *out, size_t cap, int pixel, const uint8_t modes[16], int alpha_func, int fog, int fog_depth);
 extern int s2r_trace_frame;
+void s2r_trace_poll(s2r_device *d);
 
 /* s2r_ff.c: fixed function as the constants of shaders/ff.vert and ff.frag */
 void s2r_ff_key_build(s2r_device *d, const s2r_draw *draw, s2r_ff_key *key, int need_vs, int need_ps, uint32_t fog_coord);

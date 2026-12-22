@@ -3,6 +3,8 @@
 #include "host.h"
 #include "input.h"
 #include "sims2_settings.h"
+#include "stories_widgets.h"
+#include <stdatomic.h>
 
 #ifdef VOID_HAS_CASTAWAY
 enum { CS_MENU_ID = 0xCDA360CEu, CS_THUMB_BUTTON_VT = 0x011CB600u };
@@ -12,6 +14,85 @@ static struct {
     unsigned epoch, index;
     uint64_t physical, expires;
 } speed_feedback;
+static _Atomic uint64_t cs_scroll_token;
+static uint64_t cs_scroll_serial;
+static struct {
+    uint32_t manager,root,modal,depth,target,owner,release,path[32][7];
+    int x,y;
+    unsigned epoch,kind;
+    uint64_t size,expires;
+} cs_inertia;
+static int cs_inertia_current(void *unused)
+{
+    (void)unused;
+    int w,h;void_input_screen_size(&w,&h);
+    if(!atomic_load(&cs_scroll_token)||!cs_inertia.owner||void_monotonic_ns()>=cs_inertia.expires||
+       cs_inertia.epoch!=s2_touch_layout_epoch()||cs_inertia.size!=((uint64_t)(uint32_t)h<<32|(uint32_t)w)||
+       !void_vm_readable(cs_inertia.manager,0x180)||MEM32(cs_inertia.manager+0x40)!=cs_inertia.root||
+       MEM32(cs_inertia.manager+0x30)||MEM32(cs_inertia.manager+0x38)!=cs_inertia.modal||
+       MEM32(cs_inertia.manager+0x17C)!=cs_inertia.depth||(void_audio_pause_state()&1u))return 0;
+    uint32_t window=cs_inertia.owner;
+    for(unsigned n=0;n<32;++n){
+        uint32_t *saved=cs_inertia.path[n];
+        unsigned mask=window==cs_inertia.root?1u:0x200003u,required=window==cs_inertia.root?1u:3u;
+        if(!window||!void_vm_readable(window,0xDC)||MEM32(window+4)!=cs_inertia.manager||
+           (MEM32(window+0xD8)&mask)!=required||saved[0]!=window||saved[1]!=MEM32(window)||
+           saved[2]!=MEM32(window+0x58)||memcmp(saved+3,GPTR(window+0x24),16))return 0;
+        if(window==cs_inertia.root)return 1;
+        window=MEM32(window+0x58);
+    }
+    return 0;
+}
+void s2_cs_scroll_tick(void)
+{
+    if(!cs_inertia.owner||cs_inertia_current(0))return;
+    uint32_t owner=cs_inertia.owner,release=cs_inertia.release;
+    memset(&cs_inertia,0,sizeof cs_inertia);atomic_store(&cs_scroll_token,0);
+    s2_widgets_drop(owner,release);
+}
+uint64_t s2_cs_scroll_owner(void) { return atomic_load(&cs_scroll_token); }
+void s2_cs_scroll_cancel(void) { atomic_store(&cs_scroll_token,0); }
+void s2_cs_scroll_offer(uint32_t hit,uint32_t manager,uint32_t root,uint32_t modal,int x,int y)
+{
+    s2_cs_scroll_cancel();s2_cs_scroll_tick();
+    if(!void_vm_readable(manager,0x180)||MEM32(manager+0x30))return;
+    const s2_widget_binding *b=s2_widgets_binding();int kind=0;
+    uint32_t target=s2_widgets_target(b,hit,manager,root,modal,x,y,&kind);
+    if(kind<1||kind>3)return;
+    uint32_t owner=0,release=0;
+    if(!s2_widgets_hold(b,target,kind,&owner,&release))return;
+    cs_inertia.manager=manager;cs_inertia.root=root;cs_inertia.modal=modal;cs_inertia.depth=MEM32(manager+0x17C);
+    cs_inertia.target=target;cs_inertia.owner=owner;cs_inertia.release=release;cs_inertia.kind=(unsigned)kind;
+    cs_inertia.x=x;cs_inertia.y=y;
+    cs_inertia.epoch=s2_touch_layout_epoch();cs_inertia.expires=void_monotonic_ns()+UINT64_C(2000000000);
+    int w,h;void_input_screen_size(&w,&h);cs_inertia.size=(uint64_t)(uint32_t)h<<32|(uint32_t)w;
+    uint32_t window=owner;
+    for(unsigned n=0;window&&n<32;++n){
+        if(!void_vm_readable(window,0xDC))break;
+        uint32_t *saved=cs_inertia.path[n];saved[0]=window;saved[1]=MEM32(window);saved[2]=MEM32(window+0x58);
+        memcpy(saved+3,GPTR(window+0x24),16);if(window==root)break;window=saved[2];
+    }
+    if(!++cs_scroll_serial)++cs_scroll_serial;atomic_store(&cs_scroll_token,cs_scroll_serial);
+    s2_cs_scroll_tick();
+}
+int s2_touch_wheel_send(int x,int y,int amount);
+int s2_cs_menu_fling(uint32_t manager,uint32_t root,int amount,uint64_t nonce)
+{
+    if(!amount||amount<-8||amount>8||!nonce||nonce!=atomic_load(&cs_scroll_token)||manager!=cs_inertia.manager||root!=cs_inertia.root||!cs_inertia_current(0))return 0;
+    const s2_widget_binding *b=s2_widgets_binding();
+    int result=0;
+    if(cs_inertia.kind==1){
+        uint32_t xy[]={(uint32_t)cs_inertia.x,(uint32_t)cs_inertia.y};int kind=0;
+        uint32_t hit=void_call_guest_this(0x006CB8D4u,root,2,xy);
+        uint32_t target=s2_widgets_target(b,hit,manager,root,cs_inertia.modal,cs_inertia.x,cs_inertia.y,&kind);
+        if(kind==1&&target==cs_inertia.target&&cs_inertia_current(0))
+            result=s2_touch_wheel_send(cs_inertia.x,cs_inertia.y,amount)!=0;
+    }else if(cs_inertia.kind==2)result=s2_widgets_editor(b,cs_inertia.target,amount,cs_inertia_current,0);
+    else result=s2_widgets_catalog(b,cs_inertia.target,amount,cs_inertia_current,0);
+    if(result&&cs_inertia_current(0))cs_inertia.expires=void_monotonic_ns()+UINT64_C(2000000000);
+    else {s2_cs_scroll_cancel();s2_cs_scroll_tick();}
+    return result;
+}
 /* UI-only provenance: original mode commit00533473 records entry into
  * Options from a validated lot mode. Mode commits and the window manager
  * can run on different guest threads; the machine lock serializes this
@@ -241,6 +322,8 @@ static uint32_t cs_editor_vbar(uint32_t editor, uint32_t manager)
     return best;
 }
 
+int s2_cs_bar_hit(uint32_t hit, uint32_t manager, uint32_t root, uint32_t modal)
+{ return s2_widgets_bar(s2_widgets_binding(), hit, manager, root, modal); }
 int s2_cs_scroll_hit(uint32_t hit, uint32_t manager, uint32_t root, uint32_t modal)
 {
     if (!hit || hit == root || !manager || !root) return 0;
@@ -262,74 +345,10 @@ int s2_cs_scroll_hit(uint32_t hit, uint32_t manager, uint32_t root, uint32_t mod
  * count at +18C. Line starts are the dword vector at +118/+11C. The notify
  * handler (006E8206) is the only writer of +190: it stores the bar position
  * and calls vt+1A4. With no bar, do that store directly. */
-static int cs_editor_scroll_lines(uint32_t editor, int amount)
-{
-    if (!void_vm_readable(editor, 0x1F4)) {
-        void_log("[cs-scroll] probe editor=%08X bar=00000000 amount=%d reason=nolines", editor, amount);
-        return 0;
-    }
-    uint32_t begin = MEM32(editor + 0x118), end = MEM32(editor + 0x11C);
-    int total = 0;
-    if (end >= begin && ((end - begin) & 3u) == 0 && end - begin <= 0x100000u)
-        total = (int)((end - begin) >> 2);
-    int visible = (int32_t)MEM32(editor + 0x18C);
-    if (visible <= 0) {
-        int height = (int32_t)MEM32(editor + 0x30) - (int32_t)MEM32(editor + 0x28);
-        int line_h = (int32_t)MEM32(editor + 0x1F0);
-        visible = line_h > 0 && height > line_h ? height / line_h : 1;
-    }
-    int max = total > visible ? total - visible : 0;
-    int line0 = (int32_t)MEM32(editor + 0x190);
-    int next = line0 - amount;
-    if (next < 0) next = 0;
-    if (next > max) next = max;
-    uint32_t changed = 0;
-    if (next != line0) {
-        MEM32(editor + 0x190) = (uint32_t)next;
-        uint32_t vt = MEM32(editor);
-        uint32_t refresh = void_vm_readable(vt, 0x1A8) ? MEM32(vt + 0x1A4) : 0;
-        if (refresh >= 0x00401000u && refresh < 0x01195000u && void_dispatch_find(refresh))
-            void_call_guest_this(refresh, editor, 0, NULL);
-        changed = 4;
-    }
-    int line1 = (int32_t)MEM32(editor + 0x190);
-    void_log("[cs-scroll] editor=%08X bar=00000000 pos=%d->%d line=%d->%d min=0 max=%d amount=%d set=%u",
-        editor, line0, line1, line0, line1, max, amount, changed);
-    return line1 != line0;
-}
-
-/* Positive amount is a finger moving down: toward the start of the text. */
 static int cs_editor_scroll(uint32_t editor, uint32_t manager, int amount)
 {
     (void)manager;
-    uint32_t bar = 0;
-    uint32_t inner = cs_bar_inner(editor, &bar);
-    if (!inner || !amount || !void_dispatch_find(0x007058DAu) || !void_dispatch_find(0x00705900u))
-        return cs_editor_scroll_lines(editor, amount);
-    int min = (int32_t)MEM32(inner + 8), max = (int32_t)MEM32(inner + 0xC);
-    int before = (int)void_call_guest_this(0x007058DAu, inner, 0, NULL);
-    int line0 = void_vm_readable(editor, 0x194) ? (int32_t)MEM32(editor + 0x190) : before;
-    int next = before - amount;
-    if (next < min) next = min;
-    if (next > max) next = max;
-    uint32_t arg = (uint32_t)next;
-    uint32_t changed = next == before ? 0 : void_call_guest_this(0x00705900u, inner, 1, &arg);
-    int after = (int)void_call_guest_this(0x007058DAu, inner, 0, NULL);
-    int line1 = void_vm_readable(editor, 0x194) ? (int32_t)MEM32(editor + 0x190) : after;
-    /* SetPos's notify is what stores +190 and repaints. If that notify did not
-     * land, do the editor's own update (006E82A7): write the position, then vt+1A4. */
-    if (line1 == line0 && after != line0 && void_vm_readable(editor, 0x194) && void_vm_readable(editor, 4)) {
-        MEM32(editor + 0x190) = (uint32_t)after;
-        uint32_t vt = MEM32(editor);
-        uint32_t refresh = void_vm_readable(vt, 0x1A8) ? MEM32(vt + 0x1A4) : 0;
-        if (refresh >= 0x00401000u && refresh < 0x01195000u && void_dispatch_find(refresh))
-            void_call_guest_this(refresh, editor, 0, NULL);
-        line1 = (int32_t)MEM32(editor + 0x190);
-        changed |= 2u;
-    }
-    void_log("[cs-scroll] editor=%08X bar=%08X pos=%d->%d line=%d->%d min=%d max=%d amount=%d set=%u",
-        editor, bar, before, after, line0, line1, min, max, amount, changed);
-    return after != before || line1 != line0;
+    return s2_widgets_editor(s2_widgets_binding(),editor,amount,NULL,NULL);
 }
 
 static uint32_t cs_editor_under(uint32_t window, uint32_t manager, uint32_t root, uint32_t modal,
@@ -538,22 +557,7 @@ uint32_t s2_cs_catalog_scroll_hit(uint32_t hit, uint32_t manager, uint32_t root)
 
 static int cs_catalog_scroll(uint32_t inner, int amount)
 {
-    int second = MEM32(inner) == 0x011D15A8u;
-    uint32_t setter = second ? 0x00702DC9u : 0x00705900u;
-    if (!void_dispatch_find(setter)) return 0;
-    int min = (int32_t)MEM32(inner + 8), max = (int32_t)MEM32(inner + 12);
-    if (second) max -= (int32_t)MEM32(inner + 16);
-    if (min > max || min < 0 || max > 1000000) return 0;
-    /* 00702E4B and 007058DA both read this exact +4 value. */
-    int before = (int32_t)MEM32(inner + 4), next = before - amount;
-    if (next < min) next = min;
-    if (next > max) next = max;
-    uint32_t args[] = {(uint32_t)next, 1};
-    if (next != before) void_call_guest_this(setter, inner, second ? 2 : 1, args);
-    int after = (int32_t)MEM32(inner + 4);
-    void_log("[cs-scroll] catalog bar=%08X type=%d pos=%d->%d min=%d max=%d amount=%d",
-        inner - 0xE8, second ? 2 : 1, before, after, min, max, amount);
-    return 1;
+    return s2_widgets_catalog(s2_widgets_binding(),inner,amount,NULL,NULL);
 }
 
 /* The original clock and speed buttons belong to HUD 77D986A1. */

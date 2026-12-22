@@ -3,7 +3,7 @@
   <string name="rotate">Kierrä</string>
   <string name="place">Sijoita</string>
   <string name="cancel">Peruuta</string>
-  <string name="loading">Ladataan The Sims 2:ta…</string>
+  <string name="loading">Ladataan %1$s…</string>
   <string name="scale_busy">Peli on varattu. Skaalausta ei muutettu; valitse se uudelleen.</string>
   <string name="interface_settings">Android-version asetukset</string>
   <string name="close">Sulje</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">Tämä tiedosto ei ole kelvollinen Sims2Pack.</string>
   <string name="s2pack_no_siblings">Muita Sims2Pack-tiedostoja ei löytynyt.</string>
   <string name="s2pack_no_selected">Paketteja ei ole valittu.</string>
+  <string name="verbose_logging">Yksityiskohtainen peliloki (vaatii uudelleenkäynnistyksen)</string>
+  <string name="single_core">Käytä yhtä CPU-ydintä (vaatii uudelleenkäynnistyksen)</string>
+    <string name="camera_sensitivity">Kosketuskameran herkkyys: %1$d%%</string>
+    <string name="camera_inertia">Kosketuskameran hitaus: %1$d%%</string>
+    <string name="camera_inertia_summary">Kamera jatkaa liikettä hetken sormien nostamisen jälkeen. Arvolla 0%% se pysähtyy heti.</string>
 </resources>

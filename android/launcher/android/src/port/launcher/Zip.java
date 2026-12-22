@@ -30,9 +30,10 @@ final class Zip implements Closeable {
         final String name;   /* '/' between folders, a folder's ends with one */
         final int method, flags;
         final long crc, packedSize, size, header;
-        final long time;     /* last modification, ms since 1970; 0 unknown */
+        final long time;     /* last modification, ms since 1970 */
+        final boolean timeKnown; /* an extended field may explicitly contain epoch zero */
 
-        Entry(String name, int method, int flags, long crc, long packedSize, long size, long header, long time) {
+        Entry(String name, int method, int flags, long crc, long packedSize, long size, long header, long time, boolean timeKnown) {
             this.name = name;
             this.method = method;
             this.flags = flags;
@@ -41,6 +42,7 @@ final class Zip implements Closeable {
             this.size = size;
             this.header = header;
             this.time = time;
+            this.timeKnown = timeKnown;
         }
 
         boolean directory() { return name.endsWith("/"); }
@@ -60,7 +62,8 @@ final class Zip implements Closeable {
     @Override public void close() throws IOException { channel.close(); }
 
     private ByteBuffer read(long at, int n) throws IOException {
-        if (at < 0 || n < 0 || at + n > length) throw notZip();
+        if (at < 0 || n < 0) throw notZip();
+        if (at + n > length) throw new EOFException();
         ByteBuffer b = ByteBuffer.allocate(n).order(ByteOrder.LITTLE_ENDIAN);
         while (b.hasRemaining())
             if (channel.read(b, at + b.position()) < 0) throw new EOFException();
@@ -71,7 +74,7 @@ final class Zip implements Closeable {
     private static Failure notZip() { return new Failure(Failure.NOT_ZIP, null); }
 
     private List<Entry> directory() throws IOException {
-        if (length < 22) throw notZip();
+        if (length < 22) throw new EOFException();
         /* The end record with the longest comment, and the ZIP64 locator before it. */
         int tail = (int) Math.min(length, 22 + 0xFFFF + 20);
         long tailAt = length - tail;
@@ -110,6 +113,7 @@ final class Zip implements Closeable {
             if (p + 46 > d.limit() || d.getInt(p) != 0x02014b50) throw notZip();
             int flags = d.getShort(p + 8) & 0xFFFF, method = d.getShort(p + 10) & 0xFFFF;
             long time = dosTime(d.getShort(p + 14) & 0xFFFF, d.getShort(p + 12) & 0xFFFF);
+            boolean timeKnown = time != 0;
             long crc = d.getInt(p + 16) & 0xFFFFFFFFL;
             long packed = d.getInt(p + 20) & 0xFFFFFFFFL, full = d.getInt(p + 24) & 0xFFFFFFFFL;
             int nameLength = d.getShort(p + 28) & 0xFFFF, extraLength = d.getShort(p + 30) & 0xFFFF;
@@ -135,10 +139,14 @@ final class Zip implements Closeable {
                 } else if (id == 0x5455 && n >= 5 && (d.get(v) & 1) != 0) {
                     /* Extended timestamp: modification time in UTC seconds. */
                     time = (d.getInt(v + 1) & 0xFFFFFFFFL) * 1000;
+                    timeKnown = true;
                 } else if (id == 0x000A && n >= 32 && (d.getShort(v + 4) & 0xFFFF) == 1 && (d.getShort(v + 6) & 0xFFFF) >= 24) {
                     /* NTFS times (7-Zip, WinRAR): 100 ns since 1601. */
                     long ntfs = d.getLong(v + 8);
-                    if (ntfs > 116444736000000000L) time = (ntfs - 116444736000000000L) / 10000;
+                    if (ntfs > 0) {
+                        time = Math.floorDiv(ntfs - 116444736000000000L, 10000);
+                        timeKnown = true;
+                    }
                 } else if (id == 0x7075 && n > 5 && d.get(v) == 1) {
                     /* Info-ZIP's UTF-8 name, valid while it matches the name's CRC. */
                     CRC32 c = new CRC32();
@@ -155,7 +163,7 @@ final class Zip implements Closeable {
             if (startDisk != 0) throw new Failure(Failure.SPLIT, null);
             if (packed < 0 || full < 0 || header < 0) throw notZip();
             String name = unicode != null ? unicode : decode(raw, (flags & 0x800) != 0, d.get(p + 5) & 0xFF);
-            list.add(new Entry(name.replace('\\', '/'), method, flags, crc, packed, full, header + shift, time));
+            list.add(new Entry(name.replace('\\', '/'), method, flags, crc, packed, full, header + shift, time, timeKnown));
             p = next;
         }
         return Collections.unmodifiableList(list);
@@ -299,7 +307,7 @@ final class Zip implements Closeable {
                     int n = inflater.inflate(b, off, len);
                     if (n > 0) return n;
                     if (inflater.finished()) return -1;
-                    if (inflater.needsDictionary()) throw new IOException("a preset dictionary");
+                    if (inflater.needsDictionary()) throw new java.util.zip.ZipException("a preset dictionary");
                     if (!inflater.needsInput()) continue;
                     int r = in.read(buffer, 0, buffer.length);
                     if (r > 0) {
@@ -313,7 +321,7 @@ final class Zip implements Closeable {
                     }
                 }
             } catch (DataFormatException x) {
-                throw new IOException(x.getMessage());
+                throw new java.util.zip.ZipException(x.getMessage());
             }
         }
 

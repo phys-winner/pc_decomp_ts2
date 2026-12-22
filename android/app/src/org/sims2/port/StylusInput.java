@@ -59,12 +59,12 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
 
     /** Capture at arrival, even when an earlier click still owns the cursor. */
     private final class Origin {
-        final int context=GameActivity.nativeTouchContext(),width=touch.getWidth(),height=touch.getHeight();
-        final long token=GameActivity.nativeTouchToolToken(),size=GameActivity.nativeTouchGameSize(),epoch=GameActivity.nativeTouchLayoutEpoch();
+        final int context=GameInput.nativeTouchContext(),width=touch.getWidth(),height=touch.getHeight();
+        final long token=GameInput.nativeTouchToolToken(),size=GameInput.nativeTouchGameSize(),epoch=GameInput.nativeTouchLayoutEpoch();
         boolean stable(){
             return touch.acceptsStylus()&&width>0&&height>0&&touch.getWidth()==width&&touch.getHeight()==height
-                    &&GameActivity.nativeTouchContext()==context&&GameActivity.nativeTouchToolToken()==token
-                    &&GameActivity.nativeTouchGameSize()==size&&GameActivity.nativeTouchLayoutEpoch()==epoch;
+                    &&GameInput.nativeTouchContext()==context&&GameInput.nativeTouchToolToken()==token
+                    &&GameInput.nativeTouchGameSize()==size&&GameInput.nativeTouchLayoutEpoch()==epoch;
         }
     }
     private final class Input {
@@ -113,9 +113,9 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         int w=touch.getWidth(),h=touch.getHeight();if(w<=0||h<=0)return;
         long now=SystemClock.uptimeMillis();
         if(anchorX<0||Math.hypot(x-anchorX,y-anchorY)>slop){anchorX=x;anchorY=y;anchorAt=now;}
-        GameActivity.nativeMouseMove(unit(x/w),unit(y/h),false);
+        GameInput.nativeMouseMove(unit(x/w),unit(y/h),false);
     }
-    private static void button(int button,boolean down){GameActivity.nativeMouseButton(button,down);}
+    private static void button(int button,boolean down){GameInput.nativeMouseButton(button,down);}
 
     @Override public boolean onHover(View v,MotionEvent e){
         if(!stylus(e,0))return false;   // a mouse keeps its default hover handling
@@ -177,7 +177,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         moved=false;tapOrPan=false;
         float x=input.x,y=input.y;downX=penX=x;downY=penY=y;
         int w=touch.getWidth(),h=touch.getHeight();
-        int kind=w>0&&h>0?GameActivity.nativeTouchHitKind(unit(x/w),unit(y/h)):0;
+        int kind=w>0&&h>0?GameInput.nativeTouchHitKind(unit(x/w),unit(y/h)):0;
         textField=(kind&3)==HIT_UI&&(kind&HIT_TEXT)!=0;
         boolean right=input.right;side=right;
         cursor(x,y);
@@ -225,7 +225,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
     }
     private void startPan(){
         tapOrPan=false;planned=NONE;panning=true;panX=downX;panY=downY;
-        GameActivity.nativeTouchCameraContact(true);
+        GameInput.nativeTouchCameraContact(true);
     }
     /** A deferred tap and camera motion must stay in the context and geometry captured at contact. */
     private boolean stablePanOrigin(){
@@ -235,12 +235,12 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
     private void panTo(float x,float y){
         int w=touch.getWidth(),h=touch.getHeight();
         if(!stablePanOrigin()){cancel();return;}
-        if(x!=panX||y!=panY)GameActivity.nativeTouchPan(unit(panX/w),unit(panY/h),unit(x/w),unit(y/h));
+        if(x!=panX||y!=panY)GameInput.nativeTouchPan(unit(panX/w),unit(panY/h),unit(x/w),unit(y/h));
         panX=x;panY=y;
     }
     private void endPan(){
         if(!panning)return;
-        panning=false;GameActivity.nativeTouchCameraContact(false);
+        panning=false;GameInput.nativeTouchCameraContact(false);
     }
     private void finish(float x,float y){
         if((planned!=NONE||panning)&&!stablePanOrigin()){cancel();return;}
@@ -269,7 +269,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         // A pen tap on a text field opens the Android editor, as a finger tap does (TouchLayer.Click).
         if(completed&&button==LEFT&&textField&&!moved&&touch.acceptsStylus()){
             int w=touch.getWidth(),h=touch.getHeight();
-            if(w>0&&h>0)GameActivity.touchTextRequested(unit(downX/w),unit(downY/h));
+            if(w>0&&h>0)GameInput.touchTextRequested(unit(downX/w),unit(downY/h));
         }
         textField=false;
         drain();

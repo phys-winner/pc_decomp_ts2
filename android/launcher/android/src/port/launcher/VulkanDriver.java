@@ -127,16 +127,26 @@ enum VulkanDriver {
         return new String[] {target.getName(), title.trim().isEmpty() ? target.getName() : title.trim()};
     }
 
-    /** An Android library for AArch64: ELF64, little-endian, shared object, EM_AARCH64. */
+    /** Retain the global import for either ABI; compatibility is an effective capability. */
     static void check(File library) throws IOException {
+        bits(library);
+    }
+    static int bits(File library) throws IOException {
         byte[] header = new byte[20];
         try (RandomAccessFile in = new RandomAccessFile(library, "r")) {
             if (in.read(header) != header.length) throw new IOException("too short for a library");
         }
         boolean elf = header[0] == 0x7F && header[1] == 'E' && header[2] == 'L' && header[3] == 'F';
-        if (!elf || header[4] != 2 || header[5] != 1) throw new IOException("not a 64-bit library");
+        if (!elf || (header[4] != 1 && header[4] != 2) || header[5] != 1) throw new IOException("not a little-endian ELF library");
         int type = (header[16] & 0xFF) | (header[17] & 0xFF) << 8, machine = (header[18] & 0xFF) | (header[19] & 0xFF) << 8;
-        if (type != 3 || machine != 183) throw new IOException("not an AArch64 shared library");
+        if (type != 3 || (header[4]==2 ? machine!=183 : machine!=40)) throw new IOException("not an ARM shared library");
+        return header[4]==2?64:32;
+    }
+    static String abiProblem(File library,boolean process64) {
+        if(library==null)return null;
+        try {int bits=bits(library);return bits==(process64?64:32)?null:
+            "Imported driver is "+bits+"-bit; this game process is "+(process64?64:32)+"-bit.";
+        }catch(IOException failure){return "Imported driver is unavailable or invalid.";}
     }
 
     /** The archive's only .so file, else null. */

@@ -11,6 +11,10 @@
 #ifndef RECOMP_SSE_EXT_H
 #define RECOMP_SSE_EXT_H
 
+#include <fenv.h>
+/* These helpers require strict FP compilation (no fast-math). */
+#pragma STDC FENV_ACCESS ON
+
 static inline int32_t sx_sat8(int32_t v) { return v > 127 ? 127 : v < -128 ? -128 : v; }
 static inline int32_t sx_satu8(int32_t v) { return v > 255 ? 255 : v < 0 ? 0 : v; }
 static inline int32_t sx_sat16(int32_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
@@ -59,7 +63,7 @@ SX_LANES(xmm_pabsd_, 4, u32, uint32_t, b.i32[i] < 0 ? -(int64_t)b.i32[i] : b.i32
 static inline xmm_t xmm_pmaddwd(xmm_t a, xmm_t b) {
     xmm_t r;
     for (int i = 0; i < 4; i++)
-        r.u32[i] = (uint32_t)((int32_t)a.i16[2 * i] * b.i16[2 * i] + (int32_t)a.i16[2 * i + 1] * b.i16[2 * i + 1]);
+        r.u32[i] = (uint32_t)((int64_t)a.i16[2 * i] * b.i16[2 * i] + (int64_t)a.i16[2 * i + 1] * b.i16[2 * i + 1]);
     return r;
 }
 static inline xmm_t xmm_psadbw(xmm_t a, xmm_t b) {
@@ -138,28 +142,63 @@ static inline xmm_t xmm_palignr(xmm_t a, xmm_t b, int imm) {
 static inline xmm_t xmm_movddup(xmm_t s) { s.u64[1] = s.u64[0]; return s; }
 static inline xmm_t xmm_movshdup(xmm_t s) { s.u32[0] = s.u32[1]; s.u32[2] = s.u32[3]; return s; }
 static inline xmm_t xmm_movsldup(xmm_t s) { s.u32[1] = s.u32[0]; s.u32[3] = s.u32[2]; return s; }
+/* Keep the caller's FP environment private; accumulate guest sticky bits.
+ * Exceptions are masked, as in the game's MXCSR settings. */
+static inline int sx_rc(int mode) {
+    static const int rc[4] = { FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO };
+    return rc[mode & 3];
+}
+static inline void sx_status(int flags) {
+    if (flags & FE_INVALID) g_mxcsr |= 1;
+    if (flags & FE_DIVBYZERO) g_mxcsr |= 4;
+    if (flags & FE_OVERFLOW) g_mxcsr |= 8;
+    if (flags & FE_UNDERFLOW) g_mxcsr |= 16;
+    if (flags & FE_INEXACT) g_mxcsr |= 32;
+}
+#define SX_FP_BINARY(name, type, uinttype, exponent, fraction, sign) \
+static inline type name(type a, type b, int sub) { \
+    uinttype x, y; memcpy(&x, &a, sizeof x); memcpy(&y, &b, sizeof y); \
+    int dx = !(x & (exponent)) && (x & (fraction)); \
+    int dy = !(y & (exponent)) && (y & (fraction)); \
+    if (g_mxcsr & 64) { \
+        if (dx) { x &= (sign); memcpy(&a, &x, sizeof a); } \
+        if (dy) { y &= (sign); memcpy(&b, &y, sizeof b); } \
+    } else if ((dx || dy) && !(((x & (exponent)) == (exponent) && (x & (fraction))) || ((y & (exponent)) == (exponent) && (y & (fraction))))) g_mxcsr |= 2; \
+    fenv_t env; feholdexcept(&env); fesetround(sx_rc(g_mxcsr >> 13)); \
+    volatile type va = a, vb = b; \
+    volatile type result = sub ? va - vb : va + vb; \
+    sx_status(fetestexcept(FE_ALL_EXCEPT)); \
+    type r = result; memcpy(&x, &r, sizeof x); \
+    if ((g_mxcsr & 32768) && !(x & (exponent)) && (x & (fraction))) { \
+        x &= (sign); memcpy(&r, &x, sizeof r); g_mxcsr |= 48; \
+    } \
+    fesetenv(&env); return r; \
+}
+SX_FP_BINARY(sx_addf, float, uint32_t, 0x7f800000u, 0x007fffffu, 0x80000000u)
+SX_FP_BINARY(sx_addd, double, uint64_t, UINT64_C(0x7ff0000000000000), UINT64_C(0x000fffffffffffff), UINT64_C(0x8000000000000000))
+#undef SX_FP_BINARY
 static inline xmm_t xmm_haddps(xmm_t a, xmm_t b) {
     xmm_t r;
-    r.f32[0] = a.f32[0] + a.f32[1]; r.f32[1] = a.f32[2] + a.f32[3];
-    r.f32[2] = b.f32[0] + b.f32[1]; r.f32[3] = b.f32[2] + b.f32[3];
+    r.f32[0] = sx_addf(a.f32[0], a.f32[1], 0); r.f32[1] = sx_addf(a.f32[2], a.f32[3], 0);
+    r.f32[2] = sx_addf(b.f32[0], b.f32[1], 0); r.f32[3] = sx_addf(b.f32[2], b.f32[3], 0);
     return r;
 }
 static inline xmm_t xmm_hsubps(xmm_t a, xmm_t b) {
     xmm_t r;
-    r.f32[0] = a.f32[0] - a.f32[1]; r.f32[1] = a.f32[2] - a.f32[3];
-    r.f32[2] = b.f32[0] - b.f32[1]; r.f32[3] = b.f32[2] - b.f32[3];
+    r.f32[0] = sx_addf(a.f32[0], a.f32[1], 1); r.f32[1] = sx_addf(a.f32[2], a.f32[3], 1);
+    r.f32[2] = sx_addf(b.f32[0], b.f32[1], 1); r.f32[3] = sx_addf(b.f32[2], b.f32[3], 1);
     return r;
 }
 static inline xmm_t xmm_haddpd(xmm_t a, xmm_t b) {
     xmm_t r;
-    r.f64[0] = a.f64[0] + a.f64[1]; r.f64[1] = b.f64[0] + b.f64[1];
+    r.f64[0] = sx_addd(a.f64[0], a.f64[1], 0); r.f64[1] = sx_addd(b.f64[0], b.f64[1], 0);
     return r;
 }
 static inline xmm_t xmm_addsubps(xmm_t a, xmm_t b) {
-    a.f32[0] -= b.f32[0]; a.f32[1] += b.f32[1]; a.f32[2] -= b.f32[2]; a.f32[3] += b.f32[3];
+    a.f32[0] = sx_addf(a.f32[0], b.f32[0], 1); a.f32[1] = sx_addf(a.f32[1], b.f32[1], 0); a.f32[2] = sx_addf(a.f32[2], b.f32[2], 1); a.f32[3] = sx_addf(a.f32[3], b.f32[3], 0);
     return a;
 }
-static inline xmm_t xmm_addsubpd(xmm_t a, xmm_t b) { a.f64[0] -= b.f64[0]; a.f64[1] += b.f64[1]; return a; }
+static inline xmm_t xmm_addsubpd(xmm_t a, xmm_t b) { a.f64[0] = sx_addd(a.f64[0], b.f64[0], 1); a.f64[1] = sx_addd(a.f64[1], b.f64[1], 0); return a; }
 static inline xmm_t xmm_cvtpd2dq(xmm_t s, int chop) {
     xmm_t r;
     r.i32[0] = sse_cvt_i32(s.f64[0], chop);
@@ -170,13 +209,33 @@ static inline xmm_t xmm_cvtpd2dq(xmm_t s, int chop) {
 /* SSE4.1 round{ss,sd,ps,pd}: imm bits 0-1 mode unless bit 2 (use MXCSR). */
 static inline double sx_round(double v, int imm) {
     int mode = (imm & 4) ? (int)((g_mxcsr >> 13) & 3) : (imm & 3);
-    switch (mode) {
-    case 0: return nearbyint(v);
-    case 1: return floor(v);
-    case 2: return ceil(v);
-    default: return trunc(v);
+    uint64_t u; memcpy(&u, &v, 8);
+    if ((g_mxcsr & 64) && !(u & UINT64_C(0x7ff0000000000000)) &&
+        (u & UINT64_C(0x000fffffffffffff))) {
+        u &= UINT64_C(0x8000000000000000); memcpy(&v, &u, 8);
     }
+    fenv_t env; feholdexcept(&env); fesetround(sx_rc(mode));
+    volatile double input = v;
+    double r = rint(input);
+    int flags = fetestexcept(FE_ALL_EXCEPT);
+    if (imm & 8) flags &= ~FE_INEXACT;
+    sx_status(flags); fesetenv(&env);
+    return r;
 }
+/* Preserve float denormal and signaling-NaN classification before promotion.
+ * Existing emitted calls pass the lane expression, so no relift is needed. */
+static inline float sx_roundf(float v, int imm) {
+    uint32_t u; memcpy(&u, &v, 4);
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu)) {
+        if (!(u & 0x00400000u)) g_mxcsr |= 1;
+        u |= 0x00400000u; memcpy(&v, &u, 4); return v;
+    }
+    if ((g_mxcsr & 64) && !(u & 0x7f800000u) && (u & 0x007fffffu)) {
+        u &= 0x80000000u; memcpy(&v, &u, 4);
+    }
+    return (float)sx_round((double)v, imm);
+}
+#define sx_round(v, imm) _Generic((v), float: sx_roundf, default: sx_round)((v), (imm))
 static inline xmm_t xmm_pmovzx(const uint8_t *src, int from, int to) {
     xmm_t r;
     int n = 16 / to;

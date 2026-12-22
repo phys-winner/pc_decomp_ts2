@@ -19,6 +19,7 @@ public final class Sims2PackOpenActivity extends Activity {
     private Uri source;
     private String displayName;
     private File profile;
+    private String requestedProfile;
     private final ArrayList<PackItem> siblings = new ArrayList<>();
 
     @Override public void onCreate(Bundle state) {
@@ -31,10 +32,19 @@ public final class Sims2PackOpenActivity extends Activity {
         displayName = getName(source);
         String requested = intent.getStringExtra("userdata");
         if (requested != null && !requested.matches("userdata-qa-[A-Za-z0-9_-]{1,64}")) requested = null;
-        profile = new File("/sdcard/Sims2/" + (requested == null ? "userdata" : requested));
+        requestedProfile=requested;
         if (source == null || displayName == null || !displayName.toLowerCase(Locale.ROOT).endsWith(".sims2pack") || !hasMagic(source)) {
             error(getString(R.string.s2pack_invalid)); return;
         }
+        String distribution=intent.getStringExtra(org.sims2.port.launcher.Launch.EXTRA_DISTRIBUTION);
+        if(distribution!=null){try{selectEdition(distribution);return;}catch(IllegalArgumentException unknown){}}
+        String[] editions={"legacy","castaway","petstories","lifestories"};String[] names=new String[editions.length];
+        for(int i=0;i<names.length;i++)names[i]=GamePreferences.editionName(editions[i]);
+        new AlertDialog.Builder(this).setTitle(R.string.s2pack_title).setItems(names,(d,which)->selectEdition(editions[which]))
+            .setNegativeButton(R.string.cancel,(d,which)->finish()).show();
+    }
+    private void selectEdition(String distribution){
+        profile=GamePreferences.edition(distribution).profile(new File(Environment.getExternalStorageDirectory(),"Sims2"),requestedProfile);
         showPackDialog();
     }
 

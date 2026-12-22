@@ -32,6 +32,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -45,7 +46,7 @@ public final class LauncherActivity extends Activity {
     static final String EXTRA_SHOW = "launcher.show";
     static volatile boolean visible;
     private static final int ASK_FOLDER = 1, ASK_ZIP = 2, ASK_TARGET = 3, ASK_PERMISSION = 4, ASK_DRIVER = 5, ASK_GOG = 6, ASK_GOG_TARGET = 7;
-    private static final int ASK_PANVK_DRIVER = 8;
+    private static final int ASK_PANVK_DRIVER = 8, ASK_SAVE_ZIP = 9;
     /** startTextures: the originals a conversion replaced go (TextureBackend.removeOriginals). */
     private static final int TEX_REMOVE_ORIGINALS = -1;
     /** How often the renderer card looks again while the driver check runs. */
@@ -74,7 +75,8 @@ public final class LauncherActivity extends Activity {
         final java.util.Set<Spec.Distribution> ready = new java.util.HashSet<>();
         final java.util.Map<Spec.Part, List<String>> missing = new java.util.HashMap<>();
         final Set<Spec.Part> unavailableArchives = new java.util.HashSet<>();
-        List<File> downloads = java.util.Collections.emptyList();
+        final Map<String, List<File>> downloads = new HashMap<>();
+        final Map<String, List<String>> languages = new HashMap<>();
         String conflict;
     }
     private FileStatus installed = new FileStatus();
@@ -90,6 +92,7 @@ public final class LauncherActivity extends Activity {
     private TextureBackend.Scan textureScan;
     private boolean textureScanning;
     private Spec.Distribution texturePlay;
+    private boolean texturePlayCheckingNote;
     private long textureEpoch;
     private String textureSource;
     private volatile String lastError = "";
@@ -116,6 +119,22 @@ public final class LauncherActivity extends Activity {
     private Uri pendingUri;
     private File pendingFile;
     private List<Install.ArchivePart> pendingPlan;
+    private List<SaveImport.Plan> pendingSaves;
+    private static final int SAVE_DIALOG_EXPORT = 1, SAVE_DIALOG_IMPORT = 2, SAVE_DIALOG_CONFIRM = 3,
+        SAVE_DIALOG_GAME_IMPORT = 4;
+    private int saveDialogStage, restoreSaveStage;
+    private final ArrayList<String> saveSelectedIds = new ArrayList<>();
+    private ArrayList<String> restoreSaveIds;
+    private Uri restoreSaveUri;
+    private File restoreSaveFile;
+    private android.app.AlertDialog saveTransferDialog;
+    private List<SaveChoice> pendingSaveConfirmation;
+    private List<SaveExport.Source> saveSources = java.util.Collections.emptyList();
+    private boolean saveSourcesKnown, saveScanRunning, saveScanAgain, firstFrameObserved, saveImportAwaitingReady;
+    private Thread saveScanThread, misplacedScanThread;
+    private boolean misplacedStarted, misplacedShown;
+    private android.app.AlertDialog misplacedDialog;
+    private List<MisplacedSaves.Finding> misplacedPending;
 
     private LinearLayout gameActions;
     private LinearLayout main, side, permissions, distributions, files, renderer, options, texturesBox, space, update, about, work;
@@ -155,6 +174,12 @@ public final class LauncherActivity extends Activity {
             folderPermissionPending = state.getBoolean("folderPermissionPending");
             gogSetup = state.getString("gogSetup");
             gogDistribution = state.getString("gogDistribution");
+            restoreSaveStage = state.getInt("saveDialogStage");
+            restoreSaveIds = state.getStringArrayList("saveSelectedIds");
+            restoreSaveUri = state.getParcelable("saveArchiveUri");
+            String savedArchive = state.getString("saveArchiveFile");
+            restoreSaveFile = savedArchive == null ? null : new File(savedArchive);
+            misplacedShown = state.getBoolean("misplacedShown");
         }
         build();
         if (Build.VERSION.SDK_INT >= 33) {
@@ -204,10 +229,12 @@ public final class LauncherActivity extends Activity {
         })) throw new IOException(Texts.t(this, Texts.E_SAVE_OPTION));
     }
 
-    /** Sims 2's two external profiles belong to their corresponding ready editions. */
+    /** Each Sims 2 profile belongs to its corresponding ready edition. */
     private boolean readyFolder(Spec.Folder folder, FileStatus status) {
         if ("org.sims2.port".equals(getPackageName())) {
-            String id = folder.path.startsWith("{storage}/castaway-userdata/") ? "castaway" : "legacy";
+            String id = folder.path.startsWith("{storage}/petstories-userdata/") ? "petstories"
+                    : folder.path.startsWith("{storage}/lifestories-userdata/") ? "lifestories"
+                    : folder.path.startsWith("{storage}/castaway-userdata/") ? "castaway" : "legacy";
             return status.ready.contains(spec.distribution(id));
         }
         return !status.ready.isEmpty();
@@ -223,14 +250,19 @@ public final class LauncherActivity extends Activity {
         background(() -> {
             Launch.migrate(this, hooks);
             migrateMergeChoices();
+            if (!Work.busy()) Launch.finishStoriesWork(this);
             boolean interrupted = !Work.busy() && recover();
+            if (!Work.busy()) interrupted |= recoverSaveImports();
             if (!Work.busy()) for (Spec.Distribution d : spec.distributions) {
                 if (Launch.running(this, d)) continue;
                 for (Spec.Part p : d.parts) interrupted |= new MountTransaction(
                     new File(State.folder(this), "mount-" + d.id + "-" + p.id),
                     Install.archiveIndex(this, d, p)).recover();
             }
-            if (!Work.busy()) Install.ensureUserFolders(this, spec);
+            if (!Work.busy()) {
+                Install.ensureUserFolders(this, spec);
+                hooks.reconcileGameData(this, Install.gameDataRoots(this, spec));
+            }
             inspectFiles(files);
             for (Spec.Folder f : spec.folders) {
                 if (!readyFolder(f, files)) continue;
@@ -248,6 +280,9 @@ public final class LauncherActivity extends Activity {
             note(Texts.GAME_FILES, interrupted ? Texts.t(this, Texts.INTERRUPTED) : null, false);
             if (hasWindowFocus() && ready(selected)) checkRenderer();
             if (resumePickedFile() || !launchWhenReady()) refresh(ALL_SECTIONS);
+            scheduleSaveScan();
+            resumeSaveDialog();
+            scheduleMisplaced();
         }, failure -> {
             initializing = false;
             installed = new FileStatus();
@@ -261,7 +296,9 @@ public final class LauncherActivity extends Activity {
     @Override public void onUserInteraction() {
         super.onUserInteraction();
         autoLaunchPending = playRequestedPending = false;
+        if (texturePlay != null) clearTexturePlayCheckingNote();
         texturePlay = null;
+        if (saveScanAgain) scheduleSaveScan();
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
@@ -298,6 +335,7 @@ public final class LauncherActivity extends Activity {
             playRequestedPending = false;
             playRequested();
         }
+        if (saveScanAgain && !finishAfterLaunch && !isFinishing()) scheduleSaveScan();
         return finishAfterLaunch || isFinishing();
     }
 
@@ -406,9 +444,17 @@ public final class LauncherActivity extends Activity {
                     result.conflict = hooks.installationProblem(this, d.id, p.id, folder);
             }
             if (complete) result.ready.add(d);
+            if (!d.languageResource.isEmpty()) result.languages.put(d.id, DbpfLanguages.available(this, spec, d));
         }
-        if (result.ready.size() < spec.distributions.size())
-            result.downloads = Install.downloadArchives(downloadsFolder(), spec.downloadArchivePrefix);
+        if (result.ready.size() < spec.distributions.size()) {
+            Map<String, String> prefixes = new HashMap<>();
+            Set<String> ready = new HashSet<>();
+            for (Spec.Distribution d : spec.distributions) {
+                prefixes.put(d.id, spec.downloadArchivePrefix(d.id));
+                if (result.ready.contains(d)) ready.add(d.id);
+            }
+            result.downloads.putAll(ArchiveDiscovery.find(downloadsFolder(), prefixes, ready));
+        }
     }
 
     private void rescanFiles() {
@@ -421,12 +467,14 @@ public final class LauncherActivity extends Activity {
             if (initializing) { scanAgain = false; return; }
             if (scanAgain) { scanAgain = false; rescanFiles(); return; }
             boolean unchanged = result.ready.equals(installed.ready) && result.missing.equals(installed.missing)
-                && result.unavailableArchives.equals(installed.unavailableArchives) && result.downloads.equals(installed.downloads)
+                && result.languages.equals(installed.languages) && result.unavailableArchives.equals(installed.unavailableArchives) && result.downloads.equals(installed.downloads)
                 && java.util.Objects.equals(result.conflict, installed.conflict);
             boolean found = !ready(selected) && result.ready.contains(selected);
             installed = result;
             if (found && hasWindowFocus()) checkRenderer();
-            if (!launchWhenReady()) refresh(unchanged ? new int[] {Texts.PLAY} : ALL_SECTIONS);
+            if (!launchWhenReady()) refresh(unchanged ? new int[] {Texts.PLAY, Texts.SPACE} : ALL_SECTIONS);
+            resumeSaveDialog();
+            scheduleMisplaced();
         }, error -> {
             scanningFiles = false;
             if (initializing) { scanAgain = false; return; }
@@ -434,6 +482,10 @@ public final class LauncherActivity extends Activity {
             installed = new FileStatus();
             autoLaunchPending = playRequestedPending = false;
             note(Texts.GAME_FILES, Texts.failure(this, Failure.of(error)), true);
+            if (saveImportAwaitingReady) {
+                resetSaveDialog();
+                note(Texts.SPACE, Texts.fmt(this, Texts.SAVE_FAILED, Texts.failure(this, Failure.of(error))), true);
+            }
             refresh(ALL_SECTIONS);
         });
     }
@@ -452,6 +504,20 @@ public final class LauncherActivity extends Activity {
         if (Work.current == null && !State.get(this, State.CHOICES, OFFER_ETC2_LAUNCH, "").isEmpty())
             State.put(this, State.CHOICES, OFFER_ETC2_LAUNCH, null);
         if (Work.current != null) { handler.removeCallbacks(watcher); handler.post(watcher); }
+        if (firstFrameObserved) handler.post(this::resumeSaveWork);
+        else android.view.Choreographer.getInstance().postFrameCallback(frame ->
+            android.view.Choreographer.getInstance().postFrameCallback(next -> {
+                if (!isFinishing() && !isDestroyed() && visible) {
+                    firstFrameObserved = true;
+                    resumeSaveWork();
+                }
+            }));
+    }
+
+    private void resumeSaveWork() {
+        scheduleSaveScan();
+        resumeSaveDialog();
+        scheduleMisplaced();
     }
 
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration) {
@@ -467,10 +533,12 @@ public final class LauncherActivity extends Activity {
         if (focused && ui != null) checkRenderer();
         if (focused && ui != null && !finishAfterLaunch && !failureOffer() && hyperosPending)
             launchWhenReady();
+        if (focused && ui != null) { resumeSaveDialog(); scheduleMisplaced(); resumeTexturePlay(); }
     }
 
     @Override protected void onPause() {
         handler.removeCallbacks(refreshRestoreAvailability);
+        handler.removeCallbacks(misplacedWatch);
         touching = false;
         refreshPending.clear();
         visible = false;
@@ -497,17 +565,37 @@ public final class LauncherActivity extends Activity {
         state.putString("gogSetup", gogSetup);
         state.putString("gogDistribution", gogDistribution);
         state.putBoolean("hyperosPending", hyperosPending);
+        int stage = saveDialogStage != 0 ? saveDialogStage : restoreSaveStage;
+        if (stage == 0 && pendingZip != null && pendingPlan != null && !pendingPlan.isEmpty())
+            stage = SAVE_DIALOG_GAME_IMPORT;
+        if (stage != 0) {
+            state.putInt("saveDialogStage", stage);
+            state.putStringArrayList("saveSelectedIds", new ArrayList<>(saveDialogStage != 0 ? saveSelectedIds
+                : restoreSaveIds == null ? java.util.Collections.emptyList() : restoreSaveIds));
+            boolean activeArchive = saveDialogStage != 0 || stage == SAVE_DIALOG_GAME_IMPORT && pendingZip != null;
+            Uri sourceUri = activeArchive ? pendingUri : restoreSaveUri;
+            File sourceFile = activeArchive ? pendingFile : restoreSaveFile;
+            state.putParcelable("saveArchiveUri", sourceUri);
+            if (sourceFile != null) state.putString("saveArchiveFile", sourceFile.getAbsolutePath());
+        }
+        state.putBoolean("misplacedShown", misplacedShown && (misplacedDialog == null || !misplacedDialog.isShowing()));
     }
 
     @Override protected void onDestroy() {
         if (archiveCheck != null) archiveCheck.close();
         if (archiveReader != null) archiveReader.interrupt();
+        if (saveScanThread != null) saveScanThread.interrupt();
+        if (misplacedScanThread != null) misplacedScanThread.interrupt();
         handler.removeCallbacks(watcher);
         handler.removeCallbacks(probeWatch);
+        handler.removeCallbacks(misplacedWatch);
         if (turnipDialog != null) turnipDialog.dismiss();
+        if (saveTransferDialog != null) saveTransferDialog.dismiss();
+        if (misplacedDialog != null) misplacedDialog.dismiss();
+        if (pendingJob instanceof SaveJob) closeQuietly(((SaveJob) pendingJob).zip);
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null)
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback) backCallback);
-        if (!isChangingConfigurations()) dropPending();
+        dropPending();
         super.onDestroy();
     }
 
@@ -730,7 +818,7 @@ public final class LauncherActivity extends Activity {
         boolean idle = idle();
         for (int section : sections) {
             if (!gameSettingsVisible && (section == Texts.RENDERER || section == Texts.TEXTURES
-                    || section == Texts.OPTIONS || section == Texts.SPACE)) {
+                    || section == Texts.OPTIONS)) {
                 group(section).removeAllViews();
                 continue;
             }
@@ -817,6 +905,23 @@ public final class LauncherActivity extends Activity {
         note(text, true);
     }
 
+    private void archiveError(Failure failure) {
+        if (!failure.damagedArchive()) { error(Texts.failure(this, failure)); return; }
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        int padding = ui.dp(24);
+        body.setPadding(padding, ui.dp(8), padding, padding);
+        body.addView(ui.label(Texts.t(this, Texts.ARCHIVE_DAMAGED), 16, ui.text));
+        TextView reason = ui.label(Texts.fmt(this, Texts.ARCHIVE_TECHNICAL, failure.archiveReason(this)), 12, ui.muted);
+        reason.setPadding(0, ui.dp(16), 0, 0);
+        reason.setTextIsSelectable(true);
+        body.addView(reason);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(body);
+        ui.show(ui.dialog().setTitle(Texts.t(this, Texts.IMPORT_ARCHIVE)).setView(scroll)
+            .setPositiveButton(Texts.t(this, Texts.OK), null));
+    }
+
     private void setBusy(String what) {
         setBusy(what == null ? busySection : Texts.GAME_FILES, what);
     }
@@ -897,6 +1002,9 @@ public final class LauncherActivity extends Activity {
         if (job != null) runJob(job);
         else if (next != null) play(next);
         else { refresh(); resumeFolderPicker(); }
+        scheduleSaveScan();
+        resumeSaveDialog();
+        scheduleMisplaced();
     }
 
     /** Whether a permission is still to be asked once per install (the system's dialog then follows
@@ -940,7 +1048,7 @@ public final class LauncherActivity extends Activity {
             boolean ready = !initializing && present && access && ready(d);
             boolean running = Launch.running(this, d);
             boolean chooseFiles = present && !ready(d) && !running && !initializing && !scanningFiles
-                && !spec.downloadArchivePrefix.isEmpty();
+                && spec.hasDownloadArchivePrefixes();
             String status;
             if (!present) status = Texts.t(this, Texts.NOT_IN_BUILD);
             else if (initializing || scanningFiles || (gpu == null && needsGpu(d))) status = Texts.t(this, Texts.CHECKING);
@@ -951,6 +1059,8 @@ public final class LauncherActivity extends Activity {
             else if (!access) status = Texts.t(this, Texts.NEEDS_FILES_ACCESS);
             else status = Texts.fmt(this, Texts.MISSING, missingSummary(d)) + "\n" + Texts.t(this, Texts.CHOOSE_GAME_FILES);
             card.addView(ui.label(status, 13, ready ? ui.good : ui.muted));
+            String languageNotice = ready ? gameLanguageNotice(d) : null;
+            if (languageNotice != null) card.addView(ui.label(languageNotice, 13, Ui.WARNING));
             if (chooseFiles) addGameDataActions(card, d);
             Failure.Explanation failure = running ? null : Failure.game(this, spec, d);
             if (failure != null) {
@@ -1167,7 +1277,8 @@ public final class LauncherActivity extends Activity {
             if (process.uid != android.os.Process.myUid() || process.pid == android.os.Process.myPid()
                     || process.processName.equals(target)) continue;
             for (Spec.Distribution d : spec.distributions)
-                if (process.processName.equals(Launch.process(this, d))) return process;
+                if (process.processName.equals(Launch.process(this, d))
+                        && (!Install.stories(d.id) || Launch.storiesOwnerAlive(this, d.id))) return process;
         }
         return null;
     }
@@ -1247,6 +1358,9 @@ public final class LauncherActivity extends Activity {
             return false;
         }
         if (offerGameSwitch(d)) return false;
+        if (!Launch.invalidateStoriesPreparations(this, d.id, false)) {
+            note(Texts.PLAY, Texts.t(this, Texts.GAME_RUNNING), true); return false;
+        }
         try {
             Launch.start(this, d, renderer, hooks);
             finishAfterLaunch = true;
@@ -1277,7 +1391,7 @@ public final class LauncherActivity extends Activity {
     private Spec.Option offerDue(Spec.Distribution d) {
         for (Spec.Option o : spec.options(d.id)) {
             if (o.offer == null || !"bool".equals(o.type) || (o.arm64Only && !android.os.Process.is64Bit())) continue;
-            if (State.get(this, State.CHOICES, "option." + o.key, null) != null) continue;
+            if (State.get(this, State.CHOICES, EditionChoices.optionKey(o), null) != null) continue;
             if ("1".equals(State.get(this, State.CHOICES, "offered." + o.key, ""))) continue;
             if (Renderers.on(Launch.option(this, o))) continue;
             return o;
@@ -1291,13 +1405,15 @@ public final class LauncherActivity extends Activity {
     private void offerOption(Spec.Distribution d, Spec.Option o) {
         ui.show(ui.dialog().setTitle(Texts.of(this, o.title)).setMessage(Texts.of(this, o.offer))
             .setPositiveButton(Texts.t(this, Texts.ENABLE), (dlg, w) -> {
-                State.put(this, State.CHOICES, "offered." + o.key, "1");
-                State.put(this, State.CHOICES, "option." + o.key, "1");
+                if (!saveChoices(values -> {
+                    values.setProperty("offered." + o.key, "1");
+                    values.setProperty(EditionChoices.optionKey(o), "1");
+                })) return;
                 refresh(Texts.OPTIONS, Texts.RENDERER, Texts.TEXTURES, Texts.PLAY);
                 play(d);
             })
             .setNegativeButton(Texts.t(this, Texts.NOT_NOW), (dlg, w) -> {
-                State.put(this, State.CHOICES, "offered." + o.key, "1");
+                if (!saveChoice("offered." + o.key, "1")) return;
                 play(d);
             }));
     }
@@ -1423,7 +1539,7 @@ public final class LauncherActivity extends Activity {
             refresh(Texts.PLAY);
             return;
         }
-        Renderers.choose(this, d, hooks, next);
+        if (!saveRenderer(d, next)) return;
         refresh(Texts.RENDERER, Texts.TEXTURES, Texts.PLAY);
         play(d);
     }
@@ -1493,7 +1609,7 @@ public final class LauncherActivity extends Activity {
     /** "Close" or "back", with "Don't show again" checked or not: the start goes on as it would
      *  have without the tip. */
     private void hyperOsClosed(boolean never) {
-        if (never) HyperOs.never(this, true);
+        if (never) saveChoice(HyperOs.NEVER, "1");
         if (isFinishing() || isDestroyed()) return;
         if (!launchWhenReady() && never) refresh(Texts.ABOUT);
     }
@@ -1501,7 +1617,7 @@ public final class LauncherActivity extends Activity {
     /** "Open Game Turbo" (or the device's tool): no automatic start, so that the player comes back
      *  to the launcher, whose About switch then shows a checked "Don't show again". */
     private void hyperOsOpen(boolean never) {
-        if (never) HyperOs.never(this, true);
+        if (never) saveChoice(HyperOs.NEVER, "1");
         autoLaunchPending = playRequestedPending = false;
         if (!HyperOs.open(this)) hyperOsFailed();
         if (never && !isFinishing() && !isDestroyed()) refresh(Texts.ABOUT);
@@ -1562,7 +1678,7 @@ public final class LauncherActivity extends Activity {
                 card.addView(ui.label(Texts.of(this, entry.getValue()) + "\n" + content.getPath(), 12, ui.muted));
             }
         }
-        String hint = Texts.of(this, spec.gameFilesHint);
+        String hint = Texts.of(this, selected.gameFilesHint != null ? selected.gameFilesHint : spec.gameFilesHint);
         if (!hint.isEmpty()) card.addView(ui.label(hint, 13, ui.muted));
         boolean fixed = allFixed();
         TextView folder = ui.button(Texts.t(this, fixed ? Texts.IMPORT_FOLDER : Texts.FOLDER), Ui.SECONDARY,
@@ -1604,23 +1720,23 @@ public final class LauncherActivity extends Activity {
     }
 
     private void pickArchive() {
-        pick(Pickers.ZIP, ASK_ZIP, spec.downloadArchivePrefix.isEmpty() ? null : downloadsFolder());
+        pick(Pickers.ZIP, ASK_ZIP, spec.hasDownloadArchivePrefixes() ? downloadsFolder() : null);
     }
 
     private void addGameDataActions(LinearLayout card, Spec.Distribution d) {
-        List<File> archives = installed.downloads;
+        List<File> archives = ArchiveDiscovery.forEdition(installed.downloads, d.id);
         if (archives.size() == 1)
             card.addView(ui.label(Texts.fmt(this, Texts.FOUND_DOWNLOAD_ARCHIVE, archives.get(0).getName()), 13, ui.text));
         int action = archives.isEmpty() ? Texts.CHOOSE_ZIP : archives.size() == 1 ? Texts.USE_DOWNLOAD_ARCHIVE : Texts.CHOOSE_DOWNLOAD_ARCHIVE;
-        TextView archive = ui.button(Texts.t(this, action), Ui.PRIMARY, d.theme, this::chooseGameArchive);
+        TextView archive = ui.button(Texts.t(this, action), Ui.PRIMARY, d.theme, () -> chooseGameArchive(d));
         card.addView(ui.buttons(archive));
         Ui.enable(archive, idle());
         if (!archives.isEmpty()) card.addView(ui.buttons(recoveryButton(Texts.OTHER_ARCHIVE, this::pickArchive)));
     }
 
-    private void chooseGameArchive() {
+    private void chooseGameArchive(Spec.Distribution distribution) {
         if (!idle()) return;
-        List<File> archives = installed.downloads;
+        List<File> archives = ArchiveDiscovery.forEdition(installed.downloads, distribution.id);
         if (archives.isEmpty()) pickArchive();
         else if (archives.size() == 1) readArchive(null, archives.get(0));
         else {
@@ -1663,7 +1779,7 @@ public final class LauncherActivity extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (hooks.optionResult(this, request, result, data)) return;
-        if (initializing && result == RESULT_OK && data != null && (request == ASK_FOLDER || request == ASK_ZIP || request == ASK_GOG)) {
+        if (initializing && result == RESULT_OK && data != null && (request == ASK_FOLDER || request == ASK_ZIP || request == ASK_SAVE_ZIP || request == ASK_GOG)) {
             pendingPickerRequest = request;
             pendingPickerData = data;
             autoLaunchPending = playRequestedPending = false;
@@ -1686,14 +1802,15 @@ public final class LauncherActivity extends Activity {
         String path = result == RESULT_OK && data != null ? data.getStringExtra(FileBrowserActivity.RESULT) : null;
         if (uri == null && path == null) {
             /* A picker that closed by itself: offer the built-in browser at once. */
-            if (Pickers.instantCancel() && (request == ASK_FOLDER || request == ASK_ZIP || driver))
+            if (Pickers.instantCancel() && (request == ASK_FOLDER || request == ASK_ZIP || request == ASK_SAVE_ZIP || driver))
                 Pickers.pick(this, driver ? Pickers.DRIVER : request == ASK_FOLDER ? Pickers.FOLDER : Pickers.ZIP, request, null, true);
             if (request == ASK_TARGET) dropPending();
             return;
         }
         Pickers.resetInstantCancels();
         if (request == ASK_FOLDER) chooseFolder(path != null ? new File(path) : Storage.treePath(uri));
-        else if (request == ASK_ZIP) readArchive(uri, path != null ? new File(path) : null);
+        else if (request == ASK_ZIP || request == ASK_SAVE_ZIP)
+            readArchive(uri, path != null ? new File(path) : null, request == ASK_SAVE_ZIP);
         else if (request == ASK_TARGET) unpackInto(path != null ? new File(path) : Storage.treePath(uri));
         else if (driver) importDriver(request == ASK_PANVK_DRIVER ? VulkanDriver.PANVK : VulkanDriver.TURNIP,
             uri, path != null ? new File(path) : null);
@@ -1726,7 +1843,12 @@ public final class LauncherActivity extends Activity {
             for (Spec.Distribution d : spec.distributions)
                 if (Launch.running(this, d)) throw new IOException(Texts.t(this, Texts.GAME_RUNNING));
             List<Install.Found> found = Install.discover(spec.distributions, choosing, dir);
-            for (Install.Found f : found) hooks.verifyInstallation(this, f.distribution.id, f.part.id, f.folder);
+            for (Install.Found f : found) {
+                hooks.verifyInstallation(this, f.distribution.id, f.part.id, f.folder);
+                if ("game".equals(f.part.id)) Install.markInstalledGameData(this, f.folder);
+            }
+            hooks.reconcileGameData(this, found.stream().filter(f -> "game".equals(f.part.id))
+                    .map(f -> f.folder).collect(java.util.stream.Collectors.toList()));
             List<List<Install.Found>> result = new ArrayList<>();
             result.add(found);
             result.add(alsoFound(choosing, dir, found));
@@ -1793,6 +1915,10 @@ public final class LauncherActivity extends Activity {
             if (installed || hooks.installationProblem(this, f.distribution.id, f.part.id, f.folder) != null) continue;
             try {
                 hooks.verifyInstallation(this, f.distribution.id, f.part.id, f.folder);
+                if ("game".equals(f.part.id)) {
+                    Install.markInstalledGameData(this, f.folder);
+                    hooks.reconcileGameData(this, java.util.Collections.singletonList(f.folder));
+                }
                 result.add(f);
             } catch (IOException | RuntimeException e) {
                 Work.warn("folder for " + f.distribution.id + " left out: " + f.folder + ": " + e, e);
@@ -1843,7 +1969,9 @@ public final class LauncherActivity extends Activity {
             .setNegativeButton(Texts.t(this, Texts.CANCEL), null));
     }
 
-    private void readArchive(Uri uri, File file) {
+    private void readArchive(Uri uri, File file) { readArchive(uri, file, false); }
+
+    private void readArchive(Uri uri, File file, boolean savesOnly) {
         if (archiveReader != null) return;
         dropPending();
         setBusy(Texts.t(this, Texts.READING));
@@ -1862,14 +1990,29 @@ public final class LauncherActivity extends Activity {
                 String expected = ArchiveMd5.expected(name);
                 if (expected != null) {
                     check.start(name);
+                    long size = channel.size(), modified = path != null ? path.lastModified() : 0;
                     try {
-                        if (!ArchiveMd5.matches(channel, expected, check)) throw new Failure(Failure.MD5_MISMATCH, expected);
-                    } catch (java.io.EOFException changed) { throw new Failure(Failure.CHANGED, null); }
+                        ArchiveMd5.matches(channel, expected, check);
+                    } finally {
+                        // A download can change even when hashing fails or its size stays the same.
+                        if (!Thread.currentThread().isInterrupted() && (channel.size() != size
+                                || (path != null && path.lastModified() != modified)))
+                            throw new Failure(Failure.CHANGED, null);
+                    }
                 }
                 Zip zip = new Zip(channel);
-                List<Install.ArchivePart> plan = Install.plan(zip, spec);
-                if (plan.isEmpty()) throw new Failure(Failure.NOT_FOUND, null);
-                return new Object[] {zip, plan, path};
+                List<Install.ArchivePart> plan = savesOnly ? new ArrayList<>() : Install.plan(zip, spec);
+                List<SaveImport.Plan> saves;
+                Failure savesFailure = null;
+                try { saves = SaveImport.find(zip); }
+                catch (IOException e) {
+                    // Unusable saves must not stop the import of the game files beside them.
+                    if (plan.isEmpty()) throw e;
+                    saves = new ArrayList<>();
+                    savesFailure = Failure.of(e);
+                }
+                if (plan.isEmpty() && saves.isEmpty()) throw new Failure(Failure.NOT_FOUND, null);
+                return new Object[] {zip, plan, path, saves, savesFailure};
             } catch (IOException | RuntimeException | Error e) {
                 try { channel.close(); } catch (IOException close) { e.addSuppressed(close); }
                 throw e;
@@ -1879,20 +2022,220 @@ public final class LauncherActivity extends Activity {
             archiveCheck = null;
             archiveReader = null;
             setBusy(null);
-            if (check.cancelled()) { closeQuietly((Zip) read[0]); return; }
+            if (check.cancelled()) {
+                closeQuietly((Zip) read[0]);
+                restoreSaveStage = 0; restoreSaveIds = null; restoreSaveUri = null; restoreSaveFile = null;
+                return;
+            }
             pendingZip = (Zip) read[0];
             @SuppressWarnings("unchecked") List<Install.ArchivePart> plan = (List<Install.ArchivePart>) read[1];
             pendingPlan = plan;
             pendingUri = uri;
             pendingFile = (File) read[2];
-            askImport();
+            @SuppressWarnings("unchecked") List<SaveImport.Plan> saves = (List<SaveImport.Plan>) read[3];
+            pendingSaves = saves;
+            if (read[4] != null) note(Texts.SPACE, Texts.fmt(this, Texts.SAVE_FAILED, Texts.failure(this, (Failure) read[4])), true);
+            if (!plan.isEmpty() && restoreSaveStage == SAVE_DIALOG_GAME_IMPORT) {
+                restoreSaveStage = 0; restoreSaveIds = null; restoreSaveUri = null; restoreSaveFile = null;
+            }
+            if (plan.isEmpty()) askSaveImports(); else askImport();
         }, e -> {
             check.close();
             archiveCheck = null;
             archiveReader = null;
             setBusy(null);
-            if (!check.cancelled()) error(Texts.failure(this, Failure.of(e)));
+            restoreSaveStage = 0; restoreSaveIds = null; restoreSaveUri = null; restoreSaveFile = null;
+            if (!check.cancelled() && savesOnly && e instanceof Failure && ((Failure)e).code == Failure.NOT_FOUND)
+                note(Texts.SPACE, Texts.t(this, Texts.SAVE_NOT_FOUND), true);
+            else if (!check.cancelled() && savesOnly)
+                note(Texts.SPACE, Texts.fmt(this, Texts.SAVE_FAILED, Texts.failure(this, Failure.of(e))), true);
+            else if (!check.cancelled()) archiveError(Failure.of(e));
         }, read -> closeQuietly((Zip) read[0]));
+    }
+
+    private static final class SaveChoice {
+        final SaveImport.Plan plan;
+        final File target, backup;
+        final boolean replacement;
+        SaveChoice(SaveImport.Plan plan, File target, File backup, boolean replacement) {
+            this.plan = plan; this.target = target; this.backup = backup; this.replacement = replacement;
+        }
+    }
+
+    private String saveEditionTitle(String id) {
+        Spec.Distribution distribution = spec.distribution(id);
+        if (distribution != null) return Texts.of(this, distribution.title);
+        for (SaveImport.Edition edition : SaveImport.EDITIONS) if (edition.id.equals(id)) return edition.leaf;
+        return id;
+    }
+
+    private String saveDate(long time) {
+        return time <= 0 ? "—" : android.text.format.DateFormat.getDateFormat(this).format(new java.util.Date(time))
+            + " " + android.text.format.DateFormat.getTimeFormat(this).format(new java.util.Date(time));
+    }
+
+    private String saveRow(String edition, long files, long bytes, long newest) {
+        return Texts.fmt(this, Texts.SAVE_EDITION_ROW, saveEditionTitle(edition), files, Texts.size(this, bytes), saveDate(newest));
+    }
+
+    private void resetSaveDialog() {
+        saveDialogStage = 0;
+        restoreSaveStage = 0; restoreSaveIds = null; restoreSaveUri = null; restoreSaveFile = null;
+        saveImportAwaitingReady = false;
+        saveSelectedIds.clear();
+        pendingSaveConfirmation = null;
+        dropPending();
+        if (visible && !isFinishing() && !isDestroyed()) refresh(Texts.SPACE);
+        scheduleMisplaced();
+    }
+
+    private void askSaveImports() {
+        if (pendingZip == null || pendingSaves == null || pendingSaves.isEmpty()) { resetSaveDialog(); return; }
+        if (initializing || scanningFiles || !firstFrameObserved || !visible || !hasWindowFocus() || ui.dialogShowing()) {
+            if (saveDialogStage == 0 && restoreSaveStage == 0) {
+                saveDialogStage = SAVE_DIALOG_IMPORT;
+                saveSelectedIds.clear();
+                for (SaveImport.Plan plan : pendingSaves) saveSelectedIds.add(plan.edition);
+            }
+            saveImportAwaitingReady = true;
+            return;
+        }
+        saveImportAwaitingReady = false;
+        final List<SaveImport.Plan> plans = new ArrayList<>(pendingSaves);
+        boolean restoring = restoreSaveStage == SAVE_DIALOG_IMPORT || restoreSaveStage == SAVE_DIALOG_CONFIRM;
+        int restoredStage = restoreSaveStage;
+        Set<String> restored = new HashSet<>(restoreSaveIds == null ? java.util.Collections.emptyList() : restoreSaveIds);
+        restoreSaveStage = 0; restoreSaveIds = null; restoreSaveUri = null; restoreSaveFile = null;
+        boolean[] checked = new boolean[plans.size()];
+        String[] rows = new String[plans.size()];
+        saveSelectedIds.clear();
+        for (int i = 0; i < plans.size(); ++i) {
+            SaveImport.Plan plan = plans.get(i);
+            checked[i] = !restoring || restored.contains(plan.edition);
+            if (checked[i]) saveSelectedIds.add(plan.edition);
+            Spec.Distribution distribution = spec.distribution(plan.edition);
+            rows[i] = saveRow(plan.edition, plan.entries.size(), plan.bytes, plan.newest)
+                + (distribution == null || !Launch.present(this, distribution) || !ready(distribution)
+                    ? "\n" + Texts.t(this, Texts.SAVE_NOT_INSTALLED) : "");
+        }
+        saveDialogStage = SAVE_DIALOG_IMPORT;
+        if (restoredStage == SAVE_DIALOG_CONFIRM && SaveChoices.any(checked)) {
+            prepareSaveChoices(SaveChoices.selected(plans, checked));
+            return;
+        }
+        final boolean[] advancing = {false};
+        android.app.AlertDialog[] shown = {null};
+        shown[0] = ui.show(ui.dialog().setTitle(Texts.t(this, Texts.SAVE_IMPORT))
+            .setMultiChoiceItems(rows, checked, (dialog, which, selected) -> {
+                checked[which] = selected;
+                saveSelectedIds.clear();
+                for (int i = 0; i < checked.length; ++i) if (checked[i]) saveSelectedIds.add(plans.get(i).edition);
+                ((android.app.AlertDialog)dialog).getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(SaveChoices.any(checked));
+            })
+            .setPositiveButton(Texts.t(this, Texts.CONTINUE), (dialog, which) -> {
+                advancing[0] = true;
+                prepareSaveChoices(SaveChoices.selected(plans, checked));
+            })
+            .setNegativeButton(Texts.t(this, Texts.CANCEL), (dialog, which) -> { })
+            .setOnDismissListener(dialog -> {
+                if (saveTransferDialog == shown[0]) saveTransferDialog = null;
+                if (!advancing[0]) resetSaveDialog();
+            }));
+        saveTransferDialog = shown[0];
+        shown[0].getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(SaveChoices.any(checked));
+    }
+
+    /** Collect replacement and backup names off the UI thread. */
+    private void prepareSaveChoices(List<SaveImport.Plan> plans) {
+        if (pendingZip == null || plans.isEmpty()) { resetSaveDialog(); return; }
+        saveDialogStage = SAVE_DIALOG_CONFIRM;
+        Zip zip = pendingZip;
+        setBusy(Texts.SPACE, Texts.t(this, Texts.CHECKING));
+        background(() -> {
+            List<SaveChoice> choices = new ArrayList<>();
+            for (SaveImport.Plan plan : plans) {
+                File target = saveProfile(plan.edition);
+                String name = SaveImport.backupName(target, System.currentTimeMillis());
+                File backup = new File(target.getParentFile(), name);
+                for (int n = 2; Files.exists(backup.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS); ++n)
+                    backup = new File(target.getParentFile(), name + "-" + n);
+                boolean exists = Files.exists(target.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                String[] existing = exists && !Files.isSymbolicLink(target.toPath()) ? target.list() : null;
+                choices.add(new SaveChoice(plan, target, backup, exists && (existing == null || existing.length > 0)));
+            }
+            return choices;
+        }, choices -> {
+            setBusy(Texts.SPACE, null);
+            if (pendingZip != zip || saveDialogStage != SAVE_DIALOG_CONFIRM) return;
+            pendingSaveConfirmation = choices;
+            resumeSaveDialog();
+        }, failure -> {
+            setBusy(Texts.SPACE, null);
+            resetSaveDialog();
+            note(Texts.SPACE, Texts.fmt(this, Texts.SAVE_FAILED, Texts.failure(this, Failure.of(failure))), true);
+        });
+    }
+
+    private void showSaveConfirmation(List<SaveChoice> choices) {
+        StringBuilder replacements = new StringBuilder();
+        for (SaveChoice choice : choices) if (choice.replacement) {
+            if (replacements.length() != 0) replacements.append('\n');
+            replacements.append(choice.target.getAbsolutePath()).append(" → ").append(choice.backup.getName());
+        }
+        if (replacements.length() == 0) { startSaveJob(choices); return; }
+        final boolean[] advancing = {false};
+        android.app.AlertDialog[] shown = {null};
+        shown[0] = ui.show(ui.dialog().setTitle(Texts.t(this, Texts.SAVE_IMPORT))
+            .setMessage(withNotificationNote(Texts.fmt(this, Texts.SAVE_REPLACE, replacements.toString())))
+            .setPositiveButton(Texts.t(this, Texts.UNPACK), (dialog, which) -> { advancing[0] = true; startSaveJob(choices); })
+            .setNegativeButton(Texts.t(this, Texts.CANCEL), (dialog, which) -> { })
+            .setOnDismissListener(dialog -> {
+                if (saveTransferDialog == shown[0]) saveTransferDialog = null;
+                if (!advancing[0]) resetSaveDialog();
+            }));
+        saveTransferDialog = shown[0];
+    }
+
+    private void startSaveJob(List<SaveChoice> choices) {
+        if (pendingZip == null || choices.isEmpty()) { resetSaveDialog(); return; }
+        Zip zip = pendingZip;
+        pendingZip = null; pendingPlan = null; pendingSaves = null; pendingSaveConfirmation = null;
+        startJob(new SaveJob(zip, choices));
+    }
+
+    /** Holds the same process guard as neighborhood restore throughout extraction and swap. */
+    private final class SaveJob extends Work.Job {
+        final Zip zip;
+        final List<SaveChoice> choices;
+        final List<String> completed = new ArrayList<>();
+        String failedEdition;
+        SaveJob(Zip zip, List<SaveChoice> choices) {
+            super(Texts.SPACE, Texts.t(LauncherActivity.this, Texts.JOB_UNPACK), choices.get(0).target);
+            this.zip = zip; this.choices = choices;
+            for (SaveChoice choice : choices) { total += choice.plan.bytes; itemsTotal += choice.plan.entries.size(); }
+        }
+        @Override void work() throws IOException {
+            try (NeighborhoodBackup.Guard guard = NeighborhoodBackup.tryLock(getFilesDir())) {
+                if (guard == null || gameProcessAlive()) throw new IOException(Texts.t(LauncherActivity.this, Texts.GAME_RUNNING));
+                File root = choices.get(0).target.getParentFile();
+                if (Files.isSymbolicLink(root.toPath())) throw new IOException("Linked profile root");
+                if (!root.isDirectory() && !root.mkdirs() && !root.isDirectory()) throw new IOException("Cannot create profile root: " + root);
+                for (SaveChoice choice : choices) {
+                    failedEdition = choice.plan.edition;
+                    check();
+                    if (!choice.replacement && Files.exists(choice.target.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        String[] existing = !Files.isSymbolicLink(choice.target.toPath()) ? choice.target.list() : null;
+                        if (existing == null || existing.length > 0) throw new Failure(Failure.CHANGED, choice.target.getAbsolutePath());
+                    }
+                    SaveImport.apply(zip, choice.plan, choice.target, choice.backup, (path, bytes) -> {
+                        check(); file = path; done += bytes;
+                    });
+                    completed.add(choice.plan.edition);
+                    failedEdition = null;
+                    itemsDone += choice.plan.entries.size();
+                }
+            } finally { closeQuietly(zip); }
+        }
     }
 
     /** What an archive's part is called in the import dialog: the part, or with several
@@ -1977,11 +2320,20 @@ public final class LauncherActivity extends Activity {
         pendingPlan = null;
         Install.UnpackJob job = new Install.UnpackJob(this, zip, plan, targets);
         State.update(this, State.CHOICES, values -> {
-            values.setProperty("importing", String.join("\n", paths(targets)));
+            List<String> ordinary = new ArrayList<>(), stories = new ArrayList<>();
+            for (int i = 0; i < targets.size(); ++i) {
+                String edition = plan.get(i).distribution.id;
+                if (Install.stories(edition)) stories.add(edition + "\t" + targets.get(i).getAbsolutePath());
+                else ordinary.add(targets.get(i).getAbsolutePath());
+            }
+            values.setProperty("importing", String.join("\n", ordinary));
+            if (!stories.isEmpty()) values.setProperty("stories.importing", String.join("\n", stories));
             if (pendingUri != null) values.setProperty("importingFrom", pendingUri.toString());
             else values.remove("importingFrom");
             if (pendingFile != null) values.setProperty("importingFile", pendingFile.getAbsolutePath());
             else values.remove("importingFile");
+            if (pendingSaves != null && !pendingSaves.isEmpty()) values.setProperty("importingSaves", "1");
+            else values.remove("importingSaves");
         });
         startJob(job);
     }
@@ -2015,6 +2367,15 @@ public final class LauncherActivity extends Activity {
             }
         } else source = file.getAbsolutePath();
         String mountedSource = source;
+        State.update(this, State.CHOICES, values -> {
+            if (pendingSaves != null && !pendingSaves.isEmpty()) {
+                values.setProperty("importingSaves", "1");
+                if (uri != null) values.setProperty("importingFrom", uri.toString()); else values.remove("importingFrom");
+                if (file != null) values.setProperty("importingFile", file.getAbsolutePath()); else values.remove("importingFile");
+            } else {
+                values.remove("importingSaves"); values.remove("importingFrom"); values.remove("importingFile");
+            }
+        });
         File index = Install.archiveIndex(this, part.distribution, part.part);
         File sidecar = new File(State.folder(this), "mount-" + part.distribution.id + "-" + part.part.id);
         startJob(new MountJob(zip, part, index, sidecar, () -> State.update(this, State.CHOICES, values -> {
@@ -2051,7 +2412,7 @@ public final class LauncherActivity extends Activity {
                             MountTransaction.copyChecked(in, new File(stagedSidecar, item.path),
                                 item.entry.size, item.entry.crc, n -> { check(); done += n; });
                         } catch (MountTransaction.Corrupt corrupt) {
-                            throw new Failure(Failure.CORRUPT, item.path);
+                            throw new Failure(corrupt.crcMismatch ? Failure.CRC_MISMATCH : Failure.SIZE_MISMATCH, item.path);
                         }
                     }
                     for (Install.ArchivePart served : part.served()) {
@@ -2069,6 +2430,8 @@ public final class LauncherActivity extends Activity {
                                 if (found == null) throw new IOException(required);
                                 try (java.io.InputStream in = zip.open(found)) {
                                     MountTransaction.copyChecked(in, out, found.size, found.crc, n -> check());
+                                } catch (MountTransaction.Corrupt corrupt) {
+                                    throw new Failure(corrupt.crcMismatch ? Failure.CRC_MISMATCH : Failure.SIZE_MISMATCH, required);
                                 }
                             }
                             hooks.verifyInstallation(LauncherActivity.this, served.distribution.id, served.part.id, identity);
@@ -2094,19 +2457,34 @@ public final class LauncherActivity extends Activity {
         closeQuietly(pendingZip);
         pendingZip = null;
         pendingPlan = null;
+        pendingSaves = null;
         pendingUri = null;
         pendingFile = null;
     }
 
-    /** Imports that ended with the process leave nothing half-done behind. */
+    /** Recover recorded imports only; each receipt must prove ownership of its scratch paths. */
     private boolean recover() {
         String importing = State.get(this, State.CHOICES, "importing", "");
         boolean found = false;
+        List<String> retry = new ArrayList<>();
         for (String path : importing.split("\n")) if (!path.isEmpty()) found |= Install.recover(new File(path));
         if (Storage.allFiles(this)) for (Spec.Distribution d : spec.distributions)
-            for (Spec.Part p : d.parts) if (Install.mount(this, d, p).isEmpty())
-                found |= Install.recover(Install.folder(this, spec, d, p));
+            for (Spec.Part p : d.parts) if (Install.mount(this, d, p).isEmpty()) {
+                found |= Install.stories(d.id) ? Install.recover(Install.folder(this, spec, d, p), d.id)
+                    : Install.recover(Install.folder(this, spec, d, p));
+                if (Install.stories(d.id) && Install.storiesRecoveryPending(Install.folder(this, spec, d, p), d.id))
+                    retry.add(d.id + "\t" + Install.folder(this, spec, d, p).getAbsolutePath());
+            }
         if (!importing.isEmpty()) State.put(this, State.CHOICES, "importing", null);
+        String storiesImport = State.get(this, State.CHOICES, "stories.importing", "");
+        for (String line : storiesImport.split("\n")) {
+            int split = line.indexOf('\t');
+            if (split > 0 && Install.stories(line.substring(0, split))) {
+                found |= Install.recover(new File(line.substring(split + 1)), line.substring(0, split));
+                if (Install.storiesRecoveryPending(new File(line.substring(split + 1)), line.substring(0, split)) && !retry.contains(line)) retry.add(line);
+            }
+        }
+        if (!storiesImport.isEmpty() || !retry.isEmpty()) State.put(this, State.CHOICES, "stories.importing", retry.isEmpty() ? null : String.join("\n", retry));
         return found;
     }
 
@@ -2138,22 +2516,36 @@ public final class LauncherActivity extends Activity {
     }
 
     private void runJob(Work.Job job) {
+        if (job instanceof SaveJob || job instanceof SaveExportJob) {
+            saveDialogStage = 0; saveSelectedIds.clear(); pendingUri = null; pendingFile = null;
+            refresh(Texts.SPACE);
+        }
         boolean importing = job instanceof Install.UnpackJob || job instanceof Install.CopyJob
             || job instanceof Install.MoveJob || job instanceof Gog.Job;
-        if (importing) {
-            String pending = State.get(this, State.CHOICES, "importing", "");
-            recover();
-            if (!pending.isEmpty()) State.put(this, State.CHOICES, "importing", pending);
-        }
         boolean touchesGame = importing || job instanceof MountJob || job instanceof Cleanup.Job
             || job.section == Texts.TEXTURES || job.section == Texts.SPACE;
+        if (touchesGame && !Launch.invalidateStoriesPreparations(this, null, true)) {
+            if (job instanceof SaveJob) closeQuietly(((SaveJob) job).zip);
+            note(job.section, Texts.t(this, Texts.GAME_RUNNING), true); return;
+        }
+        if (importing) {
+            String pending = State.get(this, State.CHOICES, "importing", "");
+            String storiesPending = State.get(this, State.CHOICES, "stories.importing", "");
+            recover();
+            if (!pending.isEmpty()) State.put(this, State.CHOICES, "importing", pending);
+            if (!storiesPending.isEmpty()) State.put(this, State.CHOICES, "stories.importing", storiesPending);
+        }
         if (touchesGame) for (Spec.Distribution distribution : spec.distributions) {
             if (Launch.running(this, distribution)) {
+                Launch.finishStoriesWork(this);
+                if (job instanceof SaveJob) closeQuietly(((SaveJob) job).zip);
                 note(job.section, Texts.t(this, Texts.GAME_RUNNING), true);
                 return;
             }
         }
         if (!Work.start(this, job)) {
+            if (job instanceof SaveJob) closeQuietly(((SaveJob) job).zip);
+            if (touchesGame) Launch.finishStoriesWork(this);
             if (job == offerTextureJob) clearOfferTexture();
             return;
         }
@@ -2188,16 +2580,41 @@ public final class LauncherActivity extends Activity {
 
     private void finished(Work.Job job) {
         Work.current = null;
+        Launch.finishStoriesWork(this);
         Spec.Distribution launch = takeTextureLaunch(job);
         String from = State.get(this, State.CHOICES, "importingFrom", ""), fromFile = State.get(this, State.CHOICES, "importingFile", "");
+        boolean importedWithSaves = "1".equals(State.get(this, State.CHOICES, "importingSaves", ""));
         State.update(this, State.CHOICES, values -> {
             values.remove("importing");
+            String pending = values.getProperty("stories.importing", "");
+            List<String> retry = new ArrayList<>();
+            for (String line : pending.split("\n")) {
+                int split = line.indexOf('\t');
+                if (split > 0 && Install.stories(line.substring(0, split))
+                        && Install.storiesRecoveryPending(new File(line.substring(split + 1)), line.substring(0, split))) retry.add(line);
+            }
+            if (retry.isEmpty()) values.remove("stories.importing"); else values.setProperty("stories.importing", String.join("\n", retry));
             values.remove("importingFrom");
             values.remove("importingFile");
+            values.remove("importingSaves");
         });
         if (job.failure != null) {
-            note(job.section, job.failure.code == Failure.CANCELLED ? Texts.t(this, Texts.E_CANCELLED)
-                : Texts.failure(this, job.failure), job.failure.code != Failure.CANCELLED);
+            if ((job instanceof Install.UnpackJob || job instanceof MountJob) && job.failure.damagedArchive())
+                archiveError(job.failure);
+            String problem = Texts.failure(this, job.failure);
+            boolean partial = false;
+            if (job instanceof SaveJob) {
+                SaveJob saves = (SaveJob) job;
+                if (!saves.completed.isEmpty()) {
+                    List<String> completed = new ArrayList<>();
+                    for (String edition : saves.completed) completed.add(saveEditionTitle(edition));
+                    problem = Texts.fmt(this, Texts.SAVE_PARTIAL, String.join(", ", completed),
+                        saves.failedEdition == null ? "—" : saveEditionTitle(saves.failedEdition), problem);
+                    partial = true;
+                } else if (job.failure.code != Failure.CANCELLED) problem = Texts.fmt(this, Texts.SAVE_FAILED, problem);
+            }
+            note(job.section, job.failure.code == Failure.CANCELLED && !partial ? Texts.t(this, Texts.E_CANCELLED)
+                : problem, job.failure.code != Failure.CANCELLED);
         } else {
             if (job instanceof Install.UnpackJob) {
                 Install.UnpackJob unpack = (Install.UnpackJob) job;
@@ -2205,7 +2622,16 @@ public final class LauncherActivity extends Activity {
                     for (Install.ArchivePart served : unpack.plans.get(i).served())
                         if (!served.part.fixed) Install.choose(this, served.distribution, served.part, unpack.targets.get(i));
                 note(job.section, Texts.t(this, Texts.DONE), false);
-                askDeleteArchive(unpack.targets.get(0), from, fromFile);
+                if (importedWithSaves && (!from.isEmpty() || !fromFile.isEmpty()))
+                    readArchive(from.isEmpty() ? null : Uri.parse(from), from.isEmpty() ? new File(fromFile) : null, true);
+                else askDeleteArchive(unpack.targets.get(0), from, fromFile);
+            } else if (job instanceof MountJob && importedWithSaves && (!from.isEmpty() || !fromFile.isEmpty())) {
+                note(job.section, Texts.t(this, Texts.DONE), false);
+                readArchive(from.isEmpty() ? null : Uri.parse(from), from.isEmpty() ? new File(fromFile) : null, true);
+            } else if (job instanceof SaveJob) {
+                note(job.section, Texts.t(this, Texts.SAVE_DONE), false);
+            } else if (job instanceof SaveExportJob) {
+                note(job.section, Texts.fmt(this, Texts.SAVE_EXPORTED, ((SaveExportJob) job).exported.getAbsolutePath()), false);
             } else if (job instanceof Cleanup.Job) {
                 note(job.section, Texts.fmt(this, Texts.CLEAN_DONE, Texts.size(this, job.done)), false);
             } else if (job instanceof TurnipDownload) {
@@ -2216,8 +2642,15 @@ public final class LauncherActivity extends Activity {
             }
         }
         textureScan = null;
+        if (job.failure == null && (job instanceof Install.UnpackJob || job instanceof Install.CopyJob
+                || job instanceof Install.MoveJob || job instanceof Gog.Job)) background(() -> {
+            hooks.reconcileGameData(this, Install.gameDataRoots(this, spec));
+            return true;
+        }, ignored -> { }, failure -> Work.warn("game-data gallery reconciliation", failure));
         if (job.section == Texts.GAME_FILES || job instanceof Cleanup.Job) rescanFiles();
+        scheduleSaveScan();
         refresh(Texts.PERM_FILES, Texts.PLAY, Texts.GAME_FILES, Texts.RENDERER, Texts.TEXTURES, Texts.SPACE);
+        scheduleMisplaced();
         if (job instanceof Install.UnpackJob && job.failure == null) refresh(Texts.OPTIONS);
         if (job instanceof TurnipDownload) refresh(Texts.ABOUT);
         if (launch != null) play(launch);
@@ -2280,7 +2713,15 @@ public final class LauncherActivity extends Activity {
 
     private void refreshRenderer() {
         renderer.removeAllViews();
-        if (gpu == null) return;
+        if (gpu == null) {
+            if (selected.renderers.isEmpty()) return;
+            LinearLayout pending = section(renderer, Texts.RENDERER);
+            for (Spec.Mode mode : Renderers.rows(spec, selected)) {
+                if (mode != null) pending.addView(ui.choice(RendererInfo.title(mode.kind, mode.title,
+                    Texts.t(this, Texts.VK_SYSTEM), 0, 0, null), Texts.t(this, Texts.R_CHECKING), false, false, null));
+            }
+            return;
+        }
         Spec.Mode turnip = Probe.turnipMode(spec);
         boolean drivers = turnip != null && selected.renderers.contains(turnip.id) && Build.VERSION.SDK_INT >= turnip.minSdk && gpu.qualcomm();
         Spec.Mode panvk = Probe.panvkMode(spec);
@@ -2293,12 +2734,12 @@ public final class LauncherActivity extends Activity {
         java.util.Map<String, String> probe = Probe.report(this);
         /* A saved choice that can no longer run here is switched to a working renderer, once, with a toast
            (Renderers.replacement; only on a final verdict of the driver check). */
-        if (explicit != null) {
+        if (explicit != null && !spec.sharedEditionSettings) {
             Renderers.Status switched = Renderers.replacement(statuses, explicit, spec.defaultMode,
                 !Probe.running(this) && (!Probe.needed(spec) || probe != null));
             if (switched != null) {
                 Renderers.Status lost = Renderers.status(statuses, explicit);
-                Renderers.choose(this, selected, hooks, switched.mode.id);
+                if (!saveRenderer(selected, switched.mode.id)) return;
                 android.widget.Toast.makeText(this, Texts.fmt(this, Texts.R_SWITCHED, rendererTitle(lost.mode, probe),
                     lost.reason, rendererTitle(switched.mode, probe)), android.widget.Toast.LENGTH_LONG).show();
                 explicit = switched.mode.id;
@@ -2329,7 +2770,7 @@ public final class LauncherActivity extends Activity {
                 hint = text;
             }
             card.addView(ui.choice(rendererTitle(s.mode, probe), hint, s.mode.id.equals(chosen), s.available, !s.available ? null : () -> {
-                Renderers.choose(this, selected, hooks, s.mode.id);
+                if (!saveRenderer(selected, s.mode.id)) return;
                 refresh(Texts.RENDERER, Texts.TEXTURES, Texts.PLAY);
             }));
         }
@@ -2356,6 +2797,12 @@ public final class LauncherActivity extends Activity {
             card.addView(control);
         }
         if (!gpu.renderer.isEmpty()) card.addView(ui.label(gpu.renderer, 12, ui.muted));
+    }
+
+    private boolean saveRenderer(Spec.Distribution d, String id) {
+        if (Renderers.choose(this, d, hooks, id)) return true;
+        note(Texts.RENDERER, Texts.t(this, Texts.E_SAVE_OPTION), true);
+        return false;
     }
 
     private String rendererTitle(Spec.Mode mode) {
@@ -2506,11 +2953,18 @@ public final class LauncherActivity extends Activity {
         list.removeIf(o -> o.rendererSetting);
         if (!selected.intro && list.isEmpty() && spec.folders.isEmpty()) return;
         LinearLayout card = section(options, Texts.OPTIONS);
+        String capabilitySummary=PortHooks.of(this).settingsSummary(this,selected.id);
+        if(capabilitySummary!=null)card.addView(ui.label(capabilitySummary,12,ui.muted));
         if (selected.intro) {
-            String key = "intro." + selected.id;
+            String key = EditionChoices.introKey(spec, selected);
             card.addView(ui.toggle(Texts.t(this, Texts.SKIP_INTRO), null,
                 "1".equals(State.get(this, State.CHOICES, key, selected.introDefault ? "1" : "0")),
-                on -> State.put(this, State.CHOICES, key, on ? "1" : "0")));
+                on -> {
+                    if (!State.put(this, State.CHOICES, key, on ? "1" : "0")) {
+                        note(Texts.OPTIONS, Texts.t(this, Texts.E_SAVE_OPTION), true);
+                        refresh(Texts.OPTIONS);
+                    }
+                }));
         }
         java.util.Set<String> installedFolders = new java.util.HashSet<>();
         if (list.stream().anyMatch(o -> !o.presentFolder.isEmpty())) {
@@ -2545,10 +2999,14 @@ public final class LauncherActivity extends Activity {
             }
             previousGroup = group;
             if (o.arm64Only && !android.os.Process.is64Bit()) continue;
-            String key = "option." + o.key, value = Launch.option(this, o);
+            String key = EditionChoices.optionKey(o), value = Launch.option(this, o);
+            if (EditionChoices.LANGUAGE.equals(key)) {
+                String languageNotice = gameLanguageNotice(selected);
+                if (languageNotice != null) card.addView(ui.label(languageNotice, 13, Ui.WARNING));
+            }
             if (spec.performanceHud && "fps_counter".equals(o.key)) {
                 card.addView(ui.toggle(Texts.of(this, o.title), null, !"0".equals(value), on ->
-                    State.update(this, State.CHOICES, prefs -> {
+                    saveChoices(prefs -> {
                         prefs.setProperty(HudField.KEY, Integer.toString(HudField.mask(prefs, value)));
                         prefs.setProperty(key, on ? "1" : "0");
                     })));
@@ -2557,7 +3015,7 @@ public final class LauncherActivity extends Activity {
             } else if ("bool".equals(o.type)) {
                 card.addView(ui.toggle(Texts.of(this, o.title), Texts.of(this, o.hint), "1".equals(value) || "true".equals(value),
                     on -> {
-                        State.put(this, State.CHOICES, key, on ? "1" : "0");
+                        saveChoice(key, on ? "1" : "0");
                         /* A renderer mode behind this switch ("option") comes or goes with it. */
                         if (spec.modesNeed(o.key)) refresh(Texts.RENDERER, Texts.TEXTURES, Texts.PLAY);
                     }));
@@ -2664,7 +3122,7 @@ public final class LauncherActivity extends Activity {
                 values.addView(ui.toggle(Texts.of(this, option.title), Texts.of(this, option.hint), optionEnabled(option), on -> {
                     String current = Launch.option(this, option);
                     String value = on ? (optionEnabled(option) ? current : option.choices.isEmpty() ? "1" : option.choices.get(1)) : "0";
-                    if (!State.put(this, State.CHOICES, "option." + option.key, value))
+                    if (!State.put(this, State.CHOICES, EditionChoices.optionKey(option), value))
                         android.widget.Toast.makeText(this, Texts.t(this, Texts.E_SAVE_OPTION), android.widget.Toast.LENGTH_LONG).show();
                     populate[0].run();
                 }));
@@ -2682,7 +3140,7 @@ public final class LauncherActivity extends Activity {
                         quality.addView(button);
                         button.setChecked(value.equals(Launch.option(this, option)));
                         button.setOnClickListener(v -> {
-                            if (!State.put(this, State.CHOICES, "option." + option.key, value))
+                            if (!State.put(this, State.CHOICES, EditionChoices.optionKey(option), value))
                                 android.widget.Toast.makeText(this, Texts.t(this, Texts.E_SAVE_OPTION), android.widget.Toast.LENGTH_LONG).show();
                             populate[0].run();
                         });
@@ -2700,10 +3158,10 @@ public final class LauncherActivity extends Activity {
             boolean on = !group.stream().allMatch(this::optionEnabled);
             if (!State.update(this, State.CHOICES, prefs -> {
                 for (Spec.Option option : group) {
-                    String existing = prefs.getProperty("option." + option.key, option.value);
+                    String existing = prefs.getProperty(EditionChoices.optionKey(option), option.value);
                     String value = on ? (!"0".equals(existing) && !"false".equals(existing) ? existing
                         : option.choices.isEmpty() ? "1" : option.choices.get(1)) : "0";
-                    prefs.setProperty("option." + option.key, value);
+                    prefs.setProperty(EditionChoices.optionKey(option), value);
                 }
             })) android.widget.Toast.makeText(this, Texts.t(this, Texts.E_SAVE_OPTION), android.widget.Toast.LENGTH_LONG).show();
             populate[0].run();
@@ -2725,8 +3183,41 @@ public final class LauncherActivity extends Activity {
                 if (on) mask[0] |= fields[i].bit; else mask[0] &= ~fields[i].bit;
             })
             .setPositiveButton(Texts.t(this, Texts.OK), (dlg, w) ->
-                State.put(this, State.CHOICES, HudField.KEY, Integer.toString(mask[0])))
+                saveChoice(HudField.KEY, Integer.toString(mask[0])))
             .setNegativeButton(Texts.t(this, Texts.CANCEL), null));
+    }
+
+    /** Cached file inspection serves both the edition card and its settings, including other editions. */
+    private String gameLanguageNotice(Spec.Distribution d) {
+        List<String> available = installed.languages.get(d.id);
+        if (available == null) return null;
+        for (Spec.Option option : spec.options(d.id)) if (EditionChoices.LANGUAGE.equals(EditionChoices.optionKey(option))) {
+            String requested = DbpfLanguages.resolveSystem(Launch.option(this, option));
+            String used = EditionChoices.language(requested, available);
+            if (available.isEmpty()) return Texts.t(this, Texts.GAME_LANGUAGE_UNCHECKED);
+            if (!requested.equals(used)) return Texts.fmt(this, Texts.GAME_LANGUAGE_FALLBACK,
+                Texts.of(this, d.title), languageTitle(option, requested), languageTitle(option, used));
+        }
+        return null;
+    }
+
+    private String languageTitle(Spec.Option option, String value) {
+        int index = option.choices.indexOf(value);
+        return index < 0 ? value : Texts.of(this, option.choiceTitles.get(index));
+    }
+
+    /** A failed write must never leave a preference looking selected. */
+    private boolean saveChoices(State.Change change) {
+        if (State.update(this, State.CHOICES, change)) return true;
+        android.widget.Toast.makeText(this, Texts.t(this, Texts.E_SAVE_OPTION), android.widget.Toast.LENGTH_LONG).show();
+        refresh(Texts.OPTIONS, Texts.ABOUT);
+        return false;
+    }
+
+    private boolean saveChoice(String key, String value) {
+        return saveChoices(values -> {
+            if (value == null) values.remove(key); else values.setProperty(key, value);
+        });
     }
 
     private void selectOption(Spec.Option option, String value) {
@@ -2737,10 +3228,10 @@ public final class LauncherActivity extends Activity {
             return;
         }
         Runnable save = () -> {
-            if (!State.put(this, State.CHOICES, "option." + option.key, value))
+            if (!saveChoice(EditionChoices.optionKey(option), value))
                 note(option.rendererSetting ? Texts.RENDERER : Texts.OPTIONS, Texts.t(this, Texts.E_SAVE_OPTION), true);
             rescanFiles();
-            refresh(option.rendererSetting ? Texts.RENDERER : Texts.OPTIONS);
+            refresh(option.rendererSetting ? Texts.RENDERER : Texts.OPTIONS, Texts.PLAY);
         };
         CharSequence warning = hooks.optionWarning(this, option.key, value);
         if (warning == null) save.run();
@@ -2756,7 +3247,7 @@ public final class LauncherActivity extends Activity {
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         ui.show(ui.dialog().setTitle(Texts.of(this, o.title)).setMessage(Texts.of(this, o.hint)).setView(field)
             .setPositiveButton(Texts.t(this, Texts.OK), (d, w) -> {
-                State.put(this, State.CHOICES, key, field.getText().toString().trim());
+                saveChoice(key, field.getText().toString().trim());
                 refresh(Texts.OPTIONS);
             })
             .setNegativeButton(Texts.t(this, Texts.CANCEL), null));
@@ -2798,6 +3289,8 @@ public final class LauncherActivity extends Activity {
         if (textureScan == null || !textureSourceKey().equals(textureSource)) {
             if (!ready(d)) return false;
             texturePlay = d;
+            texturePlayCheckingNote = true;
+            note(Texts.PLAY, Texts.t(this, Texts.CHECKING), false);
             refresh(Texts.TEXTURES);
             return true;
         }
@@ -2920,16 +3413,32 @@ public final class LauncherActivity extends Activity {
             + Install.mount(this, selected, selected.parts.get(0));
     }
 
+    private void clearTexturePlayCheckingNote() {
+        if (!texturePlayCheckingNote) return;
+        texturePlayCheckingNote = false;
+        if (Texts.t(this, Texts.CHECKING).contentEquals(message(Texts.PLAY).getText()))
+            note(Texts.PLAY, null, false);
+    }
+
+    private void resumeTexturePlay() {
+        Spec.Distribution requested = texturePlay;
+        if (requested == null || requested != selected || textureScanning || textureScan == null
+                || !textureSource.equals(textureSourceKey()) || !hasWindowFocus() || isFinishing() || isDestroyed()) return;
+        texturePlay = null;
+        clearTexturePlayCheckingNote();
+        play(requested);
+    }
+
     private void textureScanFinished(String source, long epoch, TextureBackend.Scan scan) {
         if (epoch != textureEpoch) return;
         textureScanning = false;
         if (source.equals(textureSource)) textureScan = scan;
         refresh(Texts.TEXTURES, Texts.RENDERER);
-        if (texturePlay != null && source.equals(textureSourceKey())) {
-            Spec.Distribution requested = texturePlay;
+        if (texturePlay != null && texturePlay != selected) {
             texturePlay = null;
-            if (requested == selected && hasWindowFocus() && !isFinishing() && !isDestroyed()) play(requested);
+            clearTexturePlayCheckingNote();
         }
+        if (texturePlay != null && source.equals(textureSourceKey())) resumeTexturePlay();
     }
 
     private interface TextureOperation<T> { T run(File index, int archiveFd); }
@@ -3131,8 +3640,16 @@ public final class LauncherActivity extends Activity {
         /* Deleting the player's profile does not depend on cleanup categories or installed game files. */
         boolean userData = "legacy".equals(selected.id);
         boolean restoreNeighborhoods = userData || "castaway".equals(selected.id);
-        if (!cleanup && !restoreNeighborhoods) return;
+        boolean saveImport = "legacy".equals(selected.id) || "castaway".equals(selected.id)
+            || "petstories".equals(selected.id) || "lifestories".equals(selected.id);
+        if (!cleanup && !restoreNeighborhoods && !saveImport) return;
         LinearLayout card = section(space, Texts.SPACE);
+        if (saveImport && spec.allFilesAccess && !Storage.allFiles(this)) {
+            card.addView(ui.label(Texts.t(this, Texts.PERM_FILES), 13, ui.muted));
+            TextView allow = ui.button(Texts.t(this, Texts.ALLOW), Ui.SECONDARY, () -> Storage.requestAllFiles(this, ASK_PERMISSION));
+            Ui.enable(allow, idle);
+            card.addView(ui.buttons(allow));
+        }
         TextView clean = cleanup ? ui.button(Texts.t(this, Texts.CLEAN), Ui.SECONDARY, this::scanCleanup) : null;
         TextView deleteUserData = userData
             ? ui.button(Texts.t(this, Texts.DELETE_USER_DATA), Ui.SECONDARY, this::askDeleteUserData) : null;
@@ -3140,17 +3657,241 @@ public final class LauncherActivity extends Activity {
             card.addView(ui.buttons(clean));
             Ui.enable(clean, idle);
         }
+        TextView importSaves = saveImport ? ui.button(Texts.t(this, Texts.SAVE_IMPORT), Ui.SECONDARY, () -> {
+            if (spec.allFilesAccess && !Storage.allFiles(this)) { Storage.requestAllFiles(this, ASK_PERMISSION); return; }
+            pick(Pickers.ZIP, ASK_SAVE_ZIP, spec.hasDownloadArchivePrefixes() ? downloadsFolder() : null);
+        }) : null;
+        boolean transferIdle = idle && !scanningFiles && pendingZip == null && archiveReader == null && pendingJob == null
+            && saveDialogStage == 0 && restoreSaveStage == 0 && !saveImportAwaitingReady;
+        if (importSaves != null) Ui.enable(importSaves, transferIdle);
+        TextView exportSaves = saveImport ? ui.button(Texts.t(this, Texts.SAVE_EXPORT), Ui.SECONDARY, () -> {
+            if (spec.allFilesAccess && !Storage.allFiles(this)) { Storage.requestAllFiles(this, ASK_PERMISSION); return; }
+            showSaveExport(null);
+        }) : null;
+        if (exportSaves != null) Ui.enable(exportSaves, transferIdle && saveSourcesKnown && !saveSources.isEmpty());
+        if (deleteUserData != null) { Ui.enable(deleteUserData, idle); card.addView(ui.buttons(deleteUserData)); }
         if (restoreNeighborhoods) {
             TextView restore = ui.button(Texts.t(this, Texts.RESTORE_NEIGHBORHOODS), Ui.SECONDARY,
                 this::askRestoreNeighborhoods);
-            boolean hasBackup = idle && !neighborhoodBackup().generations().isEmpty();
-            boolean playing = hasBackup && gameProcessAlive();
-            Ui.enable(restore, hasBackup && !playing);
+            boolean playing = idle && gameProcessAlive();
+            Ui.enable(restore, idle && !playing);
             if (playing && visible) handler.postDelayed(refreshRestoreAvailability, 1000);
-            if (deleteUserData != null) {
-                Ui.enable(deleteUserData, idle);
-                card.addView(ui.buttons(deleteUserData, restore));
-            } else card.addView(ui.buttons(restore));
+            card.addView(ui.buttons(restore));
+        }
+        if (importSaves != null && exportSaves != null) card.addView(ui.buttons(importSaves, exportSaves));
+        else if (importSaves != null) card.addView(ui.buttons(importSaves));
+    }
+
+    /** Profile walks run only on a worker, after the first launcher frame. */
+    private void scheduleSaveScan() {
+        if (!firstFrameObserved || !visible || initializing || isFinishing() || isDestroyed()) return;
+        if (playRequestedPending || finishAfterLaunch || pendingPlay != null || Work.busy() || saveScanRunning) {
+            saveScanAgain = true; return;
+        }
+        if (spec.allFilesAccess && !Storage.allFiles(this)) {
+            saveSources = java.util.Collections.emptyList(); saveSourcesKnown = false;
+            refresh(Texts.SPACE); return;
+        }
+        saveScanAgain = false; saveScanRunning = true; saveSourcesKnown = false;
+        refresh(Texts.SPACE);
+        File root = new File(android.os.Environment.getExternalStorageDirectory(), "Sims2");
+        String requested = getIntent().getStringExtra("userdata");
+        final String qa = requested != null && requested.matches("userdata-qa-[A-Za-z0-9_-]{1,64}") ? requested : null;
+        saveScanThread = background(() -> SaveExport.scan(root, id -> SaveImport.profile(root, id, qa), null), sources -> {
+            saveScanThread = null; saveScanRunning = false;
+            if (saveScanAgain) { saveScanAgain = false; scheduleSaveScan(); return; }
+            saveSources = sources; saveSourcesKnown = true;
+            refresh(Texts.SPACE);
+            resumeSaveDialog();
+        }, failure -> {
+            saveScanThread = null; saveScanRunning = false; saveSourcesKnown = false;
+            saveSources = java.util.Collections.emptyList();
+            android.util.Log.w("Sims2", "Save scan", failure);
+            if (restoreSaveStage == SAVE_DIALOG_EXPORT) {
+                restoreSaveStage = 0; restoreSaveIds = null;
+                note(Texts.SPACE, Texts.failure(this, Failure.of(failure)), true);
+            }
+            refresh(Texts.SPACE);
+        }, null);
+    }
+
+    private void showSaveExport(List<String> restored) {
+        if (!saveSourcesKnown || saveSources.isEmpty()) return;
+        final List<SaveExport.Source> sources = new ArrayList<>(saveSources);
+        final Set<String> wanted = restored == null ? null : new HashSet<>(restored);
+        final boolean[] checked = new boolean[sources.size()];
+        String[] rows = new String[sources.size()];
+        saveSelectedIds.clear();
+        for (int i = 0; i < sources.size(); ++i) {
+            SaveExport.Source source = sources.get(i);
+            checked[i] = wanted == null || wanted.contains(source.edition);
+            if (checked[i]) saveSelectedIds.add(source.edition);
+            rows[i] = saveRow(source.edition, source.files, source.bytes, source.newest);
+        }
+        saveDialogStage = SAVE_DIALOG_EXPORT;
+        final boolean[] advancing = {false};
+        android.app.AlertDialog[] shown = {null};
+        shown[0] = ui.show(ui.dialog().setTitle(Texts.t(this, Texts.SAVE_EXPORT))
+            .setMultiChoiceItems(rows, checked, (dialog, which, selected) -> {
+                checked[which] = selected; saveSelectedIds.clear();
+                for (int i = 0; i < checked.length; ++i) if (checked[i]) saveSelectedIds.add(sources.get(i).edition);
+                ((android.app.AlertDialog)dialog).getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(SaveChoices.any(checked));
+            })
+            .setPositiveButton(Texts.t(this, Texts.SAVE_EXPORT), (dialog, which) -> {
+                advancing[0] = true;
+                startJob(new SaveExportJob(SaveChoices.selected(sources, checked)));
+            })
+            .setNegativeButton(Texts.t(this, Texts.CANCEL), (dialog, which) -> { })
+            .setOnDismissListener(dialog -> {
+                if (saveTransferDialog == shown[0]) saveTransferDialog = null;
+                if (!advancing[0]) resetSaveDialog();
+            }));
+        saveTransferDialog = shown[0];
+        shown[0].getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(SaveChoices.any(checked));
+    }
+
+    /** The job holds the same guard as backup/import while it reads and publishes. */
+    private final class SaveExportJob extends Work.Job {
+        final List<SaveExport.Source> sources;
+        File exported;
+        SaveExportJob(List<SaveExport.Source> sources) {
+            super(Texts.SPACE, Texts.t(LauncherActivity.this, Texts.SAVE_EXPORT), downloadsFolder());
+            this.sources = sources;
+        }
+        @Override void work() throws IOException {
+            try (NeighborhoodBackup.Guard guard = NeighborhoodBackup.tryLock(getFilesDir())) {
+                if (guard == null || gameProcessAlive()) throw new IOException(Texts.t(LauncherActivity.this, Texts.GAME_RUNNING));
+                File downloads = downloadsFolder();
+                File space = downloads.isDirectory() ? downloads : downloads.getParentFile();
+                long available = space == null ? 0 : space.getUsableSpace();
+                exported = SaveExport.export(sources, downloads, System.currentTimeMillis(), java.util.TimeZone.getDefault(), available,
+                    (path, written, overall) -> { check(); file = path; done = written; total = overall; });
+                try {
+                    android.media.MediaScannerConnection.scanFile(getApplicationContext(), new String[] {exported.getAbsolutePath()},
+                        new String[] {"application/zip"}, null);
+                } catch (RuntimeException error) { android.util.Log.w("Sims2", "Export media scan", error); }
+            }
+        }
+    }
+
+    /** Rebuild a transfer dialog after activity recreation without retaining a window or descriptor. */
+    private void resumeSaveDialog() {
+        if (!firstFrameObserved || !visible || initializing || scanningFiles || finishAfterLaunch || isFinishing() || isDestroyed()
+                || !hasWindowFocus() || Work.busy() || busy != null || saveTransferDialog != null || ui.dialogShowing()) return;
+        if (saveImportAwaitingReady && pendingZip != null) { askSaveImports(); return; }
+        if (pendingSaveConfirmation != null && saveDialogStage == SAVE_DIALOG_CONFIRM) {
+            List<SaveChoice> choices = pendingSaveConfirmation; pendingSaveConfirmation = null;
+            showSaveConfirmation(choices); return;
+        }
+        if (restoreSaveStage == SAVE_DIALOG_EXPORT) {
+            if (!saveSourcesKnown) return;
+            List<String> ids = restoreSaveIds == null ? java.util.Collections.emptyList() : restoreSaveIds;
+            restoreSaveStage = 0; restoreSaveIds = null;
+            showSaveExport(ids); return;
+        }
+        if ((restoreSaveStage == SAVE_DIALOG_IMPORT || restoreSaveStage == SAVE_DIALOG_CONFIRM
+                || restoreSaveStage == SAVE_DIALOG_GAME_IMPORT) && archiveReader == null && pendingZip == null) {
+            if (restoreSaveUri == null && restoreSaveFile == null) { restoreSaveStage = 0; return; }
+            readArchive(restoreSaveUri, restoreSaveUri != null ? null : restoreSaveFile,
+                restoreSaveStage != SAVE_DIALOG_GAME_IMPORT);
+        }
+    }
+
+    private static String misplacedKey(MisplacedSaves.Finding finding) {
+        return "misplaced.seen." + finding.found.getAbsolutePath();
+    }
+
+    private void scheduleMisplaced() {
+        if (!firstFrameObserved || !visible || misplacedShown || isFinishing() || isDestroyed()) return;
+        handler.removeCallbacks(misplacedWatch);
+        handler.postDelayed(misplacedWatch, 250);
+    }
+
+    private final Runnable misplacedWatch = new Runnable() {
+        @Override public void run() {
+            if (!visible || !firstFrameObserved || misplacedShown || isFinishing() || isDestroyed()) return;
+            if (initializing || scanningFiles || autoLaunchPending || playRequestedPending || pendingPlay != null
+                    || finishAfterLaunch || busy != null || Work.busy() || pendingJob != null || archiveReader != null
+                    || pendingZip != null || saveTransferDialog != null || ui.dialogShowing() || !hasWindowFocus()) {
+                handler.postDelayed(this, 500); return;
+            }
+            if (spec.allFilesAccess && !Storage.allFiles(LauncherActivity.this)) return;
+            if (misplacedPending != null) {
+                if (!misplacedPending.isEmpty()) showMisplaced(misplacedPending);
+                misplacedPending = null; return;
+            }
+            if (misplacedStarted) return;
+            misplacedStarted = true;
+            File root = new File(android.os.Environment.getExternalStorageDirectory(), "Sims2");
+            misplacedScanThread = background(() -> {
+                java.util.Properties state = State.read(LauncherActivity.this, State.CHOICES);
+                List<MisplacedSaves.Finding> result = new ArrayList<>();
+                if ("1".equals(state.getProperty("misplaced.never", ""))) return result;
+                List<MisplacedSaves.Finding> found = new ArrayList<>(MisplacedSaves.scan(root));
+                found.sort(java.util.Comparator.comparing(f -> f.found.getAbsolutePath()));
+                for (MisplacedSaves.Finding finding : found) {
+                    if (Long.toString(finding.modified).equals(state.getProperty(misplacedKey(finding), ""))) continue;
+                    result.add(finding);
+                    if (result.size() == 5) break;
+                }
+                return result;
+            }, result -> { misplacedScanThread = null; misplacedPending = result; scheduleMisplaced(); },
+                ignored -> { misplacedScanThread = null; }, null);
+        }
+    };
+
+    private void rememberMisplaced(List<MisplacedSaves.Finding> findings, boolean never) {
+        // This is a player choice: commit before dismissal can be followed by process death.
+        saveChoices(values -> {
+            if (never) values.setProperty("misplaced.never", "1");
+            for (MisplacedSaves.Finding finding : findings)
+                values.setProperty(misplacedKey(finding), Long.toString(finding.modified));
+        });
+    }
+
+    private void showMisplaced(List<MisplacedSaves.Finding> findings) {
+        misplacedShown = true;
+        StringBuilder message = new StringBuilder();
+        boolean importOnly = false;
+        for (MisplacedSaves.Finding finding : findings) {
+            importOnly |= finding.importOnly;
+            if (message.length() > 0) message.append("\n\n");
+            message.append(finding.found.getAbsolutePath()).append("\n→ ").append(finding.destination.getAbsolutePath());
+            if (finding.destinationHasSaves) message.append("\n").append(Texts.t(this, Texts.MISPLACED_USING));
+        }
+        message.append("\n\n").append(Texts.t(this, importOnly ? Texts.MISPLACED_ZIP_ADVICE : Texts.MISPLACED_ADVICE));
+        misplacedDialog = ui.show(ui.dialog().setTitle(Texts.t(this, Texts.MISPLACED_TITLE)).setMessage(message.toString())
+            .setPositiveButton(Texts.t(this, Texts.OK), (dialog, which) -> rememberMisplaced(findings, false))
+            .setNegativeButton(Texts.t(this, Texts.MISPLACED_NEVER), (dialog, which) -> rememberMisplaced(findings, true))
+            .setOnCancelListener(dialog -> rememberMisplaced(findings, false))
+            .setOnDismissListener(dialog -> misplacedDialog = null));
+    }
+
+    private File saveProfile(String edition) {
+        String requested = getIntent().getStringExtra("userdata");
+        if (requested != null && !requested.matches("userdata-qa-[A-Za-z0-9_-]{1,64}")) requested = null;
+        File root = new File(android.os.Environment.getExternalStorageDirectory(), "Sims2");
+        return SaveImport.profile(root, edition, requested);
+    }
+
+    /** Recover only while no engine owns the same process guard. */
+    private boolean recoverSaveImports() throws IOException {
+        if (!Storage.allFiles(this) || gameProcessAlive()) return false;
+        try (NeighborhoodBackup.Guard guard = NeighborhoodBackup.tryLock(getFilesDir())) {
+            if (guard == null || gameProcessAlive()) return false;
+            boolean recovered = false;
+            File root = new File(android.os.Environment.getExternalStorageDirectory(), "Sims2");
+            for (String edition : new String[] {"legacy", "castaway", "petstories", "lifestories"}) {
+                File ordinary = SaveImport.profile(root, edition, null), requested = saveProfile(edition);
+                for (File profile : requested.equals(ordinary) ? new File[] {ordinary} : new File[] {ordinary, requested}) {
+                    try { recovered |= SaveImport.recover(profile); SaveImport.sweep(profile); }
+                    catch (IOException e) {
+                        // The game start repeats the recovery and reports it for this profile.
+                        android.util.Log.w("Sims2", "Save import recovery " + profile, e);
+                    }
+                }
+            }
+            return recovered;
         }
     }
 
@@ -3164,7 +3905,8 @@ public final class LauncherActivity extends Activity {
         android.app.ActivityManager manager = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
         for (Spec.Distribution distribution : spec.distributions) {
             String process = Launch.process(this, distribution);
-            if (process != null && Launch.alive(manager, process)) return true;
+            if (process != null && Launch.alive(manager, process)
+                    && (!Install.stories(distribution.id) || Launch.storiesOwnerAlive(this, distribution.id))) return true;
         }
         return false;
     }
@@ -3178,7 +3920,7 @@ public final class LauncherActivity extends Activity {
         NeighborhoodBackup backup = neighborhoodBackup();
         java.util.List<NeighborhoodBackup.Manifest> generations = backup.generations();
         if (generations.isEmpty()) {
-            refresh(Texts.SPACE);
+            note(Texts.SPACE, Texts.t(this, Texts.SAVE_NO_BACKUP), false);
             return;
         }
         // Localized dates and sizes identify both generations without new language strings.
@@ -3402,12 +4144,12 @@ public final class LauncherActivity extends Activity {
             Ui.enable(check, !checking);
             card.addView(ui.buttons(check));
             card.addView(ui.toggle(Texts.t(this, Texts.UPDATE_AUTO), null, Updates.automatic(this),
-                on -> State.put(this, State.CHOICES, "updates.auto", on ? "1" : "0")));
+                on -> saveChoice("updates.auto", on ? "1" : "0")));
         }
         card.addView(ui.toggle(Texts.t(this, Texts.ALWAYS_BUILTIN), null, "1".equals(State.get(this, State.CHOICES, "builtInBrowser", "0")),
-            on -> State.put(this, State.CHOICES, "builtInBrowser", on ? "1" : "0")));
+            on -> saveChoice("builtInBrowser", on ? "1" : "0")));
         if (spec.hyperosNotice && HyperOs.vendor() != HyperOs.NONE)
-            card.addView(ui.toggle(Texts.t(this, Texts.HYPEROS_SETTING), null, !HyperOs.never(this), on -> HyperOs.never(this, !on)));
+            card.addView(ui.toggle(Texts.t(this, Texts.HYPEROS_SETTING), null, !HyperOs.never(this), on -> saveChoice(HyperOs.NEVER, on ? null : "1")));
         if (spec.languages.size() > 1) {
             String current = State.get(this, State.CHOICES, "language", "");
             TextView language = ui.button(Texts.t(this, Texts.LANGUAGE) + ": " + (current.isEmpty() ? Texts.t(this, Texts.SYSTEM_LANGUAGE)
@@ -3473,7 +4215,7 @@ public final class LauncherActivity extends Activity {
         String current = State.get(this, State.CHOICES, "language", "");
         ui.show(ui.dialog().setTitle(Texts.t(this, Texts.LANGUAGE)).setSingleChoiceItems(names.toArray(new String[0]), codes.indexOf(current), (d, which) -> {
             d.dismiss();
-            State.put(this, State.CHOICES, "language", codes.get(which));
+            if (!saveChoice("language", codes.get(which))) return;
             Texts.reset();
             recreate();
         }));

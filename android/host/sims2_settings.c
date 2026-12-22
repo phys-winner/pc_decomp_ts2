@@ -19,6 +19,12 @@
  * which the panel's radio bindings call when a button is clicked. */
 #include "host.h"
 #include "sims2_settings.h"
+#include "stories_fill.h"
+#include "settings_policy.h"
+#include "settings_commit.h"
+#include "stories_preview.h"
+#include "settings_xml.h"
+#include "graphics_preset.h"
 #include "sims2_extender.h"
 #include "input.h"
 #include <sys/stat.h>
@@ -64,6 +70,7 @@ static int phys_w = 2780, phys_h = 1264;
 /* Minimal Graphics: the state applied, and the panel's choice waiting for the next pump (-1: none). */
 static int minimal_graphics, minimal_requested = -1, minimal_resume, minimal_startup;
 static int minimal_applying;
+static int minimal_user_pending;
 /* The Graphics/Performance panel's controller (its second interface, as its refresh gets it) and that
  * interface's table: the pointer is used only while Options are open and the table still matches. */
 static uint32_t graphics_panel, graphics_panel_table;
@@ -409,6 +416,7 @@ void s2_cs_modal_fit(int enter, uint32_t window)
 /* Consecutive dialogs share a fit; apply at an owner-thread pump boundary,
  * or before a hidden card builds its layout, without rebuilding the scene. */
 static int apply_minimal_graphics(int on, int resume);
+static void changed(const char *,uint32_t);
 #ifdef VOID_HAS_CASTAWAY
 unsigned s2_cs_tracked_mode(uint32_t owner);
 #endif
@@ -541,6 +549,7 @@ static _Thread_local uint32_t cs_scene_window;
 #endif
 int s2_font_drawing(void);
 int s2_ui_drawing(void) { return !cs_scene_drawing && (ui_sampling_depth!=0 || s2_font_drawing()); }
+int s2_ui_scaled_draw(void) { return s2_is_castaway() && s2_ui_drawing(); }
 
 /* The main 3D window belongs to the logical UI tree, while its scene is
  * rendered on the physical backbuffer (00593C11). Its initial background
@@ -837,16 +846,11 @@ static void cs_tool_logical_point(int32_t *x, int32_t *y)
     }
 }
 
+/* Every tool with this input slot, not a list of some: the Wall tool (011A3FA0), floors, wallpaper and stairs were missing.
+ * Room fill calls the input itself with an exact pixel. */
 static int cs_buy_world_tool(uint32_t vt)
 {
-    switch (vt) {
-    case 0x011A59F8u: case 0x011A2170u:
-    case 0x011A1500u: case 0x011A1AD0u: case 0x011A22F8u: case 0x011A28C8u:
-    case 0x011A2CB8u: case 0x011A2F08u: case 0x011A30F8u:
-        return 1;
-    default:
-        return 0;
-    }
+    return !s2_fill_direct() && void_vm_readable(vt, 0x24) && MEM32(vt + 0x20) == 0x005DC506u;
 }
 
 /* The Hand's frame-side replay may already have divided its saved logical
@@ -1010,6 +1014,126 @@ void sub_006CA77E(void)
     cs_cinematic_drawing = previous;
 }
 
+/* The main menu's aerial bitmap 0DA36C7D is 1044x788 around a centered
+ * dialog, so a wider UI root shows bare bars at both sides. Base's startup
+ * chooser and the other Stories have the same resource and the same cure:
+ * cover the whole root, crop the image, keep its proportions. The root
+ * itself gives the logical size. Every other bitmap keeps its painter. */
+static int cs_backdrop_root(uint32_t window, int *w, int *h)
+{
+    if (!window || !void_vm_readable(window, 0x10C) || MEM32(window) != 0x011CC370u ||
+        MEM32(window + 0x10) != 0x0DA36C7Du || !MEM32(window + 0xEC)) return 0;
+    uint32_t manager = MEM32(window + 4), parent = MEM32(window + 0x58);
+    if (!manager || !void_vm_readable(manager, 0x44) || MEM32(manager) != 0x011D2300u ||
+        !parent || !void_vm_readable(parent, 0x34)) return 0;
+    uint32_t root = MEM32(manager + 0x40);
+    if (!root || !void_vm_readable(root, 0x34) || MEM32(root + 4) != manager ||
+        MEM32(root + 0x24) || MEM32(root + 0x28)) return 0;
+    *w = (int32_t)MEM32(root + 0x2C);
+    *h = (int32_t)MEM32(root + 0x30);
+    /* The root is rounded down to even sizes: include the last logical pixel. */
+    int width, height;
+    s2_game_resolution(&width, &height);
+    int dw = (int)ceil(width / ui_applied_factor), dh = (int)ceil(height / ui_applied_factor);
+    if (dw == *w + 1) *w = dw;
+    if (dh == *h + 1) *h = dh;
+    return *w > 0 && *h > 0 && *w <= 16384 && *h <= 16384;
+}
+
+static uint32_t cs_backdrop_call(uint32_t object, unsigned slot, int n, const uint32_t *args)
+{
+    if (!object || !void_vm_readable(object, 4) || !void_vm_readable(MEM32(object) + slot, 4)) return 0;
+    uint32_t method = MEM32(MEM32(object) + slot);
+    return void_dispatch_find(method) ? void_call_guest_this(method, object, n, args) : 0;
+}
+
+static void cs_backdrop_layout(uint32_t window)
+{
+    static _Thread_local int busy;
+    int w, h;
+    if (busy || !cs_backdrop_root(window, &w, &h)) return;
+    uint32_t parent = MEM32(window + 0x58);
+    int sized = MEM32(window + 0x24) == 0 && MEM32(window + 0x28) == 0 &&
+        MEM32(window + 0x2C) == (uint32_t)w && MEM32(window + 0x30) == (uint32_t)h;
+    if (sized && !(MEM32(window + 0xD8) & 0x20u)) return;
+    void_regs saved;
+    void_regs_save(&saved);
+    busy = 1;
+    /* A private pbuffer is bounded by its allocation: paint on the desktop. */
+    if (MEM32(window + 0xD8) & 0x20u) {
+        uint32_t flag[2] = {0x20u, 0};
+        cs_backdrop_call(window, 0x14C, 2, flag);
+    }
+    if (!sized) {
+        uint32_t x = 0u - MEM32(parent + 0x24), y = 0u - MEM32(parent + 0x28);
+        uint32_t area[4] = {x, y, x + (uint32_t)w, y + (uint32_t)h};
+        cs_backdrop_call(window, 0x100, 4, area);
+    }
+    busy = 0;
+    void_regs_load(&saved);
+}
+
+void sub_006D6DCB_lifted(void);
+void sub_006D6DCB(void)
+{
+    uint32_t window = g_ecx;
+    int w, h;
+    if (!cs_backdrop_root(window, &w, &h) || !MEM32(window + 0x7C) || !void_vm_writable(g_esp - 48, 48)) {
+        sub_006D6DCB_lifted();
+        return;
+    }
+    uint32_t canvas = MEM32(window + 0x7C), image = MEM32(window + 0xEC);
+    void_regs saved;
+    void_regs_save(&saved);
+    uint32_t source = cs_backdrop_call(image, 0x30, 0, NULL);
+    int l = 0, t = 0, r = 0, b = 0;
+    if (void_vm_readable(source, 16)) {
+        l = (int32_t)MEM32(source); t = (int32_t)MEM32(source + 4);
+        r = (int32_t)MEM32(source + 8); b = (int32_t)MEM32(source + 12);
+    }
+    if (r <= l || b <= t) {
+        void_regs_load(&saved);
+        sub_006D6DCB_lifted();
+        return;
+    }
+    /* The stock 1044x788 PNG has a 10-pixel decorative frame around 1024x768. */
+    if (r - l == 1044 && b - t == 788) { l += 10; t += 10; r -= 10; b -= 10; }
+    int sw = r - l, sh = b - t;
+    if ((int64_t)sw * h > (int64_t)sh * w) {
+        int crop = (int)((int64_t)sh * w / h);
+        l += (sw - crop) / 2; r = l + crop;
+    } else {
+        int crop = (int)((int64_t)sw * h / w);
+        t += (sh - crop) / 2; b = t + crop;
+    }
+    uint32_t scratch = g_esp - 48;
+    g_esp = scratch;
+    uint32_t rects[8] = {(uint32_t)l, (uint32_t)t, (uint32_t)r, (uint32_t)b, 0, 0, (uint32_t)w, (uint32_t)h};
+    for (unsigned n = 0; n < 8; ++n) MEM32(scratch + 4 * n) = rects[n];
+    uint32_t area = scratch + 16;
+    /* The stock order (006D6DD4..006D6EE7): fill, then white or the fade color. */
+    if (!(MEM8(window + 0x108) & 2)) {
+        uint32_t fill = cs_backdrop_call(window, 0x238, 0, NULL);
+        cs_backdrop_call(canvas, 0x54, 1, &fill);
+        cs_backdrop_call(canvas, 0x90, 1, &area);
+    }
+    uint32_t fading = 8, color = 0xFFFFFFFFu;
+    if (cs_backdrop_call(window, 0x148, 1, &fading) & 255u) {
+        uint32_t out = scratch + 32;
+        MEM32(out) = 0xFF000000u;
+        cs_backdrop_call(window, 0x1F4, 1, &out);
+        color = MEM32(out);
+    }
+    cs_backdrop_call(canvas, 0x54, 1, &color);
+    uint32_t args[3] = {image, scratch, scratch + 16};
+    cs_backdrop_call(canvas, 0x9C, 3, args);
+    static unsigned logged;
+    if (logged++ < 4) void_log("[cs-backdrop] cover %dx%d -> %dx%d crop=%d,%d..%d,%d", sw, sh, w, h, l, t, r, b);
+    void_regs_load(&saved);
+    g_eax = (g_eax & 0xFFFFFF00u) | 1u;
+    g_esp += 4;
+}
+
 void sub_006CA0FB_lifted(void);
 void sub_006CA0FB(void)
 {
@@ -1024,6 +1148,7 @@ void sub_006CA0FB(void)
         g_esp += 8;
         return;
     }
+    cs_backdrop_layout(g_ecx);
     sub_006CA0FB_lifted();
 }
 
@@ -1654,29 +1779,11 @@ void sub_A064785E(void)
 
 static char *read_text(const char *path, size_t *size)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    if (n < 0 || (unsigned long)n > SIZE_MAX - 1) { fclose(f); return NULL; }
-    fseek(f, 0, SEEK_SET);
-    char *text = (char *)malloc((size_t)n + 1);
-    if (!text) { fclose(f); return NULL; }
-    size_t got = fread(text, 1, (size_t)n, f);
-    fclose(f);
-    text[got] = 0;
-    if (size) *size = got;
-    return text;
+    return s2_xml_read(path,size);
 }
 
-static const char *xml_property_value(const char *text, const char *name)
-{
-    char needle[96];
-    snprintf(needle, sizeof needle, "key=\"%s\"", name);
-    const char *at = text ? strstr(text, needle) : NULL;
-    at = at ? strchr(at, '>') : NULL;
-    return at ? at + 1 : NULL;
-}
+static const char *xml_property_value(const char *text,const char *name)
+{ return s2_policy_xml_property(text,name); }
 
 /* <AnyUint32 key="NAME" type="...">VALUE</AnyUint32>: VALUE, or -1. */
 static int xml_value(const char *text, const char *name)
@@ -1759,6 +1866,10 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
     }
     snprintf(props_path, sizeof props_path, "%s/Documents/%s/%s/Config/userProps.xml", data_dir,
              s2_is_castaway() ? "Electronic Arts" : "EA Games", s2_profile_game_name());
+    s2_setting_observe(changed);s2_preview_hooks_init();
+    s2_policy_fps_profile(props_path);
+    s2_setting_migrate_profile(props_path);
+    s2_graphics_preset_init(props_path);
     size_t size = 0;
     char *text = read_text(props_path, &size);
     const char *disabled_content = xml_property_value(text, "disableCustomObjects");
@@ -1783,11 +1894,14 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
     const char *minimal_request = getenv("PORT_OPTION_MINIMAL_GRAPHICS");
     if (minimal_request && !strcmp(minimal_request, "1") && !minimal_resume)
         minimal_startup = 1;
+    if(s2_graphics_preset_pending()&&!s2_graphics_preset_desired()){
+        minimal_requested=0;minimal_resume=minimal_startup=0;
+    }
     void_log("[settings] minimal graphics preset %s",
              minimal_startup ? "requested" : minimal_resume ? "saved" : "off");
-    ui_scale = clamp(ui_scale, 100, 300);
-    fps_limit = fps_limit ? clamp(fps_limit, 15, 240) : 0;
-    render_scale = render_scale < 63 ? 50 : render_scale < 88 ? 75 : 100;
+    ui_scale = s2_policy_ui_scale(clamp(ui_scale, 100, 300));
+    fps_limit = s2_policy_requested("s2FrameRateLimit",fps_limit);
+    render_scale = s2_policy_requested("s2RenderScale",render_scale);render_msaa=s2_policy_msaa();
     const char *adaptive = getenv("PORT_OPTION_ADAPTIVE_UI");
     adaptive_ui = adaptive && !strcmp(adaptive, "1");
     void_log("[settings] adaptive UI %s", adaptive_ui ? "on" : "off");
@@ -1796,17 +1910,9 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
     int saved_ui = ui_scale, saved_fps = fps_limit, saved_render = render_scale;
     const char *resolution=getenv("PORT_OPTION_SCREEN_RESOLUTION");
     int percent=resolution?atoi(resolution):0;
-    if (xml_value(text, "s2RenderScale") < 0 && percent>=33 && percent<=100)
-        saved_render=render_scale=percent < 63 ? 50 : percent < 88 ? 75 : 100;
-    const char *cap=getenv("PORT_OPTION_FRAME_RATE_LIMIT");
-    if (xml_value(text, "s2FrameRateLimit") < 0 && cap && (!strcmp(cap,"0") || !strcmp(cap,"30") || !strcmp(cap,"60") || !strcmp(cap,"90") || !strcmp(cap,"120")))
-        saved_fps=fps_limit=atoi(cap);
     const char *fsr = getenv("PORT_OPTION_UI_FSR"), *aa = getenv("PORT_OPTION_RENDER_AA");
     ui_fsr = fsr && !strcmp(fsr, "1");
     render_aa = aa && !strcmp(aa, "1");
-    const char *msaa=getenv("PORT_OPTION_RENDER_MSAA");
-    if (xml_value(text, "s2RenderMSAA") < 0)
-        render_msaa=msaa && !strcmp(msaa,"4")?4:msaa && !strcmp(msaa,"2")?2:0;
     const char *upscaler=getenv("PORT_OPTION_RENDER_UPSCALER");
     /* "3" was FSR 3.1 (removed: too slow on phones); a profile that chose it keeps an upscaler, FSR 1 */
     render_upscaler=upscaler && (!strcmp(upscaler,"1") || !strcmp(upscaler,"3"))?1:0;
@@ -1814,7 +1920,8 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
     const char *ui_override = getenv("S2_UI_SCALE"), *fps_override = getenv("S2_FPS_LIMIT"),
                *render_override = getenv("S2_RENDER_SCALE");
     double extender_reference = s2_extender_ui_reference();
-    if (extender_reference > 0) ui_scale = clamp((int)(phys_h * 100.0 / extender_reference + 0.5), 100, 300);
+    if (extender_reference > 0 && !getenv("PORT_CONTROL_UI_SCALE"))
+        ui_scale = clamp((int)(phys_h * 100.0 / extender_reference + 0.5), 100, 300);
     if (ui_override) ui_scale = clamp(atoi(ui_override), 100, 300);
     if (fps_override) {
         int fps = atoi(fps_override);
@@ -1832,17 +1939,16 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
     if (text) {
         /* The options panel shows what the file holds, and the game opens
          * with its active display mode: write ours in before it reads them. */
-        char value[32], mode[48];
-        snprintf(value, sizeof value, "%d", saved_ui);
-        text = xml_set(text, "AnyUint32", "s2UIScale", "0xeb61e4f7", value);
-        snprintf(value, sizeof value, "%d", saved_fps);
-        text = xml_set(text, "AnyUint32", "s2FrameRateLimit", "0xeb61e4f7", value);
-        snprintf(value, sizeof value, "%d", saved_render);
-        text = xml_set(text, "AnyUint32", "s2RenderScale", "0xeb61e4f7", value);
+        char mode[48];
         snprintf(mode, sizeof mode, "%dx%dx32x60", gw, gh);
-        text = xml_set(text, "AnyString", "activeDeviceDisplayMode", "0x0b8bea18", mode);
-        FILE *f = fopen(props_path, "wb");
-        if (f) { fwrite(text, 1, strlen(text), f); fclose(f); }
+        char ui[16],fps[16],render[16];
+        snprintf(ui,sizeof ui,"%d",saved_ui);snprintf(fps,sizeof fps,"%d",saved_fps);snprintf(render,sizeof render,"%d",saved_render);
+        const s2_xml_change changes[]={
+            {"s2UIScale","AnyUint32","0xeb61e4f7",ui},
+            {"s2FrameRateLimit","AnyUint32","0xeb61e4f7",fps},
+            {"s2RenderScale","AnyUint32","0xeb61e4f7",render},
+            {"activeDeviceDisplayMode","AnyString","0x0b8bea18",mode}};
+        if(!s2_xml_update(props_path,changes,sizeof changes/sizeof *changes))void_log("[settings] preserving startup XML update failed");
         free(text);
     }
     void_log("[settings] screen %dx%d, UI scale %d%% -> game %dx%d, frame rate limit %d, render scale %d%% (render %dx%d, effective UI %.1f%%)",
@@ -1854,30 +1960,9 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
 /* Port choices must survive Android process death, not only the game's normal Quit. */
 static int persist_graphics_setting(const char *key, int setting)
 {
-    struct stat st;
-    if (stat(props_path, &st) || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) return 0;
-    size_t bytes = 0;
-    char *text = read_text(props_path, &bytes);
-    if (!text) return 0;
-    if (bytes != (size_t)st.st_size || !strstr(text, "<cGZPropertySetString") ||
-        !strstr(text, "</cGZPropertySetString>")) { free(text); return 0; }
-    if (xml_value(text, key) == setting) { free(text); return 1; }
-    char value[16], temporary[sizeof props_path + 32];
-    snprintf(value, sizeof value, "%d", setting);
-    text = xml_set(text, "AnyUint32", key, "0xeb61e4f7", value);
-    if (xml_value(text, key) != setting) { free(text); return 0; }
-    snprintf(temporary, sizeof temporary, "%s.native-graphics.tmp", props_path);
-    FILE *f = fopen(temporary, "wb");
-    int ok = 0;
-    if (f) {
-        size_t length = strlen(text);
-        ok = fwrite(text, 1, length, f) == length && !fflush(f) && !fsync(fileno(f));
-        if (fclose(f)) ok = 0;
-        if (ok) ok = rename(temporary, props_path) == 0;
-        if (!ok) remove(temporary);
-    }
-    free(text);
-    return ok;
+    char value[16];snprintf(value,sizeof value,"%d",setting);
+    const s2_xml_change change={key,"AnyUint32","0xeb61e4f7",value};
+    return s2_xml_update(props_path,&change,1);
 }
 
 
@@ -1889,7 +1974,7 @@ static void changed(const char *key, uint32_t value)
         (!strcmp(key, "s2RenderScale") && getenv("S2_RENDER_SCALE")) || (!strcmp(key, "s2UIScale") && getenv("S2_UI_SCALE")))
         return;
     if (!strcmp(key, "s2FrameRateLimit")) {
-        fps_limit = value ? clamp((int)value, 15, 240) : 0;
+        fps_limit = value ? clamp((int)value, 5, 240) : 0;
         void_log("[settings] frame rate limit %d", fps_limit);
         persist_value = fps_limit;
     } else if (!strcmp(key, "s2RenderScale")) {
@@ -1908,7 +1993,7 @@ static void changed(const char *key, uint32_t value)
         persist_value = render_msaa;
     } else if (!strcmp(key, "s2MinimalGraphics")) {
         int v = value ? 1 : 0;
-        minimal_requested = v != minimal_graphics ? v : -1;
+        minimal_requested = v;minimal_user_pending=1;
     } else if (!strcmp(key, "s2UIScale")) {
         int v = clamp((int)value, 100, 300);
         if (v != ui_scale_choice) {
@@ -1927,29 +2012,7 @@ static void changed(const char *key, uint32_t value)
 
 static int persist_ui_scale(int scale)
 {
-    struct stat st;
-    if (stat(props_path, &st) || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) return 0;
-    size_t bytes = 0;
-    char *text = read_text(props_path, &bytes);
-    if (!text) return 0;
-    if (bytes != (size_t)st.st_size || !strstr(text, "<cGZPropertySetString") ||
-        !strstr(text, "</cGZPropertySetString>")) { free(text); return 0; }
-    char value[16], temporary[sizeof props_path + 32];
-    snprintf(value, sizeof value, "%d", scale);
-    text = xml_set(text, "AnyUint32", "s2UIScale", "0xeb61e4f7", value);
-    if (xml_value(text, "s2UIScale") != scale) { free(text); return 0; }
-    snprintf(temporary, sizeof temporary, "%s.native-ui.tmp", props_path);
-    FILE *f = fopen(temporary, "wb");
-    int ok = 0;
-    if (f) {
-        size_t length = strlen(text);
-        ok = fwrite(text, 1, length, f) == length && !fflush(f) && !fsync(fileno(f));
-        if (fclose(f)) ok = 0;
-        if (ok) ok = rename(temporary, props_path) == 0;
-        if (!ok) remove(temporary);
-    }
-    free(text);
-    return ok;
+    return persist_graphics_setting("s2UIScale",scale);
 }
 
 /* Owner-thread gesture command. The original live property is verified before disk persistence. */
@@ -1994,7 +2057,9 @@ int s2_ui_scale_apply(int scale)
         MEM32(any) = uint32_type;
         MEM32(any + 4) = (uint32_t)scale;
         uint32_t args[2] = { key, any };
+        s2_setting_command_begin();
         void_call_guest_this(setter, set, 2, args);
+        s2_setting_command_end();
         readback = void_call_guest_this(getter, set, 1, &key);
         stage = "readback";
         if (readback && void_vm_readable(readback, 8)) {
@@ -2024,16 +2089,7 @@ done:
 void sub_A01BF515_lifted(void);
 void sub_A01BF515(void)
 {
-    uint32_t name = MEM32(g_esp + 4), any = MEM32(g_esp + 8);
-    uint32_t length = MEM32(name + 16), capacity = MEM32(name + 20);
-    uint32_t chars = capacity > 15 ? MEM32(name) : name;
-    char key[40] = "";
-    if (length >= 3 && length < sizeof key && MEM8(chars) == 's' && MEM8(chars + 1) == '2') {
-        memcpy(key, GPTR(chars), length);
-        key[length] = 0;
-    }
-    sub_A01BF515_lifted();
-    if (key[0]) changed(key, MEM32(any + 4));
+    s2_setting_property(sub_A01BF515_lifted,1,graphics_base.any_uint32);
 }
 
 #ifdef VOID_HAS_CASTAWAY
@@ -2041,19 +2097,7 @@ void sub_A01BF515(void)
 void sub_00E4FFE3_lifted(void);
 void sub_00E4FFE3(void)
 {
-    uint32_t name = MEM32(g_esp + 4), any = MEM32(g_esp + 8);
-    char key[40] = "";
-    uint32_t chars = MEM32(name), end = MEM32(name + 4);
-    uint32_t length = end - chars;
-    /* As in Legacy's typed SetProperty hook, reject non-port keys cheaply:
-     * this method also serves the game's high-volume material/property sets. */
-    if (end >= chars && length >= 3 && length < sizeof key &&
-        MEM8(chars) == 's' && MEM8(chars + 1) == '2') {
-        memcpy(key, GPTR(chars), length);
-        key[length] = 0;
-    }
-    sub_00E4FFE3_lifted();
-    if (key[0]) changed(key, MEM32(any + 4));
+    s2_setting_property(sub_00E4FFE3_lifted,0,graphics_cs.any_uint32);
 }
 #endif
 
@@ -2104,114 +2148,17 @@ static void put_live_settings(void)
  * the neighbouring lots, the town's people and a smaller skirt left out of lots it saves the most
  * memory; textures and those parts change at the next lot or town load. Off restores the values in
  * effect when it was set (kept beside userProps.xml, so they survive restarts). */
-static const struct { const char *name; uint32_t minimal; } minimal_options[] = {
-    { "MaterialDetail", 1 }, { "ObjectDetail", 2 }, { "Shadows", 1 }, { "EffectsQuality", 1 },
-    { "LightingQuality", 1 }, { "Reflection", 0 }, { "SnowOnGround", 0 }, { "EnableLotImpostersInLot", 0 },
-    { "EnableNeighborhoodOccupantsInLot", 0 }, { "LotSkirtSizeIncrease", 0 }, { "AnimationSamplingLevel", 1 },
-};
-#define MINIMAL_OPTION_COUNT (sizeof minimal_options / sizeof minimal_options[0])
-
-static uint32_t option_manager(void)
-{
-    uint32_t service = void_call_guest_this(0xA020DDFBu, 0, 0, NULL);
-    if (!service || !void_vm_readable(service, 4)) return 0;
-    uint32_t manager = void_call_guest_this(MEM32(MEM32(service) + 84), service, 0, NULL);
-    return manager && void_vm_readable(manager, 4) ? manager : 0;
-}
-
 static int apply_minimal_graphics(int on, int resume)
 {
-    if (on == minimal_graphics) return 1;
-    void_regs saved;
-    void_regs_save(&saved);
-    uint32_t manager = option_manager();
-    if (!manager) {
-        void_regs_load(&saved);
-        if (!resume) void_log("[settings] minimal graphics: no option manager");
-        return 0;
-    }
-    char path[1300];
-    minimal_backup_path(path, sizeof path);
-    uint32_t block = void_galloc(64);
-    if (!block) {
-        void_regs_load(&saved);
-        return 0;
-    }
-    uint32_t name = block, value = block + 56;
-    uint32_t before[MINIMAL_OPTION_COUNT], target[MINIMAL_OPTION_COUNT];
-    int known[MINIMAL_OPTION_COUNT];
-    for (size_t i = 0; i < MINIMAL_OPTION_COUNT; ++i) {
-        snprintf((char *)GPTR(name), 48, "%s", minimal_options[i].name);
-        MEM32(value) = 0xFFFFFFFFu;
-        uint32_t args[2] = { name, value };
-        void_call_guest_this(MEM32(MEM32(manager) + 56), manager, 2, args);   /* GetOption(name, &value) */
-        before[i] = MEM32(value);
-        known[i] = before[i] != 0xFFFFFFFFu;
-        target[i] = on ? minimal_options[i].minimal : before[i];
-    }
-    int saved_options = 1;
-    if (on && !resume) {
-        char temporary[sizeof path + 4];
-        snprintf(temporary, sizeof temporary, "%s.tmp", path);
-        FILE *f = fopen(temporary, "w");
-        saved_options = 0;
-        if (f) {
-            int count = 0;
-            for (size_t i = 0; i < MINIMAL_OPTION_COUNT; ++i)
-                if (known[i] && fprintf(f, "%s %u\n", minimal_options[i].name, before[i]) > 0) ++count;
-            saved_options = count && !ferror(f) && !fflush(f) && !fsync(fileno(f));
-            if (fclose(f)) saved_options = 0;
-            if (saved_options) saved_options = rename(temporary, path) == 0;
-            if (!saved_options) remove(temporary);
-        }
-    } else if (!on) {
-        FILE *f = fopen(path, "r");
-        char line[96], option[64];
-        unsigned v;
-        while (f && fgets(line, sizeof line, f))
-            if (sscanf(line, "%63s %u", option, &v) == 2)
-                for (size_t i = 0; i < MINIMAL_OPTION_COUNT; ++i)
-                    if (!strcmp(option, minimal_options[i].name)) target[i] = v;
-        if (f) {
-            int failed = ferror(f);
-            fclose(f);
-            saved_options = !failed && remove(path) == 0;
-        } else {
-            saved_options = 0;
-        }
-    }
-    if (!saved_options) {
-        void_gfree(block);
-        void_regs_load(&saved);
-        void_log("[settings] minimal graphics: unable to %s saved options", on ? "write" : "read and clear");
-        return 0;
-    }
-    char changes[512] = "";
-    size_t used = 0;
-    for (size_t i = 0; i < MINIMAL_OPTION_COUNT; ++i) {
-        if (!known[i] || target[i] == before[i]) continue;
-        snprintf((char *)GPTR(name), 48, "%s", minimal_options[i].name);
-        uint32_t args[2] = { name, target[i] };
-        void_call_guest_this(MEM32(MEM32(manager) + 52), manager, 2, args);   /* SetOption(name, value) */
-        if (used < sizeof changes)
-            used += (size_t)snprintf(changes + used, sizeof changes - used, " %s %u->%u", minimal_options[i].name,
-                                     before[i], target[i]);
-    }
-    void_gfree(block);
-    void_call_guest_this(0xA064C42Au, 0, 0, NULL);   /* what the panel does after each of its buttons */
-    minimal_graphics = on;
-    /* The panel's buttons show the new values (its refresh reads them back). */
-    if (ui_fit_option && graphics_panel && void_vm_readable(graphics_panel, 4) &&
-        MEM32(graphics_panel) == graphics_panel_table)
-        void_call_guest_this(0xA064CB41u, graphics_panel, 0, NULL);
+    if(minimal_user_pending){
+        minimal_user_pending=0;
+        if(!s2_graphics_preset_user_apply(on,NULL,NULL))void_log("[settings] original minimal edit rejected");
+    }else if(!s2_graphics_preset_apply(on,resume,NULL,NULL))return 0;
+    minimal_graphics=s2_graphics_preset_active();
+    void_regs saved;void_regs_save(&saved);
+    if(ui_fit_option&&graphics_panel&&void_vm_readable(graphics_panel,4)&&MEM32(graphics_panel)==graphics_panel_table)
+        void_call_guest_this(s2_is_castaway()?0x0050AF70u:0xA064CB41u,graphics_panel,0,NULL);
     void_regs_load(&saved);
-    void_log("[settings] minimal graphics %s%s:%s", on ? "on" : "off",
-             resume ? " (restored)" : "", changes[0] ? changes : " nothing to change");
-    if (on && minimal_startup) {
-        const char *once = getenv("PORT_MINIMAL_GRAPHICS_ONCE");
-        if (once && *once && unlink(once))
-            void_log("[settings] minimal graphics: could not retire the request (%s)", once);
-    }
     return 1;
 }
 

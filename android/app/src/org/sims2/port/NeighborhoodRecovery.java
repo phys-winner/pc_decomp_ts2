@@ -27,7 +27,7 @@ import java.util.regex.Pattern;
 /** Recovery belongs to the failed profile; the launcher never loads the game library. */
 final class NeighborhoodRecovery {
     private static final String RECORD="neighborhood-recovery.properties";
-    private static final Pattern PROFILE=Pattern.compile("(?:castaway-)?userdata(?:-qa-[A-Za-z0-9_-]{1,64})?");
+    private static final Pattern PROFILE=Pattern.compile("(?:(?:castaway|petstories|lifestories)-)?userdata(?:-qa-[A-Za-z0-9_-]{1,64})?");
     private static final Pattern ID=Pattern.compile("[A-Za-z][0-9]{3,6}");
     private static final Pattern PACKAGE=Pattern.compile("[A-Za-z][0-9]{3,6}_(?:Neighborhood|Suburb[0-9]+|University[0-9]+|Downtown[0-9]+|Vacation[0-9]+)\\.package",Pattern.CASE_INSENSITIVE);
 
@@ -79,6 +79,8 @@ final class NeighborhoodRecovery {
         String[] parts=castaway
                 ?new String[]{"Documents","Electronic Arts","The Sims Castaway Stories","Neighborhoods"}
                 :new String[]{"Documents","EA Games","The Sims 2 Legacy","Neighborhoods"};
+        if(profile.getName().startsWith("petstories-"))parts=new String[]{"Documents","Electronic Arts","The Sims Pet Stories","Neighborhoods"};
+        if(profile.getName().startsWith("lifestories-"))parts=new String[]{"Documents","Electronic Arts","The Sims Life Stories","Neighborhoods"};
         File root=profile;
         for(String part:parts)root=child(root,part);
         return root;

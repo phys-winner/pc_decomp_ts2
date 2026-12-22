@@ -8,9 +8,9 @@
  * thread's own mirror of the contents, since the guest copy belongs to the
  * game's thread), a query's backend query, a shader's library entry.
  *
- * The backend is the launcher's choice (GameActivity.nativeRenderer, before
+ * The backend is the launcher's choice (s2r_configure_startup, before
  * the game starts): native OpenGL ES or native Vulkan (system, Mesa Turnip,
- * or Mesa PanVK). With no JNI selection yet, including console bring-up, the
+ * or Mesa PanVK). With no startup selection yet, including console bring-up, the
  * session is native OpenGL ES. It starts with the first device (s2r_init from
  * run_gl_init). When it cannot start, or later loses its GPU device, the game
  * stops and the launcher offers its next renderer (s2r_renderer_failed); no
@@ -168,32 +168,6 @@ void s2r_gpu_stats(uint64_t *textures, uint64_t *texture_bytes, uint64_t *surfac
     *programs = runtime;
 }
 
-/* debug.s2.renderer=gles|vulkan|vulkan-turnip|vulkan-panvk (or the old turnip|panvk)
- * overrides the launcher for development A/B runs. "legacy" and any other
- * string do not: they leave the launcher's native backend in place. */
-static int property_override(int launcher)
-{
-    char v[92] = "";
-    __system_property_get("debug.s2.renderer", v);
-    int backend = launcher;
-    int vk_kind = -1;
-    if (!strcmp(v, "gles")) backend = S2R_BACKEND_GLES;
-    else {
-        int turnip = !strcmp(v, "vulkan-turnip") || !strcmp(v, "turnip");
-        int panvk = !strcmp(v, "vulkan-panvk") || !strcmp(v, "panvk");
-        if (!strcmp(v, "vulkan") || turnip || panvk) {
-            vk_kind = turnip ? S2R_VK_TURNIP : panvk ? S2R_VK_PANVK : S2R_VK_SYSTEM;
-            backend = S2R_BACKEND_VULKAN;
-        }
-    }
-    backend = s2r_native_backend(backend);
-    if (vk_kind >= 0) s2r_set_vk_kind(vk_kind);
-    if (v[0] && strcmp(v, "gles") && strcmp(v, "vulkan") && strcmp(v, "vulkan-turnip") && strcmp(v, "turnip")
-        && strcmp(v, "vulkan-panvk") && strcmp(v, "panvk"))
-        S2R_LOG("debug.s2.renderer=%s is not a native renderer and is ignored; staying on %s", v, s2r_backend_name(backend));
-    return backend;
-}
-
 /* Read once before either backend creates attachments. Restart after changing the property. */
 int s2r_tilesafe;
 
@@ -203,7 +177,6 @@ int s2r_init(d3d_device *mirror)
     static int tried;
     if (tried) return 0;
     tried = 1;
-    selected = property_override(selected);
     char tilesafe[PROP_VALUE_MAX] = "";
     __system_property_get("debug.sims2.tilesafe", tilesafe);
     s2r_tilesafe = !strcmp(tilesafe, "1");
@@ -322,7 +295,7 @@ void s2r_scale_follow(s2r_device *d)
     if (!d->dev) return;
     float was = d3d_scaled_applied();
     float scale = d3d_screen_scale(d->dev->pp[0]);
-    preserve_scaled_contents = scale != was && s2_is_castaway();
+    preserve_scaled_contents = scale != was && s2_edition()->preserve_scaled_targets;
     int n = d3d_scaled_retarget(scale);
     preserve_scaled_contents = 0;
     if (n) S2R_LOG("render scale %.3f -> %.3f: %d screen-sized targets stored again", (double)was,
@@ -688,6 +661,7 @@ void s2r_clear(d3d_device *d, uint32_t count, const uint32_t *rects, uint32_t fl
     uint32_t stencil)
 {
     s2r_dev->dev = d;
+    s2r_trace_poll(s2r_dev);
     int32_t local[64 * 4];
     if (count > 64) count = 64;
     for (uint32_t i = 0; i < count * 4; ++i) local[i] = (int32_t)rects[i];
@@ -825,35 +799,45 @@ void s2r_present(d3d_device *d, uint64_t game_cpu_ns, uint64_t game_wait_ns, uin
     if (void_android_frame_presented) void_android_frame_presented();
 }
 
-/* ------------------------------------------------------------------ JNI */
-/* GameActivity, before nativeStart: the launcher's renderer (0 retired legacy
- * id, now native OpenGL ES; 1 native OpenGL ES; 2 native Vulkan on the system
- * driver; 3 on Mesa Turnip; 4 on Mesa PanVK), where the APK's libraries were
- * extracted (the app-local drivers and adrenotools), the app cache (program
- * binaries, SPIR-V, the Vulkan pipeline cache). An id outside 0..4 does not
- * change the selection or the Vulkan driver. */
+/* --------------------------------------------------------- startup / JNI */
+/* Every edition calls this before starting its game/render threads, with
+ * Launch's renderer id, app-local driver directory and private cache directory.
+ * Invalid inputs and late calls leave the existing selection unchanged. */
+int s2r_configure_startup(const char *renderer, const char *libraries, const char *cache)
+{
+    int mode = !renderer || !*renderer || !strcmp(renderer, "gles") || !strcmp(renderer, "legacy") ? 1
+        : !strcmp(renderer, "vulkan") ? 2
+        : !strcmp(renderer, "vulkan-turnip") || !strcmp(renderer, "turnip") ? 3
+        : !strcmp(renderer, "vulkan-panvk") || !strcmp(renderer, "panvk") ? 4 : -1;
+    int vk_kind = S2R_VK_SYSTEM;
+    int backend = s2r_jni_mode_backend(mode, &vk_kind);
+    if (!backend || (void_android_game_started && void_android_game_started()) || active) return 0;
+    if (cache && strlen(cache) >= sizeof cache_dir) return 0;
+    port_renderer_failure_init();
+    selected = backend;
+    s2r_set_vk_driver(vk_kind, libraries);
+    snprintf(cache_dir, sizeof cache_dir, "%s", cache ? cache : "");
+    S2R_LOG("startup renderer=%s driver=%d cache=%s", renderer ? renderer : "gles", vk_kind, cache_dir);
+    return 1;
+}
+
+/* Preserve the JNI ABI; modern Launch exports the same frozen startup inputs
+ * used by the private Stories owner. Arguments are only a no-launcher fallback. */
 JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeRenderer(JNIEnv *env, jclass type, jint mode,
     jstring library_dir, jstring cache)
 {
     (void)type;
-    int vk_kind = S2R_VK_SYSTEM;
-    int backend = s2r_jni_mode_backend(mode, &vk_kind);
-    if (!backend || (void_android_game_started && void_android_game_started())) return;
-    port_renderer_failure_init();   /* after Launch.attach: the record's path and PORT_RENDERER */
-    selected = backend;
+    if (mode < 0 || mode > 4) return;
+    static const char *ids[] = {"gles", "gles", "vulkan", "vulkan-turnip", "vulkan-panvk"};
     const char *dir = library_dir ? (*env)->GetStringUTFChars(env, library_dir, NULL) : NULL;
-    s2r_set_vk_driver(vk_kind, dir);
+    const char *path = cache ? (*env)->GetStringUTFChars(env, cache, NULL) : NULL;
+    const char *chosen = getenv("PORT_RENDERER"), *libraries = getenv("PORT_NATIVE_LIBRARY_DIR"), *private_cache = getenv("PORT_CACHE_DIR");
+    s2r_configure_startup(chosen && *chosen ? chosen : ids[mode], libraries ? libraries : dir, private_cache ? private_cache : path);
+    if (path) (*env)->ReleaseStringUTFChars(env, cache, path);
     if (dir) (*env)->ReleaseStringUTFChars(env, library_dir, dir);
-    if (cache) {
-        const char *c = (*env)->GetStringUTFChars(env, cache, NULL);
-        if (c) {
-            snprintf(cache_dir, sizeof cache_dir, "%s", c);
-            (*env)->ReleaseStringUTFChars(env, cache, c);
-        }
-    }
 }
 
-/* The app's private cache folder (empty before nativeRenderer): the GLES program binaries go there too. */
+/* The app's private cache folder (empty before startup): GLES program binaries go there too. */
 const char *void_app_cache_dir(void) { return cache_dir; }
 
 /* -1 until a device and a live backend both exist. Then 1 native OpenGL ES,

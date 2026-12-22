@@ -69,7 +69,7 @@ final class Texts {
         TEX_COVERS = 247, R_SWITCHED = 248, TEX_REQUIRED = 249, TEX_UNREADABLE = 250;
     static final int ARCHIVE_UNAVAILABLE = 251, CHOOSE_ZIP = 252, FOUND_DOWNLOAD_ARCHIVE = 253,
         USE_DOWNLOAD_ARCHIVE = 254, CHOOSE_DOWNLOAD_ARCHIVE = 255, STORAGE_SETTINGS = 256;
-    /** The last id: the table has one row per id (the selfcheck verifies it). */
+    /** Base IDs are followed by the save-import translation table. */
     static final int DELETE_USER_DATA = 257, DELETE_USER_DATA_TITLE = 258, DELETE_USER_DATA_WARNING = 259,
         USER_DATA_DELETED = 260, USER_DATA_DELETE_FAILED = 261, GAME_RUNNING = 262;
     static final int RESTORE_NEIGHBORHOODS = 263,
@@ -78,7 +78,89 @@ final class Texts {
         NEIGHBORHOODS_RESTORED = 266,
         RESTORE_NEIGHBORHOODS_FAILED = 267,
         SWITCH_TITLE = 268, SWITCH_RETURN = 269, SWITCH_START = 270, SWITCH_WARNING = 271, SWITCH_WAIT = 272, SWITCH_TIMEOUT = 273, SWITCH_NO_TASK = 274;
-    static final int LAST = SWITCH_NO_TASK;
+    static final int ARCHIVE_DAMAGED = 275, ARCHIVE_TECHNICAL = 276, ARCHIVE_MD5_REASON = 277, ARCHIVE_EOF_REASON = 278, ARCHIVE_CRC_REASON = 279, ARCHIVE_STRUCTURE_REASON = 280, ARCHIVE_ENTRY_REASON = 281, ARCHIVE_SIZE_REASON = 282;
+    // Save-transfer strings use one 21-language table rather than 17 parallel arrays.
+    static final int SAVE_IMPORT = 283, SAVE_IMPORT_CONFIRM = 284, SAVE_NO_BACKUP = 285, SAVE_NOT_FOUND = 286,
+        SAVE_FAILED = 287, SAVE_DONE = 288;
+    static final int SAVE_EXPORT = 289, SAVE_EXPORTED = 290, SAVE_EDITION_ROW = 291,
+        SAVE_NOT_INSTALLED = 292, SAVE_REPLACE = 293, SAVE_PARTIAL = 294,
+        MISPLACED_TITLE = 295, MISPLACED_ADVICE = 296, MISPLACED_USING = 297, MISPLACED_NEVER = 298,
+        MISPLACED_ZIP_ADVICE = 299;
+    static final int GAME_LANGUAGE_FALLBACK = 300, GAME_LANGUAGE_UNCHECKED = 301;
+    static final int R_EDITION_RENDERER = 302;
+    static final int LAST = R_EDITION_RENDERER;
+    private static final String[] EDITION_RENDERER_REASON = {
+        "This renderer is not connected to this edition's current engine.",
+        "Этот рендерер пока не подключён к движку этого издания.",
+        "Dieser Renderer ist noch nicht mit der Engine dieser Ausgabe verbunden.",
+        "Ten renderer nie jest jeszcze połączony z silnikiem tego wydania.",
+        "Ce moteur de rendu n’est pas encore relié au moteur de cette édition.",
+        "Questo renderer non è ancora collegato al motore di questa edizione.",
+        "Este renderizador aún no está conectado al motor de esta edición.",
+        "Den här renderaren är ännu inte ansluten till den här utgåvans motor.",
+        "Tätä renderöijää ei ole vielä liitetty tämän version pelimoottoriin.",
+        "Deze renderer is nog niet gekoppeld aan de engine van deze editie.",
+        "Denne renderer er endnu ikke forbundet med denne udgaves motor.",
+        "Este renderizador ainda não está conectado ao motor desta edição.",
+        "Tento renderer zatím není připojen k enginu této edice.",
+        "このレンダラーは、このエディションのエンジンにまだ接続されていません。",
+        "이 렌더러는 아직 이 에디션의 엔진에 연결되지 않았습니다.",
+        "此渲染器尚未接入此版本的引擎。",
+        "此算繪器尚未接入此版本的引擎。",
+        "ตัวเรนเดอร์นี้ยังไม่เชื่อมต่อกับเอนจินของรุ่นนี้",
+        "Denne rendereren er ennå ikke koblet til motoren i denne utgaven.",
+        "Este renderizador ainda não está ligado ao motor desta edição.",
+        "Ez a renderelő még nincs összekapcsolva ennek a kiadásnak a motorjával."
+    };
+    // Same 21 columns as LANGUAGES; shared settings keep their global choice on fallback.
+    private static final String[][] GAME_LANGUAGE_TEXTS = {
+        {
+            "%1$s: %2$s is unavailable; using %3$s. Your shared choice is kept.",
+            "%1$s: язык %2$s недоступен; используется %3$s. Общий выбор сохранён.",
+            "%1$s: %2$s fehlt; %3$s wird verwendet. Die gemeinsame Auswahl bleibt gespeichert.",
+            "%1$s: %2$s jest niedostępny; używany jest %3$s. Wspólny wybór pozostaje zapisany.",
+            "%1$s : %2$s indisponible ; utilisation de %3$s. Le choix commun est conservé.",
+            "%1$s: %2$s non disponibile; verrà usato %3$s. La scelta condivisa resta salvata.",
+            "%1$s: %2$s no está disponible; se usa %3$s. Se conserva la selección común.",
+            "%1$s: %2$s saknas; %3$s används. Det gemensamma valet sparas.",
+            "%1$s: %2$s ei ole saatavilla; käytössä on %3$s. Yhteinen valinta säilyy.",
+            "%1$s: %2$s ontbreekt; %3$s wordt gebruikt. De gedeelde keuze blijft bewaard.",
+            "%1$s: %2$s mangler; %3$s bruges. Det fælles valg bevares.",
+            "%1$s: %2$s indisponível; usando %3$s. A escolha compartilhada é mantida.",
+            "%1$s: %2$s není k dispozici; použije se %3$s. Společná volba zůstává uložena.",
+            "%1$s：%2$sがないため%3$sを使用します。共通設定は保持されます。",
+            "%1$s: %2$s 사용 불가. %3$s 사용. 공통 선택은 유지됩니다.",
+            "%1$s：%2$s不可用，将使用%3$s。保留全局选择。",
+            "%1$s：%2$s無法使用，將使用%3$s。保留共用選擇。",
+            "%1$s: ไม่มี %2$s จึงใช้ %3$s โดยเก็บตัวเลือกส่วนกลางไว้",
+            "%1$s: %2$s mangler; %3$s brukes. Det felles valget beholdes.",
+            "%1$s: %2$s indisponível; será usado %3$s. A escolha comum é mantida.",
+            "%1$s: %2$s nem érhető el; helyette %3$s lesz. A közös választás megmarad."
+        },
+        {
+            "Game languages could not be checked; English will be used until the data can be read.",
+            "Не удалось проверить языки игры; пока данные недоступны, будет использован английский.",
+            "Spielsprachen konnten nicht geprüft werden; bis die Daten lesbar sind, wird Englisch verwendet.",
+            "Nie można sprawdzić języków gry; do czasu odczytu danych używany będzie angielski.",
+            "Langues du jeu non vérifiées ; l’anglais sera utilisé en attendant la lecture des données.",
+            "Lingue del gioco non verificate; verrà usato l’inglese finché i dati non saranno leggibili.",
+            "No se pudieron comprobar los idiomas; se usará inglés hasta poder leer los datos.",
+            "Spelets språk kunde inte kontrolleras; engelska används tills data kan läsas.",
+            "Pelin kieliä ei voitu tarkistaa; englantia käytetään, kunnes tiedot voidaan lukea.",
+            "Speltalen konden niet worden gecontroleerd; Engels wordt gebruikt tot de gegevens leesbaar zijn.",
+            "Spilsprog kunne ikke kontrolleres; engelsk bruges, indtil data kan læses.",
+            "Não foi possível verificar os idiomas; será usado inglês até os dados poderem ser lidos.",
+            "Jazyky hry nelze ověřit; do načtení dat se použije angličtina.",
+            "ゲームの言語を確認できません。データが読み取れるまで英語を使用します。",
+            "게임 언어를 확인할 수 없습니다. 데이터를 읽을 때까지 영어를 사용합니다.",
+            "无法检查游戏语言；读取数据前将使用英语。",
+            "無法檢查遊戲語言；讀取資料前將使用英語。",
+            "ตรวจสอบภาษาเกมไม่ได้ จะใช้ภาษาอังกฤษจนกว่าจะอ่านข้อมูลได้",
+            "Spillets språk kunne ikke kontrolleres; engelsk brukes til data kan leses.",
+            "Não foi possível verificar os idiomas; será usado inglês até ser possível ler os dados.",
+            "A játék nyelvei nem ellenőrizhetők; az adatok beolvasásáig angol lesz használatban."
+        }
+    };
 
     private static final int BASE_LANGUAGE_COUNT = 4;
 
@@ -574,6 +656,14 @@ final class Texts {
         {"Closing the other game…", "Закрытие другой игры…", "Das andere Spiel wird geschlossen…", "Zamykanie drugiej gry…"},
         {"The other game did not close. Try again.", "Другая игра не закрылась. Повторите попытку.", "Das andere Spiel wurde nicht geschlossen. Erneut versuchen.", "Druga gra nie została zamknięta. Spróbuj ponownie."},
         {"The game process is still running, but its window is unavailable. Close it before starting a game.", "Процесс игры ещё работает, но её окно недоступно. Закройте его перед запуском игры.", "Der Spielprozess läuft noch, aber sein Fenster ist nicht verfügbar. Schließen Sie ihn, bevor Sie ein Spiel starten.", "Proces gry nadal działa, ale jej okno jest niedostępne. Zamknij go przed uruchomieniem gry."},
+        {"It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.", "Похоже, файл скачался не полностью, поэтому игру невозможно установить. Удалите файл и попробуйте скачать его заново.", "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.", "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again."},
+        {"Technical reason: %s", "Техническая причина: %s", "Technical reason: %s", "Technical reason: %s"},
+        {"MD5 hash does not match the value in the file name (expected %s, got %s)", "MD5-хеш-сумма не совпадает со значением в имени файла (ожидалось %s, получено %s)", "MD5 hash does not match the value in the file name (expected %s, got %s)", "MD5 hash does not match the value in the file name (expected %s, got %s)"},
+        {"Unexpected end of archive", "Неожиданный конец архива", "Unexpected end of archive", "Unexpected end of archive"},
+        {"Zip archive is damaged: CRC mismatch in %s", "Zip-архив повреждён: несовпадение CRC в %s", "Zip archive is damaged: CRC mismatch in %s", "Zip archive is damaged: CRC mismatch in %s"},
+        {"Zip archive is damaged: invalid or incomplete archive structure", "Zip-архив повреждён: неверная или неполная структура архива", "Zip archive is damaged: invalid or incomplete archive structure", "Zip archive is damaged: invalid or incomplete archive structure"},
+        {"Zip archive is damaged: %s", "Zip-архив повреждён: %s", "Zip archive is damaged: %s", "Zip archive is damaged: %s"},
+        {"Zip archive is damaged: size mismatch in %s", "Zip-архив повреждён: несовпадение размера в %s", "Zip archive is damaged: size mismatch in %s", "Zip archive is damaged: size mismatch in %s"},
     };
 
     private static int languageIndex = -1;
@@ -645,6 +735,10 @@ final class Texts {
 
     static String t(Context context, int id) {
         int index = chosenIndex(context);
+        if (id >= SAVE_IMPORT && id <= SAVE_DONE) return SaveImportTexts.get(index, id - SAVE_IMPORT);
+        if (id == R_EDITION_RENDERER) return EDITION_RENDERER_REASON[index];
+        if (id >= GAME_LANGUAGE_FALLBACK && id <= GAME_LANGUAGE_UNCHECKED) return GAME_LANGUAGE_TEXTS[id - GAME_LANGUAGE_FALLBACK][index];
+        if (id >= SAVE_EXPORT && id <= MISPLACED_ZIP_ADVICE) return SaveTransferTexts.get(index, id - SAVE_EXPORT);
         if (index < BASE_LANGUAGE_COUNT) return TEXTS[id][index];
         switch (LANGUAGES[index]) {
         case "fr": return Fr.WORDS[id];
@@ -703,14 +797,17 @@ final class Texts {
         case Failure.UNSAFE: return fmt(context, E_UNSAFE, f.detail);
         case Failure.METHOD: return fmt(context, E_METHOD, f.detail);
         case Failure.ENCRYPTED: return t(context, E_ENCRYPTED);
-        case Failure.CORRUPT: return fmt(context, E_CORRUPT, f.detail);
+        case Failure.CORRUPT:
+        case Failure.ARCHIVE_EOF:
+        case Failure.CRC_MISMATCH:
+        case Failure.SIZE_MISMATCH: return f.archiveReason(context);
         case Failure.FULL: return f.required >= 0 && f.available >= 0
             ? fmt(context, E_SPACE, size(context, f.required), size(context, f.available)) : t(context, E_FULL);
         case Failure.READ_ONLY: return fmt(context, E_READ_ONLY, f.detail);
         case Failure.CANCELLED: return t(context, E_CANCELLED);
         case Failure.REMOTE: return t(context, E_REMOTE);
         case Failure.CHANGED: return t(context, E_CHANGED);
-        case Failure.MD5_MISMATCH: return fmt(context, E_MD5_MISMATCH, f.detail);
+        case Failure.MD5_MISMATCH: return f.archiveReason(context);
         default: return fmt(context, E_IO, f.detail);
         }
     }
@@ -995,6 +1092,14 @@ final class Texts {
             /* SWITCH_WAIT */ "Fermeture de l’autre jeu…",
             /* SWITCH_TIMEOUT */ "L’autre jeu ne s’est pas fermé. Réessayez.",
             /* SWITCH_NO_TASK */ "Le processus du jeu est toujours actif, mais sa fenêtre est indisponible. Fermez-le avant de lancer un jeu.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -1275,6 +1380,14 @@ final class Texts {
             /* SWITCH_WAIT */ "Chiusura dell’altro gioco…",
             /* SWITCH_TIMEOUT */ "L’altro gioco non si è chiuso. Riprova.",
             /* SWITCH_NO_TASK */ "Il processo del gioco è ancora attivo, ma la sua finestra non è disponibile. Chiudilo prima di avviare un gioco.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -1555,6 +1668,14 @@ final class Texts {
             /* SWITCH_WAIT */ "Cerrando el otro juego…",
             /* SWITCH_TIMEOUT */ "El otro juego no se cerró. Inténtalo de nuevo.",
             /* SWITCH_NO_TASK */ "El proceso del juego sigue activo, pero su ventana no está disponible. Ciérralo antes de iniciar un juego.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -1835,6 +1956,14 @@ final class Texts {
             /* SWITCH_WAIT */ "Stänger det andra spelet…",
             /* SWITCH_TIMEOUT */ "Det andra spelet stängdes inte. Försök igen.",
             /* SWITCH_NO_TASK */ "Spelprocessen körs fortfarande, men fönstret är inte tillgängligt. Stäng den innan du startar ett spel.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -2115,6 +2244,14 @@ final class Texts {
             /* SWITCH_WAIT */ "Suljetaan toista peliä…",
             /* SWITCH_TIMEOUT */ "Toinen peli ei sulkeutunut. Yritä uudelleen.",
             /* SWITCH_NO_TASK */ "Peliprosessi on yhä käynnissä, mutta sen ikkuna ei ole käytettävissä. Sulje se ennen pelin käynnistämistä.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -2395,6 +2532,14 @@ final class Texts {
             /* SWITCH_WAIT */ "Het andere spel wordt gesloten…",
             /* SWITCH_TIMEOUT */ "Het andere spel is niet gesloten. Probeer opnieuw.",
             /* SWITCH_NO_TASK */ "Het spelproces draait nog, maar het venster is niet beschikbaar. Sluit het voordat je een spel start.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -2675,6 +2820,14 @@ final class Texts {
             /* SWITCH_WAIT */ "Lukker det andet spil…",
             /* SWITCH_TIMEOUT */ "Det andet spil blev ikke lukket. Prøv igen.",
             /* SWITCH_NO_TASK */ "Spilprocessen kører stadig, men vinduet er ikke tilgængeligt. Luk den, før du starter et spil.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -2955,6 +3108,14 @@ final class Texts {
             /* SWITCH_WAIT */ "Fechando o outro jogo…",
             /* SWITCH_TIMEOUT */ "O outro jogo não fechou. Tente novamente.",
             /* SWITCH_NO_TASK */ "O processo do jogo ainda está ativo, mas a janela está indisponível. Feche-o antes de iniciar um jogo.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -3235,6 +3396,14 @@ final class Texts {
             /* SWITCH_WAIT */ "Zavírání druhé hry…",
             /* SWITCH_TIMEOUT */ "Druhá hra se nezavřela. Zkuste to znovu.",
             /* SWITCH_NO_TASK */ "Proces hry stále běží, ale její okno není dostupné. Před spuštěním hry jej zavřete.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -3515,6 +3684,14 @@ final class Texts {
             /* SWITCH_WAIT */ "もう一方のゲームを終了中…",
             /* SWITCH_TIMEOUT */ "もう一方のゲームを終了できませんでした。もう一度お試しください。",
             /* SWITCH_NO_TASK */ "ゲームのプロセスは実行中ですが、ウィンドウを利用できません。ゲームを起動する前に終了してください。",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -3795,6 +3972,14 @@ final class Texts {
             /* SWITCH_WAIT */ "다른 게임 종료 중…",
             /* SWITCH_TIMEOUT */ "다른 게임이 종료되지 않았습니다. 다시 시도하세요.",
             /* SWITCH_NO_TASK */ "게임 프로세스가 아직 실행 중이지만 창을 사용할 수 없습니다. 게임을 시작하기 전에 종료하세요.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -4075,6 +4260,14 @@ final class Texts {
             /* SWITCH_WAIT */ "正在关闭另一款游戏…",
             /* SWITCH_TIMEOUT */ "另一款游戏未能关闭。请重试。",
             /* SWITCH_NO_TASK */ "游戏进程仍在运行，但窗口不可用。请先关闭该进程，再启动游戏。",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -4355,6 +4548,14 @@ final class Texts {
             /* SWITCH_WAIT */ "正在關閉另一款遊戲…",
             /* SWITCH_TIMEOUT */ "另一款遊戲未能關閉。請重試。",
             /* SWITCH_NO_TASK */ "遊戲程序仍在執行，但視窗無法使用。請先關閉該程序，再啟動遊戲。",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -4635,6 +4836,14 @@ final class Texts {
             /* SWITCH_WAIT */ "กำลังปิดเกมอื่น…",
             /* SWITCH_TIMEOUT */ "ปิดเกมอื่นไม่สำเร็จ โปรดลองอีกครั้ง",
             /* SWITCH_NO_TASK */ "กระบวนการเกมยังทำงานอยู่ แต่ไม่สามารถใช้หน้าต่างได้ โปรดปิดก่อนเริ่มเกม",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -4915,6 +5124,14 @@ final class Texts {
             /* SWITCH_WAIT */ "Lukker det andre spillet…",
             /* SWITCH_TIMEOUT */ "Det andre spillet ble ikke lukket. Prøv igjen.",
             /* SWITCH_NO_TASK */ "Spillprosessen kjører fortsatt, men vinduet er utilgjengelig. Lukk den før du starter et spill.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -5195,6 +5412,14 @@ final class Texts {
             /* SWITCH_WAIT */ "A fechar o outro jogo…",
             /* SWITCH_TIMEOUT */ "O outro jogo não fechou. Tente novamente.",
             /* SWITCH_NO_TASK */ "O processo do jogo ainda está ativo, mas a janela está indisponível. Feche-o antes de iniciar um jogo.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 
@@ -5475,6 +5700,14 @@ final class Texts {
             /* SWITCH_WAIT */ "A másik játék bezárása…",
             /* SWITCH_TIMEOUT */ "A másik játék nem zárult be. Próbáld újra.",
             /* SWITCH_NO_TASK */ "A játék folyamata még fut, de az ablaka nem érhető el. Játék indítása előtt zárd be.",
+            /* ARCHIVE_DAMAGED */ "It looks like the file was not downloaded completely, so the game cannot be installed. Delete the file and download it again.",
+            /* ARCHIVE_TECHNICAL */ "Technical reason: %s",
+            /* ARCHIVE_MD5_REASON */ "MD5 hash does not match the value in the file name (expected %s, got %s)",
+            /* ARCHIVE_EOF_REASON */ "Unexpected end of archive",
+            /* ARCHIVE_CRC_REASON */ "Zip archive is damaged: CRC mismatch in %s",
+            /* ARCHIVE_STRUCTURE_REASON */ "Zip archive is damaged: invalid or incomplete archive structure",
+            /* ARCHIVE_ENTRY_REASON */ "Zip archive is damaged: %s",
+            /* ARCHIVE_SIZE_REASON */ "Zip archive is damaged: size mismatch in %s",
         };
     }
 }

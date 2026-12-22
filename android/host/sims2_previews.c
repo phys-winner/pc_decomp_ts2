@@ -2,6 +2,7 @@
  * from the owning game's message pump after the window has had a frame to
  * show its empty thumbnail slot. */
 #include "host.h"
+#include "preview_budget.h"
 #include <stdint.h>
 #include <stdlib.h>
 #ifdef __ANDROID__
@@ -46,8 +47,6 @@ typedef struct {
 static preview_job *jobs;
 static unsigned job_count, job_cap;
 static uint32_t submitted_frame, processed_frame, active_owner;
-static uint32_t cas_budget_frame;
-static unsigned cas_budget_seen;
 /* Guest scene rendering cannot safely run concurrently with the live scene.
  * Start queued work only after input has drained, and give the game a useful
  * interactive interval after a slow callback instead of consuming every frame. */
@@ -63,7 +62,7 @@ static int cas_input_quiet = 1;
 
 void s2_cas_input_quiet_enable(int enabled)
 {
-    cas_input_quiet = enabled != 0;
+    cas_input_quiet = enabled != 0;s2_preview_budget_quiet(enabled);
     void_log("[cas-input] quiet=%d", cas_input_quiet);
 }
 
@@ -127,6 +126,7 @@ int s2_preview_pending(void)
 
 void s2_preview_input_pending(void)
 {
+    s2_preview_budget_input();
     if (void_is_main_guest_thread()) {
         preview_input_ns = void_monotonic_ns();
         cas_input_frame = submitted_frame;
@@ -384,6 +384,7 @@ void sub_A05DBD1C(void)
 
 void s2_preview_frame_submitted(void)
 {
+    s2_preview_budget_frame();
     if (void_is_main_guest_thread()) ++submitted_frame;
 }
 
@@ -569,13 +570,9 @@ void sub_A07588F7(void)
         saved = MEM32(owner + 0x64);
         uint32_t pending = MEM32(owner + 0x24);
         unsigned input_ready = cas_input_ready(saved != 0 && pending != 0);
-        unsigned allow = (!cas_budget_seen || cas_budget_frame != submitted_frame) && input_ready;
+        unsigned allow = s2_preview_budget_take(saved != 0 && pending != 0,input_ready);
         if (saved != 0 && pending != 0) {
             uint32_t cap = allow ? 1u : 0u;
-            if (allow) {
-                cas_budget_frame = submitted_frame;
-                cas_budget_seen = 1;
-            }
             if (saved > cap) MEM32(owner + 0x64) = cap;
         }
     }
@@ -617,10 +614,8 @@ void sub_0062145A(void)
      * new heads without reserving the frame for this owner. */
     unsigned has_pending = MEM32(head) != head;
     unsigned input_ready = cas_input_ready(has_pending);
-    unsigned allow = has_pending && (!cas_budget_seen || cas_budget_frame != submitted_frame) && input_ready;
+    unsigned allow = s2_preview_budget_take(has_pending,input_ready);
     if (allow) {
-        cas_budget_seen = 1;
-        cas_budget_frame = submitted_frame;
         cs_native_active(&hits, "cas preview budget");
     }
     MEM32(owner + 0x4C) = allow ? 1u : 0u;

@@ -135,6 +135,8 @@ int main(void)
 if __name__ == "__main__":
     original = Path(__file__).parents[1].joinpath("android/host/sims2_previews.c").read_text(encoding="utf-8")
     source = original.split('#include "host.h"', 1)[1]
+    from preview_budget_fixture import insert
+    source=insert(source)
     compile_probe("preview-queue", HOST + source + CASES, {})
     compile_probe("preview-queue-oom", HOST + source + ALLOC, {}, ("/DS2_PREVIEW_REALLOC=preview_fail_realloc",))
 

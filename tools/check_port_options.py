@@ -44,9 +44,9 @@ public Builder setNegativeButton(String text,Choice callback){return this;}publi
     'org/sims2/port/launcher/Texts.java': 'package org.sims2.port.launcher;class Texts {static String of(android.content.Context c,Object text){return String.valueOf(text);}}',
     'org/sims2/port/launcher/PortHooks.java': '''package org.sims2.port.launcher;class PortHooks {
 static String problem;static PortHooks of(android.content.Context c){return new PortHooks();}
-String optionProblem(android.content.Context c,String key,String value){return problem;}CharSequence optionWarning(android.content.Context c,String key,String value){return null;}}''',
+String optionProblem(android.content.Context c,String key,String value){return problem;}CharSequence optionWarning(android.content.Context c,String key,String value){return null;}String settingsSummary(android.content.Context c,String edition){return null;}}''',
     'org/sims2/port/launcher/Launch.java': '''package org.sims2.port.launcher;public class Launch {
-public String distribution(){return "legacy";}static String option(android.content.Context c,Spec.Option o){return State.get(c,State.CHOICES,"option."+o.key,o.value);}}''',
+public String distribution(){return "legacy";}public String gameLanguageNotice(){return null;}static String option(android.content.Context c,Spec.Option o){return State.get(c,State.CHOICES,"option."+o.key,o.value);}}''',
 }
 
 CHECK = '''package org.sims2.port.launcher;
@@ -91,6 +91,18 @@ public class OptionsCheck {
   dialog=open(button);dialog.callback.onClick(dialog,0);assert dialog.showing&&Toast.last.equals("message:2");dialog.dismiss();
   context.files=new java.io.File(args[0]);visible.get(0).arm64Only=true;android.os.Process.bit64=false;
   content=new LinearLayout();PortOptions.append(context,content,launch,null);assert content.children.size()==visible.size()-1;
+  android.os.Process.bit64=true;visible.get(0).arm64Only=false;
+  content=new LinearLayout();PortOptions.append(context,content,launch,null);
+  int boolIndex=0;while(!"bool".equals(visible.get(boolIndex).type))++boolIndex;
+  Spec.Option boolOption=visible.get(boolIndex);CheckBox stale=(CheckBox)content.children.get(boolIndex);
+  assert State.put(context,State.CHOICES,"option."+boolOption.key,"1");stale.setChecked(false);
+  java.io.File failedPart=new java.io.File(State.folder(context),"choices.tmp");assert failedPart.mkdir();
+  stale.performClick();assert stale.isChecked()&&Launch.option(context,boolOption).equals("1")&&Toast.last.equals("message:2");
+  assert failedPart.delete();stale.performClick();assert !stale.isChecked()&&Launch.option(context,boolOption).equals("0");
+  Button staleChoice=content.children.get(0);dialog=open(staleChoice);
+  assert State.put(context,State.CHOICES,"option."+option.key,"144");assert failedPart.mkdir();
+  dialog.callback.onClick(dialog,0);assert dialog.showing&&staleChoice.text.equals(option.title+": 144");
+  assert failedPart.delete();dialog.dismiss();
   // FSR 3.1 left the port: a saved \"3\" becomes FSR 1; other choices stay.
   assert State.put(context,State.CHOICES,"option.render_upscaler","3");PortOptions.migrateUpscaler(context);
   assert State.get(context,State.CHOICES,"option.render_upscaler",null).equals("1");
@@ -107,6 +119,8 @@ def main():
     by_key = {option['key']: option for option in options}
     audio_cubic = by_key['audio_cubic']
     assert audio_cubic['type'] == 'bool' and audio_cubic['default'] == '0'
+    assert audio_cubic['only'] == ['legacy', 'castaway']  # Same global key and native mixer option.
+    assert '#include "sims2_audio.c"' in (ROOT / 'android/host/sims2_castaway_audio.c').read_text(encoding='utf-8')
     assert audio_cubic['title']['en'] == 'Cubic audio interpolation'
     assert audio_cubic['hint']['en'] == 'Improves resampling quality, but can hurt performance.'
     assert audio_cubic['title']['ru'] == 'Кубическая интерполяция звука'
@@ -129,7 +143,7 @@ def main():
     required = {'game_language', 'screen_resolution', 'frame_rate_limit', 'ui_fsr', 'render_aa', 'render_msaa', 'render_upscaler'}
     assert required <= by_key.keys()
     generated = '''package org.sims2.port.launcher;import java.util.*;class Spec {
-static class Option {String key,type,value;Object title;boolean arm64Only,rendererSetting,launcherOnly;List<String> choices=new ArrayList<>();List<Object> choiceTitles=new ArrayList<>();}
+static class Option {String key,type,value,storageKey;Object title;boolean arm64Only,rendererSetting,launcherOnly;List<String> choices=new ArrayList<>();List<Object> choiceTitles=new ArrayList<>();}
 static Spec instance=new Spec();List<Option> options=new ArrayList<>();static Spec get(android.content.Context c){return instance;}
 List<Option> options(String distribution){assert distribution.equals("legacy");return options;}Spec(){Option o;
 '''
@@ -150,6 +164,7 @@ List<Option> options(String distribution){assert distribution.equals("legacy");r
             generated += f'o.choiceTitles.add({json.dumps(title.get("en") if isinstance(title, dict) else title, ensure_ascii=False)});'
         generated += 'options.add(o);\n'
     sources = dict(STUBS)
+    sources['org/sims2/port/launcher/EditionChoices.java'] = 'package org.sims2.port.launcher;class EditionChoices {static String optionKey(Spec.Option o){return "option."+(o.storageKey==null?o.key:o.storageKey);}}'
     sources['org/sims2/port/launcher/Spec.java'] = generated + '}}'
     sources['org/sims2/port/launcher/OptionsCheck.java'] = CHECK
     sources['org/sims2/port/launcher/State.java'] = (LAUNCHER / 'State.java').read_text(encoding='utf-8').replace('package port.launcher;', 'package org.sims2.port.launcher;')
@@ -165,8 +180,9 @@ List<Option> options(String distribution){assert distribution.equals("legacy");r
         subprocess.run([str(JDK / 'bin/javac.exe'), '--release', '8', '-encoding', 'UTF-8', '-d', str(out), *paths], check=True)
         subprocess.run([str(JDK / 'bin/java.exe'), '-ea', '-cp', str(out), 'org.sims2.port.launcher.OptionsCheck', str(out / 'state')], check=True)
     settings = (ROOT / 'android/host/sims2_settings.c').read_text(encoding='utf-8')
-    msaa = settings[settings.index('    const char *msaa=getenv('):settings.index('    const char *upscaler=getenv(')]
-    cap = settings[settings.index('    const char *cap=getenv('):settings.index('    const char *fsr = getenv(')]
+    policy='\n'.join(line for line in (ROOT/'android/host/settings_policy.c').read_text(encoding='utf-8').splitlines() if not line.startswith('#include "'))
+    msaa = 'render_msaa=s2_policy_msaa();'
+    cap = 'profile_fps_limit=initial;fps_limit=s2_policy_requested("s2FrameRateLimit",initial);saved_fps=fps_limit;'
     override = settings[settings.index('    if (fps_override) {'):settings.index('    if (render_override)')]
     harness = '''#include <assert.h>
 #include <stdio.h>
@@ -176,22 +192,30 @@ List<Option> options(String distribution){assert distribution.equals("legacy");r
 static const char *fixture,*override;
 static const char *fixture_env(const char *name){return !strcmp(name,"S2_FPS_LIMIT")?override:fixture;}
 #define getenv(name) fixture_env(name)
+typedef int pthread_mutex_t;
+#define PTHREAD_MUTEX_INITIALIZER 0
+static int pthread_mutex_lock(int *p){assert(!*p);*p=1;return 0;}
+static int pthread_mutex_unlock(int *p){assert(*p);*p=0;return 0;}
+/* This fixture exercises option precedence. The real profile XML reader is
+ * executed by check_control_policy.py and check_settings_xml.py. */
+static char *s2_xml_read(const char *path,size_t *bytes){(void)path;(void)bytes;return NULL;}
+static int s2_xml_uint(const char *text,const char *name,int *out){(void)text;(void)name;(void)out;return 0;}
 static uint32_t dimensions[2], original_width, original_height;
 #define MEM32(a) dimensions[((a) - 0xA10FB340u) / 4]
 static int void_vm_readable(uint32_t addr, unsigned size){return addr==0xA10FB340u && size==8;}
 static void sub_A0B429B0_lifted(void){dimensions[0]=original_width;dimensions[1]=original_height;}
 ''' + function(settings, 'int s2_ui_layout_set(void)') + '\n' + function(settings, 'void sub_A0B429B0(void)\n') + '''
-''' + function(settings, 'static const char *xml_property_value(') + '\n' + function(settings, 'static int xml_value(') + '\n' + next(line for line in settings.splitlines() if line.startswith('static int clamp(')) + '''
-static int parse(void){const char *text=NULL;int render_msaa=0;
+''' + policy + '\n' + next(line for line in settings.splitlines() if line.startswith('static int clamp(')) + '''
+static int parse(void){int render_msaa=0;
 ''' + msaa + '''return render_msaa;}
-static int parse_cap(int initial,int *saved){const char *text=NULL;int fps_limit=initial,saved_fps=initial;
+static int parse_cap(int initial,int *saved){int fps_limit=initial,saved_fps=initial;
 const char *fps_override=getenv("S2_FPS_LIMIT");
 ''' + cap + override + '''
 *saved=saved_fps;return fps_limit;}
 int main(void){const char *values[]={NULL,"","0","1","2","3","4","8","-2","2x"," 4","04"};
-for(unsigned i=0;i<sizeof values/sizeof *values;i++){fixture=values[i];assert(parse()==(i==4?2:i==6?4:0));}
+for(unsigned i=0;i<sizeof values/sizeof *values;i++){fixture=values[i];assert(parse()==(i==4?2:(i==6||i==10||i==11)?4:0));}
 const char *caps[]={NULL,"","game","0","30","60","90","120","15","75","240","-30","30x"," 60","060","Game"};
-const int expected[]={75,75,75,0,30,60,90,120,75,75,75,75,75,75,75,75};
+const int expected[]={75,75,75,0,30,60,90,120,15,75,240,75,75,60,60,75};
 for(unsigned i=0;i<sizeof caps/sizeof *caps;i++){
  fixture=caps[i];override=NULL;int saved=-1;assert(parse_cap(75,&saved)==expected[i]&&saved==expected[i]);
  override="30";assert(parse_cap(75,&saved)==30&&saved==expected[i]);

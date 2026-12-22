@@ -166,6 +166,7 @@ final class ExtenderSettings {
             FileOutputStream out = null;
             try {
                 if (bytes.length > MAX_BYTES) throw new IOException("INI too large");
+                if(!org.sims2.port.launcher.OriginalTasteCompat.userEdit(context,input.getText().toString()))throw new IOException("Cannot save shared preferences");
                 out = file.startWrite();
                 out.write(bytes);
                 file.finishWrite(out);

@@ -21,6 +21,7 @@
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #define VK_NO_PROTOTYPES 1
 #include "s2r_internal.h"
+#include "s2_support.h"
 #include "s2r_spec.h"
 #include "../host/sims2_edition.h"
 #include <vulkan/vulkan.h>
@@ -173,6 +174,7 @@ typedef struct vk_tex {
     VkImage image;
     vk_mem mem;
     VkImageView view;             /* sampled: all levels/layers, with the format's swizzle */
+    uint8_t swizzle[4];           /* snapshots need the same logical sampled channels */
     VkImageView att[6];           /* attachment views: level 0, one per face */
     VkFormat format;
     int kind, depth, stencil, compressed, render_target, is_bb;
@@ -1066,6 +1068,7 @@ static int tex_init(vk_tex *t, int kind, VkFormat format, uint32_t w, uint32_t h
     vi.subresourceRange.layerCount = t->layers;
     if (!depth) {
         vi.viewType = kind == S2R_TEX_CUBE ? VK_IMAGE_VIEW_TYPE_CUBE : kind == S2R_TEX_3D ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+        memcpy(t->swizzle, sw, sizeof t->swizzle);
         vi.components.r = vk_swizzle(sw[0]); vi.components.g = vk_swizzle(sw[1]);
         vi.components.b = vk_swizzle(sw[2]); vi.components.a = vk_swizzle(sw[3]);
         check(vkCreateImageView(V.dev, &vi, NULL, &t->view), "vkCreateImageView");
@@ -1846,13 +1849,13 @@ static int feedback_snapshot(vk_tex *c)
 {
     vk_tex *r = &V.feedback_img;
     if (!c || !c->image || c->depth || c->samples != 1) return 0;
-    if (r->image && (r->width != c->width || r->height != c->height || r->format != c->format)) {
+    if (r->image && (r->width != c->width || r->height != c->height || r->format != c->format ||
+        memcmp(r->swizzle, c->swizzle, sizeof r->swizzle))) {
         tex_release(r);
         V.feedback_source = NULL;
     }
     if (!r->image) {
-        static const uint8_t identity[4] = { S2R_SW_R, S2R_SW_G, S2R_SW_B, S2R_SW_A };
-        if (!tex_init(r, S2R_TEX_2D, c->format, c->width, c->height, 1, 1, identity, 0, 0, 0)) return 0;
+        if (!tex_init(r, S2R_TEX_2D, c->format, c->width, c->height, 1, 1, c->swizzle, 0, 0, 0)) return 0;
     }
     if (V.feedback_source != c || V.feedback_serial != c->write_serial) {
         VkCommandBuffer cb = main_cb();
@@ -2174,7 +2177,7 @@ static VkShaderModule words_module(const uint32_t *words, uint32_t count)
 /* SPIR-V of a shader translated on the device: glslang, cached in the app
  * cache (vulkan/<hash>.spv) by the hash of the text, so it compiles once
  * (Painkiller's runtime_module). */
-extern int s2r_glslang_compile(int pixel, const char *source, uint32_t **words, uint32_t *count, char *log, size_t log_cap);
+extern S2_SHADER_API int s2r_glslang_compile(int pixel, const char *source, uint32_t **words, uint32_t *count, char *log, size_t log_cap);
 static uint32_t stat_spirv_compiled, stat_spirv_cached;
 static uint64_t stat_spirv_ns;
 
@@ -2211,7 +2214,7 @@ static VkShaderModule text_module(int pixel, char *src, uint64_t name_hash)
                 if (words && fread(words, 1, (size_t)size, f) == (size_t)size && words[0] == 0x07230203u) {
                     count = (uint32_t)(size / 4);
                     ++stat_spirv_cached;
-                } else { free(words); words = NULL; }
+                } else { s2_support_free(words); words = NULL; }
             }
             fclose(f);
         }
@@ -2243,7 +2246,7 @@ static VkShaderModule text_module(int pixel, char *src, uint64_t name_hash)
     }
     free(src);
     VkShaderModule module = words_module(words, count);
-    free(words);
+    s2_support_free(words);
     return module;
 }
 
@@ -2664,10 +2667,10 @@ static uint64_t draw_vertex_end(const d3d_state *st, const s2r_draw *draw)
 
 static void vk_draw(s2r_device *d, const s2r_draw *draw)
 {
-    if (!V.ready) return;
+    if (!V.ready) { s2r_draw_skip(d, "vulkan_not_ready"); return; }
     vk_target t;
     target_select(d, &t);
-    if (!t.color && !t.depth) return;
+    if (!t.color && !t.depth) { s2r_draw_skip(d, "vulkan_no_targets"); return; }
     uint8_t modes[16];
     uint64_t decode = s2r_decode_modes(d, draw->vs, 1, modes);
     vk_module *vs = module_get(0, draw, decode | (uint64_t)draw->fog_depth << 48, modes);
@@ -2803,7 +2806,7 @@ static void vk_draw(s2r_device *d, const s2r_draw *draw)
         } else {
             s2r_buffer *hb = s2r_buffer_of((d3d_buffer *)st->indices);
             vk_buf *b = hb ? (vk_buf *)hb->backend : NULL;
-            if (!b) return;
+            if (!b) { s2r_draw_skip(d, "vulkan_index_storage_missing"); return; }
             b->v[b->cur].used = V.serial;
             ib = b->v[b->cur].buf;
             ib_type = hb->format == 102 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
@@ -2821,7 +2824,7 @@ static void vk_draw(s2r_device *d, const s2r_draw *draw)
         uint32_t stage = b < 20 ? b - 4 : 16 + (b - 20);
         s2r_image *img = s2r_stage_image(d, stage);
         vk_tex *tx = img ? (vk_tex *)img->backend : NULL;
-        int bound = tx == t.color || tx == t.depth;
+        int bound = tx && (tx == t.color || tx == t.depth);
         for (uint32_t x = 0; x < t.xcount; ++x) if (tx == t.extra[x]) bound = 1;
         /* A multisampled colour or depth is a different image from the 1x view shaders sample.
          * Resolving (pass_end) publishes that view; the black dummy stays for MRT and for a target
@@ -2852,6 +2855,9 @@ static void vk_draw(s2r_device *d, const s2r_draw *draw)
                     (int)tx->layout, t.samples);
             }
         } else if (!tx || !tx->view || (uint32_t)tx->kind != want || bound) {
+            if (stage >= 16 || draw->ps || (s2r_ff_sampler_mask(&draw->ff) & (1u << stage)))
+                s2r_draw_note(d, bound ? "vulkan_texture_feedback_dummy" : !img ? "vulkan_texture_unbound" :
+                    !tx || !tx->view ? "vulkan_texture_storage_missing" : "vulkan_texture_kind_mismatch");
             if (t.samples > 1 && tx && tx->screen_sized && tx->image) {
                 static VkImage seen0[8];
                 static int nseen0;
@@ -2897,7 +2903,7 @@ static void vk_draw(s2r_device *d, const s2r_draw *draw)
     if (V.cur_pipe != pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); V.cur_pipe = pipe; }
     if (!V.cur_set || V.cur_set_sig != sig) {
         VkDescriptorSet set = descriptor_alloc(V.dsl);
-        if (!set) return;
+        if (!set) { s2r_draw_skip(d, "vulkan_descriptor_alloc_failed"); return; }
         VkDescriptorBufferInfo bufs[4] = {
             { V.uniforms.buf, 0, UBO_CONST }, { V.uniforms.buf, 0, UBO_CONST }, { V.uniforms.buf, 0, UBO_FF }, { V.uniforms.buf, 0, UBO_PORT } };
         VkDescriptorImageInfo imgs[24];

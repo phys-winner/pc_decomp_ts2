@@ -37,7 +37,7 @@ final class DesktopInput {
                 if(touch.castaway&&touch.acceptsStylus()&&pen
                         &&e.getButtonState()==0&&touch.getWidth()>0&&touch.getHeight()>0){
                     float x=e.getX()/touch.getWidth(),y=e.getY()/touch.getHeight();
-                    penGesture=(GameActivity.nativeTouchHitKind(x,y)&3)==2;
+                    penGesture=(GameInput.nativeTouchHitKind(x,y)&3)==2;
                     if(penGesture)stylus.cancel();
                 }
             }
@@ -58,7 +58,7 @@ final class DesktopInput {
     private void updateButtons(int state){
         for(int i=0;i<3;i++){
             int bit=1<<i;
-            if(((state^buttons)&bit)!=0)GameActivity.nativeMouseButton(i,(state&bit)!=0);
+            if(((state^buttons)&bit)!=0)GameInput.nativeMouseButton(i,(state&bit)!=0);
         }
         buttons=state;
     }
@@ -79,7 +79,7 @@ final class DesktopInput {
             if(!Float.isFinite(dx)||!Float.isFinite(dy)){worldTap=implicitLeft=false;updateButtons(0);return true;}
             if(touch.fingerOwnsCursor())touch.releaseFingerInput();
             stylus.cancel();worldTap=implicitLeft=false;
-            if(action!=MotionEvent.ACTION_SCROLL)GameActivity.nativeMouseMove(dx,dy,true);
+            if(action!=MotionEvent.ACTION_SCROLL)GameInput.nativeMouseMove(dx,dy,true);
             updateButtons(action==MotionEvent.ACTION_UP?0:e.getButtonState()&7);
             scroll(e);
             return true;
@@ -90,9 +90,9 @@ final class DesktopInput {
             if(touch.fingerOwnsCursor())touch.releaseFingerInput();
             stylus.cancel();
             implicitLeft=state==0; // adb input mouse tap can omit BUTTON_PRIMARY
-            worldTap=implicitLeft&&touch.castaway&&(GameActivity.nativeTouchHitKind(x,y)&3)==2;
+            worldTap=implicitLeft&&touch.castaway&&(GameInput.nativeTouchHitKind(x,y)&3)==2;
             if(worldTap){
-                clickEpoch=GameActivity.nativeTouchLayoutEpoch();clickX=x;clickY=y;
+                clickEpoch=GameInput.nativeTouchLayoutEpoch();clickX=x;clickY=y;
                 return true;
             }
         }
@@ -101,14 +101,14 @@ final class DesktopInput {
         if(worldTap){
             if(action==MotionEvent.ACTION_UP){
                 worldTap=implicitLeft=false;
-                GameActivity.nativeCsPoint(clickX,clickY,0,clickEpoch);
+                GameInput.nativeCsPoint(clickX,clickY,0,clickEpoch);
                 return true;
             }
             if(action!=MotionEvent.ACTION_MOVE||(x==clickX&&y==clickY))return true;
             worldTap=false;
-            GameActivity.nativeMouseMove(clickX,clickY,false);updateButtons(1);
+            GameInput.nativeMouseMove(clickX,clickY,false);updateButtons(1);
         }
-        GameActivity.nativeMouseMove(x,y,false);
+        GameInput.nativeMouseMove(x,y,false);
         if(action==MotionEvent.ACTION_UP){state=0;implicitLeft=false;}
         if(implicitLeft)state|=1;
         updateButtons(state);
@@ -121,11 +121,11 @@ final class DesktopInput {
             if(!Float.isFinite(amount))return;
             wheelRest+=amount;
             int units=(int)Math.max(-32767,Math.min(32767,wheelRest));
-            if(units!=0){GameActivity.nativeMouseWheel(units);wheelRest-=units;}
+            if(units!=0){GameInput.nativeMouseWheel(units);wheelRest-=units;}
         }
     }
     void release(){
-        for(int vk:new java.util.HashSet<>(keys.values()))GameActivity.nativeKey(vk,false);
+        for(int vk:new java.util.HashSet<>(keys.values()))GameInput.nativeKey(vk,false);
         keys.clear();worldTap=implicitLeft=false;wheelRest=0;updateButtons(0);
     }
     boolean key(KeyEvent event){
@@ -136,9 +136,9 @@ final class DesktopInput {
         long id=((long)event.getDeviceId()<<32)|(code&0xffffffffL);
         if(event.getAction()==ACTION_UP){
             if(keys.remove(id)==null)return false;
-            if(!keys.containsValue(vk))GameActivity.nativeKey(vk,false);
+            if(!keys.containsValue(vk))GameInput.nativeKey(vk,false);
         }else if(event.getAction()==ACTION_DOWN){
-            keys.put(id,vk);GameActivity.nativeKey(vk,true);
+            keys.put(id,vk);GameInput.nativeKey(vk,true);
         }else return false;
         return true;
     }

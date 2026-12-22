@@ -3,6 +3,7 @@
 #include "input.h"
 #include "sims2_settings.h"
 #include "sims2_cheats.h"
+#include "cheat_registry.h"
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -10,24 +11,9 @@
 #include <time.h>
 
 /* The registry/parser workflow is shared; each executable owns its ABI. */
-typedef struct {
-    uint32_t service, interface_table, execute, parser, text_begin, text_end;
-} cheat_binding;
-static const cheat_binding base_binding = {
-    0xA10C9378u, 0xA0EB8188u, 0xA0CBE460u, 0xA0CBE190u, 0xA0001000u, 0xA0D99800u
-};
-#ifdef VOID_HAS_CASTAWAY
-static const cheat_binding cs_binding = {
-    0x014339FCu, 0x0129D700u, 0x01058E20u, 0x01058E00u, 0x00401000u, 0x01195000u
-};
-#endif
+typedef s2_cheat_binding cheat_binding;
 static const cheat_binding *cheat_bindings(void)
-{
-#ifdef VOID_HAS_CASTAWAY
-    if (s2_is_castaway()) return &cs_binding;
-#endif
-    return &base_binding;
-}
+{ return s2_cheat_registry_binding(); }
 static unsigned cheat_input_context(void)
 {
     unsigned context = s2_touch_context();
@@ -50,42 +36,8 @@ static atomic_int testing_cheats;
 static atomic_int testing_shift;
 static atomic_int testing_override;
 
-static int testing_word(const char *p, const char *word, size_t n)
-{
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char a = (unsigned char)p[i], b = (unsigned char)word[i];
-        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32);
-        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + 32);
-        if (a != b) return 0;
-    }
-    return 1;
-}
-
-static const char *testing_skip(const char *p)
-{
-    while (*p == ' ' || *p == '\t') ++p;
-    return p;
-}
-
-/* boolProp testingCheatsEnabled true|false. The guest property is separate;
- * this only publishes it to the touch checkbox. */
-static int testing_assignment(const char *command, int *enabled)
-{
-    if (!command) return 0;
-    const char *p = testing_skip(command);
-    if (*p == '#' || *p == ';' || !*p) return 0;
-    if (!testing_word(p, "boolprop", 8)) return 0;
-    p += 8;
-    if (*p != ' ' && *p != '\t') return 0;
-    p = testing_skip(p);
-    if (!testing_word(p, "testingcheatsenabled", 20)) return 0;
-    p = testing_skip(p + 20);
-    if (testing_word(p, "true", 4)) { p += 4; *enabled = 1; }
-    else if (testing_word(p, "false", 5)) { p += 5; *enabled = 0; }
-    else return 0;
-    p = testing_skip(p);
-    return *p == 0 || *p == '#' || *p == ';';
-}
+static int testing_assignment(const char *command,int *enabled)
+{ return s2_cheat_testing_assignment(command,enabled); }
 
 /* Worker diagnostics are opt-in through the existing QA profile convention. */
 static int qa_trace_enabled(void)
@@ -270,82 +222,10 @@ static int cheat_valid(uint32_t manager)
         s2_touch_layout_epoch() == cheat_epoch && width == cheat_width && height == cheat_height;
 }
 
-static uint32_t cheat_method(uint32_t object, unsigned slot)
-{
-    if (!object || !void_vm_readable(object, 4) || !void_vm_readable(MEM32(object), slot + 4)) return 0;
-    uint32_t method = MEM32(MEM32(object) + slot);
-    const cheat_binding *binding = cheat_bindings();
-    return method >= binding->text_begin && method < binding->text_end ? method : 0;
-}
-
-static char *cheat_string(uint32_t address, unsigned limit)
-{
-    if (!address) return NULL;
-    unsigned n = 0;
-    while (n < limit && void_vm_readable(address + n, 1) && MEM8(address + n)) ++n;
-    if (n == limit || !void_vm_readable(address + n, 1)) return NULL;
-    char *text = malloc(n * 3 + 1);
-    if (!text) return NULL;
-    size_t used = 0;
-    for (unsigned i = 0; i < n; ++i) {
-        uint8_t c = MEM8(address + i);
-        used += void_utf8_encode(void_cp1252_to_u16(c), text + used);
-    }
-    text[used] = 0;
-    return text;
-}
-
-static unsigned cheat_run(uint32_t manager, const char *command, char ***rows, unsigned *count)
-{
-    const cheat_binding *binding = cheat_bindings();
-    if (!void_vm_readable(binding->service, 4)) return S2_SLIDER_REJECTED;
-    uint32_t service = MEM32(binding->service), query = cheat_method(service, 0x14);
-    if (!query || !cheat_valid(manager)) return S2_SLIDER_REJECTED;
-    uint32_t slot = void_galloc(517);
-    if (!slot) return S2_SLIDER_FAILED;
-    MEM32(slot) = 0;
-    uint32_t args[3] = { 0x2A4915EAu, 0x4A490E00u, slot };
-    uint32_t queried = void_call_guest_this(query, service, 3, args) & 255u;
-    uint32_t iface = MEM32(slot), release = queried ? cheat_method(iface, 8) : 0;
-    unsigned result = S2_SLIDER_REJECTED;
-    if (!queried || !release || !void_vm_readable(iface, 4) || MEM32(iface) != binding->interface_table || !cheat_valid(manager)) goto done;
-    if (*command) {
-        memcpy(GPTR(slot + 4), command, strlen(command) + 1);
-        uint32_t text = slot + 4;
-        /* The original console uses this exact Execute(const char*) entry at A0CAA70D. */
-        result = void_call_guest_this(binding->execute, iface, 1, &text) & 255u ? S2_SLIDER_CHANGED : S2_SLIDER_REJECTED;
-    } else {
-        uint32_t parser = void_call_guest_this(binding->parser, iface, 0, NULL);
-        uint32_t length_fn = cheat_method(parser, 0xA0), item_fn = cheat_method(parser, 0xA4);
-        if (!length_fn || !item_fn || !cheat_valid(manager)) goto done;
-        unsigned n = void_call_guest_this(length_fn, parser, 0, NULL);
-        if (!n || n > 8192) goto done;
-        *rows = calloc(n, sizeof **rows);
-        if (!*rows) { result = S2_SLIDER_FAILED; goto done; }
-        for (unsigned i = 0; i < n; ++i) {
-            if (!cheat_valid(manager)) goto done;
-            uint32_t item = void_call_guest_this(item_fn, parser, 1, &i);
-            uint32_t name_fn = cheat_method(item, 0x14), help_fn = cheat_method(item, 0x18);
-            if (!name_fn || !help_fn) goto done;
-            char *name = cheat_string(void_call_guest_this(name_fn, item, 0, NULL), 129);
-            uint32_t brief = 0;
-            uint32_t help_address = void_call_guest_this(help_fn, item, 1, &brief);
-            char *help = help_address ? cheat_string(help_address, 4096) : calloc(1, 1);
-            if (!name || !*name || !help || strpbrk(name, " \r\n\t")) { free(name); free(help); goto done; }
-            size_t size = strlen(name) + strlen(help) + 2;
-            char *row = malloc(size);
-            if (row) snprintf(row, size, "%s\t%s", name, help);
-            free(name); free(help);
-            if (!row) { result = S2_SLIDER_FAILED; goto done; }
-            (*rows)[(*count)++] = row;
-        }
-        result = S2_SLIDER_CHANGED;
-    }
-done:
-    if (release) void_call_guest_this(release, iface, 0, NULL);
-    void_gfree(slot);
-    return result;
-}
+static int cheat_owner_current(void *scope)
+{ return cheat_valid(*(const uint32_t *)scope); }
+static unsigned cheat_run(uint32_t manager,const char *command,char ***rows,unsigned *count)
+{ return s2_cheat_registry_run(cheat_bindings(),command,rows,count,cheat_owner_current,&manager); }
 
 void s2_cheats_owner(unsigned serial, uint32_t manager)
 {

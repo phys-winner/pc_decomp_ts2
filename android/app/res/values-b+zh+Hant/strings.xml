@@ -3,7 +3,7 @@
   <string name="rotate">旋轉</string>
   <string name="place">放置</string>
   <string name="cancel">取消</string>
-  <string name="loading">正在載入《模擬市民2》…</string>
+  <string name="loading">正在載入《%1$s》…</string>
   <string name="scale_busy">遊戲忙碌中。縮放比例未變更，請重新選擇。</string>
   <string name="interface_settings">移植版設定</string>
   <string name="close">關閉</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">此檔案不是有效的 Sims2Pack。</string>
   <string name="s2pack_no_siblings">找不到其他 Sims2Pack 檔案。</string>
   <string name="s2pack_no_selected">未選取任何封裝。</string>
+  <string name="verbose_logging">詳細遊戲日誌（需要重新啟動）</string>
+  <string name="single_core">使用單個 CPU 核心（需要重新啟動）</string>
+    <string name="camera_sensitivity">觸控鏡頭靈敏度：%1$d%%</string>
+    <string name="camera_inertia">觸控鏡頭慣性：%1$d%%</string>
+    <string name="camera_inertia_summary">放開手指後鏡頭會短暫繼續移動。設為0%%時立即停止。</string>
 </resources>

@@ -149,8 +149,9 @@ static void write_store_text(const char *text, size_t len)
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     size_t written = fwrite(text, 1, len, f);
-    if (fclose(f) || written != len) { unlink(tmp); return; }
-    rename(tmp, store_path);
+    int ok=written==len&&!fflush(f)&&!fsync(fileno(f));
+    if(fclose(f))ok=0;
+    if(!ok||rename(tmp,store_path)){unlink(tmp);void_log("[registry] durable hive write failed");}
 }
 
 static void *store_writer_main(void *unused)

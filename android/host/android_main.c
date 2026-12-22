@@ -4,6 +4,7 @@
 #ifdef VOID_ANDROID_APP
 #define _GNU_SOURCE
 #include "host.h"
+#include "stories_fill.h"
 #include "sims2_pie_timing.h"
 #include "hud.h"
 #include "input.h"
@@ -11,6 +12,7 @@
 #include "sims2_cs_drag.h"
 #endif
 #include "sims2_settings.h"
+#include "settings_commit.h"
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <errno.h>
@@ -74,71 +76,20 @@ uint64_t void_audio_pause_state(void)
     return __atomic_load_n(&audio_pause_state, __ATOMIC_ACQUIRE);
 }
 
-/* Present intervals for the UT3 overlay. A pause epoch starts a fresh graph. */
-#define FRAME_TIMES 304u
-static pthread_mutex_t frame_times_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t frame_intervals, frame_pause_epoch, last_present_ns;
-static uint32_t frame_times_us[FRAME_TIMES];
-static unsigned frame_times_valid;
-
-void void_android_frame_presented(void)
+#include "frame_stats.h"
+void void_android_frame_presented(void) { s2_frame_stats_present(); }
+JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeFrameTimes(JNIEnv *env,jclass cls,jintArray array)
 {
-    pthread_mutex_lock(&frame_times_lock);
-    uint64_t pause = void_audio_pause_state();
-    if (frame_pause_epoch != pause) {
-        frame_pause_epoch = pause;
-        last_present_ns = 0;
-        frame_times_valid = 0;
-    }
-    if (!(pause & 1u)) {
-        uint64_t now = void_monotonic_ns();
-        if (last_present_ns) {
-            uint64_t us = (now - last_present_ns) / 1000u;
-            frame_times_us[frame_intervals++ % FRAME_TIMES] = us > INT32_MAX ? INT32_MAX : (uint32_t)us;
-            if (frame_times_valid < FRAME_TIMES) ++frame_times_valid;
-        }
-        last_present_ns = now;
-    }
-    pthread_mutex_unlock(&frame_times_lock);
+    (void)cls;jsize count=array?(*env)->GetArrayLength(env,array):0;
+    if(count>(jsize)S2_FRAME_TIMES)count=S2_FRAME_TIMES;
+    uint32_t values[S2_FRAME_TIMES];uint64_t end=s2_frame_stats_read(values,(unsigned)count);
+    if(count)(*env)->SetIntArrayRegion(env,array,0,count,(const jint *)values);return (jlong)end;
 }
-
-JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeFrameTimes(JNIEnv *env, jclass cls, jintArray array)
+void void_android_gpu_strings(const char *renderer,const char *version)
+{ s2_frame_stats_gpu_set(renderer,version); }
+JNIEXPORT jstring JNICALL Java_org_sims2_port_GameActivity_nativeGpuStrings(JNIEnv *env,jclass cls)
 {
-    (void)cls;
-    jsize length = array ? (*env)->GetArrayLength(env, array) : 0;
-    if (length > (jsize)FRAME_TIMES) length = (jsize)FRAME_TIMES;
-    jint values[FRAME_TIMES];
-    pthread_mutex_lock(&frame_times_lock);
-    uint64_t end = frame_intervals;
-    unsigned valid = frame_pause_epoch == void_audio_pause_state() ? frame_times_valid : 0;
-    for (jsize i = 0; i < length; ++i) {
-        unsigned back = (unsigned)(length - i);
-        values[i] = back <= valid ? (jint)frame_times_us[(end - back) % FRAME_TIMES] : 0;
-    }
-    pthread_mutex_unlock(&frame_times_lock);
-    if (length) (*env)->SetIntArrayRegion(env, array, 0, length, values);
-    return (jlong)end;
-}
-
-static pthread_mutex_t gpu_strings_lock = PTHREAD_MUTEX_INITIALIZER;
-static char gpu_strings[300];
-
-void void_android_gpu_strings(const char *renderer, const char *version)
-{
-    pthread_mutex_lock(&gpu_strings_lock);
-    snprintf(gpu_strings, sizeof gpu_strings, "%s\n%s", renderer ? renderer : "", version ? version : "");
-    for (char *c = gpu_strings; *c; ++c) if ((unsigned char)*c >= 0x80) *c = '?';
-    pthread_mutex_unlock(&gpu_strings_lock);
-}
-
-JNIEXPORT jstring JNICALL Java_org_sims2_port_GameActivity_nativeGpuStrings(JNIEnv *env, jclass cls)
-{
-    (void)cls;
-    char text[sizeof gpu_strings];
-    pthread_mutex_lock(&gpu_strings_lock);
-    memcpy(text, gpu_strings, sizeof text);
-    pthread_mutex_unlock(&gpu_strings_lock);
-    return (*env)->NewStringUTF(env, text);
+    (void)cls;char text[300];s2_frame_stats_gpu_get(text);return (*env)->NewStringUTF(env,text);
 }
 
 JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeFpsLimit(JNIEnv *env, jclass cls)
@@ -293,6 +244,7 @@ JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeStart(JNIEnv *
     jstring data, jstring images, jstring args, jboolean verbose)
 {
     if (game_started) return JNI_TRUE;
+    if(!s2_setting_java_bind(env,self))return JNI_FALSE;
     size_t first_arg = (size_t)snprintf(command_line, sizeof command_line, "\"%s\" ", s2_game_image_path());
     if (!copy_start_string(env, game, game_dir, sizeof game_dir) ||
         !copy_start_string(env, data, data_dir, sizeof data_dir) ||
@@ -357,42 +309,8 @@ JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeSurface(JNIEnv *en
     if (old) ANativeWindow_release(old);
 }
 
-/* One worker and one pending pass even if pause/resume cycles overlap a sync. */
-static pthread_mutex_t pause_flush_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t pause_flush_cond = PTHREAD_COND_INITIALIZER;
-static int pause_flush_started, pause_flush_pending;
-
-static void *pause_flush_main(void *arg)
-{
-    (void)arg;
-    pthread_mutex_lock(&pause_flush_lock);
-    for (;;) {
-        while (!pause_flush_pending) pthread_cond_wait(&pause_flush_cond, &pause_flush_lock);
-        pause_flush_pending = 0;
-        pthread_mutex_unlock(&pause_flush_lock);
-        void_files_flush_for_pause();
-        pthread_mutex_lock(&pause_flush_lock);
-    }
-    return NULL;
-}
-
-static void request_pause_flush(void)
-{
-    int error = 0;
-    pthread_mutex_lock(&pause_flush_lock);
-    if (!pause_flush_started) {
-        pthread_t worker;
-        error = pthread_create(&worker, NULL, pause_flush_main, NULL);
-        if (!error) {
-            pthread_detach(worker);
-            pause_flush_started = 1;
-        }
-    }
-    pause_flush_pending = 1;
-    pthread_cond_signal(&pause_flush_cond);
-    pthread_mutex_unlock(&pause_flush_lock);
-    if (error) void_log("[files] cannot start pause flush worker: %s", strerror(error));
-}
+#include "lifecycle_policy.h"
+static void request_pause_flush(void) { s2_lifecycle_pause_flush(); }
 
 /* onPause/onResume: the game itself waits in its present while it has no
  * surface; the audio stream closes with the activity and the game's mixer
@@ -419,6 +337,11 @@ JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativePause(JNIEnv *env,
 }
 
 /* Scan code (DIK) based input from the touch layer. */
+JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeLowMemory(JNIEnv *env,jclass cls)
+{
+    (void)env;(void)cls;s2_touch_cancel_fling();s2_touch_cancel_text();s2_touch_reset_cas_pan();
+    s2_lifecycle_low_memory();
+}
 static uint32_t dik_to_vk(uint32_t dik)
 {
     for (uint32_t vk = 1; vk < 256; ++vk) if (void_vk_to_dik(vk) == dik) return vk;
@@ -696,6 +619,16 @@ JNIEXPORT jobjectArray JNICALL Java_org_sims2_port_GameActivity_nativeTouchTarge
         jobject target = (*env)->NewObject(env, type, ctor, item->x, item->y, item->anchor_x, item->anchor_y, (jlong)item->key, name);
         (*env)->DeleteLocalRef(env, name);
         if (!target) return NULL;
+        if (item->untested) {
+            jclass layer = (*env)->FindClass(env, "org/sims2/port/TouchLayer");
+            if (!layer) return NULL;
+            jmethodID mark = (*env)->GetStaticMethodID(env, layer, "markUntested",
+                "(Lorg/sims2/port/GameActivity$WorldTarget;)V");
+            if (!mark) return NULL;
+            (*env)->CallStaticVoidMethod(env, layer, mark, target);
+            (*env)->DeleteLocalRef(env, layer);
+            if ((*env)->ExceptionCheck(env)) return NULL;
+        }
         (*env)->SetObjectArrayElement(env, result, (jsize)i, target);
         (*env)->DeleteLocalRef(env, target);
     }
@@ -909,6 +842,7 @@ JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeTouchFillRoom(JNI
 JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeTouchFillRoomStatus(JNIEnv *env, jclass cls, jint serial)
 {
     (void)env; (void)cls;
+    if(s2_is_castaway())return (jlong)s2_fill_status((unsigned)serial);
     uint64_t result = s2_touch_slider_status((unsigned)serial);
     return (jlong)(result ? result : (uint64_t)(unsigned)serial << 32);
 }

@@ -13,15 +13,12 @@ def main():
     args = parser.parse_args()
     if args.host and platform.system() != 'Linux':
         parser.error('--host requires Linux/WSL')
-    native = (ROOT / 'android/host/sims2_castaway_lifetime.c').read_text(encoding='utf-8')
-    assert native.count('#include "host.h"') == 1
-    native = native.replace('#include "host.h"', '')
-    fixture = (ROOT / 'tools/fixtures/castaway_lifetime.c').read_text(encoding='utf-8')
-    assert fixture.count('/* PRODUCTION */') == 1
+    from check_stories_lifetime import fixture_source
+    fixture=fixture_source(False)
     output = ROOT / ('build/test/castaway-lifetime-host' if args.host else 'build/test/castaway-lifetime')
     output.mkdir(parents=True, exist_ok=True)
     source, binary = output / 'probe.c', output / 'check-castaway-lifetime'
-    source.write_text(fixture.replace('/* PRODUCTION */', native), encoding='utf-8')
+    source.write_text(fixture, encoding='utf-8')
     command = [shutil.which('clang') or shutil.which('clang-18') or 'clang', '-pthread'] if args.host else \
               [str(CLANG), '--target=aarch64-linux-android30', '-Wl,-z,max-page-size=16384']
     subprocess.run(command + ['-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',

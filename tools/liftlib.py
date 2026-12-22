@@ -10,11 +10,13 @@ import hashlib
 import bisect
 from dataclasses import replace
 import json
+import os
 import re
 from pathlib import Path
 import struct
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 from prepare_dependencies import prepare
@@ -80,6 +82,21 @@ class CheckedLifter(Lifter):
 
     def lift_instruction(self, instruction):
         mnemonic = instruction.mnemonic.split()[-1]
+        if (self.computed_ret and not self.dos and mnemonic == 'call'
+                and instruction.get_branch_target() == instruction.end_address):
+            # CALL $+5 materializes EIP in the guest frame. A native C call
+            # would substitute RECOMP_RETADDR, corrupting relative tables.
+            return [f'PUSH32(esp, 0x{instruction.end_address:08X}u); '
+                    f'/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */']
+        if (self.computed_ret and not self.dos and mnemonic == 'call'
+                and getattr(instruction, 'needs_original_return', False)):
+            # A proven arithmetic-return callee must see the actual source PC,
+            # rather than changing the native-call sentinel DEAD0000 + delta.
+            # Its continuation is a separate dispatch entry, like call_pop.
+            target = getattr(instruction, 'original_call_target', instruction.get_branch_target())
+            return [f'PUSH32(esp, 0x{instruction.end_address:08X}u); RECOMP_FLAGS_OUT(); '
+                    f'RECOMP_ITAIL(0x{target:08X}u); return; '
+                    f'/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */']
         if self.computed_ret and not self.dos and mnemonic == "jmp" and len(instruction.operands) == 1:
             operand = instruction.operands[0]
             if operand.type == X86_OP_MEM and operand.size == 4:
@@ -98,7 +115,7 @@ class CheckedLifter(Lifter):
                             "  RECOMP_FLAGS_IN(); RECOMP_FLAGS_OUT();",
                             "  if (_rt != RECOMP_RETADDR) RECOMP_RET_JUMP(_rt);",
                             f"  return; }} /* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
-        if self.computed_ret and not self.dos and mnemonic in ("ret", "retn"):
+        if not self.dos and mnemonic in ("ret", "retn"):
             # Pop the real guest target and the callee-cleanup bytes before
             # dispatching. Only the synthetic return marker returns straight to C.
             cleanup = (instruction.operands[0].imm & 0xFFFF) if instruction.operands else 0
@@ -111,7 +128,7 @@ class CheckedLifter(Lifter):
         if mnemonic in ("fprem", "fprem1"):
             if instruction.operands:
                 return [f'void_lift_trap(0x{instruction.address:08X}u, "unsupported FPREM operands");']
-            return [f"void_fpu_remainder(0x{instruction.address:08X}u, {int(mnemonic == 'fprem1')}); "
+            return [f"g_st_i64[0] = 0; /* invalidate FILD shadow */ void_fpu_remainder(0x{instruction.address:08X}u, {int(mnemonic == 'fprem1')}); "
                     f"/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
         if mnemonic in ("movsb", "movsw", "movsd"):
             prefixes = []
@@ -171,6 +188,20 @@ def lift_function_linear(*args, **kwargs):
     return body.replace(declaration, "", 1)
 
 
+class ReturnTransferCall(Instruction):
+    """Original CALL bytes, with a dispatched continuation instead of fallthrough."""
+    @property
+    def is_call(self):
+        return False
+
+    @property
+    def is_uncond_jump(self):
+        return True
+
+    def get_branch_target(self):
+        return None
+
+
 class BoundedDisassembler(Disassembler):
     """Fail visibly on an excessive decode rather than silently truncate it."""
     max_windows = 16384
@@ -179,6 +210,7 @@ class BoundedDisassembler(Disassembler):
                  computed_ret=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.computed_ret = computed_ret
+        self.call_pop_targets = set()
         boundaries = sorted(function_boundaries or [])
         self.function_starts = [start for start, _ in boundaries]
         self.function_ends = [end for _, end in boundaries]
@@ -302,8 +334,44 @@ class BoundedDisassembler(Disassembler):
             self._function_scope = None
         if self.computed_ret and function is not None:
             # Use unscoped code ranges: a dispatch may target another IDA function.
+            function.calls_to.update(i.original_call_target for block in function.blocks.values()
+                                     for i in block.instructions if hasattr(i,'original_call_target'))
             function.ret_dispatch_targets = set(self._ret_dispatch_targets(function))
         return function
+
+    def _return_expression(self, target):
+        """Catalog a source-defined return word transformed by a thunk.
+
+        Discovery only: the emitted transfer still uses the original guest
+        stack and live bindings. Share the bounded, fail-closed proof with the
+        whole-image check; do not enter an arbitrary callee to find its return.
+        """
+        if target is None or not Disassembler.is_code_address(self, target):
+            return None
+        from types import SimpleNamespace
+        from control_flow_targets import trace
+        cache = getattr(self, '_continuation_expressions', None)
+        if cache is None:
+            cache = self._continuation_expressions = {}
+            self._return_replacements = set()
+        if target not in cache:
+            image = SimpleNamespace(
+                md=self.md, read=self.read_bytes,
+                code=lambda pc: Disassembler.is_code_address(self, pc),
+                insn=lambda pc: next(self.md.disasm(self.read_bytes(pc, 15) or b'', pc, count=1), None))
+            expression, _, _, reason = trace(image, target)
+            cache[target] = expression
+            if reason == 'constant return replacement':
+                self._return_replacements.add(target)
+        return cache[target]
+
+    def _computed_continuation(self, target, saved_return):
+        from control_flow_targets import evaluate
+        expression = self._return_expression(target)
+        if expression is not None:
+            continuation = evaluate(expression, saved_return)
+            if isinstance(continuation, int) and self.is_code_address(continuation):
+                yield continuation
 
     def _ret_dispatch_targets(self, function):
         """Recognize push/RET calls and push-continuation/JMP calls.
@@ -320,14 +388,24 @@ class BoundedDisassembler(Disassembler):
 
         for block in function.blocks.values():
             instructions = block.instructions
+            for instruction in instructions:
+                if instruction.mnemonic == 'call':
+                    from control_flow_targets import depends, RET
+                    target = getattr(instruction, 'original_call_target', instruction.get_branch_target())
+                    expression = self._return_expression(target)
+                    if expression is not None and expression != RET and (
+                            depends(expression) or target in self._return_replacements):
+                        instruction.needs_original_return = True
+                        yield from self._computed_continuation(target, instruction.end_address)
             if len(instructions) < 2:
                 continue
             push, branch = instructions[-2:]
-            if branch.is_uncond_jump:
+            if branch.is_uncond_jump and not getattr(branch, 'needs_original_return', False):
                 continuation = pushed_code_address(push, branch)
                 if continuation is not None:
                     branch.pushed_continuation = continuation
                     yield continuation
+                    yield from self._computed_continuation(branch.get_branch_target(), continuation)
                 continue
             if branch.bytes[:1] not in (b"\xC3", b"\xC2"):
                 continue
@@ -341,6 +419,7 @@ class BoundedDisassembler(Disassembler):
                 continuation = pushed_code_address(instructions[-3], push)
                 if continuation is not None:
                     yield continuation
+                    yield from self._computed_continuation(target, continuation)
 
     def is_code_address(self, address):
         # A jump into a different IDA function is a tail call, not another block.
@@ -357,6 +436,21 @@ class BoundedDisassembler(Disassembler):
         while va < limit:
             end = va
             for instruction in super().disassemble_at(va, max_bytes=limit - va):
+                if self.computed_ret and instruction.mnemonic == 'call':
+                    target = instruction.get_branch_target()
+                    if target is not None and target != instruction.end_address:
+                        from control_flow_targets import depends, RET
+                        expression = self._return_expression(target)
+                        transfer = target in self.call_pop_targets or (
+                            expression is not None and expression != RET and (
+                                depends(expression) or target in self._return_replacements))
+                        if transfer:
+                            original = instruction
+                            instruction = ReturnTransferCall(
+                                address=original.address, size=original.size, mnemonic=original.mnemonic,
+                                op_str=original.op_str, bytes=original.bytes, operands=original.operands)
+                            instruction.original_call_target = target
+                            instruction.needs_original_return = True
                 end = instruction.end_address
                 self._decoded_ends[end] = instruction
                 yield instruction
@@ -378,6 +472,8 @@ def function_dispatch_targets(function):
     targets = set(function.calls_to) | (set(function.jump_targets) - instructions.keys())
     targets.update(getattr(function, 'ret_dispatch_targets', ()))
     for instruction in instructions.values():
+        if hasattr(instruction, 'original_call_target'):
+            targets.add(instruction.original_call_target)
         if instruction.is_jump or instruction.is_call:
             target = instruction.get_branch_target()
             if target is not None and target not in instructions:
@@ -443,7 +539,7 @@ def complete_eh_owner(decoder, function, imports):
     function.eh_frame_bias = bias if candidates is not None else 0
     function.eh_resume = None if candidates is None else set()
     function.eh_added_instructions = 0
-    if not candidates:
+    if candidates is None:
         return
     if fi is None:
         handler = None
@@ -458,6 +554,12 @@ def complete_eh_owner(decoder, function, imports):
     funclets = set(catch_funclets(decoder.read_bytes, fi))
     if len(funclets) > 256 or len(candidates) > 256:
         raise ValueError(f"EH owner {function.address:#x} exceeds bounded catch/resume count")
+    # Every catch handler is callable through original EH metadata, including
+    # nonreturning handlers which only rethrow. Such handlers have no immediate
+    # resume PC and need global entries without an owner landing pad.
+    function.calls_to.update(funclets)
+    if not candidates:
+        return
     returns = set()
     for entry in sorted(funclets):
         catch = decoder.disassemble_function(entry, imports)
@@ -487,9 +589,6 @@ def complete_eh_owner(decoder, function, imports):
                 function.ret_dispatch_targets.update(resume.ret_dispatch_targets)
             function.end = max(function.end, resume.end)
         function.eh_resume.add(entry)
-    if verified:
-        # call_funclet resolves these through the global dispatch table.
-        function.calls_to.update(funclets)
     after = {i.address for b in function.blocks.values() for i in b.instructions}
     function.eh_added_instructions = len(after - before)
 
@@ -587,6 +686,18 @@ def lift_body(lifter, decoder, imports, function, name):
     return body, len(instructions)
 
 
+def atomic_generated_text(path, content):
+    """Publish a lifter output without changing older snapshot hard links."""
+    path = Path(path)
+    if path.is_file() and path.read_text() == content:
+        return
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                     prefix=path.name+'.', suffix='.tmp', delete=False) as stream:
+        stream.write(content)
+        temporary = stream.name
+    os.replace(temporary, path)
+
+
 def write_chunk(generated, chunk_prefix, bucket, bodies):
     """One 32 KiB bucket's source: the runtime header, a prototype for every
     function the bodies name, the bodies."""
@@ -600,7 +711,7 @@ def write_chunk(generated, chunk_prefix, bucket, bodies):
     content = "\n".join(prologue) + "\n\n" + text + "\n"
     # Leave an unchanged chunk alone (its object stays valid in the build cache).
     if not path.is_file() or path.read_text() != content:
-        path.write_text(content)
+        atomic_generated_text(path, content)
     return filename
 
 
@@ -608,7 +719,7 @@ def write_header(generated, header_name, addresses):
     header = ["#pragma once", '#include "recomp_types.h"',
               "void void_lift_trap(uint32_t address, const char *instruction);"]
     header += [f"void sub_{a:08X}(void);" for a in sorted(addresses)]
-    (generated / header_name).write_text("\n".join(header) + "\n")
+    atomic_generated_text(generated / header_name, "\n".join(header) + "\n")
 
 
 def emit_functions(generated, imports, decoder, functions, *, label="Game",
@@ -655,4 +766,4 @@ def emit_dispatch(destination, addresses, headers):
     table.append("const recomp_dispatch_entry_t recomp_dispatch_table[] = {")
     table += [f"    {{0x{a:08X}u, sub_{a:08X}}}," for a in sorted(addresses)]
     table += ["};", f"const uint32_t recomp_dispatch_count = {len(addresses)};"]
-    destination.write_text("\n".join(table) + "\n")
+    atomic_generated_text(destination, "\n".join(table) + "\n")

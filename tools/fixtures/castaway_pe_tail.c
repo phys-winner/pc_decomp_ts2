@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../../android/host/edition_binding.h"
 
 #define GUEST_PAGE 0x1000u
 

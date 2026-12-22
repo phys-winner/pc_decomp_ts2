@@ -3,7 +3,7 @@
   <string name="rotate">Rotate</string>
   <string name="place">Place</string>
   <string name="cancel">Cancel</string>
-  <string name="loading">Loading The Sims 2…</string>
+  <string name="loading">Loading %1$s…</string>
   <string name="scale_busy">The game is busy. The scale was not changed; select it again.</string>
   <string name="interface_settings">Port settings</string>
   <string name="close">Close</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">This file is not a valid Sims2Pack.</string>
   <string name="s2pack_no_siblings">No other Sims2Pack files found.</string>
   <string name="s2pack_no_selected">No packs selected.</string>
+    <string name="verbose_logging">Detailed game log (restart required)</string>
+    <string name="single_core">Use one CPU core (restart required)</string>
+    <string name="camera_sensitivity">Touch camera sensitivity: %1$d%%</string>
+    <string name="camera_inertia">Touch camera inertia: %1$d%%</string>
+    <string name="camera_inertia_summary">Continues camera motion briefly after lifting your fingers. 0%% stops immediately.</string>
 </resources>

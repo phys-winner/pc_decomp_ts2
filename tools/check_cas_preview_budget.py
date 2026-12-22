@@ -261,6 +261,8 @@ if __name__ == "__main__":
     check_original_loop(root)
     original = root.joinpath("android/host/sims2_previews.c").read_text(encoding="utf-8")
     source = original.split('#include "host.h"', 1)[1]
+    from preview_budget_fixture import insert
+    source=insert(source)
     assert "sub_A07588F7_lifted" in source and "MEM32(owner + 0x64) = saved" in source
     builder = root.joinpath("tools/build_android.py").read_text(encoding="utf-8")
     assert builder.count('"sub_A07588F7"') == 1

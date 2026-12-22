@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "sims2_edition.h"
 #undef assert
 #define assert(condition) do { if (!(condition)) { \
     fprintf(stderr,"check failed at line %d: %s\n",__LINE__,#condition); abort(); \

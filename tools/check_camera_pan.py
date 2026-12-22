@@ -84,7 +84,11 @@ def original_camera():
 
 def main():
     source=(ROOT/'android/host/sims2_touch.c').read_text()
-    actual=''.join(function(source,sig) for sig in ('static float touch_float(',
+    # touch_camera_ground_delta delegates to the shared camera policy: compile its production body (camera_motion.c) too.
+    camera=(ROOT/'android/host/camera_motion.c').read_text()
+    actual='int s2_camera_ground_delta(const float matrix[9], float fov, float distance, float dx, float dy, uint64_t size, float movement[2]);\n'
+    actual+=function(camera,'int s2_camera_ground_delta(')
+    actual+=''.join(function(source,sig) for sig in ('static float touch_float(',
                    'static int touch_camera_basis(', 'static int touch_camera_ground_delta(', 'static int touch_camera_translation('))
     oracle=original_camera();rng=random.Random(20261109);count=0;worst=0
     tan_type=C.CFUNCTYPE(C.c_float,C.c_float);tangent=tan_type(lambda x:math.tan(x) if math.isfinite(x) else math.nan)

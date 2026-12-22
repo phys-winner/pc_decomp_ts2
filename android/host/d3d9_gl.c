@@ -170,7 +170,10 @@ failed:
     release_window(window);
     if (egl_pbuffer != EGL_NO_SURFACE) eglDestroySurface(egl_display, egl_pbuffer);
     if (egl_context != EGL_NO_CONTEXT) eglDestroyContext(egl_display, egl_context);
+#ifndef VOID_ANDROID_APP
     eglTerminate(egl_display);
+#endif
+    /* Android's default display also belongs to hwui; destroy only our objects. */
     egl_pbuffer = EGL_NO_SURFACE;
     egl_context = EGL_NO_CONTEXT;
     egl_display = EGL_NO_DISPLAY;

@@ -242,6 +242,12 @@ static void writeback(uint64_t key)
     for (uint32_t s = 0; s < RC_SLOTS; ++s)
         if (slots[s].key == key && slots[s].lo < slots[s].hi) list[n++] = s;
     qsort(list, n, sizeof list[0], by_block);
+    /* The first block (a DBPF header) goes last: a kill between two runs then leaves the old header. */
+    if (n > 1 && slots[list[0]].block == 0) {
+        uint32_t first = list[0];
+        memmove(list, list + 1, (n - 1) * sizeof list[0]);
+        list[n - 1] = first;
+    }
     VSTAT_BEGIN(start);
     uint64_t bytes = 0;
     int failed = 0;
@@ -702,6 +708,22 @@ void void_readcache_clear(void)
     memset(index_of, 0, sizeof index_of);
     tombstones = 0;
     pthread_mutex_unlock(&rc_lock);
+}
+
+size_t void_readcache_trim_clean(void)
+{
+    size_t bytes = 0;
+    pthread_mutex_lock(&rc_lock);
+    for (uint32_t i = 0; i < RC_SLOTS; ++i) {
+        rc_slot *slot = &slots[i];
+        if (!slot->data || slot->lo < slot->hi) continue;
+        if (slot->key) unindex(i);
+        free(slot->data);
+        memset(slot, 0, sizeof *slot);
+        bytes += RC_BLOCK;
+    }
+    pthread_mutex_unlock(&rc_lock);
+    return bytes;
 }
 
 void void_readcache_stats(uint64_t *hits, uint64_t *misses)

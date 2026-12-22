@@ -1,0 +1,23 @@
+[
+  {
+    "address": "0x00C22498",
+    "first_index": -7,
+    "count": 8,
+    "evidence": "Original memmove 00C22200: CMP ECX,8 / JB 00C223C4, NEG ECX then JMP [ECX*4+00C22498] at 00C223C6; range -7..0, entries at 00C2247C..00C22498. Device reached 00C224AC with ECX=FFFFFFFB, caller 00C22200."
+  },
+  {
+    "address": "0x012A6E30",
+    "count": 16,
+    "evidence": "Original fmod descriptor 012A6E20, 16 handlers at +10. __trandisp2 00C303A7 classifies both x87 inputs through XLAT 012A76BC={0,4,8,12}, combines a|(b<<2) then JMP [EBX] at 00C30431. Observed EDX=012A6E20, EAX=10, EBX=012A6E40 -> 00C30444. Register-based JMP needs explicit missing-handler seeds as well as table bounds."
+  },
+  {
+    "address": "0x012A768A",
+    "count": 4,
+    "evidence": "Original CRT exp descriptor 012A767A, arity 1; MOV EDX references 00C27E97,00C27EA1; complete original unary/binary FXAM/XLAT table. Missing handlers are also seeds for register-based JMP [EBX]."
+  },
+  {
+    "address": "0x012A76F0",
+    "count": 16,
+    "evidence": "Original CRT atan2 descriptor 012A76E0, arity 2; MOV EDX references 00C26440,00C2644A; complete original unary/binary FXAM/XLAT table. Missing handlers are also seeds for register-based JMP [EBX]."
+  }
+]

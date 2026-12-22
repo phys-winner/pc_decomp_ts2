@@ -61,7 +61,10 @@ final class GameAssets {
     private static boolean allowed(String name) {
         if(name.indexOf('\\')>=0||("/"+name+"/").contains("/../"))return false;
         return name.startsWith("overlay/")||name.startsWith("shaders/")||name.startsWith("castaway/TSData/")
-                ||CASTAWAY_EXE.equals(name)||"castaway/".equals(name)||"castaway/TSBin/".equals(name);
+                ||CASTAWAY_EXE.equals(name)||"castaway/".equals(name)||"castaway/TSBin/".equals(name)
+                ||"petstories/TSBin/SimsPS.exe".equals(name)||name.startsWith("petstories/TSData/")
+                ||"lifestories/TSBin/SimsLS.exe".equals(name)||"lifestories/TSBin/ijl15.dll".equals(name)
+                ||name.startsWith("lifestories/TSData/");
     }
 
     private static void remove(File file) throws IOException {

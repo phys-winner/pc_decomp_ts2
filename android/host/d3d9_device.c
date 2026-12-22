@@ -8,7 +8,22 @@
 #include <math.h>
 #include <time.h>
 #include <sys/stat.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include "d3d9_thread.inc"
+
+static int render_diag_level2(void)
+{
+#ifdef __ANDROID__
+    char value[PROP_VALUE_MAX];
+    __system_property_get("debug.s2.drawdiag", value);
+    if (value[0]) return value[0] == '2';
+#endif
+    const char *env = getenv("PORT_OPTION_RENDER_DIAG");
+    return env && env[0] == '2';
+}
+
 
 d3d_device *g_d3d_device;
 
@@ -243,6 +258,15 @@ COM_METHOD(d3d9, CheckDeviceFormat, 7)
 {
     uint32_t usage = ARG(4), rtype = ARG(5), format = ARG(6);
     int ok = format_supported(usage, rtype, format);
+    if ((format == 28 || format == 50 || format == 51) && (usage & D3DUSAGE_RENDERTARGET)) {
+        static unsigned logged;
+        if (logged < 16 && render_diag_level2()) {
+            ++logged;
+            uint32_t k = (g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1);
+            void_log("[render-format] CheckDeviceFormat usage=%X type=%u format=%u available=%d caller=%08X",
+                usage, rtype, format, ok, g_icall_from[k]);
+        }
+    }
     VLOG("[d3d9] CheckDeviceFormat(usage %08X, rtype %u, format %u/%.4s) = %s", usage, rtype, format,
         format > 0xFFFF ? (const char *)&format : "", ok ? "OK" : "NOTAVAILABLE");
     if (ok && (usage & D3DUSAGE_AUTOGENMIPMAP)) {
@@ -447,6 +471,10 @@ static void make_backbuffer(d3d_device *dev, const char *reason)
         h = hh > 0 ? (uint32_t)hh : 720;
         dev->pp[0] = w; dev->pp[1] = h;
     }
+    /* Publish the guest extent, independently of the physical surface size. */
+    extern void s2_stories_input_backbuffer(uint32_t, uint32_t) __attribute__((weak));
+    if (s2_is_isolated_stories() && dev->window == void_window_main() && s2_stories_input_backbuffer)
+        s2_stories_input_backbuffer(w, h);
     uint32_t format = dev->pp[2] ? dev->pp[2] : 22;
     if (format == 0) format = 22;
     if (dev->backbuffer) void_com_release(&dev->backbuffer->com);
@@ -712,6 +740,15 @@ COM_METHOD(dev, CreateTexture, 9)
     if (!d3d_format_find(format)) { void_log("[d3d9] CreateTexture: unsupported format %u", format); return D3DERR_INVALIDCALL; }
     d3d_texture *t = d3d_texture_new(d, D3DRTYPE_TEXTURE, w, h, 1, levels, usage, format, pool);
     if (!t) return D3DERR_INVALIDCALL;
+    if ((usage & D3DUSAGE_RENDERTARGET) && w <= 256 && h <= 256) {
+        static unsigned logged;
+        if (logged < 32 && render_diag_level2()) {
+            ++logged;
+            uint32_t k = (g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1);
+            void_log("[render-format] CreateTexture small-RT=%ux%u format=%u usage=%X levels=%u pool=%u caller=%08X",
+                w, h, format, usage, levels, pool, g_icall_from[k]);
+        }
+    }
     MEM32(ARG(7)) = d3d_wrap_texture(t);
     if (d3d_trace_active()) void_log("[trace] CreateTexture %ux%u levels %u usage %X format %u pool %u = %08X", w, h, t->levels,
         usage, format, pool, MEM32(ARG(7)));
@@ -979,7 +1016,7 @@ COM_METHOD(dev, Clear, 7)
     d3d_rt_sync_state(d);
     clear_args *a = (clear_args *)d3d_rt_begin(run_clear, (uint32_t)sizeof *a + 16u * count);
     a->count = count; a->flags = ARG(3); a->color = ARG(4); a->z = z; a->stencil = ARG(6);
-    a->ui_scale = s2_is_castaway() && s2_ui_drawing() && d->rt[0] == d->backbuffer ? (float)s2_ui_factor() : 1.0f;
+    a->ui_scale = s2_ui_scaled_draw() && d->rt[0] == d->backbuffer ? (float)s2_ui_factor() : 1.0f;
     if (count) {
         uint32_t *rects = (uint32_t *)(a + 1);
         memcpy(rects, GPTR(ARG(2)), 16u * count);
@@ -1382,7 +1419,7 @@ static void record_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex
     draw_args a = { primitive, start_vertex, vertex_count, prim_count, (uint32_t)indexed, base_vertex, start_index, min_index,
                     up_stride, (uint32_t)up_index32, vertex_bytes, index_bytes, (uint32_t)s2_ui_drawing(), 1.0f, {0,0,0} };
     if (scene_start.candidate && prim_count && !a.ui) scene_start.content = 1;
-    if (s2_is_castaway() && a.ui && d->rt[0] == d->backbuffer) a.ui_scale = (float)s2_ui_factor();
+    if (s2_ui_scaled_draw() && d->rt[0] == d->backbuffer) a.ui_scale = (float)s2_ui_factor();
     s2_touch_camera_projection(a.projection);
     memcpy(p, &a, sizeof a);
     if (vertex_bytes) memcpy(p + head, up_vertices, vertex_bytes);
@@ -1655,8 +1692,32 @@ COM_METHOD(dev, GetPixelShader, 2)
     return D3D_OK;
 }
 
+static void trace_shadow_constant(d3d_device *d, const float *f, const char *origin)
+{
+#ifdef __ANDROID__
+    d3d_surface *rt = d->rt[0];
+    if (!rt || rt->width > 256 || rt->height > 256) return;
+    char token[PROP_VALUE_MAX];
+    __system_property_get("debug.s2.consttrace", token);
+    if (!token[0]) return;
+    static char last[PROP_VALUE_MAX];
+    static unsigned logged;
+    if (strcmp(last, token)) { snprintf(last, sizeof last, "%s", token); logged = 0; }
+    if (logged >= 32) return;
+    ++logged;
+    uint32_t k = (g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1);
+    void_log("[render-constant] token=%s frame=%u origin=%s recording=%d rt=%ux%u format=%u c0=(%.9g %.9g %.9g %.9g) caller=%08X",
+        token, d->frame, origin, d->recording != NULL, rt->width, rt->height, rt->format,
+        f[0], f[1], f[2], f[3], g_icall_from[k]);
+#else
+    (void)d; (void)f; (void)origin;
+#endif
+}
+
 COM_METHOD(dev, SetPixelShaderConstantF, 4)
 {
+    if (!ARG(1) && ARG(3) && ARG(3) <= 224 && ARG(2) && void_vm_readable(ARG(2), 16))
+        trace_shadow_constant(DEV, (const float *)GPTR(ARG(2)), "SetPixelShaderConstantF");
     if (d3d_trace_active()) {
         uint32_t k = (g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1);
         const float *f = (const float *)GPTR(ARG(2));
@@ -1806,6 +1867,7 @@ void d3d_stateblock_apply(d3d_stateblock *sb)
 {
     d3d_device *d = sb->dev;
     d3d_state *s = &sb->state;
+    if (sb->rec_ps_f[0]) trace_shadow_constant(d, s->ps_f[0], "StateBlock.Apply");
     memset(d->bound, 0, sizeof d->bound);   /* slots rebound outside bind_guest */
 #define COPY_FIELD(field) do { memcpy(&d->st.field, &s->field, sizeof d->st.field); d3d_dirty_field(d, field); } while (0)
     FOR_FLAGS(i, sb->rec_rs, 256) COPY_FIELD(rs[i]);

@@ -110,6 +110,8 @@ def main():
     constants = re.findall(r"public static final int ((?:ACTION_|KEYCODE_)\w+ = -?\d+);", listing)
     assert constants
     sources = dict(SOURCES)
+    from input_test_bridge import recording_bridge
+    sources['org/sims2/port/GameInput.java']=recording_bridge((PORT/'DesktopInput.java').read_text(encoding='utf-8'))
     sources["android/view/KeyEvent.java"] = ("package android.view; public class KeyEvent {"
         + "".join("public static final int "+field+";" for field in constants)
         + """public int code,action; public int getKeyCode(){return code;} public int getAction(){return action;}

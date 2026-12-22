@@ -71,7 +71,7 @@ def main():
     user = (HOST / 'user32.c').read_text()
     transport = cut(user, '/* ------------------------------------------------------------- classes */', 'void void_window_client_size(')
     transport = transport[:transport.index('static wclass_t *find_class(')] + transport[transport.index('static window_t *find_window('):]
-    transport += cut(user, 'typedef struct {\n    uint32_t hwnd, msg, wparam', 'void s2_ui_scale_requested(')
+    transport += cut(user, 'typedef struct {\n    uint32_t hwnd, msg, wparam', '/* Check/queue geometry before')
     transport = transport[:transport.index('static uint32_t ui_scale_resize_size;')] + transport[transport.index('static __thread unsigned message_depth'):]
     transport = transport.replace('static void timers_post_due(void);\nstatic void timer_delivered(uint32_t hwnd, uint32_t id);', '')
     transport += cut(user, 'static int matches(', '/* The Android layer\'s input reaches')

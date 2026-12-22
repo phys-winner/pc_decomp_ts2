@@ -16,6 +16,11 @@ PRELUDE = r'''
 #include "host.h"
 #include "input.h"
 #include "sims2_settings.h"
+#include "stories_preview.h"
+#include "stories_fill.h"
+#include "camera_motion.h"
+#include "pie_hit.h"
+#include "ui_targets.h"
 #include <stdatomic.h>
 #include <time.h>
 #include <math.h>
@@ -251,6 +256,11 @@ def main():
                i.index('void void_input_screen_size(')]
     # Declaration is now included in the production queue-state slice.
     actual = ''.join(function(core, s) for s in ('void void_regs_save(', 'void void_regs_load('))
+    # sims2_touch.c delegates the ground-delta formula to android/host/camera_motion.c (parityport camera work):
+    # compile the production body so the touch code under test calls the real function.
+    camera = (B.ROOT / 'android/host/camera_motion.c').read_text(encoding='utf-8')
+    actual += 'int s2_camera_ground_delta(const float matrix[9], float fov, float distance, float dx, float dy, uint64_t size, float movement[2]);\n'
+    actual += function(camera, 'int s2_camera_ground_delta(')
     actual += '\n'.join(line for line in touch.splitlines() if not line.startswith('#include'))
     actual += ''.join(function(u, s) for s in ('static queue_t *queue_for(', 'static void queue_post(', 'static void queue_push(',
         'void void_post_message(', 'static int matches(', 'static int queue_take(', 'static void store_msg(',
@@ -261,7 +271,16 @@ def main():
     forward = 'static void queue_push(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);\n'
     forward += 'static void message_returned(void);\nstatic uint32_t send_message(uint32_t,uint32_t,uint32_t,uint32_t);\n'
     cfile, binary = OUT / 'check.c', OUT / 'check.elf'
-    cfile.write_text(PRELUDE + 'uint64_t void_monotonic_ns(void){return 1000000000ull;}\n' + state + forward + actual + CHECK)
+    # Production helpers of other modules that sims2_touch.c now calls (pie hit, UI target scan) are outside this check's
+    # scope (input FIFO, user32 dispatch, touch query): inert stand-ins, plus the x87 state the runtime header references.
+    stubs = ('uint16_t g_fpu_sw,g_fpu_tw=0xffff;unsigned g_fpu_top_bias;\n'
+             'void s2_pie_center(uint32_t w,double f,int *x,int *y){(void)w;(void)f;(void)x;(void)y;}\n'
+             'uint32_t s2_pie_label(uint32_t r,unsigned f){(void)r;(void)f;return 0;}\n'
+             'int s2_pie_pick(uint32_t p,uint32_t m,double f,int *x,int *y,int s){(void)p;(void)m;(void)f;(void)x;(void)y;(void)s;return 0;}\n'
+             'uint32_t s2_pie_open(uint32_t a,uint32_t b,uint32_t c,uint32_t d,uint32_t e,unsigned f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}\n'
+             'int s2_pie_outside(uint32_t a,uint32_t b,double f,int x,int y,int *ox,int *oy,int (*q)(uint32_t,uint32_t,int,int,void *),void *u){(void)a;(void)b;(void)f;(void)x;(void)y;(void)ox;(void)oy;(void)q;(void)u;return 0;}\n'
+             'uint32_t s2_ui_target_find(const s2_ui_target_access *a,int *x,int *y,int s,int e){(void)a;(void)x;(void)y;(void)s;(void)e;return 0;}\n')
+    cfile.write_text(PRELUDE + stubs + 'uint64_t void_monotonic_ns(void){return 1000000000ull;}\n' + state + forward + actual + CHECK)
     subprocess.run([str(B.CLANG), *B.COMMON, '-O2', '-mno-outline-atomics', '-fno-builtin', '-fno-stack-protector', '-nostdlib',
         '-Iandroid/host', '-Iandroid/runtime', '-Wl,--gc-sections,-e,selftest', str(cfile), '-o', str(binary)], check=True)
     elf = ELFFile(io.BytesIO(binary.read_bytes()))

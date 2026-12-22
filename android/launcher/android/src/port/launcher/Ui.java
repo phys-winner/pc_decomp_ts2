@@ -43,6 +43,7 @@ final class Ui {
     static final int WARNING = 0xFFFFD166;
 
     final Activity activity;
+    private final java.util.Set<AlertDialog> dialogs = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<AlertDialog, Boolean>());
     final int[] background;
     final int card, cardStroke, cell, accent, accentDark, primaryFill, playGlow, playParticles, playFill, text, muted, error, good;
     final String playParticleStyle;
@@ -172,7 +173,7 @@ final class Ui {
     }
 
     TextView button(String value, int kind, JSONObject theme, Runnable action) {
-        TextView b = new ActionButton(theme);
+        ActionButton b = new ActionButton(theme);
         b.setText(value);
         b.setTag(value);
         b.setGravity(Gravity.CENTER);
@@ -188,7 +189,13 @@ final class Ui {
         GradientDrawable mask = new GradientDrawable();
         mask.setCornerRadius(dp(14));
         mask.setColor(Color.WHITE);
-        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x30FFFFFF), shape, mask));
+        b.setBackground(kind == PRIMARY && b.particleStyle >= 6
+            ? new RippleDrawable(ColorStateList.valueOf(0x38FFFFFF), b.motifBackground(false), b.motifBackground(true))
+            : new RippleDrawable(ColorStateList.valueOf(0x30FFFFFF), shape, mask));
+        if (kind == PRIMARY && b.particleStyle >= 6) {
+            b.setMinHeight(dp(62));
+            b.setPadding(dp(28), dp(b.particleStyle == 6 ? 18 : 12), dp(28), dp(b.particleStyle == 6 ? 18 : 12));
+        }
         b.setFocusable(true);
         b.setOnClickListener(v -> action.run());
         return b;
@@ -216,7 +223,10 @@ final class Ui {
         private final Matrix shift = new Matrix();
         private final int glow, particles, particleStyle, starFill;
         private final LinearGradient sheen;
-        private final float[] particleX = new float[6], particlePhase = new float[6];
+        private final PlayParticles field = new PlayParticles();
+        private final float[] particleX = field.x, particlePhase = field.phase;
+        private final float startPhase, starX, starY;
+        private final int motifFill, motifEdge;
         private final Path water = new Path();
         private final Path plumbob = new Path();
         private SensorManager sensors;
@@ -229,14 +239,12 @@ final class Ui {
             glow = colour(theme, "playGlow", playGlow);
             particles = colour(theme, "playParticles", playParticles);
             String style = theme == null ? playParticleStyle : theme.optString("playParticleStyle", playParticleStyle);
-            if (!"magic".equals(style) && !"snow".equals(style) && !"embers".equals(style) && !"water".equals(style) && !"plumbob".equals(style) && !"stars".equals(style)) style = playParticleStyle;
-            particleStyle = "stars".equals(style) ? 5 : "plumbob".equals(style) ? 4 : "water".equals(style) ? 3 : "snow".equals(style) ? 1 : "embers".equals(style) ? 2 : 0;
+            if (!"magic".equals(style) && !"snow".equals(style) && !"embers".equals(style) && !"water".equals(style) && !"plumbob".equals(style) && !"stars".equals(style) && !"paws".equals(style) && !"stories".equals(style)) style = playParticleStyle;
+            particleStyle = "stories".equals(style) ? 7 : "paws".equals(style) ? 6 : "stars".equals(style) ? 5 : "plumbob".equals(style) ? 4 : "water".equals(style) ? 3 : "snow".equals(style) ? 1 : "embers".equals(style) ? 2 : 0;
             starFill = colour(theme, "playFill", playFill);
-            java.util.concurrent.ThreadLocalRandom random = java.util.concurrent.ThreadLocalRandom.current();
-            for (int i = 0; i < particleX.length; ++i) {
-                particleX[i] = particleStyle == 4 ? (i + .5f) / particleX.length : 0.1f + 0.8f * random.nextFloat();
-                particlePhase[i] = random.nextFloat();
-            }
+            startPhase = field.start; starX = field.starX; starY = field.starY;
+            motifFill = colour(theme, "primaryFill", primaryFill);
+            motifEdge = colour(theme, "accentDark", accentDark);
             int rgb = particles & 0x00FFFFFF;
             sheen = new LinearGradient(0, 0, dp(80), 0,
                 new int[] {rgb, 0x28000000 | rgb, rgb}, null, Shader.TileMode.CLAMP);
@@ -245,7 +253,8 @@ final class Ui {
         @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
             clip.reset();
-            clip.addRoundRect(0, 0, w, h, dp(14), dp(14), Path.Direction.CW);
+            if (particleStyle >= 6) motifPath(clip, w, h);
+            else clip.addRoundRect(0, 0, w, h, dp(14), dp(14), Path.Direction.CW);
         }
 
         @Override public void onWindowFocusChanged(boolean focused) {
@@ -299,6 +308,104 @@ final class Ui {
         }
 
         @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
+
+        /** Bone-shaped pet tag, or asymmetric storybook page. Geometry scales with height;
+         *  text stays in the central area and can wrap without colliding with edge decorations. */
+        private void motifPath(Path path, float w, float h) {
+            path.reset();
+            float r = Math.min(dp(19), h * .30f), edge = dp(1), notch = Math.min(dp(10), h * .13f);
+            if (particleStyle == 6) {
+                path.moveTo(r, edge);
+                path.cubicTo(r * 2, edge, r * 1.8f, notch, r * 2.4f, notch);
+                path.lineTo(w - r * 2.4f, notch);
+                path.cubicTo(w - r * 1.8f, notch, w - r * 2, edge, w - r, edge);
+                path.cubicTo(w + r * .1f, edge, w + r * .1f, h * .42f, w - r * .3f, h / 2);
+                path.cubicTo(w + r * .1f, h * .58f, w + r * .1f, h - edge, w - r, h - edge);
+                path.cubicTo(w - r * 2, h - edge, w - r * 1.8f, h - notch, w - r * 2.4f, h - notch);
+                path.lineTo(r * 2.4f, h - notch);
+                path.cubicTo(r * 1.8f, h - notch, r * 2, h - edge, r, h - edge);
+                path.cubicTo(-r * .1f, h - edge, -r * .1f, h * .58f, r * .3f, h / 2);
+                path.cubicTo(-r * .1f, h * .42f, -r * .1f, edge, r, edge);
+            } else {
+                path.moveTo(r, edge); path.lineTo(w - r, edge);
+                path.lineTo(w - edge, r); path.lineTo(w - edge, h - r);
+                path.quadTo(w - edge, h - edge, w - r, h - edge);
+                path.lineTo(r * .55f, h - edge); path.lineTo(edge, h - r * .55f);
+                path.lineTo(edge, r); path.quadTo(edge, edge, r, edge);
+            }
+            path.close();
+        }
+
+        private Drawable motifBackground(boolean mask) {
+            return new Drawable() {
+                private final Path outline = new Path();
+                private final Paint brush = new Paint(Paint.ANTI_ALIAS_FLAG);
+                @Override public void draw(Canvas canvas) {
+                    int saved = canvas.save(); canvas.translate(getBounds().left, getBounds().top);
+                    float w = getBounds().width(), h = getBounds().height();
+                    motifPath(outline, w, h);
+                    brush.setStyle(Paint.Style.FILL); brush.setColor(mask ? Color.WHITE : motifFill);
+                    canvas.drawPath(outline, brush);
+                    if (!mask) {
+                        canvas.clipPath(outline);
+                        brush.setColor(motifEdge); brush.setStyle(Paint.Style.STROKE); brush.setStrokeWidth(dp(2));
+                        canvas.drawPath(outline, brush);
+                        brush.setStyle(Paint.Style.FILL);
+                        if (particleStyle == 6) {
+                            drawPaw(canvas, dp(16), h / 2, dp(3.2f), .48f);
+                            drawPaw(canvas, w - dp(16), h / 2, dp(3.2f), .48f);
+                        } else {
+                            brush.setColor(0xFFE0A74D);
+                            canvas.drawRect(dp(9), dp(8), dp(12), h - dp(8), brush);
+                            Path fold = new Path(); float r = Math.min(dp(19), h * .3f);
+                            fold.moveTo(w - r, 0); fold.lineTo(w - r, r); fold.lineTo(w, r); fold.close();
+                            brush.setColor(0xFFFFE6B7); canvas.drawPath(fold, brush);
+                            brush.setColor(0x669DD2F4); canvas.drawRect(dp(16), h - dp(7), w - dp(20), h - dp(5), brush);
+                        }
+                    }
+                    canvas.restoreToCount(saved);
+                }
+                @Override public void setAlpha(int alpha) { }
+                @Override public void setColorFilter(android.graphics.ColorFilter filter) { }
+                @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+            };
+        }
+
+        private void drawPaw(Canvas canvas, float x, float y, float r, float fade) {
+            paint.setStyle(Paint.Style.FILL); paint.setColor(particles); paint.setAlpha((int)(155 * fade));
+            canvas.drawOval(x - r, y - r * .15f, x + r, y + r * 1.35f, paint);
+            for (int toe = 0; toe < 4; toe++) {
+                float tx = x + (toe - 1.5f) * r * .84f;
+                float ty = y - r * (toe == 0 || toe == 3 ? .8f : 1.35f);
+                canvas.drawOval(tx - r * .4f, ty - r * .55f, tx + r * .4f, ty + r * .55f, paint);
+            }
+        }
+
+        private void drawMotifs(Canvas canvas, float phase) {
+            int saved = canvas.save(); canvas.clipPath(clip);
+            for (int i = 0; i < particleX.length; i++) {
+                float age = (phase + particlePhase[i]) % 1, fade = (float)Math.sin(age * Math.PI);
+                float x = getWidth() * particleX[i];
+                float y = getHeight() * (.85f - .7f * age);
+                int turn = canvas.save(); canvas.rotate((i % 2 == 0 ? -18 : 18), x, y);
+                if (particleStyle == 6) drawPaw(canvas, x, y, dp(2.2f + i % 2), fade);
+                else {
+                    // Little open pages and heart bookmarks, ivory against the cover's sky blue and orange-gold.
+                    paint.setColor(particles); paint.setAlpha((int)(110 * fade));
+                    water.reset(); float r = dp(4);
+                    if (i % 2 == 0) {
+                        water.moveTo(x, y + r); water.cubicTo(x - r * 2, y - r, x - r, y - r * 2, x, y - r * .5f);
+                        water.cubicTo(x + r, y - r * 2, x + r * 2, y - r, x, y + r);
+                    } else {
+                        water.moveTo(x - r, y - r); water.lineTo(x, y - r * .5f); water.lineTo(x + r, y - r);
+                        water.lineTo(x + r, y + r); water.lineTo(x, y + r * 1.5f); water.lineTo(x - r, y + r);
+                    }
+                    water.close(); canvas.drawPath(water, paint);
+                }
+                canvas.restoreToCount(turn);
+            }
+            canvas.restoreToCount(saved);
+        }
 
         private void drawWater(Canvas canvas, float phase, boolean motion) {
             waterTilt += (tilt - waterTilt) * .25f;
@@ -369,8 +476,8 @@ final class Ui {
             int saved = canvas.save();
             canvas.clipPath(clip);
             for (int i = 0; i < 32; ++i) {
-                float x = (float)(((i * .618033989 % 1) * span + seconds * dp(1 + i % 3)) % span) - margin;
-                float y = (float)(.08 + .84 * (i * .754877666 % 1)) * h;
+                float x = (float)((((i * .618033989 + starX) % 1) * span + seconds * dp(1 + i % 3)) % span) - margin;
+                float y = (float)(.08 + .84 * ((i * .754877666 + starY) % 1)) * h;
                 paint.setColor(particles);
                 paint.setAlpha(90 + (i * 47) % 132);
                 float r = Math.max(.7f, dp(i % 7 == 0 ? 1.25f : .65f));
@@ -394,7 +501,13 @@ final class Ui {
                     super.onDraw(canvas);
                     return;
                 }
-                float phase = motion ? (SystemClock.uptimeMillis() % 3600) / 3600f : 0.25f;
+                float phase = ((motion ? (SystemClock.uptimeMillis() % 3600) / 3600f : 0.25f) + startPhase) % 1;
+                if (effect == 2 && particleStyle >= 6) {
+                    drawMotifs(canvas, phase);
+                    if (motion && hasWindowFocus() && getWindowVisibility() == View.VISIBLE && isShown()) postInvalidateDelayed(40);
+                    super.onDraw(canvas);
+                    return;
+                }
                 float pulse = (float) (0.5 - 0.5 * Math.cos(phase * Math.PI * 2));
                 float inset = dp(1);
                 int saved = canvas.save();
@@ -582,8 +695,14 @@ final class Ui {
     AlertDialog.Builder dialog() { return new AlertDialog.Builder(activity, android.R.style.Theme_Material_Dialog_Alert); }
 
     /** Shows a dialog with its buttons in the port's accent colour instead of the platform's teal. */
+    boolean dialogShowing() {
+        for (AlertDialog dialog : dialogs) if (dialog != null && dialog.isShowing()) return true;
+        return false;
+    }
+
     AlertDialog show(AlertDialog.Builder builder) {
         AlertDialog shown = builder.show();
+        dialogs.add(shown);
         for (int which : new int[] {AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL}) {
             android.widget.Button button = shown.getButton(which);
             if (button != null) button.setTextColor(accent);

@@ -35,16 +35,37 @@ def fixture(source, input_source, user_source, temp, cc, env, review=False, gran
     test = (HERE / 'test_castaway_menu_touch.c').read_text(encoding='utf-8')
     flags = []
     if review:
-        blocks += [block('static float touch_float(', 'int s2_touch_camera_projection('),
-                   block('static int touch_camera_ground_delta(', 'static int touch_camera_translation(')]
-        blocks.insert(2, 'static float touch_float(uint32_t);\n'
-                         'static int touch_camera_ground_delta(const float *, float, float, float, float, uint64_t, float *);')
+        blocks += [block('static float touch_float(', 'int s2_touch_camera_projection(')]
+        blocks.insert(2, 'static float touch_float(uint32_t);')
         flags += ['-DS2_CS_CAMERA_REVIEW']
     from check_virtual_query import function
     blocks.insert(0, function(source, 'static uint32_t touch_guest_pick('))
+    # Back closes the "..." drawer: the shared walk, the button centre and the Legacy half.
+    pie = (ROOT / 'android/host/pie_hit.c').read_text(encoding='utf-8')
+    blocks[0:0] = [next(line for line in source.splitlines() if line.startswith('enum { TOUCH_DRAWER_EXIT')),
+                   function(pie, 'void s2_pie_center('),
+                   next(line for line in source.splitlines() if line.startswith('static int touch_drawer_query(')),
+                   *(function(source, 'static uint32_t touch_' + name) for name in ('visible_window(', 'drawer_exit('))]
     if not review:
         blocks.insert(0, function(source, 'static unsigned cs_camera_mode('))
     inserted = '\n'.join(blocks)
+    ui_header=(ROOT/'android/host/ui_targets.h').read_text(encoding='utf-8')
+    ui_body=(ROOT/'android/host/ui_targets.c').read_text(encoding='utf-8')
+    ui_body='\n'.join(line for line in ui_body.splitlines() if not line.startswith('#include "'))
+    inserted=ui_header+'\n'+ui_body+'\n'+inserted
+    camera_header=(ROOT/'android/host/camera_motion.h').read_text(encoding='utf-8')
+    camera_header=camera_header.replace('#include <pthread.h>','typedef int pthread_mutex_t; /* fixture lock */')
+    camera_body=(ROOT/'android/host/camera_motion.c').read_text(encoding='utf-8')
+    camera_body=camera_body.replace('#include "host.h"','').replace('#include "camera_motion.h"','')
+    binding_headers=['#define VOID_CASTAWAY_ONLY 1']
+    for name in ('edition_binding.h','stories_widgets.h','stories_tools.h','stories_catalog.h','stories_text.h','stories_caf.h','controls_binding.h'):
+        data=(ROOT/'android/host'/name).read_text(encoding='utf-8')
+        binding_headers.append('\n'.join(line for line in data.splitlines() if not line.startswith('#include "')))
+    bindings=(ROOT/'android/host/controls_binding.c').read_text(encoding='utf-8')
+    bindings='\n'.join(line for line in bindings.splitlines() if not line.startswith('#include "'))
+    caf_body=(ROOT/'android/host/stories_caf.c').read_text(encoding='utf-8')
+    caf_body='\n'.join(line for line in caf_body.splitlines() if not line.startswith('#include "'))
+    inserted=camera_header+'\n'+'\n'.join(binding_headers)+'\n'+bindings+'\n'+caf_body+'\n'+inserted+'\n'+camera_body
     # The text owner has its own state-machine fixture. Keep its production
     # scope layout when the optional CS text path is present in these blocks.
     settings = (ROOT / 'android/host/sims2_settings.h').read_text(encoding='utf-8')
@@ -79,7 +100,7 @@ def fixture(source, input_source, user_source, temp, cc, env, review=False, gran
         user = user_source[user_source.index('/* ------------------------------------------------------------- classes */'):
                            user_source.index('void void_window_client_size(')]
         user = user[:user.index('static wclass_t *find_class(')] + user[user.index('static window_t *find_window('):]
-        user += user_source[user_source.index('typedef struct {\n    uint32_t hwnd, msg, wparam'):user_source.index('void s2_ui_scale_requested(')]
+        user += user_source[user_source.index('typedef struct {\n    uint32_t hwnd, msg, wparam'):user_source.index('/* Check/queue geometry before')]
         user = user[:user.index('static uint32_t ui_scale_resize_size;')] + user[user.index('static __thread unsigned message_depth'):]
         user = user.replace('static void timers_post_due(void);\nstatic void timer_delivered(uint32_t hwnd, uint32_t id);', '')
         user += user_source[user_source.index('static int matches('):user_source.index('static void store_msg(')]
@@ -170,7 +191,7 @@ def main():
     print('PASS: pinned original pie constructor/base call and inherited parent/picker slots')
     sources = dict(production_sources())
     compile(sources['tools/build_android.py'], 'tools/build_android.py', 'exec')
-    with TemporaryDirectory(prefix='menu-touch-check-', dir=ROOT / 'build') as scratch:
+    with TemporaryDirectory(prefix='menu-touch-check-', dir=ROOT / 'build/gen114/parityport/out', ignore_cleanup_errors=True) as scratch:
         temp = Path(scratch)
         env = dict(os.environ, TMP=scratch, TEMP=scratch, TMPDIR=scratch,
                    ZIG_GLOBAL_CACHE_DIR=str(temp / 'zig-global-cache'), ZIG_LOCAL_CACHE_DIR=str(temp / 'zig-cache'))

@@ -5,6 +5,19 @@ touching the original game files.
     python tools/dbpf.py list PACKAGE [--type 0x00000000]
     python tools/dbpf.py grep PACKAGE TEXT          resources whose (decompressed) bytes contain TEXT
     python tools/dbpf.py get PACKAGE TYPE GROUP INSTANCE [RESOURCE] OUT
+
+The game decides per resource whether a stored blob is QFS-compressed. The rule
+was read from the executable (SimsPS.exe sub_75B790 / sub_75B8A0 / sub_762540 /
+sub_75F0D0, resource entry {offset, stored size from the index, flag|size from the
+compression directory}; sub_75D160 loads the directory, sub_7630B0 stores its sizes):
+
+    compressed  <=>  the directory (type E86B1EEF) lists the key
+                     AND its uncompressed size  >  the stored size of the index entry
+
+Everything else is handed to the caller exactly as stored, even a valid QFS stream.
+A compressed blob must also pass the QFS header check (0x10FB / 0x11FB, sub_DE495C)
+and decode to the directory size (sub_75B580). `Package.read` models this rule;
+the writers below never emit a compressed blob the rule would not decode.
 """
 import struct
 import sys
@@ -18,6 +31,13 @@ def qfs_decompress(data):
     the command stream."""
     if len(data) < 9 or data[4:6] != b"\x10\xfb":
         raise ValueError("not QFS")
+    try:
+        return _qfs_decode(data)
+    except IndexError:
+        raise ValueError("QFS stream is truncated or copies from before its start") from None
+
+
+def _qfs_decode(data):
     size = (data[6] << 16) | (data[7] << 8) | data[8]
     out = bytearray()
     i = 9
@@ -53,6 +73,8 @@ def qfs_decompress(data):
             i += 1
         out += data[i:i + plain]
         i += plain
+        if count and offset > len(out):
+            raise ValueError("QFS back-reference before the start of the output")
         for _ in range(count):
             out.append(out[-offset])
         if c0 >= 0xFC:
@@ -62,9 +84,108 @@ def qfs_decompress(data):
     return bytes(out)
 
 
+def qfs_compress(data, *, chain=48):
+    """A real QFS/RefPack compressor (greedy longest match over hash chains).
+
+    Output is the 9-byte header (stream size u32 le, 0x10FB, 24-bit be size) plus
+    commands; it always decodes with qfs_decompress. The caller decides whether the
+    result is worth storing (see `smaller_qfs`)."""
+    n = len(data)
+    if n >= 1 << 24:
+        raise ValueError("QFS holds at most 16 MiB")
+    out = bytearray(struct.pack("<I", 0) + b"\x10\xfb" + bytes([(n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF]))
+    table = {}
+    literals_from = 0
+
+    def literal_run(end):
+        """Emit literals [literals_from, end) as 4..112-byte runs; return the tail (0..3) left for the next command."""
+        nonlocal literals_from
+        pending = end - literals_from
+        while pending >= 4:
+            take = min(112, pending & ~3)
+            out.append(0xE0 + (take - 4) // 4)
+            out.extend(data[literals_from:literals_from + take])
+            literals_from += take
+            pending -= take
+        return pending
+
+    def insert(at):
+        if at + 3 <= n:
+            table.setdefault(data[at:at + 3], []).append(at)
+
+    i = 0
+    while i < n:
+        best_len, best_off = 0, 0
+        if i + 3 <= n:
+            candidates = table.get(data[i:i + 3], ())
+            for cand in reversed(candidates[-chain:]):
+                offset = i - cand
+                if offset > 131072:
+                    break
+                limit = min(1028, n - i)
+                length = 3
+                while length < limit and data[cand + length] == data[i + length]:
+                    length += 1
+                if length > best_len:
+                    best_len, best_off = length, offset
+                    if length == limit:
+                        break
+        # a command must be encodable: 3..10 bytes within 1024, 4..67 within 16384, 5..1028 within 131072
+        if best_len >= 3:
+            if best_len <= 10 and best_off <= 1024:
+                kind = 1
+            elif best_len >= 4 and best_off <= 16384:
+                kind = 2
+                best_len = min(best_len, 67)
+            elif best_len >= 5:
+                kind = 3
+            else:
+                best_len = 0
+        if best_len < 3:
+            insert(i)
+            i += 1
+            continue
+        plain = literal_run(i)
+        raw = data[literals_from:i]
+        assert len(raw) == plain <= 3
+        off = best_off - 1
+        if kind == 1:
+            out.append(((off >> 3) & 0x60) | ((best_len - 3) << 2) | plain)
+            out.append(off & 0xFF)
+        elif kind == 2:
+            out.append(0x80 | (best_len - 4))
+            out.append((plain << 6) | (off >> 8))
+            out.append(off & 0xFF)
+        else:
+            out.append(0xC0 | ((off >> 16) << 4) | (((best_len - 5) >> 8) << 2) | plain)
+            out.append((off >> 8) & 0xFF)
+            out.append(off & 0xFF)
+            out.append((best_len - 5) & 0xFF)
+        out.extend(raw)
+        for at in range(i, i + best_len):
+            insert(at)
+        i += best_len
+        literals_from = i
+    plain = literal_run(n)
+    out.append(0xFC + plain)
+    out.extend(data[literals_from:n])
+    struct.pack_into("<I", out, 0, len(out))
+    return bytes(out)
+
+
+def smaller_qfs(data):
+    """The QFS blob for `data` if the game would treat it as compressed (strictly smaller
+    than the plain bytes, round trip exact), else None."""
+    blob = qfs_compress(data)
+    if len(blob) < len(data) and qfs_decompress(blob) == data:
+        return blob
+    return None
+
+
 def qfs_compress_stored(data):
-    """A valid QFS stream without back-references (literal runs only): the
-    game decompresses it like any other, which is all an overlay needs."""
+    """A valid QFS stream without back-references (literal runs only). It is always LARGER
+    than `data`, so the game's size rule (see the module docstring) never decompresses
+    it: do not store it in a package. Kept for tests that need a syntactically valid stream."""
     out = bytearray(struct.pack("<I", 0) + b"\x10\xfb" + bytes([(len(data) >> 16) & 0xFF, (len(data) >> 8) & 0xFF,
                                                               len(data) & 0xFF]))
     i = 0
@@ -81,9 +202,9 @@ def qfs_compress_stored(data):
 
 
 class Package:
-    def __init__(self, path):
+    def __init__(self, path, data=None):
         self.path = Path(path)
-        self.data = self.path.read_bytes()
+        self.data = self.path.read_bytes() if data is None else data
         d = self.data
         if d[:4] != b"DBPF":
             raise ValueError(f"{path}: not DBPF")
@@ -91,6 +212,8 @@ class Package:
         self.index_major, self.index_count, self.index_offset, self.index_size = struct.unpack_from("<IIII", d, 32)
         self.index_minor = struct.unpack_from("<I", d, 60)[0] if self.minor >= 1 else 0
         entry_size = self.index_size // self.index_count if self.index_count else 20
+        if self.index_count and self.index_size % self.index_count:
+            raise ValueError(f"{path}: index size {self.index_size} is not a multiple of {self.index_count} entries")
         self.entries = []
         for k in range(self.index_count):
             at = self.index_offset + k * entry_size
@@ -113,41 +236,108 @@ class Package:
                         r = 0
                     self.compressed[(t, g, i, r)] = usize
 
+    @classmethod
+    def from_bytes(cls, data, name="<memory>"):
+        return cls(name, data)
+
     def key(self, e):
         return (e["type"], e["group"], e["instance"], e["resource"])
 
     def raw(self, e):
         return self.data[e["offset"]:e["offset"] + e["size"]]
 
+    def is_compressed(self, e):
+        """The game's rule: the directory lists the key and its uncompressed size exceeds the stored size."""
+        usize = self.compressed.get(self.key(e))
+        return usize is not None and usize > e["size"]
+
     def read(self, e):
+        """The bytes the game hands to the resource's consumer (see the module docstring).
+
+        Raises ValueError where the game would fail to decode a stream it believes is compressed."""
         raw = self.raw(e)
-        if self.key(e) in self.compressed and raw[4:6] == b"\x10\xfb":
-            return qfs_decompress(raw)
-        return raw
+        if not self.is_compressed(e):
+            return raw
+        usize = self.compressed[self.key(e)]
+        if len(raw) < 7 or raw[4:6] != b"\x10\xfb":
+            raise ValueError(f"{self.key(e)}: listed as compressed ({e['size']} -> {usize}) but not a QFS stream")
+        data = qfs_decompress(raw)
+        if len(data) != usize:
+            raise ValueError(f"{self.key(e)}: QFS stream decodes to {len(data)} bytes, directory says {usize}")
+        return data
+
+    def read_all(self):
+        return {self.key(e): self.read(e) for e in self.entries if e["type"] != DIR_TYPE}
+
+
+class Stored:
+    """An original resource blob copied verbatim: the stored bytes and, when the compression
+    directory listed the key, its uncompressed size (None otherwise)."""
+
+    def __init__(self, raw, usize=None):
+        self.raw = bytes(raw)
+        self.usize = usize
 
 
 def write_package(path, resources, index_minor=2):
-    """resources: [((type, group, instance, resource), bytes, compress)]."""
+    """Write a DBPF 1.1 package. resources: [((type, group, instance, resource), data, how)].
+
+    how:
+      False    store `data` plain, no directory entry (the game then hands it out as is)
+      True     store a QFS blob with a directory entry only when qfs_compress makes it strictly
+               smaller and the game's rule decodes it back exactly; otherwise store it plain
+      Stored   `data` is ignored; the original blob is copied byte for byte (with its directory
+               size), the way an unchanged resource must be written
+
+    Resources read back through Package.read (the game's rule) must equal `data` (or the original
+    decoded bytes for Stored) or ValueError is raised and no file is left behind. index_minor 1
+    writes 20-byte index/16-byte directory entries without the resource field, 2 the 24/20-byte form."""
+    if index_minor not in (1, 2):
+        raise ValueError("index_minor must be 1 or 2")
+    wide = index_minor == 2
     header = bytearray(96)
     body = bytearray()
     index = []
     directory = []
-    for (t, g, i, r), data, compress in resources:
-        blob = qfs_compress_stored(data) if compress else data
-        if compress:
-            directory.append(struct.pack("<IIIII", t, g, i, r, len(data)))
+    expected = {}
+    for (t, g, i, r), data, how in resources:
+        if not wide and r:
+            raise ValueError("index 7.1 has no resource field")
+        if isinstance(how, Stored):
+            blob, usize = how.raw, how.usize
+            if usize is not None and usize > len(blob):
+                expected[(t, g, i, r)] = qfs_decompress(blob) if blob[4:6] == b"\x10\xfb" else None
+                if expected[(t, g, i, r)] is None or len(expected[(t, g, i, r)]) != usize:
+                    raise ValueError(f"{(t, g, i, r)}: original compressed blob does not decode to {usize} bytes")
+            else:
+                expected[(t, g, i, r)] = blob
+        else:
+            blob, usize = data, None
+            expected[(t, g, i, r)] = data
+            if how:
+                packed = smaller_qfs(data)
+                if packed is not None:
+                    blob, usize = packed, len(data)
+        if usize is not None:
+            directory.append(struct.pack("<IIIII" if wide else "<IIII", *((t, g, i, r, usize) if wide else (t, g, i, usize))))
         index.append((t, g, i, r, 96 + len(body), len(blob)))
         body += blob
+    if len(expected) != len(index):
+        raise ValueError("duplicate resource keys")
     if directory:
         blob = b"".join(directory)
         index.append((DIR_TYPE, 0xE86B1EEF, 0x286B1F03, 0, 96 + len(body), len(blob)))
         body += blob
-    table = b"".join(struct.pack("<IIIIII", *e) for e in index)
+    table = b"".join(struct.pack("<IIIIII" if wide else "<IIIII", *(e if wide else e[:3] + e[4:])) for e in index)
     header[0:4] = b"DBPF"
     struct.pack_into("<II", header, 4, 1, 1)
     struct.pack_into("<IIII", header, 32, 7, len(index), 96 + len(body), len(table))
     struct.pack_into("<I", header, 60, index_minor)
-    Path(path).write_bytes(bytes(header) + bytes(body) + table)
+    image = bytes(header) + bytes(body) + table
+    check = Package.from_bytes(image, path)
+    if check.read_all() != expected:
+        raise ValueError(f"{path}: package does not read back to the requested bytes under the game's rule")
+    Path(path).write_bytes(image)
 
 
 def main():

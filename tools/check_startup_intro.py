@@ -5,6 +5,7 @@
 No device or production build is used. Saves before/after generated copies,
 targeted ARM64 fixtures and complete-unit PGO diagnostics under build/test.
 """
+import argparse
 import io
 from pathlib import Path
 import random
@@ -20,33 +21,44 @@ from unicorn import Uc, UC_ARCH_ARM64, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_ARM, U
 from unicorn import arm64_const as A, x86_const as X
 
 ROOT = Path(__file__).resolve().parents[1]
-wrapper = function((ROOT / 'android/host/sims2_patches.c').read_text(), 'void sub_A05C089B(void)')
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--choice-only', action='store_true', help='Only the production intro-choice host fixture; no ARM build')
+args = parser.parse_args()
+patches = (ROOT / 'android/host/sims2_patches.c').read_text(encoding='utf-8')
+policy = function(patches, 'static int s2_intro_choice(int default_skip)')
+latch = function(patches, 'void s2_intro_latch(uint32_t owner)')
+wrapper = function(patches, 'void sub_A05C089B(void)')
 compile_probe('startup-movie-choice', r'''
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 static uint32_t g_eax,g_esp,calls;
+static uint8_t memory[512];
+#define MEM8(address) memory[(uint32_t)(address)]
 static const char *choice;
 static int extender;
 static int s2_extender_skips_intro(void){return extender;}
 static const char *test_getenv(const char *key){assert(!strcmp(key,"PORT_SKIP_INTRO"));return choice;}
 #define getenv test_getenv
 static void sub_A05C089B_lifted(void){++calls;g_eax=42;g_esp+=12;}
-''' + wrapper + r'''
+''' + policy + '\n' + latch + '\n' + wrapper + r'''
 int main(void){
- const char *choices[]={NULL,"0","false","1","true","invalid"};
- for(unsigned i=0;i<6;++i){
-  choice=choices[i];calls=0;g_esp=0x10000;g_eax=99;sub_A05C089B();
-  assert(g_esp==0x1000C);
-  assert(i==3||i==4 ? (!calls&&!g_eax) : (calls==1&&g_eax==42));
+ const char *choices[]={NULL,"0","false","1","true","invalid",""};
+ for(extender=0;extender<=1;++extender)for(unsigned i=0;i<7;++i){
+  choice=choices[i];calls=0;g_esp=0x10000;g_eax=99;
+  memset(memory,0xCC,sizeof memory);MEM8(0x100+0x11)=0;s2_intro_latch(0x100);
+  assert(MEM8(0x100+0x11)==(i==1||i==2?0:1));assert(MEM8(0x100+0x12)==0xCC);
+  sub_A05C089B();assert(g_esp==0x1000C);
+  int skip=i==1||i==2?0:i==3||i==4?1:extender;
+  assert(skip ? (!calls&&!g_eax) : (calls==1&&g_eax==42));
  }
- extender=1;choice="0";calls=0;g_esp=0x10000;g_eax=99;sub_A05C089B();
- assert(!calls&&!g_eax&&g_esp==0x1000C);
- puts("PASS actual movie-open wrapper: skip both clips only when requested; original path and stack preserved otherwise");
+ puts("PASS actual intro latch/movie wrapper: global play/skip beats Extender; direct defaults, original path/stack and neighboring bytes preserved (14 cases)");
  return 0;
 }
 ''', {})
+if args.choice_only:
+    raise SystemExit(0)
 OUT = ROOT / 'build/test/startup-intro'
 OUT.mkdir(parents=True, exist_ok=True)
 filename = 'sims2_A05C0000.c'

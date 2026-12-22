@@ -36,6 +36,8 @@ def _mi(op):
 
 
 def lift_ext(L, insn, m, comment):
+    if m == 'pmaxsw':
+        return None  # repaired vendor also uses alignment-safe memory reads
     ops = list(insn.operands or [])
     if not ops:
         return None
@@ -53,14 +55,6 @@ def lift_ext(L, insn, m, comment):
     def one(c):
         return [f"{c} {comment}"]
 
-    # x87 environment: only the control word is modelled (fldenv loads it,
-    # fnstenv stores it with an empty tag word and a clear status word).
-    if m == 'fldenv' and d.type == X86_OP_MEM:
-        return one(f"_fpu_cw = MEM16({addr(d)});")
-    if m in ('fnstenv', 'fstenv') and d.type == X86_OP_MEM:
-        a = addr(d)
-        return one(f"{{ uint32_t _e = {a}; memset((void *)ADDR(_e), 0, 28); MEM16(_e) = _fpu_cw; "
-                   f"MEM16(_e + 4) = (uint16_t)((_fp_top & 7) << 11); MEM16(_e + 8) = 0xFFFFu; }}")
     # fcmovcc st0, st(i): the condition from the live flag state.
     FCMOV = {'fcmovb': 'CC_B', 'fcmove': 'CC_E', 'fcmovbe': 'CC_BE', 'fcmovu': 'CC_P',
              'fcmovnb': 'CC_AE', 'fcmovne': 'CC_NE', 'fcmovnbe': 'CC_A', 'fcmovnu': 'CC_NP'}
@@ -83,12 +77,6 @@ def lift_ext(L, insn, m, comment):
         i = d.reg - X86_REG_ST0
         if 0 <= i < 8:
             return one(f"{{ _st[{i}] = _st[0]; g_st_i64[{i}] = g_st_i64[0]; }}")
-    if m == 'fisttp' and d.type == X86_OP_MEM:
-        bits = d.size * 8
-        if bits not in (16, 32, 64):
-            return None
-        return one(f"MEM{bits}({addr(d)}) = (uint{bits}_t)sx_fisttp(fp_pop(), {bits});")
-
     any_xmm = di is not None or (s is not None and _xi(s) is not None)
     if any_xmm:
         if m in XMM_BINARY and di is not None and s is not None:

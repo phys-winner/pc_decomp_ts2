@@ -15,6 +15,7 @@ from check_virtual_query import function
 
 OUT=B.ROOT/'build/test/ui-quality/filter-production/lifted'
 EXTRA=r'''
+uint16_t g_fpu_sw,g_fpu_tw=0xffff;unsigned g_fpu_top_bias; /* x87 state the runtime header now references */
 static int phys_w=2424,fixture_width=808,fixture_height=360;
 static double ui_applied_factor=3.0;
 static unsigned cases,flush_count,viewport_count,fixture_target_width=808,fixture_target_height=360;

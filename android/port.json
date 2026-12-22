@@ -2,35 +2,42 @@
   "schema": 1,
   "app": {
     "performanceHud": true,
+    "sharedEditionSettings": true,
     "label": "The Sims 2",
     "title": "The Sims 2",
     "subtitle": {
-      "en": "PC game for ARM64 Android",
-      "ru": "ПК-версия для ARM64 Android",
-      "de": "PC-Spiel für Android auf ARM64",
-      "pl": "Gra na PC przeniesiona na Androida ARM64",
-      "fr": "Version PC du jeu pour ARM64 Android",
-      "it": "Versione per PC del gioco per ARM64 Android",
-      "es": "Versión para PC del juego para ARM64 Android",
-      "sv": "PC-version av spelet för ARM64 Android",
-      "fi": "PC-versio pelistä ARM64 Androidille",
-      "nl": "PC-versie van het spel voor ARM64 Android",
-      "da": "PC-version af spillet til ARM64 Android",
-      "pt-BR": "Versão para PC do jogo para ARM64 Android",
-      "cs": "PC verze hry pro ARM64 Android",
-      "ja": "ARM64 Android用のPCバージョン",
-      "ko": "ARM64 안드로이드용 PC 버전 게임",
-      "zh-Hans": "游戏的PC版本为ARM64安卓",
-      "zh-Hant": "遊戲的PC版本為ARM64安卓",
-      "th": "เวอร์ชั่น PC ของเกมสําหรับ ARM64 Android",
-      "nb": "PC-versjon av spillet for ARM64 Android",
-      "pt-PT": "Versão para PC do jogo para ARM64 Android",
-      "hu": "A játék PC-verziója az ARM64 Android számára"
+      "en": "PC game for Android",
+      "ru": "ПК-версия для Android",
+      "de": "PC-Spiel für Android",
+      "pl": "Gra na PC przeniesiona na Androida",
+      "fr": "Version PC du jeu pour Android",
+      "it": "Versione per PC del gioco per Android",
+      "es": "Versión para PC del juego para Android",
+      "sv": "PC-version av spelet för Android",
+      "fi": "PC-versio pelistä Androidille",
+      "nl": "PC-versie van het spel voor Android",
+      "da": "PC-version af spillet til Android",
+      "pt-BR": "Versão para PC do jogo para Android",
+      "cs": "PC verze hry pro Android",
+      "ja": "Android用のPCバージョン",
+      "ko": "안드로이드용 PC 버전 게임",
+      "zh-Hans": "游戏的PC版本，适用于安卓",
+      "zh-Hant": "遊戲的PC版本，適用於安卓",
+      "th": "เวอร์ชั่น PC ของเกมสําหรับ Android",
+      "nb": "PC-versjon av spillet for Android",
+      "pt-PT": "Versão para PC do jogo para Android",
+      "hu": "A játék PC-verziója Androidra"
     },
     "javaPackage": "org.sims2.port.launcher",
     "logTag": "Sims2",
     "storage": "Sims2",
     "downloadArchivePrefix": "ts2_game_data_md5_",
+    "downloadArchivePrefixes": {
+      "legacy": "ts2_game_data_md5_",
+      "castaway": "ts2_cs_game_data_md5_",
+      "petstories": "ts2_ps_game_data_md5_",
+      "lifestories": "ts2_ls_game_data_md5_"
+    },
     "github": "phys-winner/pc_decomp_ts2",
     "languages": [
       "en",
@@ -75,6 +82,7 @@
   "distributions": [
     {
       "id": "legacy",
+        "languageResource": "EP9/TSData/Res/Text/Options.package",
       "title": "The Sims 2 Legacy",
       "version": "2025",
       "activity": "org.sims2.port.GameActivity",
@@ -125,6 +133,7 @@
     },
     {
       "id": "castaway",
+        "languageResource": "TSData/Res/Text/Options.package",
       "theme": {
         "primaryFill": "#103E43",
         "accent": "#50E0CE",
@@ -952,6 +961,7 @@
     },
     {
       "key": "game_language",
+      "sharedKey": "global_game_language",
       "only": ["legacy"],
       "type": "choice",
       "title": {
@@ -1093,6 +1103,7 @@
     },
     {
       "key": "castaway_language",
+      "sharedKey": "global_game_language",
       "only": ["castaway"],
       "type": "choice",
       "title": {
@@ -1672,7 +1683,8 @@
     {
       "key": "audio_cubic",
       "only": [
-        "legacy"
+        "legacy",
+        "castaway"
       ],
       "type": "bool",
       "default": "0",
@@ -1837,5 +1849,559 @@
         "hu": "Közösségi javítások és fejlesztések."
       }
     }
-  ]
+  ],
+  "storiesEditions": {
+    "petstories": {
+      "distribution": {
+        "id": "petstories",
+        "theme": {"primaryFill": "#6B3824", "accent": "#FFD28C", "accentDark": "#B46B38", "playGlow": "#FFD28C", "playParticles": "#FFDEAD", "playParticleStyle": "paws"},
+        "languageResource": "TSData/Res/Text/Options.package",
+        "title": "The Sims Pet Stories",
+        "version": "2007",
+        "activity": "org.sims2.port.PetStoriesActivity",
+        "renderers": [
+          "gles",
+          "vulkan",
+          "vulkan-turnip",
+          "vulkan-panvk"
+        ],
+        "intro": {
+          "default": false
+        },
+        "parts": [
+          {
+            "id": "game",
+            "mount": true,
+            "title": {
+              "en": "Installed game",
+              "ru": "Установленная игра",
+              "de": "Installiertes Spiel",
+              "pl": "Zainstalowana gra",
+              "fr": "Jeu installé",
+              "it": "Gioco installato",
+              "es": "Juego instalado",
+              "sv": "Installerad spel",
+              "fi": "Asennettu peli",
+              "nl": "Geïnstalleerd spel",
+              "da": "Installeret spil",
+              "pt-BR": "Jogo instalado",
+              "cs": "Nainstalovaná hra",
+              "ja": "インストールされたゲーム",
+              "ko": "설치된 게임",
+              "zh-Hans": "安装游戏",
+              "zh-Hant": "已安裝遊戲",
+              "th": "เกมติดตั้ง",
+              "nb": "Installert spill",
+              "pt-PT": "Jogo instalado",
+              "hu": "Beépített játék"
+            },
+            "folder": "{storage}/petstories",
+            "marker": "TSData/Res/Movies/Sims_Pet_Stories_logo_whtie.movie",
+            "required": [
+              "TSData/Res/Movies/Sims_Pet_Stories_logo_whtie.movie",
+              "TSData/Res/Config/globalProps.xml",
+              "TSData/Res/Objects/objects.package"
+            ]
+          }
+        ],
+        "nativeActivity": "org.sims2.port.PetStoriesNativeActivity",
+        "gameFilesHint": {
+          "en": "Choose the installed The Sims Pet Stories folder containing TSData, or its ZIP archive. TSData contains Control, Res, SimScript and Sys.",
+          "fr": "Choisissez le dossier installé de The Sims Pet Stories contenant TSData ou son archive ZIP. TSData contient Control, Res, SimScript et Sys.",
+          "de": "Wähle den installierten Ordner von The Sims Pet Stories mit TSData oder sein ZIP-Archiv. TSData enthält Control, Res, SimScript und Sys.",
+          "it": "Scegli la cartella installata di The Sims Pet Stories che contiene TSData oppure il suo archivio ZIP. TSData contiene Control, Res, SimScript e Sys.",
+          "es": "Elige la carpeta instalada de The Sims Pet Stories que contiene TSData o su archivo ZIP. TSData contiene Control, Res, SimScript y Sys.",
+          "sv": "Välj den installerade mappen för The Sims Pet Stories med TSData eller dess ZIP-arkiv. TSData innehåller Control, Res, SimScript och Sys.",
+          "fi": "Valitse asennetun pelin The Sims Pet Stories kansio, jossa on TSData, tai sen ZIP-arkisto. TSData sisältää kansiot Control, Res, SimScript ja Sys.",
+          "nl": "Kies de geïnstalleerde map van The Sims Pet Stories met TSData of het ZIP-archief ervan. TSData bevat Control, Res, SimScript en Sys.",
+          "da": "Vælg den installerede mappe til The Sims Pet Stories med TSData eller dens ZIP-arkiv. TSData indeholder Control, Res, SimScript og Sys.",
+          "pt-BR": "Escolha a pasta instalada de The Sims Pet Stories que contém TSData ou seu arquivo ZIP. TSData contém Control, Res, SimScript e Sys.",
+          "cs": "Vyberte složku nainstalované hry The Sims Pet Stories obsahující TSData nebo její archiv ZIP. TSData obsahuje Control, Res, SimScript a Sys.",
+          "ja": "インストール済みのThe Sims Pet StoriesのTSDataを含むフォルダー、またはそのZIPアーカイブを選択してください。TSDataにはControl、Res、SimScript、Sysが含まれます。",
+          "ko": "TSData가 있는 The Sims Pet Stories 설치 폴더 또는 해당 ZIP 압축 파일을 선택하세요. TSData에는 Control, Res, SimScript, Sys가 있습니다.",
+          "ru": "Выберите папку установленной игры The Sims Pet Stories с TSData либо её ZIP-архив. В TSData находятся Control, Res, SimScript и Sys.",
+          "zh-Hans": "选择已安装的The Sims Pet Stories中包含TSData的文件夹，或该文件夹的ZIP压缩包。TSData内包含Control、Res、SimScript和Sys。",
+          "zh-Hant": "選擇已安裝的The Sims Pet Stories中包含TSData的資料夾，或該資料夾的ZIP壓縮檔。TSData內包含Control、Res、SimScript和Sys。",
+          "pl": "Wybierz folder zainstalowanej gry The Sims Pet Stories zawierający TSData lub jego archiwum ZIP. TSData zawiera Control, Res, SimScript i Sys.",
+          "th": "เลือกโฟลเดอร์ติดตั้ง The Sims Pet Stories ที่มี TSData หรือไฟล์ ZIP ของโฟลเดอร์นั้น ภายใน TSData มี Control, Res, SimScript และ Sys",
+          "nb": "Velg den installerte mappen for The Sims Pet Stories med TSData eller ZIP-arkivet av mappen. TSData inneholder Control, Res, SimScript og Sys.",
+          "pt-PT": "Escolha a pasta instalada de The Sims Pet Stories que contém TSData ou o respetivo arquivo ZIP. TSData contém Control, Res, SimScript e Sys.",
+          "hu": "Válaszd ki a The Sims Pet Stories telepítési mappáját, amely tartalmazza a TSData mappát, vagy a ZIP-archívumát. A TSData a Control, Res, SimScript és Sys mappákat tartalmazza."
+        }
+      },
+      "options": [
+        {
+          "key": "petstories_language",
+      "sharedKey": "global_game_language",
+          "only": [
+            "petstories"
+          ],
+          "type": "choice",
+          "title": {
+            "en": "Game language",
+            "ru": "Язык игры",
+            "de": "Spielsprache",
+            "pl": "Język gry",
+            "fr": "Langue du jeu",
+            "it": "Lingua del gioco",
+            "es": "Idioma del juego",
+            "sv": "Spelspråk",
+            "fi": "Pelin kieli",
+            "nl": "Speltaal",
+            "da": "Spilsprog",
+            "pt-BR": "Idioma do jogo",
+            "cs": "Jazyk hry",
+            "ja": "ゲームの言語",
+            "ko": "게임 언어",
+            "zh-Hans": "游戏语言",
+            "zh-Hant": "遊戲語言",
+            "th": "ภาษาเกม",
+            "nb": "Spillspråk",
+            "pt-PT": "Idioma do jogo",
+            "hu": "A játék nyelve"
+          },
+          "default": "system",
+          "choices": [
+            {
+              "value": "system",
+              "title": {
+                "en": "System language (English fallback)",
+                "ru": "Язык системы (резервный — английский)",
+                "de": "Systemsprache (sonst Englisch)",
+                "pl": "Język systemu (w razie braku obsługi angielski)",
+                "fr": "Langue du système (anglais par défaut)",
+                "it": "Lingua di sistema (inglese se non disponibile)",
+                "es": "Idioma del sistema (inglés si no está disponible)",
+                "sv": "Systemspråk (engelska om det saknas)",
+                "fi": "Järjestelmän kieli (tarvittaessa englanti)",
+                "nl": "Systeemtaal (Engels indien niet beschikbaar)",
+                "da": "Systemsprog (engelsk, hvis sproget ikke understøttes)",
+                "pt-BR": "Idioma do sistema (inglês se indisponível)",
+                "cs": "Jazyk systému (jinak angličtina)",
+                "ja": "システムの言語（未対応の場合は英語）",
+                "ko": "시스템 언어(미지원 시 영어)",
+                "zh-Hans": "系统语言（不支持时使用英语）",
+                "zh-Hant": "系統語言（不支援時使用英語）",
+                "th": "ภาษาของระบบ (ใช้ภาษาอังกฤษหากไม่รองรับ)",
+                "nb": "Systemspråk (engelsk hvis språket ikke støttes)",
+                "pt-PT": "Idioma do sistema (inglês se indisponível)",
+                "hu": "Rendszernyelv (ha nem támogatott, angol)"
+              }
+            },
+            {
+              "value": "english",
+              "title": "English"
+            },
+            {
+              "value": "french",
+              "title": "Français"
+            },
+            {
+              "value": "german",
+              "title": "Deutsch"
+            },
+            {
+              "value": "italian",
+              "title": "Italiano"
+            },
+            {
+              "value": "spanish",
+              "title": "Español"
+            },
+            {
+              "value": "swedish",
+              "title": "Svenska"
+            },
+            {
+              "value": "finnish",
+              "title": "Suomi"
+            },
+            {
+              "value": "dutch",
+              "title": "Nederlands"
+            },
+            {
+              "value": "danish",
+              "title": "Dansk"
+            },
+            {
+              "value": "brazilian",
+              "title": "Português (Brasil)"
+            },
+            {
+              "value": "czech",
+              "title": "Čeština"
+            },
+            {
+              "value": "japanese",
+              "title": "日本語"
+            },
+            {
+              "value": "koreana",
+              "title": "한국어"
+            },
+            {
+              "value": "russian",
+              "title": "Русский"
+            },
+            {
+              "value": "schinese",
+              "title": "简体中文"
+            },
+            {
+              "value": "tchinese",
+              "title": "繁體中文"
+            },
+            {
+              "value": "polish",
+              "title": "Polski"
+            },
+            {
+              "value": "thai",
+              "title": "ไทย"
+            },
+            {
+              "value": "norwegian",
+              "title": "Norsk"
+            },
+            {
+              "value": "portuguese",
+              "title": "Português"
+            },
+            {
+              "value": "hungarian",
+              "title": "Magyar"
+            }
+          ]
+        }
+      ],
+      "folders": [
+        {
+          "title": {
+            "en": "Pet Stories mods folder",
+            "ru": "Папка модов Pet Stories",
+            "de": "Pet Stories – Mod-Ordner",
+            "pl": "Folder modów Pet Stories",
+            "fr": "Dossier des modèles Pet Stories",
+            "it": "Carpeta mod di Pet Stories",
+            "es": "Carpeta de mods de Pet Stories",
+            "sv": "Ordret Pet Stories mods",
+            "fi": "Pet Stories - modsit",
+            "nl": "Pet Stories mod-map",
+            "da": "Pet Stories mods mappe",
+            "pt-BR": "Carregador de mods Pet Stories",
+            "cs": "Složka modů Pet Stories",
+            "ja": "Pet Storiesモードフォルダ",
+            "ko": "Pet Stories 모드 폴더",
+            "zh-Hans": "Pet Stories模特文件 ",
+            "zh-Hant": "Pet Stories模特文件 ",
+            "th": "แฟลเดอร์ mods Pet Stories",
+            "nb": "Pet Stories Mods-mappen",
+            "pt-PT": "Carregador de mods Pet Stories",
+            "hu": "Pet Stories modeszedő mappája"
+          },
+          "path": "{storage}/petstories-userdata/Documents/Electronic Arts/The Sims Pet Stories/Downloads",
+          "hint": {
+            "en": "Put Pet Stories .package mods here, separate from Legacy mods.",
+            "ru": "Сюда кладите моды Pet Stories в формате .package, отдельно от модов Legacy.",
+            "de": "Lege hier Pet Stories-Mods im .package-Format ab. Verwende für Legacy-Mods einen anderen Ordner.",
+            "pl": "Umieść tutaj mody do Pet Stories w formacie .package, oddzielnie od modów do Legacy.",
+            "fr": "Mettez Pet Stories.package mods ici, séparé des mods Legacy.",
+            "it": "Metti qui Pet Stories. Modi di pacchetto, separati dalle modi Legacy.",
+            "es": "Ponga Pet Stories.package mods aquí, separado de los mods Legacy.",
+            "sv": "Lägg Pet Stories.package mods här, separat från Legacy mods.",
+            "fi": "Laita Pet Stories -pakettimodit tänne, erillään Legacy -modista.",
+            "nl": "Leg Pet Stories.package mods hier, gescheiden van Legacy mods.",
+            "da": "Sæt Pet Stories.package mods her, adskilt fra Legacy mods.",
+            "pt-BR": "Coloque aqui os mods do Pet Stories, separados dos mods Legacy.",
+            "cs": "Dejte Pet Stories.paketní mody tady, oddělené od Legacy modů.",
+            "ja": "Pet Stories・パッケージ・モッドをここに置いてくださいリーガシー・モッドとは別れて",
+            "ko": "Pet Stories 팩 모드를 여기에 넣고, 레거시 모드와 별도로",
+            "zh-Hans": "把Pet Stories.包装模特放在这里,与传承模特分开.",
+            "zh-Hant": "請把Pet Stories. 包裝的 mods放在這裡,",
+            "th": "ใส่Pet Stories แพ็คเกจ mods ที่นี่แยกจาก mods Legacy",
+            "nb": "Sett Pet Stories.package mods her, separat fra Legacy mods.",
+            "pt-PT": "Coloque aqui os mods do Pet Stories, separados dos mods Legacy.",
+            "hu": "Tegye itt a Pet Stories.package modszokat, külön a Legacy modszoktól."
+          }
+        }
+      ]
+    },
+    "lifestories": {
+      "distribution": {
+        "id": "lifestories",
+        "theme": {"primaryFill": "#17466B", "accent": "#F4BD65", "accentDark": "#B97B2E", "playGlow": "#F4BD65", "playParticles": "#F5F0D8", "playParticleStyle": "stories"},
+        "languageResource": "TSData/Res/Text/Options.package",
+        "title": "The Sims Life Stories",
+        "version": "2007",
+        "activity": "org.sims2.port.LifeStoriesActivity",
+        "renderers": [
+          "gles",
+          "vulkan",
+          "vulkan-turnip",
+          "vulkan-panvk"
+        ],
+        "intro": {
+          "default": false
+        },
+        "parts": [
+          {
+            "id": "game",
+            "mount": true,
+            "title": {
+              "en": "Installed game",
+              "ru": "Установленная игра",
+              "de": "Installiertes Spiel",
+              "pl": "Zainstalowana gra",
+              "fr": "Jeu installé",
+              "it": "Gioco installato",
+              "es": "Juego instalado",
+              "sv": "Installerad spel",
+              "fi": "Asennettu peli",
+              "nl": "Geïnstalleerd spel",
+              "da": "Installeret spil",
+              "pt-BR": "Jogo instalado",
+              "cs": "Nainstalovaná hra",
+              "ja": "インストールされたゲーム",
+              "ko": "설치된 게임",
+              "zh-Hans": "安装游戏",
+              "zh-Hant": "已安裝遊戲",
+              "th": "เกมติดตั้ง",
+              "nb": "Installert spill",
+              "pt-PT": "Jogo instalado",
+              "hu": "Beépített játék"
+            },
+            "folder": "{storage}/lifestories",
+            "marker": "TSData/Res/Movies/LifeStoriesLogo.movie",
+            "required": [
+              "TSData/Res/Movies/LifeStoriesLogo.movie",
+              "TSData/Res/Config/globalProps.xml",
+              "TSData/Res/Objects/objects.package"
+            ]
+          }
+        ],
+        "nativeActivity": "org.sims2.port.LifeStoriesNativeActivity",
+        "gameFilesHint": {
+          "en": "Choose the installed The Sims Life Stories folder containing TSData, or its ZIP archive. TSData contains Control, Res, SimScript and Sys.",
+          "fr": "Choisissez le dossier installé de The Sims Life Stories contenant TSData ou son archive ZIP. TSData contient Control, Res, SimScript et Sys.",
+          "de": "Wähle den installierten Ordner von The Sims Life Stories mit TSData oder sein ZIP-Archiv. TSData enthält Control, Res, SimScript und Sys.",
+          "it": "Scegli la cartella installata di The Sims Life Stories che contiene TSData oppure il suo archivio ZIP. TSData contiene Control, Res, SimScript e Sys.",
+          "es": "Elige la carpeta instalada de The Sims Life Stories que contiene TSData o su archivo ZIP. TSData contiene Control, Res, SimScript y Sys.",
+          "sv": "Välj den installerade mappen för The Sims Life Stories med TSData eller dess ZIP-arkiv. TSData innehåller Control, Res, SimScript och Sys.",
+          "fi": "Valitse asennetun pelin The Sims Life Stories kansio, jossa on TSData, tai sen ZIP-arkisto. TSData sisältää kansiot Control, Res, SimScript ja Sys.",
+          "nl": "Kies de geïnstalleerde map van The Sims Life Stories met TSData of het ZIP-archief ervan. TSData bevat Control, Res, SimScript en Sys.",
+          "da": "Vælg den installerede mappe til The Sims Life Stories med TSData eller dens ZIP-arkiv. TSData indeholder Control, Res, SimScript og Sys.",
+          "pt-BR": "Escolha a pasta instalada de The Sims Life Stories que contém TSData ou seu arquivo ZIP. TSData contém Control, Res, SimScript e Sys.",
+          "cs": "Vyberte složku nainstalované hry The Sims Life Stories obsahující TSData nebo její archiv ZIP. TSData obsahuje Control, Res, SimScript a Sys.",
+          "ja": "インストール済みのThe Sims Life StoriesのTSDataを含むフォルダー、またはそのZIPアーカイブを選択してください。TSDataにはControl、Res、SimScript、Sysが含まれます。",
+          "ko": "TSData가 있는 The Sims Life Stories 설치 폴더 또는 해당 ZIP 압축 파일을 선택하세요. TSData에는 Control, Res, SimScript, Sys가 있습니다.",
+          "ru": "Выберите папку установленной игры The Sims Life Stories с TSData либо её ZIP-архив. В TSData находятся Control, Res, SimScript и Sys.",
+          "zh-Hans": "选择已安装的The Sims Life Stories中包含TSData的文件夹，或该文件夹的ZIP压缩包。TSData内包含Control、Res、SimScript和Sys。",
+          "zh-Hant": "選擇已安裝的The Sims Life Stories中包含TSData的資料夾，或該資料夾的ZIP壓縮檔。TSData內包含Control、Res、SimScript和Sys。",
+          "pl": "Wybierz folder zainstalowanej gry The Sims Life Stories zawierający TSData lub jego archiwum ZIP. TSData zawiera Control, Res, SimScript i Sys.",
+          "th": "เลือกโฟลเดอร์ติดตั้ง The Sims Life Stories ที่มี TSData หรือไฟล์ ZIP ของโฟลเดอร์นั้น ภายใน TSData มี Control, Res, SimScript และ Sys",
+          "nb": "Velg den installerte mappen for The Sims Life Stories med TSData eller ZIP-arkivet av mappen. TSData inneholder Control, Res, SimScript og Sys.",
+          "pt-PT": "Escolha a pasta instalada de The Sims Life Stories que contém TSData ou o respetivo arquivo ZIP. TSData contém Control, Res, SimScript e Sys.",
+          "hu": "Válaszd ki a The Sims Life Stories telepítési mappáját, amely tartalmazza a TSData mappát, vagy a ZIP-archívumát. A TSData a Control, Res, SimScript és Sys mappákat tartalmazza."
+        }
+      },
+      "options": [
+        {
+          "key": "lifestories_language",
+      "sharedKey": "global_game_language",
+          "only": [
+            "lifestories"
+          ],
+          "type": "choice",
+          "title": {
+            "en": "Game language",
+            "ru": "Язык игры",
+            "de": "Spielsprache",
+            "pl": "Język gry",
+            "fr": "Langue du jeu",
+            "it": "Lingua del gioco",
+            "es": "Idioma del juego",
+            "sv": "Spelspråk",
+            "fi": "Pelin kieli",
+            "nl": "Speltaal",
+            "da": "Spilsprog",
+            "pt-BR": "Idioma do jogo",
+            "cs": "Jazyk hry",
+            "ja": "ゲームの言語",
+            "ko": "게임 언어",
+            "zh-Hans": "游戏语言",
+            "zh-Hant": "遊戲語言",
+            "th": "ภาษาเกม",
+            "nb": "Spillspråk",
+            "pt-PT": "Idioma do jogo",
+            "hu": "A játék nyelve"
+          },
+          "default": "system",
+          "choices": [
+            {
+              "value": "system",
+              "title": {
+                "en": "System language (English fallback)",
+                "ru": "Язык системы (резервный — английский)",
+                "de": "Systemsprache (sonst Englisch)",
+                "pl": "Język systemu (w razie braku obsługi angielski)",
+                "fr": "Langue du système (anglais par défaut)",
+                "it": "Lingua di sistema (inglese se non disponibile)",
+                "es": "Idioma del sistema (inglés si no está disponible)",
+                "sv": "Systemspråk (engelska om det saknas)",
+                "fi": "Järjestelmän kieli (tarvittaessa englanti)",
+                "nl": "Systeemtaal (Engels indien niet beschikbaar)",
+                "da": "Systemsprog (engelsk, hvis sproget ikke understøttes)",
+                "pt-BR": "Idioma do sistema (inglês se indisponível)",
+                "cs": "Jazyk systému (jinak angličtina)",
+                "ja": "システムの言語（未対応の場合は英語）",
+                "ko": "시스템 언어(미지원 시 영어)",
+                "zh-Hans": "系统语言（不支持时使用英语）",
+                "zh-Hant": "系統語言（不支援時使用英語）",
+                "th": "ภาษาของระบบ (ใช้ภาษาอังกฤษหากไม่รองรับ)",
+                "nb": "Systemspråk (engelsk hvis språket ikke støttes)",
+                "pt-PT": "Idioma do sistema (inglês se indisponível)",
+                "hu": "Rendszernyelv (ha nem támogatott, angol)"
+              }
+            },
+            {
+              "value": "english",
+              "title": "English"
+            },
+            {
+              "value": "french",
+              "title": "Français"
+            },
+            {
+              "value": "german",
+              "title": "Deutsch"
+            },
+            {
+              "value": "italian",
+              "title": "Italiano"
+            },
+            {
+              "value": "spanish",
+              "title": "Español"
+            },
+            {
+              "value": "swedish",
+              "title": "Svenska"
+            },
+            {
+              "value": "finnish",
+              "title": "Suomi"
+            },
+            {
+              "value": "dutch",
+              "title": "Nederlands"
+            },
+            {
+              "value": "danish",
+              "title": "Dansk"
+            },
+            {
+              "value": "brazilian",
+              "title": "Português (Brasil)"
+            },
+            {
+              "value": "czech",
+              "title": "Čeština"
+            },
+            {
+              "value": "japanese",
+              "title": "日本語"
+            },
+            {
+              "value": "koreana",
+              "title": "한국어"
+            },
+            {
+              "value": "russian",
+              "title": "Русский"
+            },
+            {
+              "value": "schinese",
+              "title": "简体中文"
+            },
+            {
+              "value": "tchinese",
+              "title": "繁體中文"
+            },
+            {
+              "value": "polish",
+              "title": "Polski"
+            },
+            {
+              "value": "thai",
+              "title": "ไทย"
+            },
+            {
+              "value": "norwegian",
+              "title": "Norsk"
+            },
+            {
+              "value": "portuguese",
+              "title": "Português"
+            },
+            {
+              "value": "hungarian",
+              "title": "Magyar"
+            }
+          ]
+        }
+      ],
+      "folders": [
+        {
+          "title": {
+            "en": "Life Stories mods folder",
+            "ru": "Папка модов Life Stories",
+            "de": "Life Stories – Mod-Ordner",
+            "pl": "Folder modów Life Stories",
+            "fr": "Dossier des modèles Life Stories",
+            "it": "Carpeta mod di Life Stories",
+            "es": "Carpeta de mods de Life Stories",
+            "sv": "Ordret Life Stories mods",
+            "fi": "Life Stories - modsit",
+            "nl": "Life Stories mod-map",
+            "da": "Life Stories mods mappe",
+            "pt-BR": "Carregador de mods Life Stories",
+            "cs": "Složka modů Life Stories",
+            "ja": "Life Storiesモードフォルダ",
+            "ko": "Life Stories 모드 폴더",
+            "zh-Hans": "Life Stories模特文件 ",
+            "zh-Hant": "Life Stories模特文件 ",
+            "th": "แฟลเดอร์ mods Life Stories",
+            "nb": "Life Stories Mods-mappen",
+            "pt-PT": "Carregador de mods Life Stories",
+            "hu": "Life Stories modeszedő mappája"
+          },
+          "path": "{storage}/lifestories-userdata/Documents/Electronic Arts/The Sims Life Stories/Downloads",
+          "hint": {
+            "en": "Put Life Stories .package mods here, separate from Legacy mods.",
+            "ru": "Сюда кладите моды Life Stories в формате .package, отдельно от модов Legacy.",
+            "de": "Lege hier Life Stories-Mods im .package-Format ab. Verwende für Legacy-Mods einen anderen Ordner.",
+            "pl": "Umieść tutaj mody do Life Stories w formacie .package, oddzielnie od modów do Legacy.",
+            "fr": "Mettez Life Stories.package mods ici, séparé des mods Legacy.",
+            "it": "Metti qui Life Stories. Modi di pacchetto, separati dalle modi Legacy.",
+            "es": "Ponga Life Stories.package mods aquí, separado de los mods Legacy.",
+            "sv": "Lägg Life Stories.package mods här, separat från Legacy mods.",
+            "fi": "Laita Life Stories -pakettimodit tänne, erillään Legacy -modista.",
+            "nl": "Leg Life Stories.package mods hier, gescheiden van Legacy mods.",
+            "da": "Sæt Life Stories.package mods her, adskilt fra Legacy mods.",
+            "pt-BR": "Coloque aqui os mods do Life Stories, separados dos mods Legacy.",
+            "cs": "Dejte Life Stories.paketní mody tady, oddělené od Legacy modů.",
+            "ja": "Life Stories・パッケージ・モッドをここに置いてくださいリーガシー・モッドとは別れて",
+            "ko": "Life Stories 팩 모드를 여기에 넣고, 레거시 모드와 별도로",
+            "zh-Hans": "把Life Stories.包装模特放在这里,与传承模特分开.",
+            "zh-Hant": "請把Life Stories. 包裝的 mods放在這裡,",
+            "th": "ใส่Life Stories แพ็คเกจ mods ที่นี่แยกจาก mods Legacy",
+            "nb": "Sett Life Stories.package mods her, separat fra Legacy mods.",
+            "pt-PT": "Coloque aqui os mods do Life Stories, separados dos mods Legacy.",
+            "hu": "Tegye itt a Life Stories.package modszokat, külön a Legacy modszoktól."
+          }
+        }
+      ]
+    }
+  }
 }

@@ -671,6 +671,7 @@ static void_thread *thread_new(uint32_t guest_stack)
     t->regs.esp = t->stack_hi - 0x100;
     t->regs.fs = tib;
     t->regs.fpu_cw = 0x027F;
+    t->regs.fpu_tw = 0xffff;
     t->regs.fpu_cmp = 1;
     t->regs.mxcsr = 0x1F80;
     pthread_mutex_lock(&threads_lock);
@@ -1922,3 +1923,8 @@ void void_thread_bind_main(void)
 }
 
 void void_thread_exit_current_for_process(void) {}
+#ifdef S2_SHARED_SUPPORT
+#include "state_storage.h"
+/* Borrow this calling thread; do not create a guest thread for a query. */
+void *void_thread_current_opaque(void) { return t_self; }
+#endif

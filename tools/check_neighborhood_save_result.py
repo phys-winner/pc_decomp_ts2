@@ -45,6 +45,9 @@ static uint32_t expected_guest[32];
 #define g_cur_func guest[0]
 #define g_ebp guest[1]
 #define g_edi guest[2]
+#define g_ecx guest[6]
+static int s2_save_signal_result(uint32_t caller,uint32_t service,uint32_t frame,uint32_t message)
+{(void)caller;(void)service;(void)frame;(void)message;return -1;}
 #define ARG(n) memory[(guest[3] + 4u + 4u * (n)) / 4u]
 #define MEM32(p) memory[(uint32_t)(p) / 4u]
 static int void_vm_readable(uint32_t p, uint32_t size)

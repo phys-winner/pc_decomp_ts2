@@ -97,6 +97,8 @@ def compile_fixture(out, fixture=None, opt=2):
     lib.run.restype = ct.c_uint32
     lib.loop_stats.argtypes = (ct.POINTER(ct.c_uint32),)
     lib.loop_stats.restype = ct.c_uint
+    lib.budget_stats.argtypes = (ct.POINTER(ct.c_uint32),)
+    lib.budget_stats.restype = ct.c_uint
     return lib
 
 
@@ -141,8 +143,13 @@ def check(lib, image_path):
         assert run(THUNK) == (1, pc)
     setup(0x246, dead)
     assert run(UNKNOWN_PROTECTION) == (1, UNKNOWN_PROTECTION), 'global dispatch must reject speculative protection lifts'
+    # Production warns once per PC and continues; the fixture's stop mode ends
+    # this endless self-loop at the warning (bounded observation, result 2).
     put(SLOT, THUNK)
-    assert run(THUNK) == (2, THUNK), 'self-loop must exhaust the budget and trap'
+    warn_pc = ct.c_uint32()
+    warned = lib.budget_stats(ct.byref(warn_pc))
+    assert run(THUNK) == (2, THUNK), 'self-loop must exhaust the budget and warn'
+    assert lib.budget_stats(ct.byref(warn_pc)) == warned + 1 and warn_pc.value == THUNK
     assert snapshot()[4] == sp
 
     # The retained IDIV in this block reads a zero divisor in the test arena.
@@ -223,8 +230,20 @@ def check(lib, image_path):
     assert regs[4] == sp + 12 and regs[0] == VALUES[6] + count * 0x24
     assert regs[6] == 0x23456789 and regs[7] == 0x12345678
     print(f'PASS: {count} native calls through interior CPS RET4; EH epilogues complete; host stack span {span.value} bytes')
+    # LOOP, LOOP_CONT and 01DAFC5A are source-verified budget-free native-loop
+    # blocks in the production router (native_routes.inc), and production only
+    # warns and continues on budget exhaustion. A legal loop longer than the
+    # fixture budget must therefore complete without any budget warning (the
+    # fixture's stop mode would end the run with result 2 on a warning).
+    warned = lib.budget_stats(ct.byref(warn_pc))
     setup(flags, 0x12345678, 0x23456789, dead, 3, VALUES[7] + (count + 10) * 0x24)
-    assert run(LOOP) == (2, LOOP), 'native returns must not reset the block budget'
+    assert run(LOOP) == (0, 0), 'a legal budget-free native loop must run past the block budget'
+    new_warnings = lib.budget_stats(ct.byref(warn_pc)) - warned
+    assert new_warnings == 0, f'budget-free native loop warned {new_warnings}x (last at {warn_pc.value:08X})'
+    assert lib.loop_stats(ct.byref(span)) == count + 10 and span.value <= 4096
+    regs = snapshot()
+    assert regs[4] == sp + 12 and regs[0] == VALUES[6] + (count + 10) * 0x24
+    print(f'PASS: {count + 10} native calls of a budget-free loop run past the block budget without a warning')
 
     # An actual thunk routes all the way to the native constructor. This is a
     # differential of the router only: the native stub stops before that body.

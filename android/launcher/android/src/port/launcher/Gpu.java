@@ -57,12 +57,18 @@ final class Gpu {
     static String version(int v) { return v == 0 ? "—" : (v >>> 22) + "." + ((v >>> 12) & 0x3FF); }
 
     private void probeGles() {
+        EGLDisplay previousDisplay = EGL14.eglGetCurrentDisplay();
+        EGLContext previousContext = EGL14.eglGetCurrentContext();
+        EGLSurface previousDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW);
+        EGLSurface previousRead = EGL14.eglGetCurrentSurface(EGL14.EGL_READ);
         EGLDisplay display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+        boolean initialized = false, madeCurrent = false;
         EGLContext context = EGL14.EGL_NO_CONTEXT;
         EGLSurface surface = EGL14.EGL_NO_SURFACE;
         try {
             int[] version = new int[2];
             if (display == EGL14.EGL_NO_DISPLAY || !EGL14.eglInitialize(display, version, 0, version, 1)) return;
+            initialized = true;
             int[] attributes = {EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR, EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT, EGL14.EGL_NONE};
             EGLConfig[] configs = new EGLConfig[1];
             int[] count = new int[1];
@@ -70,6 +76,7 @@ final class Gpu {
             context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, new int[] {EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE}, 0);
             surface = EGL14.eglCreatePbufferSurface(display, configs[0], new int[] {EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE}, 0);
             if (context == EGL14.EGL_NO_CONTEXT || surface == EGL14.EGL_NO_SURFACE || !EGL14.eglMakeCurrent(display, surface, surface, context)) return;
+            madeCurrent = true;
             String extensions = GLES20.glGetString(GLES20.GL_EXTENSIONS);
             String name = GLES20.glGetString(GLES20.GL_RENDERER), maker = GLES20.glGetString(GLES20.GL_VENDOR);
             String driver = GLES20.glGetString(GLES20.GL_VERSION);
@@ -101,10 +108,19 @@ final class Gpu {
             android.util.Log.w("Launcher", "GPU probe: " + e);
         } finally {
             if (display != EGL14.EGL_NO_DISPLAY) {
-                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                if (madeCurrent) {
+                    if (previousContext != EGL14.EGL_NO_CONTEXT)
+                        EGL14.eglMakeCurrent(previousDisplay, previousDraw, previousRead, previousContext);
+                    else EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                }
                 if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface);
                 if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context);
-                EGL14.eglTerminate(display);
+                // EGL_DEFAULT_DISPLAY is shared with Android hwui and the game's
+                // other contexts. Only our temporary context/surface belong to us.
+                // Terminating that display can invalidate RenderThread's SkSurface.
+                android.util.Log.i("Launcher", "GPU probe cleanup: kept shared EGL display; initialized=" + initialized
+                    + "; made current=" + madeCurrent + "; prior context=" + (previousContext != EGL14.EGL_NO_CONTEXT)
+                    + "; thread=" + Thread.currentThread().getName());
             }
         }
     }

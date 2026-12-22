@@ -132,7 +132,7 @@ final class Gog {
             super(Texts.t(context, Texts.GOG_INSTALLING), target);
             this.context = context.getApplicationContext(); this.info = info; this.distribution = distribution;
             part = distribution.parts.get(0);
-            for (Map.Entry<String, Long> entry : info.files.entrySet()) if (Install.wanted(entry.getKey(), part.needed)) {
+            for (Map.Entry<String, Long> entry : info.files.entrySet()) if (!Install.rootMarker(entry.getKey()) && Install.wanted(entry.getKey(), part.needed)) {
                 total += entry.getValue(); ++itemsTotal;
             }
         }
@@ -153,24 +153,24 @@ final class Gog {
             if (conflict != null) throw new IOException(conflict);
             long required = total + (64L << 20), free = Storage.free(target.getParentFile());
             if (free < required) throw new Failure(Failure.FULL, null, required, free);
-            File staged = new File(target.getPath() + Install.PART), old = new File(target.getPath() + Install.OLD);
+            File staged = Install.storiesScratch(target, distribution.id, Install.PART), old = Install.storiesScratch(target, distribution.id, Install.OLD);
             if (staged.exists() || Install.isLink(staged) || old.exists() || Install.isLink(old))
                 throw new Failure(Failure.READ_ONLY, "Reserved import path already exists: " + staged + " / " + old);
             File parent = staged.getParentFile();
             if (!parent.isDirectory() && !parent.mkdirs()) throw new Failure(Failure.READ_ONLY, parent.getPath());
             if (!staged.mkdir()) throw new Failure(Failure.READ_ONLY, staged.getPath());
             // Recovery may remove only a staging directory this job successfully created.
-            State.put(context, State.CHOICES, "importing", target.getAbsolutePath());
+            if (Install.stories(distribution.id)) State.put(context, State.CHOICES, "stories.importing", distribution.id + "\t" + target.getAbsolutePath());
+            else State.put(context, State.CHOICES, "importing", target.getAbsolutePath());
             Thread cancel = null;
             try {
                 // Hide extracted game assets from Android's media scanner before the decoder writes.
-                File nomedia = new File(staged, ".nomedia");
-                if (!nomedia.createNewFile()) throw new Failure(Failure.READ_ONLY, nomedia.getPath());
+                Install.ensureMarker(staged);
                 List<String> command = new ArrayList<>();
                 java.util.Collections.addAll(command, executable(context), "--extract", "--test", "--exclude-temp", "--color=0", "--progress=0",
                     "--no-extract-unknown", "--collisions=error", "--output-dir", staged.getAbsolutePath());
                 // Include explicit files instead of broad directories: metadata was checked before any decoder writes.
-                for (String path : info.files.keySet()) if (Install.wanted(path, part.needed)) {
+                for (String path : info.files.keySet()) if (!Install.rootMarker(path) && Install.wanted(path, part.needed)) {
                     command.add("--include"); command.add("/" + path);
                 }
                 command.add(info.setup.getAbsolutePath());
@@ -215,7 +215,7 @@ final class Gog {
                 if (process.waitFor() != 0) throw new IOException(Texts.t(context, Texts.GOG_BAD_INPUT) + "\n" + tail(last));
                 File content = staged; // Android innoextract expands {app} to the output directory.
                 validate(content, "");
-                for (Map.Entry<String, Long> entry : info.files.entrySet()) if (Install.wanted(entry.getKey(), part.needed)) {
+                for (Map.Entry<String, Long> entry : info.files.entrySet()) if (!Install.rootMarker(entry.getKey()) && Install.wanted(entry.getKey(), part.needed)) {
                     File extracted = Install.child(content, entry.getKey());
                     if (extracted == null || !extracted.isFile() || extracted.length() != entry.getValue())
                         throw new Failure(Failure.CORRUPT, entry.getKey());
@@ -226,7 +226,9 @@ final class Gog {
                 if (conflict != null) throw new IOException(conflict);
                 hooks.verifyInstallation(context, distribution.id, part.id, content);
                 check();
-                commit(content, target, old);
+                if (Install.stories(distribution.id)) Install.commit(content, target, distribution.id);
+                else commit(content, target, old);
+                Install.markInstalledGameData(context, target);
                 if (!part.fixed) Install.choose(context, distribution, part, target);
                 done = total; itemsDone = itemsTotal;
             } catch (IOException failure) {
@@ -257,7 +259,7 @@ final class Gog {
             if (Install.isLink(root)) throw new Failure(Failure.UNSAFE, root.getPath());
             if (prefix.isEmpty()) {
                 File nomedia = new File(root, ".nomedia");
-                if (Install.isLink(nomedia) || !nomedia.isFile() || nomedia.length() != 0)
+                if (Install.isLink(nomedia) || (nomedia.exists() && (!nomedia.isFile())))
                     throw new Failure(Failure.CORRUPT, ".nomedia");
             }
             File[] children = root.listFiles();
@@ -265,8 +267,11 @@ final class Gog {
             for (File child : children) {
                 check();
                 if (Install.isLink(child)) throw new Failure(Failure.UNSAFE, child.getPath());
-                if (prefix.isEmpty() && child.getName().equals(".nomedia")) continue;
                 String path = prefix + child.getName();
+                if (Install.rootMarker(path)) {
+                    if (!child.isFile()) throw new Failure(Failure.CORRUPT, path);
+                    continue;
+                }
                 if (child.isDirectory()) validate(child, path + "/");
                 else {
                     String key = path.toLowerCase(Locale.ROOT);

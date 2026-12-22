@@ -23,6 +23,9 @@ static int env_override,disk_ok=1;
 static const char *last_stage;
 char *getenv(const char *key){return env_override?(char *)"200":NULL;}
 int s2_ui_scale(void){return current_scale;}
+static unsigned command_open;
+void s2_setting_command_begin(void){++command_open;}
+void s2_setting_command_end(void){if(!command_open)bad=10;else --command_open;}
 int void_vm_readable(uint32_t a,uint32_t n){
  if(fixture_mode==3 && a==0x11000)return 0;
  if(fixture_mode==4 && a==0x12000)return 0;
@@ -42,6 +45,7 @@ static uint32_t boundary(uint32_t va,uint32_t self,int n,const uint32_t *args){
   if(self!=0x11000 || n!=2 || args[0]!=0x18004 || args[1]!=0x1803C)bad=6;
   uint32_t k=args[0],a=args[1];
   if(MEM32(k)!=0x1801C || MEM32(k+16)!=9 || MEM32(k+20)!=31 || strcmp((char *)GPTR(MEM32(k)),"s2UIScale") || MEM32(a)!=0xA0D9F534u)bad=7;
+  if(!command_open)bad=11; /* the original setter runs inside the owner-command scope, never as a user edit */
   if(fixture_mode==15){++sets;return 0;}
   ++sets;MEM32(0x13000)=fixture_mode==8?0:0xA0D9F534u;MEM32(0x13004)=fixture_mode==9?200:MEM32(a+4);
   if(fixture_mode!=10)current_scale=MEM32(a+4);return 1;
@@ -50,7 +54,7 @@ static uint32_t boundary(uint32_t va,uint32_t self,int n,const uint32_t *args){
  bad=9;return 0;
 }
 static void setup(unsigned mode){
- fixture_mode=mode;current_scale=200;allocations=frees=sets=gets=releases=persists=bad=env_override=notifications=0;disk_ok=1;
+ command_open=0;fixture_mode=mode;current_scale=200;allocations=frees=sets=gets=releases=persists=bad=env_override=notifications=0;disk_ok=1;
  memset(&g_m,0,sizeof g_m);g_esp=0x28000;g_ebp=0x29000;g_fs_base=0x25000;
  MEM32(0x13000)=0xA0D9F534u;MEM32(0x13004)=200;
  MEM32(0x11000)=0x12000;MEM32(0x1200C)=mode==5?0:0xA01BF515u;MEM32(0x12020)=0xA01BF670u;
@@ -79,7 +83,7 @@ CHECK=r'''
 #define REQUIRE(c) do{if(!(c))return __LINE__;}while(0)
 unsigned scale_cases;
 uint32_t selftest(void){
- setup(0);REQUIRE(s2_ui_scale_apply(300) && current_scale==300 && sets==1 && gets==1 && releases==1 && frees==1 && persists==1 && !bad && !strcmp(last_stage,"done"));++scale_cases;
+ setup(0);REQUIRE(s2_ui_scale_apply(300) && current_scale==300 && sets==1 && gets==1 && releases==1 && frees==1 && persists==1 && !bad && !command_open && !strcmp(last_stage,"done"));++scale_cases;
  setup(0);REQUIRE(!s2_ui_scale_apply(99) && !allocations && current_scale==200 && !strcmp(last_stage,"bounds"));++scale_cases;
  setup(0);env_override=1;REQUIRE(!s2_ui_scale_apply(300) && !allocations);++scale_cases;
  const char *stages[]={"allocation","service","service","table","methods","readback","readback","valueType","value","live"};
@@ -87,7 +91,7 @@ uint32_t selftest(void){
   REQUIRE(frees==(m!=1) && releases==(m!=1 && m!=2));if(m<6)REQUIRE(!sets && !gets);++scale_cases;}
  setup(0);disk_ok=0;REQUIRE(s2_ui_scale_apply(175) && current_scale==175 && persists==1 && !bad);++scale_cases;
  for(unsigned i=0;i<30;++i){setup(5);REQUIRE(!s2_ui_scale_apply(300) && !sets && !bad);}REQUIRE(diag_lines==16);++scale_cases;
- setup(11);REQUIRE(s2_ui_scale_apply(300) && current_scale==300 && sets==1 && gets==1 && notifications==1 && releases==1 && frees==1 && persists==1 && !bad);++scale_cases;
+ setup(11);REQUIRE(s2_ui_scale_apply(300) && current_scale==300 && sets==1 && gets==1 && notifications==1 && releases==1 && frees==1 && persists==1 && !bad && !command_open);++scale_cases;
  setup(12);REQUIRE(!s2_ui_scale_apply(300) && !sets && !notifications && !bad);++scale_cases;
  setup(14);REQUIRE(!s2_ui_scale_apply(300) && !sets && !notifications && !bad);++scale_cases;
  setup(15);REQUIRE(!s2_ui_scale_apply(300) && sets==1 && !notifications && current_scale==200 && !persists && !bad);++scale_cases;

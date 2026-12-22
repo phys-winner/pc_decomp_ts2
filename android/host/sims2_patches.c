@@ -198,19 +198,25 @@ void sub_A064ADC6(void)
     g_eax = eax;
 }
 
-/* The launcher owns the choice; direct development launches preserve the old default. */
-void s2_intro_latch(uint32_t owner)
+/* A shared explicit choice wins over the Legacy-only Extender preference.
+ * Direct development launches retain each original caller's default. */
+static int s2_intro_choice(int default_skip)
 {
     const char *value = getenv("PORT_SKIP_INTRO");
-    if (!value || (strcmp(value, "0") && strcmp(value, "false")) || s2_extender_skips_intro())
-        MEM8(owner + 0x11) = 1;
+    if (value && (!strcmp(value, "0") || !strcmp(value, "false"))) return 0;
+    if (value && (!strcmp(value, "1") || !strcmp(value, "true"))) return 1;
+    return default_skip || s2_extender_skips_intro();
+}
+
+void s2_intro_latch(uint32_t owner)
+{
+    if (s2_intro_choice(1)) MEM8(owner + 0x11) = 1;
 }
 
 void sub_A05C089B_lifted(void);
 void sub_A05C089B(void)
 {
-    const char *value = getenv("PORT_SKIP_INTRO");
-    if ((value && (!strcmp(value, "1") || !strcmp(value, "true"))) || s2_extender_skips_intro()) {
+    if (s2_intro_choice(0)) {
         /* The caller's original missing-movie path advances to loading, with its usual cleanup. */
         g_eax = 0;
         g_esp += 12;

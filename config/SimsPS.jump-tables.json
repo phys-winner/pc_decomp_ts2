@@ -1,0 +1,8 @@
+[
+  {
+    "address": "0x008870DC",
+    "first_index": 0,
+    "count": 42,
+    "evidence": "Original MOVSX EAX,AX; CMP EAX,0x7E; JA default; 127-byte map at 00887184, max index 41; IDA truncated at 15"
+  }
+]

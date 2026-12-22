@@ -38,7 +38,8 @@ def main():
         zig_build.run([*shlex.split(args.cc), '-std=c11', '-O2', '-fno-strict-aliasing',
                        '-Wall', '-Werror', '-Wno-unused-function',
                        '-Wno-pointer-to-int-cast', '-Wno-void-pointer-to-int-cast', '-I', str(scratch),
-                       '-I', str(ROOT / 'android/runtime'), str(source), '-o', str(exe)], check=True)
+                       '-I', str(ROOT / 'android/runtime'), '-I', str(ROOT / 'android/host'),
+                       str(source), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
 
 

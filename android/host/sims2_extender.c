@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "host.h"
 #include "sims2_extender.h"
+#include "settings_commit.h"
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -208,7 +209,7 @@ void s2_extender_init(const char *profile)
     void_log("[ts2extender] on (LC 1.0.0), ini=%s, flags=%X, intro skip=%d, shadows=%d, imposters=%d, design price=%d",
              ini_source, s2_extender_flags, skip_intro, shadow_quality, imposter_quality, design_price);
     if (console) void_verbose = 1;
-    if (single_core) limit_to_one_cpu();
+    if (single_core&&s2_setting_read("singleCore",-1)<0) limit_to_one_cpu();
 #endif
 }
 

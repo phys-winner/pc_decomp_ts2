@@ -80,6 +80,15 @@ class Image:
         assert hashlib.sha256(raw).hexdigest() == module['sha256'], 'PE SHA mismatch'
         self.pe = pefile.PE(data=raw, fast_load=True)
         self.base = self.pe.OPTIONAL_HEADER.ImageBase
+        # Import address/name tables contain HintName RVAs on disk, not guest
+        # function VAs. Low image bases can make those RVAs look executable.
+        self.pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT']])
+        self.import_pointer_slots = set()
+        for descriptor in getattr(self.pe, 'DIRECTORY_ENTRY_IMPORT', []):
+            names = descriptor.struct.OriginalFirstThunk or descriptor.struct.FirstThunk
+            for index, imported in enumerate(descriptor.imports):
+                self.import_pointer_slots.add(imported.address)
+                self.import_pointer_slots.add(self.base+names+4*index)
         text = next(s for s in self.pe.sections if s.Name.rstrip(b'\0') == b'.text')
         self.text = (self.base+text.VirtualAddress,
                      self.base+text.VirtualAddress+min(text.Misc_VirtualSize, text.SizeOfRawData))
@@ -250,6 +259,8 @@ def references(img):
                 kind = 'call' if is_call else 'jmp'
                 if opcode == 0xFF:
                     address = struct.unpack_from('<I', data, offset+2)[0]
+                    if address in getattr(img, 'import_pointer_slots', ()):
+                        continue
                     b = img.read(address, 4)
                     target = None
                     if len(b) == 4:

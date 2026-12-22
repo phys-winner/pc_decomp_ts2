@@ -10,6 +10,7 @@ from audio_probe import ROOT, compile_probe
 from check_touch import JDK
 
 HEADER = r'''
+#pragma once
 #include <stdint.h>
 #include <stddef.h>
 #include <assert.h>
@@ -139,8 +140,8 @@ public class CheatsCheck{public static void main(String[] args){
 
 
 def main():
-    production=(ROOT/'android/host/sims2_cheats.c').read_text(encoding='utf-8')
-    compile_probe('cheats', production+HARNESS, {'host.h': HEADER,'input.h':'void void_input_screen_size(int *w,int *h);',
+    production=(ROOT/'android/host/cheat_registry.c').read_text(encoding='utf-8')+'\n'+(ROOT/'android/host/sims2_cheats.c').read_text(encoding='utf-8')
+    compile_probe('cheats', production+HARNESS, {'host.h': HEADER+'\n#include \"'+(ROOT/'android/host/edition_binding.h').as_posix()+'\"\nstatic void registry_dispatch(void){}\nstatic void (*void_dispatch_find(uint32_t f))(void){return f?registry_dispatch:0;}\n','cheat_registry.h':(ROOT/'android/host/cheat_registry.h').read_text(),'input.h':'void void_input_screen_size(int *w,int *h);',
         'sims2_cheats.h':(ROOT/'android/host/sims2_cheats.h').read_text(),
         'sims2_settings.h':(ROOT/'android/host/sims2_settings.h').read_text()},extra_flags=('/wd4505','/experimental:c11atomics'))
     pe=pefile.PE(str(ROOT/'original/Sims2EP9.exe'))

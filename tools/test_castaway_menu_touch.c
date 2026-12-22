@@ -15,6 +15,7 @@ static void void_log(const char *format, ...) { (void)format; }
 
 #define VOID_HAS_CASTAWAY 1
 #define S2_TOUCH_MODAL 1u
+#define S2_TOUCH_OPTIONS 2u
 #define S2_TOUCH_LOADING 16u
 #define S2_TOUCH_TOWN 64u
 #define S2_TOUCH_LIVE 128u
@@ -35,6 +36,8 @@ void s2_cs_drag_interrupt(uint32_t manager) { (void)manager; }
 /* This fixture has buttons/world windows, no editable text widgets. The
  * complete production text owner/session is exercised by check_castaway_text. */
 int s2_touch_cs_text_editable(uint32_t window) { (void)window; return 0; }
+static unsigned fill_cancel_calls;
+void s2_fill_cancel(void){++fill_cancel_calls;}
 void s2_touch_cancel_text(void) {}
 void s2_touch_text_pump(uint32_t manager) { (void)manager; }
 void s2_touch_text_owner(unsigned kind, unsigned serial, uint32_t manager)
@@ -142,8 +145,8 @@ static uint32_t void_call_guest(uint32_t va, int n, const uint32_t *args, int po
 static unsigned void_begin_modal_messages(void) { ++modal_enters; return modal_depth++; }
 static void void_end_modal_messages(unsigned old) { assert(modal_depth == old + 1); ++modal_leaves; modal_depth = old; }
 static void dummy(void) {}
-#ifdef S2_CS_CAMERA_REVIEW
 static int void_vm_writable(uint32_t a, uint32_t n) { return a < sizeof mem && void_vm_readable(a, n); }
+#ifdef S2_CS_CAMERA_REVIEW
 static uint32_t camera_thiscall(uint32_t, uint32_t, int, const uint32_t *);
 static uint32_t void_call_guest(uint32_t, int, const uint32_t *, int);
 static int camera_dispatch(uint32_t);
@@ -168,6 +171,9 @@ static void (*in_pick)(void), (*in_init)(void), (*in_modal)(void), (*in_shutdown
 typedef struct { uint32_t ecx, esp, eax, flags; } void_regs;
 static void void_regs_save(void_regs *r) { *r = (void_regs){g_ecx, g_esp, g_eax, g_flags}; }
 static void void_regs_load(const void_regs *r) { g_ecx = r->ecx; g_esp = r->esp; g_eax = r->eax; g_flags = r->flags; }
+enum { EXIT_X = 131, EXIT_Y = 141 };
+static uint32_t exit_hit;
+static int exit_picks;
 static uint32_t void_call_guest_this(uint32_t va, uint32_t self, int n, const uint32_t *args)
 {
     assert(!no_guest && !pick_lock);
@@ -178,6 +184,9 @@ static uint32_t void_call_guest_this(uint32_t va, uint32_t self, int n, const ui
 #ifdef FIXTURE_PACKET
     if (va == 0x00F00001u) { assert(self == packet_service && !n && !args); return packet_view; }
 #endif
+    if (va == 0x006CB8D4 && self == ROOT && n == 2 && args[0] == EXIT_X && args[1] == EXIT_Y) {
+        ++exit_picks; g_eax = exit_hit; g_ecx = 0x55; return exit_hit;
+    }
     assert(va == 0x006CB8D4 && self == ROOT && n == 2 && args[0] == 11 && args[1] == 19);
     ++native_picks;
     if (in_pick) in_pick();
@@ -267,6 +276,13 @@ static int touch_pie_pick(uint32_t p,uint32_t m,int *x,int *y,int s)
 static int touch_pie_outside(uint32_t p,uint32_t r,int *x,int *y)
 {(void)p;(void)r;(void)x;(void)y;assert(0);return 0;}
 
+/* Host state the Legacy half of the drawer exit reads. */
+static uint32_t legacy_mouse_hit;
+static uint32_t s2_touch_owner_manager(void) { return MANAGER; }
+static uint32_t s2_ui_mouse_pick(uint32_t root, int x, int y)
+{ assert(root == ROOT && x == EXIT_X && y == EXIT_Y); return legacy_mouse_hit; }
+static int touch_ui_button(uint32_t window) { return (MEM32(window + 0xE8) & 3) == 3; }
+static void touch_window_center(uint32_t window, double factor, int *x, int *y);
 /* INSERT PROPOSED CODE HERE */
 
 static unsigned s2_touch_context(void) { return host_context | (s2_touch_cs_modal_active() ? S2_TOUCH_MODAL : 0); }
@@ -295,6 +311,10 @@ void sub_00709813_lifted(void)
     g_eax = 0x87654321; g_esp = STACK + 8;
 }
 
+static void touch_window_center(uint32_t window, double factor, int *x, int *y) { s2_pie_center(window, factor, x, y); }
+static unsigned drawer_context;
+unsigned s2_cs_controls_context(uint32_t manager, uint32_t root)
+{ assert(manager == MANAGER && root == ROOT && !pick_lock); return drawer_context; }
 static unsigned queue(void)
 {
     assert(!pick_lock && !cs_touch.waiting);
@@ -399,6 +419,83 @@ void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 #include "fixtures/castaway_point_packets.h"
 #endif
 
+/* Back with the "..." drawer open. HIDDEN and SHOWN are two HUDs with the same buttons. */
+enum { HIDDEN = 0x3000, SHOWN = 0x3100, DECOY = 0x3200, EXIT = 0x3300, NODES = 0x3400, LISTS = 0x3500 };
+static void drawer_children(uint32_t parent, unsigned slot, uint32_t first, uint32_t second)
+{
+    uint32_t head = NODES + slot * 0x30, a = head + 0x10, b = head + 0x20;
+    MEM32(parent + 0x54) = LISTS + slot * 4; MEM32(LISTS + slot * 4) = head;
+    MEM32(head) = first ? a : head;
+    MEM32(a) = second ? b : head; MEM32(a + 8) = first;
+    MEM32(b) = head; MEM32(b + 8) = second;
+}
+static int drawer_pick(int radius, unsigned context)
+{
+    drawer_context = context; pick_radius = radius; exit_picks = 0;
+    unsigned serial = queue();
+    g_ecx = 44; g_esp = STACK; g_eax = 33;
+    cs_touch_barrier(serial);
+    assert(!pick_lock && !pick_pending && pick_done == serial && g_ecx == 44 && g_esp == STACK && g_eax == 33);
+    assert(pick_point == (pick_result == TOUCH_DRAWER_EXIT ? (uint64_t)EXIT_Y << 32 | EXIT_X : UINT64_C(19) << 32 | 11));
+    cs_touch.waiting = 0; pick_radius = 0; drawer_context = 0;
+    return pick_result;
+}
+static void drawer_tests(void)
+{
+    const uint32_t windows[] = {HIDDEN, SHOWN, DECOY, EXIT};
+    for (unsigned n = 0; n < 4; ++n) {
+        uint32_t w = windows[n];
+        MEM32(w) = n < 2 ? CS_ROOT_VT : 0x011CB600u; MEM32(w + 4) = MANAGER; MEM32(w + 0xD8) = MEM32(w + 0xE8) = 3;
+        MEM32(w + 0x58) = n < 2 ? ROOT : n == 2 ? HIDDEN : SHOWN;
+        MEM32(w + 0x24) = 101; MEM32(w + 0x28) = 111; MEM32(w + 0x2C) = 161; MEM32(w + 0x30) = 171;
+    }
+    MEM32(0x011CB600u + 0x2C) = 0x005B335Cu;
+    MEM32(HIDDEN + 0xD8) = MEM32(HIDDEN + 0xE8) = 2; /* not visible: its button still says it is */
+    drawer_children(ROOT, 0, HIDDEN, SHOWN); drawer_children(HIDDEN, 1, DECOY, 0);
+    drawer_children(SHOWN, 2, EXIT, 0); drawer_children(DECOY, 3, 0, 0); drawer_children(EXIT, 4, 0, 0);
+    chosen = 0; exit_hit = EXIT;
+    const struct { unsigned mode; uint32_t id; } modes[] = {
+        {S2_TOUCH_LIVE, 0x37D97B25u}, {S2_TOUCH_BUY, 0x67D97B2Au}, {S2_TOUCH_BUILD, 0x77D97B28u}};
+    for (unsigned n = 0; n < 3; ++n) {
+        MEM32(EXIT + 0x10) = MEM32(DECOY + 0x10) = modes[n].id;
+        unsigned open = S2_TOUCH_OPTIONS | modes[n].mode;
+        assert(drawer_pick(-1, open) == TOUCH_DRAWER_EXIT && exit_picks == 1);
+        assert(drawer_pick(-2, open) == TOUCH_DRAWER_EXIT);
+        assert(!drawer_pick(-48, open) && !drawer_pick(0, open));            /* a finger, a hover */
+        assert(!drawer_pick(-1, modes[n].mode));                            /* the drawer is closed */
+        assert(!drawer_pick(-1, S2_TOUCH_OPTIONS) && !exit_picks);          /* the map: Escape */
+        assert(!drawer_pick(-1, S2_TOUCH_OPTIONS | modes[(n + 1) % 3].mode)); /* another mode's button */
+        exit_hit = OTHER; assert(!drawer_pick(-1, open) && exit_picks); exit_hit = EXIT; /* covered */
+        MEM32(EXIT + 0xD8) = 1; assert(!drawer_pick(-1, open)); MEM32(EXIT + 0xD8) = 3; /* disabled */
+        MEM32(SHOWN + 0xD8) = 2; assert(!drawer_pick(-1, open) && !exit_picks); MEM32(SHOWN + 0xD8) = 3;
+        MEM32(EXIT + 0x24) = MEM32(EXIT + 0x2C) = 9000; assert(!drawer_pick(-1, open));
+        MEM32(EXIT + 0x24) = 101; MEM32(EXIT + 0x2C) = 161;
+    }
+    /* Legacy: the town only, flags at +E8, its manager keeps the root at +44 and the capture at +34.
+     * Its context has no Options bit, the visible panel tells that the drawer is open. */
+    const unsigned town = S2_TOUCH_TOWN;
+    int x = 7, y = 8;
+    uint32_t root = MEM32(MANAGER + 0x44), capture = MEM32(MANAGER + 0x34);
+    MEM32(MANAGER + 0x44) = ROOT; MEM32(MANAGER + 0x34) = 0;
+    MEM32(HIDDEN + 0xE8) = 3; MEM32(DECOY + 0x10) = 0xA240; MEM32(EXIT + 0x10) = 0x2BF08BECu;
+    legacy_mouse_hit = EXIT; host_context = town;
+    assert(touch_drawer_exit(town, MANAGER, ROOT, &x, &y) == EXIT && x == EXIT_X && y == EXIT_Y);
+    x = 7; y = 8;
+    MEM32(HIDDEN + 0xE8) = 2; assert(!touch_drawer_exit(town, MANAGER, ROOT, &x, &y)); MEM32(HIDDEN + 0xE8) = 3; /* closed */
+    MEM32(DECOY + 0xE8) = 2; assert(!touch_drawer_exit(town, MANAGER, ROOT, &x, &y)); MEM32(DECOY + 0xE8) = 3;
+    MEM32(MANAGER + 0x34) = OTHER; assert(!touch_drawer_exit(town, MANAGER, ROOT, &x, &y)); MEM32(MANAGER + 0x34) = 0;
+    legacy_mouse_hit = OTHER; assert(!touch_drawer_exit(town, MANAGER, ROOT, &x, &y)); legacy_mouse_hit = EXIT;
+    MEM32(SHOWN + 0xE8) = 2; assert(!touch_drawer_exit(town, MANAGER, ROOT, &x, &y)); MEM32(SHOWN + 0xE8) = 3;
+    const unsigned other[] = {0, S2_TOUCH_OPTIONS, S2_TOUCH_LIVE, town | S2_TOUCH_OPTIONS, town | S2_TOUCH_MODAL,
+        town | S2_TOUCH_LOADING, town | S2_TOUCH_FOCUSED_TEXT};
+    for (unsigned n = 0; n < 7; ++n) {
+        host_context = other[n]; assert(!touch_drawer_exit(other[n], MANAGER, ROOT, &x, &y));
+    }
+    assert(x == 7 && y == 8);
+    host_context = 0; MEM32(MANAGER + 0x44) = root; MEM32(MANAGER + 0x34) = capture;
+    MEM32(ROOT + 0x54) = LIST; chosen = BUTTON;
+}
+
 int main(void)
 {
 #ifdef FIXTURE_PACKET
@@ -441,6 +538,7 @@ int main(void)
     during_wait = s2_touch_cs_invalidate;
     assert(cs_touch_query(11, 19, NULL) == 0 && native_picks == calls);
     during_wait = NULL;
+    drawer_tests();
     pick(1, 1);
     chosen = 0; pick(0, 1);
     chosen = ROOT; pick(0, 1);
@@ -486,7 +584,8 @@ int main(void)
     pick(0, 0); MEM32(MANAGER + 0x40) = ROOT;
 
     unsigned old = queue();
-    s2_touch_cs_invalidate(); consume(old, 0);
+    unsigned old_fill_cancels=fill_cancel_calls;
+    s2_touch_cs_invalidate(); assert(fill_cancel_calls>old_fill_cancels); consume(old, 0);
     unsigned current = queue();
     cs_touch_barrier(old); assert(pick_pending && pick_done == old);
     s2_touch_cs_drop_marker(old); assert(pick_pending);

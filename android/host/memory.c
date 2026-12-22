@@ -28,6 +28,7 @@
 VOID_HIDDEN uint32_t s2_arm32_image_delta;
 #endif
 
+#define DENSITY_GUARD 0x20000u
 #define PAGES (1u << 20)               /* 4 GiB / 4 KiB */
 #define GRANULES (1u << 16)            /* 4 GiB / 64 KiB */
 
@@ -84,18 +85,21 @@ static uint32_t host_page = GUEST_PAGE;
 #define HOST_OWNED 3u
 
 #if VOID_GUEST_SEGMENTED
-static const struct { uint32_t base, size; } image_holds[] = {
-    { 0xA0000000u, 0x0120F000u }, /* Sims2EP9.exe SizeOfImage */
-    { 0x60000000u, 0x00058000u }, /* ijl15.dll SizeOfImage */
-#ifdef VOID_HAS_CASTAWAY
-    { 0x00400000u, 0x01F9C000u }, /* SimsCS.exe, rounded to guest pages */
+static const struct { uint32_t base, size; unsigned editions; } image_holds[] = {
+    { 0x00400000u, 0x019A2000u, 1u << S2_EDITION_PS },
+    { 0x00400000u, 0x00F2F000u, 1u << S2_EDITION_LS },
+#ifndef VOID_CASTAWAY_ONLY
+    { 0xA0000000u, 0x0120F000u, (1u << S2_EDITION_BASE) | (1u << S2_EDITION_CS) },
 #endif
+    { 0x60000000u, 0x00058000u, (1u << S2_EDITION_BASE) | (1u << S2_EDITION_CS) | (1u << S2_EDITION_LS) },
+    { 0x00400000u, 0x01F9C000u, 1u << S2_EDITION_CS },
 };
 
 static int image_hold(unsigned long start, unsigned long end)
 {
     for (size_t i = 0; i < sizeof image_holds / sizeof image_holds[0]; ++i)
-        if (start == image_holds[i].base && end == (unsigned long)image_holds[i].base + image_holds[i].size)
+        if ((image_holds[i].editions & (1u << s2_edition()->id)) &&
+            start == image_holds[i].base && end == (unsigned long)image_holds[i].base + image_holds[i].size)
             return 1;
     return 0;
 }
@@ -195,8 +199,13 @@ int void_fault_guest(uintptr_t fault, uint32_t *guest_va)
     *guest_va = va;
     return 1;
 #else
+#ifdef RECOMP_DENSITY_RUNTIME
+    if (fault < (uintptr_t)VOID_GUEST_BASE - DENSITY_GUARD ||
+        fault >= (uintptr_t)VOID_GUEST_BASE + (uintptr_t)VOID_GUEST_SPAN + DENSITY_GUARD) return 0;
+#else
     if (fault < (uintptr_t)VOID_GUEST_BASE ||
         fault >= (uintptr_t)VOID_GUEST_BASE + (uintptr_t)VOID_GUEST_SPAN) return 0;
+#endif
     *guest_va = (uint32_t)(fault - (uintptr_t)VOID_GUEST_BASE);
     return 1;
 #endif
@@ -221,34 +230,66 @@ int void_guest_reserve(void)
         void_log("[void] segmented guest map needs 4 KiB host pages, got %u", host_page);
         return 0;
     }
-    uint32_t window = s2_arm32_window_reserve();
-    if (!window) {
-        void_log("[void] arm32 image window reservation failed: %s", strerror(errno));
+#ifdef RECOMP_DENSITY_RUNTIME
+    int identity = s2_is_petstories() || s2_is_lifestories();
+#ifdef VOID_CASTAWAY_ONLY
+    identity = 1;
+#endif
+    if (identity && s2_arm32_image_delta != 0) {
+        void_log("[void] density identity process has nonzero image delta");
         return 0;
     }
-    s2_arm32_image_delta = window - S2_ARM32_IMAGE_BASE;
-    for (uint32_t g = S2_ARM32_IMAGE_BASE >> 16;
-         g < ((S2_ARM32_IMAGE_BASE + S2_ARM32_IMAGE_SIZE + 0xFFFFu) >> 16); ++g)
-        granule_mapped[g] = 1;
-    void_log("[void] arm32 image window: guest %08X+%08X -> host %08X",
-             S2_ARM32_IMAGE_BASE, S2_ARM32_IMAGE_SIZE, window);
+    if (!identity) {
+#else
+    if (!s2_is_lifestories()
+#ifdef VOID_CASTAWAY_ONLY
+        && !s2_is_castaway()
+#endif
+    ) {
+#endif
+        uint32_t window = s2_arm32_window_reserve();
+        if (!window) {
+            void_log("[void] arm32 image window reservation failed: %s", strerror(errno));
+            return 0;
+        }
+        s2_arm32_image_delta = window - S2_ARM32_IMAGE_BASE;
+        for (uint32_t g = S2_ARM32_IMAGE_BASE >> 16;
+             g < ((S2_ARM32_IMAGE_BASE + S2_ARM32_IMAGE_SIZE + 0xFFFFu) >> 16); ++g)
+            granule_mapped[g] = 1;
+        void_log("[void] arm32 image window: guest %08X+%08X -> host %08X",
+                 S2_ARM32_IMAGE_BASE, S2_ARM32_IMAGE_SIZE, window);
+    }
     if (host_scan_maps() < 0) {
         void_log("[void] cannot read /proc/self/maps");
         return 0;
     }
     for (size_t i = 0; i < sizeof image_holds / sizeof image_holds[0]; ++i)
-        hold_image(image_holds[i].base, image_holds[i].size);
+        if (image_holds[i].editions & (1u << s2_edition()->id))
+            hold_image(image_holds[i].base, image_holds[i].size);
 #else
     void *want = (void *)(uintptr_t)VOID_GUEST_BASE;
+#ifdef RECOMP_DENSITY_RUNTIME
+    /* One reservation makes adjacent guards atomic with the guest window. */
+    void *guard_want = (char *)want - DENSITY_GUARD;
+    size_t guard_span = VOID_GUEST_SPAN + 2ull * DENSITY_GUARD;
+    void *got = mmap(guard_want, guard_span, PROT_NONE,
+#else
     void *got = mmap(want, VOID_GUEST_SPAN, PROT_NONE,
+#endif
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (got == MAP_FAILED) {
         void_log("[void] guest window reservation failed: %s", strerror(errno));
         return 0;
     }
+#ifdef RECOMP_DENSITY_RUNTIME
+    if (got != guard_want) {
+        void_log("[void] guarded guest window did not land at requested base");
+        munmap(got, guard_span);
+#else
     if (got != want) {
         void_log("[void] guest window landed at %p instead of %p", got, want);
         munmap(got, VOID_GUEST_SPAN);
+#endif
         return 0;
     }
 #endif

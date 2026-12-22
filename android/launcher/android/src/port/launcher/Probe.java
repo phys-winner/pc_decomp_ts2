@@ -106,6 +106,8 @@ public final class Probe extends Service {
     }
 
     private String custom(Spec.Mode mode, File own, String libraries) {
+        String abi=VulkanDriver.abiProblem(own,android.os.Process.is64Bit());
+        if(abi!=null)return mode.kind+".status=error\n"+mode.kind+".error="+line(abi)+"\n";
         PortHooks hooks = PortHooks.of(this);
         File folder = null;
         try {
@@ -132,7 +134,8 @@ public final class Probe extends Service {
 
     private static String key(Context context, Spec spec, File turnip, File panvk) {
         String pan = panvkMode(spec) != null ? "|panvk:" + VulkanDriver.identity(panvk) : "";
-        return Build.FINGERPRINT + "|" + Launch.build(context) + "|" + VulkanDriver.identity(turnip) + pan + "|formats:2" + requirements(spec.modes);
+        return Build.FINGERPRINT + "|" + Launch.build(context) + "|native:" + context.getApplicationInfo().nativeLibraryDir
+            + "|" + VulkanDriver.identity(turnip) + pan + "|formats:2" + requirements(spec.modes);
     }
 
     /** The requirements beyond DXVK's that the modes ask of the check ("probe": "version", their Vulkan

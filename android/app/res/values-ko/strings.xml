@@ -3,7 +3,7 @@
   <string name="rotate">회전</string>
   <string name="place">배치</string>
   <string name="cancel">취소</string>
-  <string name="loading">The Sims 2 불러오는 중…</string>
+  <string name="loading">%1$s 불러오는 중…</string>
   <string name="scale_busy">게임이 처리 중입니다. 배율이 변경되지 않았습니다. 다시 선택하세요.</string>
   <string name="interface_settings">Android 버전 설정</string>
   <string name="close">닫기</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">유효한 Sims2Pack 파일이 아닙니다.</string>
   <string name="s2pack_no_siblings">다른 Sims2Pack 파일을 찾을 수 없습니다.</string>
   <string name="s2pack_no_selected">선택한 팩이 없습니다.</string>
+  <string name="verbose_logging">자세한 게임 로그 (재시작 필요)</string>
+  <string name="single_core">CPU 코어 하나 사용 (재시작 필요)</string>
+    <string name="camera_sensitivity">터치 카메라 감도: %1$d%%</string>
+    <string name="camera_inertia">터치 카메라 관성: %1$d%%</string>
+    <string name="camera_inertia_summary">손가락을 떼면 카메라가 잠시 계속 움직입니다. 0%%이면 즉시 멈춥니다.</string>
 </resources>

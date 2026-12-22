@@ -1,6 +1,8 @@
 """Lift Sims2EP9.exe (and ijl15.dll) into C for the ARM64 host.
 
-    python tools/lift_sims2.py [--module Sims2EP9|ijl15] [--catalog-only]
+    python tools/lift_sims2.py [--module Sims2EP9|ijl15|SimsCS|SimsPS]
+
+SimsPS is opt-in and writes its own tree/dispatch under generated/petstories/.
 
 Inputs are the hash-pinned copies in original/ (port.json); the Steam
 installation is never written. Each module is lifted at its own preferred
@@ -24,10 +26,16 @@ import re
 import struct
 import sys
 
+# Reject an invalid PS combination before optional analysis dependencies load.
+# This also makes isolated CLI validation work on a host with user-site deps.
+_selected_modules = [sys.argv[i + 1] for i, arg in enumerate(sys.argv[:-1]) if arg == "--module"]
+if __name__ == "__main__" and "SimsPS" in _selected_modules and _selected_modules != ["SimsPS"]:
+    raise SystemExit("SimsPS must be lifted alone (overlapping Castaway image base)")
+
 import pefile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from liftlib import (ROOT, CHUNK_BITS, collect_functions, emit_dispatch, emit_functions,  # noqa: E402
+from liftlib import (ROOT, CHUNK_BITS, atomic_generated_text, collect_functions, emit_dispatch, emit_functions,  # noqa: E402
                      lift_body, write_chunk, write_header)
 
 CONFIG = json.loads((ROOT / "port.json").read_text())
@@ -46,6 +54,10 @@ def sha256(data):
 
 
 def module_spec(name):
+    # PS shares Castaway's preferred base and symbols. It is explicitly selected,
+    # never appended to the normal Legacy/Castaway module set.
+    if name == "SimsPS":
+        return json.loads((ROOT / "config/PetStories.json").read_text())
     for module in CONFIG["modules"]:
         if module["name"] == name:
             return module
@@ -60,6 +72,11 @@ def module_available(module):
 NO_CATALOG = False
 OUT_SUFFIX = ""
 JOBS = 4
+GENERATED = None
+
+
+def generated_root():
+    return GENERATED if GENERATED is not None else ROOT / "generated"
 
 
 def load_catalog(module, image):
@@ -112,6 +129,9 @@ class TrustedEntries:
         pe = pefile.PE(data=raw, fast_load=True)
         self.base = pe.OPTIONAL_HEADER.ImageBase
         self.image = pe.get_memory_mapped_image()
+        self.code_ranges = [(self.base+s.VirtualAddress,
+                             self.base+s.VirtualAddress+min(s.Misc_VirtualSize,s.SizeOfRawData))
+                            for s in pe.sections if s.Characteristics & 0x20000000]
         self.starts = {r["address"] for r in catalog} | set(extra)
         data = json.loads((ROOT / module["ida_catalog"]).read_text())
         spans = []
@@ -163,18 +183,27 @@ class TrustedEntries:
         case labels do not come in this way.)"""
         if va in self.starts:
             return True
+        if self.is_data_entry(va):
+            return False
         if not self.boundary_before(va):
             return False
         if not self.inside_body(va):
             self.accepted_outside += 1
         return True
 
+    def is_data_entry(self, va):
+        from control_flow_targets import data_entry
+        def read(pc,n):
+            offset=pc-self.base
+            return self.image[offset:offset+n] if 0<=offset<len(self.image) else b''
+        return data_entry(read,lambda pc:any(lo<=pc<hi for lo,hi in self.code_ranges),va)
+
     def accepts_immediate(self, va, stored=False):
         """A code address stored to memory (`mov [esi+0xA0], 0xA0B2DAF4`: a
         callback in a struct) also counts outside every IDA body: IDA made no
         function of four such callbacks (0xA08A0397 follows a byte table, not
         a terminator), and in .text gaps nothing else is stored that way."""
-        return va in self or (stored and not self.inside_body(va))
+        return va in self or (stored and not self.inside_body(va) and not self.is_data_entry(va))
 
 
 def static_traps(directory, sources):
@@ -253,11 +282,14 @@ def lift_module(module, revision):
     if base != int(module["base"], 16):
         raise SystemExit(f"{module['name']}: preferred base {base:#x} differs from port.json")
     prefix = module["prefix"]
-    directory = ROOT / f"generated/{prefix}{OUT_SUFFIX}-x86"
+    directory = generated_root() / f"{prefix}{OUT_SUFFIX}-x86"
     directory.mkdir(parents=True, exist_ok=True)
-    input_path = ROOT / "generated/input" / Path(module["file"]).name
+    input_path = generated_root() / "input" / Path(module["file"]).name
     input_path.parent.mkdir(parents=True, exist_ok=True)
-    input_path.write_bytes(raw)
+    if not input_path.is_file() or input_path.read_bytes() != raw:
+        temporary=input_path.with_name(input_path.name+'.lift.tmp')
+        temporary.write_bytes(raw)
+        temporary.replace(input_path)
     catalog = load_catalog(module, raw)
     code = [(base + s.VirtualAddress, base + s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData))
             for s in pe.sections if s.Characteristics & 0x20 and s.Name.rstrip(b"\0") != b".bind"]
@@ -276,14 +308,19 @@ def lift_module(module, revision):
     seeds_path = ROOT / f"config/{module['name']}.seeds.json"
     if seeds_path.is_file():
         extra += [int(a, 0) for a in json.loads(seeds_path.read_text())]
+    # Shipped dispatch populations and actual PE EH actions are authoritative
+    # roots, even if a speculative pointer filter would reject them. In
+    # particular nonreturning/rethrow catch funclets have no owner resume PC.
+    from lift_required_entries import required
+    extra += required(ROOT, module, raw)
     tables = load_tables(module)
     functions, rejected = collect_parallel(module, input_path, catalog, extra, tables, JOBS, module["name"])
-    (directory / "functions.json").write_text(json.dumps(functions) + "\n")
+    atomic_generated_text(directory / "functions.json", json.dumps(functions) + "\n")
     report = {"status": "GENERATED", "module": Path(module["file"]).name, "base": hex(base),
               "entry": hex(base + pe.OPTIONAL_HEADER.AddressOfEntryPoint), "sha256": module["sha256"],
               "catalog_entries": len(catalog), "rejected_non_catalog_entries": len(rejected),
               "pcrecomp_revision": revision, "input_image": str(input_path.relative_to(ROOT).as_posix())}
-    (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    atomic_generated_text(directory / "report.json", json.dumps(report, indent=2) + "\n")
     emit_parallel(module, JOBS)
     report = json.loads((directory / "report.json").read_text())
     print("trap census:", report["trap_census"][:40], flush=True)
@@ -304,6 +341,7 @@ def _closure_init(input_path, tables, module, catalog, extra):
     info = analyze_pe(str(input_path))
     imports = build_iat_map(info)
     decoder = make_decoder(raw, info, tables, computed_ret=module.get("computed_ret", False))
+    decoder.call_pop_targets = {int(pc,0) for pc in module.get('call_pop',[])}
     trusted = TrustedEntries(module, raw, catalog, extra) if catalog else None
     _CLOSURE.update(decoder=decoder, imports=imports, trusted=trusted)
 
@@ -315,11 +353,15 @@ def _closure_batch(addresses):
     decoder, imports, trusted = c["decoder"], c["imports"], c["trusted"]
     results = []
     for address in addresses:
-        function = decoder.disassemble_function(address, imports)
+        try:
+            function = decoder.disassemble_function(address, imports)
+            if function is not None and function.blocks:
+                complete_eh_owner(decoder, function, imports)
+        except ValueError as error:
+            raise ValueError(f'{error}; discovery owner {address:#x}') from error
         if function is None or not function.blocks:
             results.append((address, False, []))
             continue
-        complete_eh_owner(decoder, function, imports)
         found = set()
         for block in function.blocks.values():
             for instruction in block.instructions:
@@ -333,6 +375,15 @@ def _closure_batch(addresses):
                             pointer = memory.disp & 0xFFFFFFFF
                     stored = (instruction.mnemonic == "mov" and operand.type == X86_OP_IMM
                               and instruction.operands[0].type == X86_OP_MEM)
+                    if stored:
+                        memory = instruction.operands[0].mem
+                        # Stack locals also hold hashes, counters and temporary
+                        # numeric operands in protected code. They are not
+                        # callback fields. Explicit starts/boundaries still
+                        # qualify through accepts_immediate(pointer, False).
+                        base = decoder.md.reg_name(memory.base)
+                        if base == 'esp' or base == 'ebp' and memory.disp < 0:
+                            stored = False
                     if (pointer is not None and decoder.is_code_address(pointer)
                             and (trusted is None or trusted.accepts_immediate(pointer, stored))):
                         found.add(pointer)
@@ -395,6 +446,7 @@ def collect_parallel(module, input_path, catalog, extra, tables, jobs, label):
             entries.update(unaligned_tables(data, decoder, trusted))
     pending = sorted(entries)
     functions, rejected = set(), []
+    origins = {}
     print(f"{label}: closing the call graph from {len(entries)} entries on {jobs} processes", file=sys.stderr, flush=True)
     batch = 48
     with ProcessPoolExecutor(jobs, initializer=_closure_init,
@@ -407,7 +459,20 @@ def collect_parallel(module, input_path, catalog, extra, tables, jobs, label):
                 running.add(pool.submit(_closure_batch, chunk))
             done, running = wait(running, return_when=FIRST_COMPLETED)
             for future in done:
-                for address, ok, found in future.result():
+                try:
+                    results = future.result()
+                except ValueError as error:
+                    match = re.search(r'discovery owner (0x[0-9a-f]+)', str(error))
+                    if match:
+                        current = int(match[1], 16)
+                        chain = [current]
+                        while current in origins and len(chain)<32:
+                            current = origins[current]
+                            chain.append(current)
+                        raise ValueError(str(error)+'; discovery chain '+
+                                         ' <- '.join(f'{pc:08X}' for pc in chain)) from error
+                    raise
+                for address, ok, found in results:
                     if not ok:
                         if address in catalog_entries:
                             raise ValueError(f"Cannot decode catalog entry {address:#x}")
@@ -417,6 +482,7 @@ def collect_parallel(module, input_path, catalog, extra, tables, jobs, label):
                     for target in found:
                         if target not in entries:
                             entries.add(target)
+                            origins[target] = address
                             pending.append(target)
             if len(functions) - reported >= 5000:
                 reported = len(functions)
@@ -433,14 +499,19 @@ def collect_parallel(module, input_path, catalog, extra, tables, jobs, label):
 _WORKER = {}
 
 
-def _worker_init(input_path, tables, entries, prefix, directory, computed_ret=False):
+def _worker_init(input_path, tables, entries, prefix, directory, computed_ret=False, call_pop=None):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from liftlib import CheckedLifter, analyze_pe, build_iat_map
     info = analyze_pe(str(input_path))
     imports = build_iat_map(info)
     decoder = make_decoder(Path(input_path).read_bytes(), info, tables, computed_ret=computed_ret)
-    lifter = CheckedLifter(iat_map=imports, lifted=set(entries), precise_sbb=True, precise_carry=True,
-                           computed_ret=computed_ret)
+    decoder.call_pop_targets = {int(pc,0) for pc in call_pop or []}
+    lifter_class = CheckedLifter
+    if prefix == "petstories":
+        from petstories_flags import PetStoriesLifter
+        lifter_class = PetStoriesLifter
+    lifter = lifter_class(iat_map=imports, lifted=set(entries), precise_sbb=True, precise_carry=True,
+                           computed_ret=computed_ret, call_pop={int(a, 0) for a in call_pop or []})
     _WORKER.update(decoder=decoder, imports=imports, lifter=lifter, prefix=prefix, directory=Path(directory))
 
 
@@ -466,9 +537,9 @@ def _worker_bucket(job):
 def emit_parallel(module, jobs):
     import multiprocessing
     prefix = module["prefix"]
-    directory = ROOT / f"generated/{prefix}{OUT_SUFFIX}-x86"
+    directory = generated_root() / f"{prefix}{OUT_SUFFIX}-x86"
     entries = json.loads((directory / "functions.json").read_text())
-    input_path = ROOT / "generated/input" / Path(module["file"]).name
+    input_path = generated_root() / "input" / Path(module["file"]).name
     tables = load_tables(module)
     buckets = {}
     for address in entries:
@@ -478,7 +549,7 @@ def emit_parallel(module, jobs):
     sources, emitted, traps, owners, cold = [], 0, [], 0, 0
     with multiprocessing.Pool(jobs, initializer=_worker_init,
                               initargs=(input_path, tables, entries, prefix, directory,
-                                        module.get("computed_ret", False))) as pool:
+                                        module.get("computed_ret", False), module.get("call_pop", []))) as pool:
         for done, (filename, count, chunk_traps, chunk_owners, chunk_cold) in enumerate(
                 pool.imap_unordered(_worker_bucket, work), 1):
             sources.append(filename)
@@ -494,20 +565,21 @@ def emit_parallel(module, jobs):
         if stale.name not in known:
             stale.unlink()
     trap_list, census = static_traps(directory, sources)
-    (directory / "static-traps.json").write_text(json.dumps(trap_list, indent=1) + "\n")
+    atomic_generated_text(directory / "static-traps.json", json.dumps(trap_list, indent=1) + "\n")
     report = json.loads((directory / "report.json").read_text())
     report.update(functions=len(entries), emitted_instructions_with_overlap=emitted, eh_owners=owners,
                   cold_eh_added_instructions=cold, functions_containing_traps=len(traps), sources=sources,
                   unique_static_trap_sites=len(trap_list), trap_census=census.most_common())
-    (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    atomic_generated_text(directory / "report.json", json.dumps(report, indent=2) + "\n")
     print(json.dumps({k: report[k] for k in ("module", "functions", "unique_static_trap_sites")}), flush=True)
 
 
-def finish():
+def finish(modules=None):
     """One dispatch table over every lifted module."""
     entries, headers = [], []
-    for module in CONFIG["modules"]:
-        directory = ROOT / f"generated/{module['prefix']}-x86"
+    suffix = OUT_SUFFIX if modules is not None else ""
+    for module in CONFIG["modules"] if modules is None else modules:
+        directory = generated_root() / f"{module['prefix']}{suffix}-x86"
         report_path = directory / "report.json"
         if not report_path.is_file():
             continue
@@ -515,8 +587,8 @@ def finish():
         if set(entries) & set(functions):
             raise SystemExit(f"{module['name']}: dispatch overlap")
         entries += functions
-        headers.append(f"../{module['prefix']}-x86/{module['prefix']}_funcs.h")
-    out = ROOT / "generated/dispatch"
+        headers.append(f"../{module['prefix']}{suffix}-x86/{module['prefix']}_funcs.h")
+    out = generated_root() / "dispatch"
     out.mkdir(parents=True, exist_ok=True)
     emit_dispatch(out / "recomp_dispatch.c", sorted(entries), headers)
     print(f"dispatch: {len(entries)} entries from {len(headers)} modules")
@@ -533,10 +605,17 @@ def main():
                         help="Regenerate the C from the last closure's functions.json, in parallel")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     args = parser.parse_args()
-    global NO_CATALOG, OUT_SUFFIX, JOBS
+    global NO_CATALOG, OUT_SUFFIX, JOBS, GENERATED
     NO_CATALOG = args.no_catalog
     OUT_SUFFIX = args.out_suffix
     JOBS = args.jobs
+    isolated = args.module is not None and "SimsPS" in args.module
+    if isolated:
+        if args.module != ["SimsPS"]:
+            parser.error("SimsPS must be lifted alone (overlapping Castaway image base)")
+        if args.out_suffix:
+            parser.error("SimsPS already has an isolated output tree; --out-suffix is unsupported")
+        GENERATED = ROOT / "generated/petstories"
     revision = json.loads((ROOT / "dependencies.json").read_text(encoding="utf-8"))["pcrecomp"]["revision"]
     if args.emit_only:
         for name in args.module or [m["name"] for m in CONFIG["modules"] if module_available(m)]:
@@ -547,7 +626,7 @@ def main():
         names = args.module or [m["name"] for m in CONFIG["modules"] if module_available(m)]
         for name in names:
             lift_module(module_spec(name), revision)
-    finish()
+    finish([module_spec("SimsPS")] if isolated else None)
 
 
 if __name__ == "__main__":

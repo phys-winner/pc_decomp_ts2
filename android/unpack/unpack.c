@@ -47,6 +47,25 @@ static void hold_guest_image(uint32_t address, uint32_t size)
 
 __attribute__((constructor)) static void hold_guest_images(void)
 {
+    const char *edition=getenv("PORT_DISTRIBUTION");
+    if(edition && !strcmp(edition,"lifestories")) {
+        hold_guest_image(0x00400000u,0x00F2F000u);
+        hold_guest_image(0x60000000u,0x00058000u);
+        return;
+    }
+    if(edition && !strcmp(edition,"petstories")) {
+        hold_guest_image(0x00400000u,0x019A2000u);
+        return;
+    }
+    if(edition && !strcmp(edition,"castaway")) {
+        const char *split=getenv("PORT_NATIVE_CASTAWAY_SPLIT");
+        if(split && !strcmp(split,"1")) {
+            hold_guest_image(0x00400000u,0x01F9C000u);
+            hold_guest_image(0x60000000u,0x00058000u);
+            return;
+        }
+    }
+    /* Legacy/combined Castaway default block retained verbatim. */
     uint32_t window = s2_arm32_window_reserve();
     if (!window)
         __android_log_print(ANDROID_LOG_ERROR, "s2xz", "arm32 image window hold failed: %d", errno);

@@ -12,6 +12,7 @@ int s2_render_aa(void);
 int s2_render_msaa(void);
 int s2_render_upscaler(void);
 int s2_ui_drawing(void);
+int s2_ui_scaled_draw(void);   /* a screen UI draw that the renderer magnifies by s2_ui_factor */
 /* Physical main-scene background clear; caller must target the backbuffer. */
 int s2_ui_scene_clear_rect(uint32_t rect[4]);
 uint32_t s2_ui_scene_startup_window(void);
@@ -124,6 +125,7 @@ typedef struct {
     int x, y;
     int anchor_x, anchor_y;
     char name[256];
+    int untested; /* Availability skipped by the Live action budget. */
 } s2_world_target;
 typedef struct {
     unsigned count;

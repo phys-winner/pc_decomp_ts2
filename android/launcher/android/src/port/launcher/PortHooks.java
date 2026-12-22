@@ -12,6 +12,9 @@ import java.util.Set;
  *  "app.hooks" implements it (all methods are optional). The launcher's process loads it: it must
  *  not touch the game's activity or native library. */
 public interface PortHooks {
+    /** Background startup/import notification; must not load the activity or native engine. */
+    default void reconcileGameData(Context context, List<File> roots) { }
+
     /** Optional game-failure dialog replacement; binds its actions after showing. Must not load the engine. */
     default java.util.function.Consumer<android.app.AlertDialog> failureActions(android.app.Activity activity,
             String distribution, android.app.AlertDialog.Builder dialog) { return null; }
@@ -21,6 +24,8 @@ public interface PortHooks {
     default String optionProblem(Context context, String key, String value) { return null; }
     /** A warning to confirm before saving a choice; may carry styled text. Null accepts it. */
     default CharSequence optionWarning(Context context, String key, String value) { return null; }
+    /** Requested global values whose effect is limited in this edition. */
+    default String settingsSummary(Context context,String distribution){return null;}
 
     /** Optional editor belonging to a game-specific launcher option. */
     default android.view.View optionEditor(Context context, String key) { return null; }
@@ -53,8 +58,11 @@ public interface PortHooks {
      *  Uses the already detected device/driver. Must not load a driver or scan files on the UI thread. */
     default String rendererProblem(Context context, String mode, String gpu, String driver) { return null; }
 
-    /** Adds the game's own extras to the intent that starts a distribution. */
-    default void prepare(Context context, String distribution, Intent intent) { }
+    /** Adds game extras. The default forwards a valid intent-only userdata-qa-* value in
+     *  debuggable/-dev builds; absent/malformed values are ignored. */
+    default void prepare(Context context, String distribution, Intent intent) {
+        Launch.forwardQaProfile(context, intent);
+    }
 
     /** Libraries this build carries packed (its assets) instead of in nativeLibraryDir, named as
      *  port.json's renderer "libraries" name them: they count as present, and the game installs

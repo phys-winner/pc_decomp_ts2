@@ -24,6 +24,13 @@ static unsigned char bytes[128];
 #define RECOMP_REGS_OUT() (++out_calls)
 #define RECOMP_REGS_IN() (++in_calls)
 static int s2_is_castaway(void) { return castaway; }
+typedef struct { const char *distribution,*neighborhoods; } test_edition;
+static const test_edition *s2_edition(void) {
+    static const test_edition values[]={
+        {"legacy","/Documents/EA Games/The Sims 2 Legacy/Neighborhoods"},
+        {"castaway","/Documents/Electronic Arts/The Sims Castaway Stories/Neighborhoods"}};
+    return &values[s2_is_castaway()!=0];
+}
 static void void_regs_save(void_regs *r) { r->word = word; }
 static void void_regs_load(const void_regs *r) { word = r->word; }
 static void void_log(const char *format, ...) { (void)format; }

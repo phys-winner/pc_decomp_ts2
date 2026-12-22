@@ -26,6 +26,21 @@ final class Sims2PackInstaller {
     private static final int MAX_FILES = 4096;
     private static final int MAX_DEPTH = 12;
     private static final int BUFFER_SIZE = 64 * 1024;
+    private static final class Edition {
+        final String prefix,documents,game;
+        Edition(String prefix,String documents,String game){this.prefix=prefix;this.documents=documents;this.game=game;}
+    }
+    private static final Edition[] EDITIONS={
+        new Edition("userdata","Documents/EA Games/The Sims 2 Legacy","game"),
+        new Edition("castaway-userdata","Documents/Electronic Arts/The Sims Castaway Stories","castaway"),
+        new Edition("petstories-userdata","Documents/Electronic Arts/The Sims Pet Stories","petstories"),
+        new Edition("lifestories-userdata","Documents/Electronic Arts/The Sims Life Stories","lifestories")
+    };
+    private static Edition edition(File profile){
+        String name=profile.getName();
+        for(Edition edition:EDITIONS)if(name.equals(edition.prefix)||name.startsWith(edition.prefix+"-qa-"))return edition;
+        return EDITIONS[0]; // Existing explicit custom Legacy profiles keep their original routing.
+    }
 
     private Sims2PackInstaller() {}
 
@@ -251,7 +266,7 @@ final class Sims2PackInstaller {
             directory = key.contains("neighbor") ? "Neighborhoods" : "Downloads";
             name = replaceExtension(name, ".package");
         }
-        return new File(new File(profile, "Documents/EA Games/The Sims 2 Legacy/" + directory), name);
+        return new File(new File(profile, edition(profile).documents + "/" + directory), name);
     }
 
     /* Port extension: Type GameData, Name = path below the game root, e.g.
@@ -266,15 +281,19 @@ final class Sims2PackInstaller {
         if (name.indexOf('\0') >= 0 || name.indexOf(':') >= 0) throw new IOException("unsafe game path " + name);
         String normalized = name.replace('\\', '/');
         if (normalized.startsWith("/")) throw new IOException("absolute game path " + name);
+        Edition edition=edition(profile);
+        if(edition!=EDITIONS[0]&&normalized.startsWith(edition.game+"/"))normalized=normalized.substring(edition.game.length()+1);
         String[] parts = normalized.split("/");
-        if (parts.length < 3 || !parts[0].matches("(?i)Base|EP[1-9]|SP[1-9]") || !parts[1].equalsIgnoreCase("TSData"))
-            throw new IOException("game path outside a pack TSData folder: " + name);
+        boolean inside=edition==EDITIONS[0]
+                ?parts.length>=3&&parts[0].matches("(?i)Base|EP[1-9]|SP[1-9]")&&parts[1].equalsIgnoreCase("TSData")
+                :parts.length>=2&&parts[0].equalsIgnoreCase("TSData");
+        if(!inside)throw new IOException("game path outside this edition's TSData folder: " + name);
         for (String part : parts)
             if (part.isEmpty() || part.equals(".") || part.equals("..") || !part.trim().equals(part))
                 throw new IOException("unsafe game path " + name);
         File parent = profile.getAbsoluteFile().getParentFile();
         if (parent == null) throw new IOException("no game root for " + profile);
-        return new File(new File(parent, "game"), normalized);
+        return new File(new File(parent, edition.game), normalized);
     }
 
     private static String replaceExtension(String name, String extension) {

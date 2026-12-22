@@ -10,6 +10,8 @@
  */
 #include "host.h"
 #include "sims2_settings.h"
+#include "caf_frame.h"
+#include "stories_caf.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -211,33 +213,10 @@ static int cas_horplus_enabled(int cs)
     return cs;
 }
 
-/* Castaway's CAS panes scale with the height and stay at their authored
- * distance from the LEFT edge, but Hor+ widens the scene around the screen
- * centre, which puts the Sim behind them. Move the authored 4:3 frame to the
- * left edge too: it spans k of the width, so its offset is (1-k) in NDC.
- * Only the on-screen view: head/hair/clothes thumbnails keep their framing. */
+/* Castaway's Create-A-Family framing: caf_frame.h, shared with PS/LS. */
 static void cs_cas_shift(uint32_t viewer, uint32_t slot, uint32_t aspect_off, float k)
 {
-    static unsigned notes;
-    if (!s2_cas_view_editor(1) || !(k > .2f && k < 1.f) ||
-        !void_vm_readable(viewer+aspect_off,12) || !void_vm_readable(slot+0x74,64) ||
-        !void_vm_writable(slot+0x74,64)) return;
-    int physical_w,physical_h;
-    s2_physical_size(&physical_w,&physical_h);
-    uint32_t vw=MEM32(viewer+aspect_off+4),vh=MEM32(viewer+aspect_off+8);
-    if (physical_w<=0 || physical_h<=0 || !vw || !vh || vw>16384 || vh>16384) return;
-    float view=(float)vw/(float)vh,screen=(float)physical_w/(float)physical_h;
-    int onscreen=fabsf(view/screen-1.f)<.02f && vh*3u>=(uint32_t)physical_h;
-    float delta=onscreen ? k-1.f : 0.f;
-    if (notes++<12) void_log("[cas-shift] cs view=%ux%u screen=%dx%d k=%.3f delta=%.3f",
-                             vw,vh,physical_w,physical_h,k,delta);
-    if (!onscreen) return;
-    for (unsigned i=0;i<4;++i) {
-        float x=bits_to_f(MEM32(slot+0x74+4*i));
-        float w=bits_to_f(MEM32(slot+0x74+4*(12+i)));
-        if (!isfinite(x) || !isfinite(w)) return;
-        MEM32(slot+0x74+4*i)=f_to_bits(x+delta*w);
-    }
+    if (s2_cas_view_editor(1)) s2_caf_frame_shift("cs",viewer,slot,aspect_off,k);
 }
 
 void s2_camera_hud_projection(uint32_t viewer, uint32_t slot, unsigned aspect_off);
@@ -274,8 +253,10 @@ void sub_A0A656F0(void)
 
 #ifdef VOID_HAS_CASTAWAY
 void sub_00F1A4D0_lifted(void);
+static uint32_t cs_cas_framed(void) { return s2_cas_view_editor(1); }
 void sub_00F1A4D0(void)
 {
+    s2_caf_mirror_init(S2_EDITION_CS,cs_cas_framed);
     static unsigned cas_reports;
     uint32_t editor=s2_cas_view_editor(1);
     if (editor && cas_reports++<4) void_log("[cas-horplus] cs editor=%08X active=1",editor);

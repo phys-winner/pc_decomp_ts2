@@ -2,6 +2,7 @@
 #include "host.h"
 #include "input.h"
 #include "sims2_settings.h"
+#include "stories_text.h"
 #include <stdatomic.h>
 #include <time.h>
 
@@ -28,17 +29,8 @@ static struct {
 
 #ifdef VOID_HAS_CASTAWAY
 /* SimsCS.exe: exact primary/secondary identities, not Legacy RTTI. */
-static const struct cs_editor_api {
-    uint32_t primary, secondary, iid, qi, get, length, set;
-} cs_editors[] = {
-    {0x011CDBD8u, 0x011CDA48u, 0x231A1C57u, 0x006E59D9u, 0x00E5D705u, 0x006E95E1u, 0x006EA303u},
-    {0x011D12F0u, 0x011D1258u, 0x21335C59u, 0x00701666u, 0x0040CCECu, 0x0040CED4u, 0x00702746u},
-    /* Family-name plate. QI returns this+E8 (secondary 011CC340). The UTF-8
-     * lives on the GZString at window+EC, written by 0040CF2D. */
-    {0x011CC370u, 0x011CC340u, 0xC12CEA13u, 0x006D6B12u, 0x0040CCECu, 0x0040CED4u, 0x0040CF2Du},
-};
-enum { CS_TEXT_RELEASE = 0x005889FB, CS_TEXT_ADDREF = 0x005889F6, CS_TEXT_STRING = 0x012B53A0,
-       CS_TEXT_INVALIDATE = 0x006C89C7 };
+#define cs_editors (s2_text_binding_current()->editors)
+enum { CS_TEXT_RELEASE = 0x005889FB, CS_TEXT_ADDREF = 0x005889F6 };
 extern void void_log(const char *fmt, ...) __attribute__((weak));
 
 static void cs_text_trace(const char *what, uint32_t window, unsigned n)
@@ -49,84 +41,15 @@ static void cs_text_trace(const char *what, uint32_t window, unsigned n)
     void_log("[cs-text] %s window=%08X vt=%08X id=%08X n=%u", what, window, vt, id, n);
 }
 
-static const struct cs_editor_api *cs_editor(uint32_t primary)
-{
-    for (unsigned i = 0; i < sizeof cs_editors / sizeof *cs_editors; ++i)
-        if (cs_editors[i].primary == primary) return &cs_editors[i];
-    return NULL;
-}
-
-static int cs_slot(uint32_t table, unsigned offset, uint32_t target)
-{
-    return void_vm_readable(table + offset, 4) && MEM32(table + offset) == target && void_dispatch_find(target);
-}
-
-static int cs_interface(uint32_t iface, const struct cs_editor_api *api)
-{
-    if (!void_vm_readable(iface, 4) || MEM32(iface) != api->secondary) return 0;
-    if (api == &cs_editors[0]) return cs_slot(api->secondary, 0xC0, api->get) &&
-        cs_slot(api->secondary, 0xC4, api->length) && cs_slot(api->secondary, 0xCC, api->set);
-    if (api == &cs_editors[1]) {
-        uint32_t string = iface + 0x18;
-        return void_vm_readable(string, 4) && MEM32(string) == CS_TEXT_STRING &&
-            cs_slot(CS_TEXT_STRING, 0x18, api->get) && cs_slot(CS_TEXT_STRING, 0x1C, api->length) &&
-            cs_slot(api->secondary, 0x58, api->set);
-    }
-    /* Plate content is optional. A null GZString still focuses so the IME opens. */
-    if (!void_vm_readable(iface + 4, 4)) return 0;
-    uint32_t text = MEM32(iface + 4);
-    if (!text) return 1;
-    return void_vm_readable(text, 4) && MEM32(text) == CS_TEXT_STRING &&
-        cs_slot(CS_TEXT_STRING, 0x18, api->get) && cs_slot(CS_TEXT_STRING, 0x1C, api->length) &&
-        cs_slot(CS_TEXT_STRING, 0x24, api->set);
-}
-
+static const s2_editor_api *cs_editor(uint32_t primary)
+{ return s2_text_editor_api(s2_text_binding_current(),primary); }
 int s2_touch_cs_text_editable(uint32_t window)
-{
-    if (!window || !void_vm_readable(window, 0x150)) return 0;
-    const struct cs_editor_api *api = cs_editor(MEM32(window));
-    if (!api) return 0;
-    if (api == &cs_editors[0]) {
-        if ((MEM32(window + 0xD8) & 0x208003u) != 0x8003u || !void_vm_writable(window, 0x2C8)) return 0;
-        if (!(MEM8(window + 0x138) & 1) || (MEM8(window + 0x139) & 0x20)) return 0;
-    } else if (api == &cs_editors[1]) {
-        if ((MEM32(window + 0xD8) & 0x208003u) != 0x8003u || !void_vm_writable(window, 0x160)) return 0;
-        if (!MEM8(window + 0x149) || !MEM32(window + 0x118) ||
-            !void_vm_readable(MEM32(window + 0x118), 4)) return 0;
-    } else {
-        uint32_t flags = MEM32(window + 0xD8);
-        if (!(flags & 1u) || (flags & 0x200000u) || !void_vm_readable(window, 0x10C)) return 0;
-        if (MEM32(window + 0xE8) != api->secondary) return 0;
-    }
-    return cs_slot(api->primary, 0, api->qi) && cs_slot(api->primary, 4, CS_TEXT_ADDREF) &&
-        cs_slot(api->primary, 8, CS_TEXT_RELEASE) && cs_interface(window + 0xE8, api);
-}
+{ return s2_text_editable(s2_text_binding_current(),window); }
 
 #endif
 
-static int valid_utf8(const uint8_t *s, unsigned n)
-{
-    unsigned units = 0;
-    for (unsigned i = 0; i < n;) {
-        unsigned c = s[i++], count, minimum;
-        if (!c) return 0;
-        if (c < 0x80) { if (++units > 128) return 0; continue; }
-        if (c >= 0xC2 && c <= 0xDF) { c &= 31; count = 1; minimum = 0x80; }
-        else if (c >= 0xE0 && c <= 0xEF) { c &= 15; count = 2; minimum = 0x800; }
-        else if (c >= 0xF0 && c <= 0xF4) { c &= 7; count = 3; minimum = 0x10000; }
-        else return 0;
-        if (count > n - i) return 0;
-        while (count--) {
-            unsigned b = s[i++];
-            if ((b & 0xC0) != 0x80) return 0;
-            c = (c << 6) | (b & 63);
-        }
-        if (c < minimum || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) return 0;
-        units += c > 0xFFFF ? 2 : 1;
-        if (units > 128) return 0;
-    }
-    return 1;
-}
+static int valid_utf8(const uint8_t *s,unsigned n)
+{ return s2_text_valid_utf8(s,n); }
 
 int s2_touch_text_editable(uint32_t window)
 {
@@ -187,23 +110,8 @@ static int text_get(uint32_t iface, uint32_t vtable, uint8_t value[513], unsigne
 {
     uint32_t data, n;
 #ifdef VOID_HAS_CASTAWAY
-    const struct cs_editor_api *api = cs_editor(vtable);
-    if (api) {
-        if (!cs_interface(iface, api)) return 0;
-        uint32_t object;
-        if (api == &cs_editors[0]) object = iface;
-        else if (api == &cs_editors[1]) object = iface + 0x18;
-        else {
-            object = void_vm_readable(iface + 4, 4) ? MEM32(iface + 4) : 0;
-            if (!object) { n = 0; data = 0; goto copy; }
-        }
-        n = void_call_guest_this(api->length, object, 0, NULL);
-        if (n > 512) return 0;
-        data = void_call_guest_this(api->get, object, 0, NULL);
-        /* The TextEdit buffer is [begin,end); do not read past end. */
-        if (n && (!data || data > UINT32_MAX - n || !void_vm_readable(data, n))) return 0;
-        goto copy;
-    }
+    const s2_editor_api *api = cs_editor(vtable);
+    if(api)return s2_text_get_shared(s2_text_binding_current(),iface,vtable,value,length);
 #endif
     if (vtable == 0xA0E56138u) {
         if (!void_vm_readable(iface, 4) || MEM32(iface) != 0xA0E56404u) return 0;
@@ -216,9 +124,6 @@ static int text_get(uint32_t iface, uint32_t vtable, uint8_t value[513], unsigne
         n = void_call_guest_this(0xA0149D00u, string, 0, NULL);
     }
     if (n > 512 || (n && (!data || !void_vm_readable(data, n + 1) || MEM8(data + n)))) return 0;
-#ifdef VOID_HAS_CASTAWAY
-copy:
-#endif
     if (n) memcpy(value, GPTR(data), n);
     value[n] = 0;
     if (!valid_utf8(value, n)) return 0;
@@ -271,7 +176,7 @@ static int text_begin(uint32_t manager, int x, int y, unsigned epoch)
     uint32_t offset = 0xF8, secondary = vtable == 0xA0E56138u ? 0xA0E56404u : 0xA0E58670u;
 #ifdef VOID_HAS_CASTAWAY
     if (cs) {
-        const struct cs_editor_api *api = cs_editor(vtable);
+        const s2_editor_api *api = cs_editor(vtable);
         if (!api || epoch != atomic_load(&text_epoch)) return 0;
         qi = api->qi; iid = api->iid; offset = 0xE8; secondary = api->secondary;
         release = CS_TEXT_RELEASE;
@@ -327,7 +232,7 @@ static unsigned text_write(uint32_t manager, unsigned epoch, const uint8_t *valu
     memcpy(GPTR(bytes), value, length); MEM8(bytes + length) = 0;
 #ifdef VOID_HAS_CASTAWAY
     if (text_session.cs_thread) {
-        const struct cs_editor_api *api = cs_editor(text_session.vtable);
+        const s2_editor_api *api = cs_editor(text_session.vtable);
         if (!api || !text_same(manager, epoch) ||
             !text_get(text_session.iface, text_session.vtable, old, &old_length) ||
             old_length != text_session.length || memcmp(old, text_session.value, old_length) ||
@@ -336,20 +241,7 @@ static unsigned text_write(uint32_t manager, unsigned epoch, const uint8_t *valu
             text_release();
             return S2_SLIDER_REJECTED;
         }
-        uint32_t args[] = { bytes, length, 1 };
-        if (api == &cs_editors[0]) void_call_guest_this(api->set, text_session.iface, 3, args);
-        else if (api == &cs_editors[1]) void_call_guest_this(api->set, text_session.iface, 1, args);
-        else {
-            uint32_t object = void_vm_readable(text_session.iface + 4, 4) ? MEM32(text_session.iface + 4) : 0;
-            if (!object || !void_dispatch_find(api->set)) cs_text_trace("commit-empty", text_session.window, length);
-            else {
-                void_call_guest_this(api->set, object, 2, args);
-                uint32_t table = void_vm_readable(text_session.window, 4) ? MEM32(text_session.window) : 0;
-                uint32_t redraw = table && void_vm_readable(table + 0x1A4, 4) ? MEM32(table + 0x1A4) : 0;
-                if (redraw == CS_TEXT_INVALIDATE && void_dispatch_find(redraw))
-                    void_call_guest_this(redraw, text_session.window, 0, NULL);
-            }
-        }
+        s2_text_set_shared(s2_text_binding_current(),text_session.window,text_session.iface,bytes,length);
     } else
 #endif
     if (text_session.vtable == 0xA0E56138u) {

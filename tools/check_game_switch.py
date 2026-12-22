@@ -18,7 +18,7 @@ def main():
     game = (APP / 'GameActivity.java').read_text(encoding='utf-8')
     signatures = ('    static boolean processRunning(', '    private static boolean gameTask(',
                   '    private static boolean gameComponent(', '    static boolean running(',
-                  '    public static boolean moveGameTaskToFront(', '    static String process(',
+                  '    public static boolean moveGameTaskToFront(', '    static String taskActivity(', '    static String process(',
                   '    static boolean alive(', '    static boolean resume(')
     launch_methods = '\n'.join(method(launch, sig) for sig in signatures)
     dialog_methods = '\n'.join(method(launcher, sig) for sig in (
@@ -52,7 +52,7 @@ def main():
             public static class NameNotFoundException extends Exception {}
             public static class Info {public String processName;}
             public Info getActivityInfo(android.content.ComponentName c,int f)throws NameNotFoundException {
-                Info i=new Info();i.processName="org.sims2.port"+(c.getClassName().endsWith("CastawayActivity")?":castaway":"");return i;}}''',
+                Info i=new Info();i.processName="org.sims2.port"+(c.getClassName().endsWith("CastawayActivity")?":castaway":c.getClassName().endsWith("PetStoriesActivity")?":petstories":c.getClassName().endsWith("LifeStoriesActivity")?":lifestories":"");return i;}}''',
         'android/content/Context.java': '''package android.content;public class Context {
             public static final String ACTIVITY_SERVICE="activity";
             public Object getSystemService(String key){return android.app.ActivityManager.instance;}
@@ -83,9 +83,10 @@ def main():
                 public Builder setNeutralButton(String s,OnClickListener l){neutral=l;return this;}
                 public Builder setNegativeButton(String s,OnClickListener l){negative=l;return this;}
                 public Builder setOnCancelListener(OnCancelListener l){return this;}}}''',
+        PKG + 'Install.java': 'package org.sims2.port.launcher;class Install {static boolean stories(String id){return id.equals("petstories")||id.equals("lifestories");}}',
         PKG + 'Spec.java': '''package org.sims2.port.launcher;import java.util.*;public class Spec {
             final List<Distribution> distributions=new ArrayList<>();public static class Distribution {
-                String activity,id,title;Distribution(String i,String c){id=i;title=i;activity=c;}}}''',
+                String activity,id,title,nativeActivity;Distribution(String i,String c){id=i;title=i;activity=c;}}}''',
         PKG + 'Texts.java': '''package org.sims2.port.launcher;class Texts {
             static final int SWITCH_TITLE=0,SWITCH_NO_TASK=1,SWITCH_WARNING=2,SWITCH_START=3,PLAY=4,
                 SWITCH_WAIT=5,CANCEL=6,SWITCH_RETURN=7,SWITCH_TIMEOUT=8;
@@ -94,6 +95,8 @@ def main():
             static String fmt(android.content.Context c,int id,Object...args){return t(c,id);}}''',
         PKG + 'Launch.java': '''package org.sims2.port.launcher;import android.app.*;import android.content.*;import android.content.pm.*;import java.util.*;
             public class Launch {public static int opened;
+            public static final Set<String> owners=new HashSet<>();
+            public static boolean storiesOwnerAlive(Context c,String id){return owners.contains(id);}
             public static void openLauncher(Activity a,String id){opened++;}
             ''' + launch_methods + '\n}',
         PKG + 'SwitchCheck.java': '''package org.sims2.port.launcher;import java.util.*;import android.app.*;import android.content.*;
@@ -142,6 +145,19 @@ def main():
                 m.throwTasks=true;assert !Launch.running(c,base)&&!Launch.resume(c,base);m.throwTasks=false;
                 c.ui.shown.negative.onClick(null,0);c.offerGameSwitch(cs);c.ui.shown.neutral.onClick(null,0);
                 android.os.SystemClock.now=10001;c.handler.jobs.remove(0).run();assert c.timeouts==1&&c.starts==2;
+                m.tasks.clear();m.processes.clear();
+                for(String edition:new String[]{"PetStories","LifeStories"}){
+                    Spec.Distribution story=new Spec.Distribution(edition.toLowerCase(),"org.sims2.port."+edition+"Activity");
+                    story.nativeActivity="org.sims2.port."+edition+"NativeActivity";
+                    ActivityManager.RunningAppProcessInfo process=new ActivityManager.RunningAppProcessInfo("org.sims2.port:"+edition.toLowerCase());m.processes.add(process);
+                    ActivityManager.AppTask nativeTask=new ActivityManager.AppTask();nativeTask.info.persistentId=40;
+                    nativeTask.info.baseActivity=new ComponentName(c.getPackageName(),story.nativeActivity);m.tasks.add(nativeTask);
+                    assert !Launch.processRunning(c,story)&&!Launch.running(c,story)&&!Launch.resume(c,story);
+                    Launch.owners.add(story.id);
+                    assert Launch.running(c,story)&&Launch.resume(c,story)&&nativeTask.moves==1;
+                    nativeTask.info.baseActivity=new ComponentName(c.getPackageName(),story.activity);
+                    assert !Launch.running(c,story)&&!Launch.resume(c,story);m.tasks.clear();m.processes.clear();
+                }
                 System.out.println("PASS base/top task move, package/UID/dead-process/empty-task rejection, absent/removed/unmovable task never creates an activity, close/start waits and timeout");
             }}''',
         'org/sims2/port/GameActivity.java': '''package org.sims2.port;import org.sims2.port.launcher.Launch;import android.os.Bundle;
@@ -187,7 +203,14 @@ def main():
     texts = (LAUNCHER / 'Texts.java').read_text(encoding='utf-8')
     translations = re.findall(r'/\* SWITCH_NO_TASK \*/ ("(?:[^"\\]|\\.)*")', texts)
     assert len(translations) == 17 and all(json.loads(value) for value in translations)
-    assert 'SWITCH_NO_TASK = 274' in texts and 'LAST = SWITCH_NO_TASK' in texts
+    assert 'SWITCH_NO_TASK = 274' in texts
+    last = re.search(r'\bLAST\s*=\s*(\w+)\s*;', texts)
+    assert last, 'text table must declare its last key'
+    last_value = re.search(r'\b' + re.escape(last.group(1)) + r'\s*=\s*(\d+)', texts)
+    assert last_value and int(last_value.group(1)) >= 299, 'new text keys must append after existing switch/save keys'
+    assert 'SAVE_EXPORT = 289' in texts and 'MISPLACED_NEVER = 298' in texts and 'MISPLACED_ZIP_ADVICE = 299' in texts
+    assert 'SAVE_IMPORT = 283' in texts and 'SAVE_NOT_FOUND = 286' in texts and 'SAVE_DONE = 288' in texts
+    assert 'ARCHIVE_SIZE_REASON = 282' in texts
     import importlib.util
     module_spec = importlib.util.spec_from_file_location('switch_launcher', ROOT / 'android/launcher/tools/launcher.py')
     module = importlib.util.module_from_spec(module_spec)
@@ -202,7 +225,15 @@ def main():
     assert activities[package+'.LauncherActivity'].get(ns+'taskAffinity') == package
     assert activities['.CastawayActivity'].get(ns+'taskAffinity') == 'org.sims2.port.castaway'
     assert activities['.GameActivity'].get(ns+'taskAffinity', 'org.sims2.port') == 'org.sims2.port'
-    assert manifest.count('android:launchMode="singleTop"') == 2
+    expected_top = {'.GameActivity', '.CastawayActivity'}
+    assert {name for name, node in activities.items() if node.get(ns+'launchMode') == 'singleTop'} == expected_top
+    for name in ('PetStoriesActivity', 'LifeStoriesActivity'):
+        entry = activities['.'+name]
+        native = activities['.'+name.replace('Activity', 'NativeActivity')]
+        assert entry.get(ns+'exported') == 'true' and entry.get(ns+'launchMode') == 'singleTask'
+        assert entry.get(ns+'hardwareAccelerated') == 'false'
+        assert native.get(ns+'exported') == 'false' and native.get(ns+'launchMode') == 'singleTask'
+        assert entry.get(ns+'process') == native.get(ns+'process')
     print('PASS localized orphan message, separate launcher/Castaway task affinities, singleTop/recreate/renderer-exit contracts retained')
 
 

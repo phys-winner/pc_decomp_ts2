@@ -10,6 +10,7 @@ into the caller.
 """
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -34,6 +35,26 @@ def function_body(name: str) -> str:
     raise SystemExit(f"missing generated body for {name}")
 
 
+def override_runs_lifted(name: str) -> bool | None:
+    """None: not a native override (the lifted body runs). Otherwise whether the host definition calls any *lifted* alias.
+    An override that never calls the lifted body never executes its `ret`, so the site stays a tag even though the
+    generated ret now carries the computed-return check (RECOMP_RET_JUMP)."""
+    if name not in B.NATIVE_OVERRIDES:
+        return None
+    for path in sorted((ROOT / "android/host").glob("*.c")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        start = text.find(f"\nvoid {name}(void)\n{{")
+        if start < 0:
+            start = text.find(f"\nvoid {name}(void) {{")
+        if start < 0:
+            continue
+        end = text.find("\n}\n", start)
+        body = text[start:end]
+        # any alias of the lifted body (font_atlas_lifted, ...) or any other guest function (an override can delegate)
+        return "lifted" in body or re.search(r"\bsub_[0-9A-Fa-f]{6,8}\s*\(", body[body.index("{"):]) is not None
+    raise SystemExit(f"{name} is a native override but the host defines no body for it")
+
+
 def main() -> None:
     host = HOST.read_text(encoding="utf-8")
     call = host.find("font_atlas_lifted();")
@@ -43,6 +64,10 @@ def main() -> None:
     for _call, address, callee in B.UI_SAMPLING_RETURN_SITES:
         site = int(address.rstrip(b"u"), 16)
         body = function_body(callee)
+        runs = override_runs_lifted(callee)
+        if runs is False:
+            print(f"{callee} is a native override that never runs the lifted body; site 0x{site:08X} stays a tag")
+            continue
         jumps = "RECOMP_RET_JUMP" in body
         if not jumps:
             print(f"{callee} ret is native; site 0x{site:08X} stays a tag")

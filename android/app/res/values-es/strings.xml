@@ -3,7 +3,7 @@
   <string name="rotate">Girar</string>
   <string name="place">Colocar</string>
   <string name="cancel">Cancelar</string>
-  <string name="loading">Cargando Los Sims 2…</string>
+  <string name="loading">Cargando %1$s…</string>
   <string name="scale_busy">El juego está ocupado. La escala no ha cambiado; selecciónala de nuevo.</string>
   <string name="interface_settings">Ajustes del port</string>
   <string name="close">Cerrar</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">Este archivo no es un Sims2Pack válido.</string>
   <string name="s2pack_no_siblings">No se encontraron otros archivos Sims2Pack.</string>
   <string name="s2pack_no_selected">No hay paquetes seleccionados.</string>
+  <string name="verbose_logging">Registro detallado del juego (requiere reinicio)</string>
+  <string name="single_core">Usar un núcleo de CPU (requiere reinicio)</string>
+    <string name="camera_sensitivity">Sensibilidad de la cámara táctil: %1$d%%</string>
+    <string name="camera_inertia">Inercia de la cámara táctil: %1$d%%</string>
+    <string name="camera_inertia_summary">La cámara sigue moviéndose brevemente al levantar los dedos. Con 0%% se detiene inmediatamente.</string>
 </resources>

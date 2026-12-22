@@ -12,7 +12,37 @@ import java.util.Locale;
 
 /** Shared controls and launcher choices; old Legacy language selections migrate once. */
 public final class GamePreferences implements PortHooks {
-    static final String LEGACY="legacy", CASTAWAY="castaway";
+    static final String LEGACY="legacy", CASTAWAY="castaway",
+            PETSTORIES="petstories", LIFESTORIES="lifestories";
+
+    /** Edition-owned paths; these never point into another edition's saves. */
+    static final class Edition {
+        final String id, activity, library, dataPart, profilePrefix, product, executable, languageOption, runtimePrefix;
+        Edition(String id,String activity,String library,String dataPart,String profilePrefix,String product,String executable,String languageOption,String runtimePrefix){
+            this.id=id;this.activity=activity;this.library=library;this.dataPart=dataPart;this.profilePrefix=profilePrefix;
+            this.product=product;this.executable=executable;this.languageOption=languageOption;this.runtimePrefix=runtimePrefix;
+        }
+        File profile(File base,String requested){
+            if(requested!=null&&!requested.matches("userdata-qa-[A-Za-z0-9_-]{1,64}"))
+                throw new IllegalArgumentException("Invalid QA profile name");
+            return new File(base,profilePrefix+(requested==null?"userdata":requested));
+        }
+        String documents(){return "Documents/"+(LEGACY.equals(id)?"EA Games/":"Electronic Arts/")+product;}
+        boolean stories(){return PETSTORIES.equals(id)||LIFESTORIES.equals(id);}
+    }
+    static Edition edition(String id){
+        if(CASTAWAY.equals(id))return new Edition(id,"CastawayActivity","simscs","castaway","castaway-","The Sims Castaway Stories","SimsCS.exe","castaway_language","castaway");
+        if(PETSTORIES.equals(id))return new Edition(id,"PetStoriesActivity","simsps","petstories","petstories-","The Sims Pet Stories","SimsPS.exe","petstories_language","petstories");
+        if(LIFESTORIES.equals(id))return new Edition(id,"LifeStoriesActivity","simsls","lifestories","lifestories-","The Sims Life Stories","SimsLS.exe","lifestories_language","lifestories");
+        if(!LEGACY.equals(id))throw new IllegalArgumentException("Unknown edition");
+        return new Edition(id,"GameActivity","sims2","game","","The Sims 2 Legacy","Sims2EP9.exe","game_language","overlay");
+    }
+
+    /** All port-owned edition labels use the same edition metadata as its profile. */
+    public static String editionName(String id) { return edition(id == null ? LEGACY : id).product; }
+    static String loadingText(String template, String id) {
+        return String.format(Locale.ROOT, template, editionName(id));
+    }
 
     static final String NEIGHBORHOOD_BACKUPS = "neighborhood_backups";
 
@@ -26,19 +56,41 @@ public final class GamePreferences implements PortHooks {
 
     /** Default profile log. A QA userdata extra overrides this through the launch "log" property. */
     @Override public String logFile(Context context, String distribution) {
-        String folder = CASTAWAY.equals(distribution) ? "castaway-userdata" : "userdata";
+        String folder = PETSTORIES.equals(distribution) ? "petstories-userdata" : LIFESTORIES.equals(distribution) ? "lifestories-userdata" : CASTAWAY.equals(distribution) ? "castaway-userdata" : "userdata";
         return new File(Environment.getExternalStorageDirectory(), "Sims2/" + folder + "/sims2.log").getAbsolutePath();
     }
     private static android.content.SharedPreferences controls;
-    static void initControls(Context context){controls=context.getSharedPreferences("controls",Context.MODE_PRIVATE);}
-    static boolean uiSwipeControls(){return controls==null||controls.getBoolean("ui_swipe_controls",true);}
-    static void uiSwipeControls(boolean enabled){if(controls!=null)controls.edit().putBoolean("ui_swipe_controls",enabled).apply();}
-    static boolean objectHeightButtons(){return controls==null||controls.getBoolean("object_height_buttons",true);}
-    static void objectHeightButtons(boolean enabled){if(controls!=null)controls.edit().putBoolean("object_height_buttons",enabled).apply();}
-    static boolean showGameTools(){return controls!=null&&controls.getBoolean("show_game_tools",false);}
-    static void showGameTools(boolean enabled){if(controls!=null)controls.edit().putBoolean("show_game_tools",enabled).apply();}
-    static boolean floorHintShown(){return controls==null||controls.getBoolean("floor_swipe_hint_shown",false);}
-    static void markFloorHintShown(){if(controls!=null)controls.edit().putBoolean("floor_swipe_hint_shown",true).apply();}
+    private static Context controlContext;
+    static void initControls(Context context){
+        controlContext=context;controls=context.getSharedPreferences("controls",Context.MODE_PRIVATE);
+        NativeSettings.initialize(context);
+        org.sims2.port.launcher.ControlChoices.migrate(context,controls);
+        org.sims2.port.launcher.OriginalTasteCompat.migrate(context);
+    }
+    private static boolean controlBoolean(String key,boolean fallback){
+        return controlContext==null?fallback:"1".equals(org.sims2.port.launcher.ControlChoices.get(controlContext,key,fallback?"1":"0"));
+    }
+    private static boolean setControlBoolean(String key,boolean value){
+        return controlContext!=null&&org.sims2.port.launcher.ControlChoices.put(controlContext,key,value?"1":"0");
+    }
+    static int uiScaleChoice(){
+        try{return controlContext==null?0:Integer.parseInt(org.sims2.port.launcher.ControlChoices.get(controlContext,"requested_ui_scale","0"));}
+        catch(NumberFormatException ignored){return 0;}
+    }
+    static boolean uiScaleChoice(int value){return controlContext!=null&&org.sims2.port.launcher.ControlChoices.put(controlContext,"requested_ui_scale",Integer.toString(Math.max(100,Math.min(300,value))));}
+    static boolean uiSwipeControls(){return controlBoolean("ui_swipe_controls",true);}
+    static boolean uiSwipeControls(boolean enabled){return setControlBoolean("ui_swipe_controls",enabled);}
+    static boolean objectHeightButtons(){return controlBoolean("object_height_buttons",true);}
+    static boolean objectHeightButtons(boolean enabled){return setControlBoolean("object_height_buttons",enabled);}
+    static boolean showGameTools(){return controlBoolean("show_game_tools",false);}
+    static boolean showGameTools(boolean enabled){return setControlBoolean("show_game_tools",enabled);}
+    static boolean verboseLogging(){return controlContext!=null&&org.sims2.port.launcher.NativeChoices.read(controlContext,"verboseLogging")==1;}
+    static boolean verboseLogging(boolean on){return controlContext!=null&&org.sims2.port.launcher.ControlChoices.policy(controlContext,"verboseLogging",on);}
+    static boolean singleCore(){return controlContext!=null&&org.sims2.port.launcher.NativeChoices.read(controlContext,"singleCore")==1;}
+    static boolean singleCore(boolean on){return controlContext!=null&&org.sims2.port.launcher.ControlChoices.policy(controlContext,"singleCore",on);}
+    private static boolean hintShown(String key){return controls==null||org.sims2.port.launcher.ControlChoices.hint(controlContext,controls,key,false);}
+    static boolean floorHintShown(){return hintShown("floor_swipe_hint_shown");}
+    static void markFloorHintShown(){takeHint("floor_swipe_hint_shown");}
     static boolean takeCheatMenuHint(boolean qa){
         return takeHint(qa?"cheat_menu_hint_shown":"cheat_menu_hold_hint_shown");
     }
@@ -46,14 +98,12 @@ public final class GamePreferences implements PortHooks {
         return takeHint(qa?"qa_testing_cheats_hint_shown":"testing_cheats_hint_shown");
     }
     private static boolean takeHint(String key){
-        if(controls==null||controls.getBoolean(key,false))return false;
-        controls.edit().putBoolean(key,true).apply();
-        return true;
+        return controls!=null&&org.sims2.port.launcher.ControlChoices.hint(controlContext,controls,key,true);
     }
-    static boolean timeHintShown(){return controls==null||controls.getBoolean("time_swipe_hint_shown",false);}
-    static void markTimeHintShown(){if(controls!=null)controls.edit().putBoolean("time_swipe_hint_shown",true).apply();}
-    static boolean modsHintShown(){return controls==null||controls.getBoolean("mods_layout_hint_shown",false);}
-    static void markModsHintShown(){if(controls!=null)controls.edit().putBoolean("mods_layout_hint_shown",true).apply();}
+    static boolean timeHintShown(){return hintShown("time_swipe_hint_shown");}
+    static void markTimeHintShown(){takeHint("time_swipe_hint_shown");}
+    static boolean modsHintShown(){return hintShown("mods_layout_hint_shown");}
+    static void markModsHintShown(){takeHint("mods_layout_hint_shown");}
     static android.content.SharedPreferences profileOptions(Context context, File profile) {
         return context.getSharedPreferences("port-" + profile.getName(), Context.MODE_PRIVATE);
     }
@@ -61,14 +111,25 @@ public final class GamePreferences implements PortHooks {
     static final int MIN_TARGET_RADIUS=4, MAX_TARGET_RADIUS=48;
     private static final int DEFAULT_TARGET_RADIUS=16;
     static int targetRadius(){
-        int radius=controls==null?DEFAULT_TARGET_RADIUS:controls.getInt("world_target_radius",DEFAULT_TARGET_RADIUS);
+        int radius=DEFAULT_TARGET_RADIUS;
+        try{if(controlContext!=null)radius=Integer.parseInt(org.sims2.port.launcher.ControlChoices.get(controlContext,"world_target_radius",Integer.toString(DEFAULT_TARGET_RADIUS)));}
+        catch(NumberFormatException ignored){}
         return Math.max(MIN_TARGET_RADIUS,Math.min(MAX_TARGET_RADIUS,radius));
     }
-    static void targetRadius(int radius){
-        if(controls!=null)controls.edit().putInt("world_target_radius",radius).apply();
+    static boolean targetRadius(int radius){
+        return controlContext!=null&&org.sims2.port.launcher.ControlChoices.put(controlContext,"world_target_radius",Integer.toString(Math.max(MIN_TARGET_RADIUS,Math.min(MAX_TARGET_RADIUS,radius))));
     }
-    static boolean targetRadiusHintShown(){return controls==null||controls.getBoolean("world_target_radius_hint_shown",false);}
-    static void markTargetRadiusHintShown(){if(controls!=null)controls.edit().putBoolean("world_target_radius_hint_shown",true).apply();}
+    private static int cameraChoice(String key,int fallback,int low,int high){
+        try{int value=controlContext==null?fallback:Integer.parseInt(org.sims2.port.launcher.ControlChoices.get(controlContext,key,Integer.toString(fallback)));
+            return value>=low&&value<=high?value:fallback;
+        }catch(NumberFormatException ignored){return fallback;}
+    }
+    static int cameraSensitivity(){return cameraChoice("camera_sensitivity",100,25,200);}
+    static boolean cameraSensitivity(int value){return controlContext!=null&&value>=25&&value<=200&&org.sims2.port.launcher.ControlChoices.put(controlContext,"camera_sensitivity",Integer.toString(value));}
+    static int cameraInertia(){return cameraChoice("camera_inertia",0,0,90);}
+    static boolean cameraInertia(int value){return controlContext!=null&&value>=0&&value<=90&&org.sims2.port.launcher.ControlChoices.put(controlContext,"camera_inertia",Integer.toString(value));}
+    static boolean targetRadiusHintShown(){return hintShown("world_target_radius_hint_shown");}
+    static void markTargetRadiusHintShown(){takeHint("world_target_radius_hint_shown");}
     static final String[] CODES={"english","french","german","italian","spanish","swedish","finnish","dutch","danish","brazilian","czech","japanese","koreana","russian","schinese","tchinese","polish","thai","norwegian","portuguese","hungarian"};
     static Locale gameLocale(String selection,Locale system){
         if("system".equals(selection))selection=systemLanguage(system);
@@ -266,10 +327,16 @@ public final class GamePreferences implements PortHooks {
         }
     }
 
-    /** Castaway does not implement the native graphics preset yet. */
+    static String minimalGraphicsLabel(Context context) {
+        return OFFER_TITLE[offerColumn(Launch.language(context))];
+    }
+    /** One offer policy; every edition uses the same original-options preset. */
     private static boolean wantsStartOffer(Context context, String distribution) {
-        return LEGACY.equals(distribution) && wantsMinimalGraphicsOffer(android.os.Build.SUPPORTED_64_BIT_ABIS,
+        return isGameEdition(distribution) && !org.sims2.port.launcher.NativeChoices.minimalOfferAnswered(context) && wantsMinimalGraphicsOffer(android.os.Build.SUPPORTED_64_BIT_ABIS,
                 launcherFlag(context, MINIMAL_GRAPHICS_ASKED).isFile());
+    }
+    private static boolean isGameEdition(String distribution) {
+        return LEGACY.equals(distribution)||"castaway".equals(distribution)||"petstories".equals(distribution)||"lifestories".equals(distribution);
     }
 
     @Override public String[] startOffer(Context context, String distribution) {
@@ -279,9 +346,12 @@ public final class GamePreferences implements PortHooks {
     }
 
     @Override public boolean startOfferAnswer(Context context, String distribution, boolean accept) {
-        if (!LEGACY.equals(distribution)) return true;
-        return saveMinimalGraphicsAnswer(launcherFlag(context, MINIMAL_GRAPHICS_ASKED),
-                launcherFlag(context, MINIMAL_GRAPHICS_ONCE), accept);
+        if (!isGameEdition(distribution)) return true;
+        if(!org.sims2.port.launcher.NativeChoices.minimalOffer(context,accept))return false;
+        // Old flag consumers remain compatible; shared durable intent owns success.
+        saveMinimalGraphicsAnswer(launcherFlag(context, MINIMAL_GRAPHICS_ASKED),
+                launcherFlag(context, MINIMAL_GRAPHICS_ONCE), accept&&org.sims2.port.launcher.NativeChoices.read(context,"s2MinimalGraphics")==1);
+        return true;
     }
 
     @Override public boolean offerEtc2(Context context, String distribution, boolean probed, boolean etc2,
@@ -318,7 +388,10 @@ public final class GamePreferences implements PortHooks {
             ? new String[] {"Base/TSData/", "EP9/TSData/", "EP9/TSData/Res/Config/globalProps.xml"}
             : CASTAWAY.equals(distribution)
                 ? new String[] {"TSData/Res/Config/globalProps.xml", "TSData/Res/Sound/Island.package"}
-                : new String[0];
+                : PETSTORIES.equals(distribution) || LIFESTORIES.equals(distribution)
+                    ? new String[] {"TSData/Res/Movies/" + (PETSTORIES.equals(distribution) ? "Sims_Pet_Stories_logo_whtie.movie" : "LifeStoriesLogo.movie"),
+                        "TSData/Res/Config/globalProps.xml", "TSData/Res/Objects/objects.package"}
+                    : new String[0];
         for (String path : required) {
             File file = installationChild(folder, path);
             if (file == null || (path.endsWith("/") ? !file.isDirectory() || !file.canRead()
@@ -332,12 +405,15 @@ public final class GamePreferences implements PortHooks {
         if (!absent.isEmpty()) throw new IOException(distribution + ": " + String.join(", ", absent));
     }
 
+    @Override public void reconcileGameData(Context context, java.util.List<File> roots) {
+        GalleryHygiene.runGameData(context, roots);
+    }
+
     @Override public void migrate(Context context){
         org.sims2.port.launcher.PortOptions.migrateUpscaler(context);
         if(context.getSharedPreferences("controls",Context.MODE_PRIVATE).getBoolean("show_fps",false))
             Launch.adopt(context,Collections.singletonMap("option.fps_counter","1"));
-        // Even when the launcher migrates globally, option.game_language belongs only to Legacy.
-        if(context.getClass().getName().equals("org.sims2.port.CastawayActivity"))return;
+        // Adopt the old file before Launch atomically folds explicit edition choices into the global choice.
         String old=TouchLayer.readText(new File(Environment.getExternalStorageDirectory(),"Sims2/userdata/language.txt")).trim();
         for(String code:CODES)if(code.equals(old)){
             Launch.adopt(context,Collections.singletonMap("option.game_language",code));break;
@@ -345,6 +421,15 @@ public final class GamePreferences implements PortHooks {
     }
     @Override public android.view.View optionEditor(Context context, String key){
         return "ts2_extender".equals(key) ? ExtenderSettings.button(context) : null;
+    }
+    @Override public String settingsSummary(Context context,String distribution){
+        if(!PETSTORIES.equals(distribution)&&!LIFESTORIES.equals(distribution))return null;
+        StringBuilder text=new StringBuilder("Shared choices are retained. Current edition limits:\n");
+        String[][] limits={{"regular_ui_layouts","Regular interface layouts"},
+            {"ui_fsr","Interface upscaling"},{"audio_cubic","Cubic audio interpolation"}};
+        for(String[] row:limits)text.append(row[1]).append(": requested ").append(Launch.option(context,row[0]))
+            .append("; not available in this edition yet.\n");
+        return text.toString().trim();
     }
     @Override public boolean optionResult(android.app.Activity activity, int request, int result, android.content.Intent data){
         return ExtenderSettings.importResult(activity, request, result, data);

@@ -17,9 +17,7 @@ import java.util.zip.CRC32;
 
 /** Where a distribution's parts are and how they get there: case-insensitive checks of the files a
  *  part needs, discovery in a folder the player points at, a plan of what a ZIP archive holds, and
- *  the jobs that unpack, copy or move a part into place. Every job writes into "<target>.part"
- *  first and swaps it in only when everything arrived whole, so a stopped or failed import leaves
- *  the previous files as they were. */
+ *  the jobs that unpack, copy or move a part into place. Legacy/Castaway retain their shipped staging flow; Stories use exact edition-owned scratch names. */
 final class Install {
     static final String PART = ".part", OLD = ".old";
 
@@ -105,6 +103,152 @@ final class Install {
             if ((!Storage.own(context, root) && !Storage.allFiles(context)) || !present(p, root)) continue;
             createUserFolders(root, p.userFolders.keySet());
         }
+    }
+
+    /** Legacy Collection's expected pack layout; optional packs require both original resource markers. */
+    private static final String[] LEGACY_PACKS = {
+        "Base", "EP1", "EP2", "EP3", "EP4", "EP5", "EP6", "EP7", "EP8", "EP9",
+        "SP1", "SP2", "SP4", "SP5", "SP6", "SP7"
+    };
+
+    private static boolean legacyPack(String name) {
+        for (String pack : LEGACY_PACKS) if (pack.equalsIgnoreCase(name)) return true;
+        return false;
+    }
+
+    /** GOG root metadata and markers at expected game-owned boundaries never enter import counts. */
+    static boolean rootMarker(String path) {
+        if (".nomedia".equals(path)) return true;
+        int slash = path.lastIndexOf('/');
+        if (slash < 0 || !path.substring(slash + 1).equals(".nomedia")) return false;
+        String parent = path.substring(0, slash);
+        if (parent.equalsIgnoreCase("TSData") || legacyPack(parent)) return true;
+        int packEnd = parent.indexOf('/');
+        return packEnd > 0 && legacyPack(parent.substring(0, packEnd))
+                && parent.substring(packEnd + 1).equalsIgnoreCase("TSData");
+    }
+
+    /** Compare only the leaf, so an Android /sdcard alias does not reject all its children. */
+    static boolean gameDataLink(File file) throws IOException {
+        if (isLink(file)) return true;
+        File parent = file.getAbsoluteFile().getParentFile();
+        return parent != null && !new File(parent.getCanonicalFile(), file.getName()).equals(file.getCanonicalFile());
+    }
+
+    /** Resolve an expected relative path component by component; links never establish ownership. */
+    private static File gameDataChild(File root, String relative) throws IOException {
+        File at = root;
+        for (String component : relative.split("/")) {
+            at = child(at, component);
+            if (at == null || gameDataLink(at)) return null;
+        }
+        return at;
+    }
+
+    private static boolean gameDataFile(File root, String relative) throws IOException {
+        File file = gameDataChild(root, relative);
+        return file != null && file.isFile() && file.canRead() && file.length() > 0;
+    }
+
+    /** One exact edition path, strictly below the verified part, including a picked part named TSData. */
+    static File gameDataDirectory(String edition, File part, String relative) throws IOException {
+        if (part == null || gameDataLink(part) || !part.isDirectory()) return null;
+        if ("castaway".equals(edition) || "petstories".equals(edition) || "lifestories".equals(edition)) {
+            if (!"TSData".equalsIgnoreCase(relative)) return null;
+        } else if ("legacy".equals(edition)) {
+            if (!legacyPack(relative)) return null;
+        } else return null;
+        File folder = gameDataChild(part, relative);
+        if (folder == null || !folder.isDirectory()) return null;
+        File boundary = part.getCanonicalFile(), canonical = folder.getCanonicalFile();
+        if (canonical.equals(boundary) || !canonical.toPath().startsWith(boundary.toPath())) return null;
+        if ("legacy".equals(edition)
+                && (!gameDataFile(folder, "TSData/Res/Config/globalProps.xml")
+                    || !gameDataFile(folder, "TSData/Res/Objects/objects.package"))) return null;
+        return canonical;
+    }
+
+    static List<File> gameDataDirectories(String edition, File part) {
+        List<File> result = new ArrayList<>();
+        String[] paths = "legacy".equals(edition) ? LEGACY_PACKS
+                : ("castaway".equals(edition) || "petstories".equals(edition) || "lifestories".equals(edition)) ? new String[]{"TSData"} : new String[0];
+        for (String path : paths) try {
+            File folder = gameDataDirectory(edition, part, path);
+            if (folder != null) result.add(folder);
+        } catch (IOException | RuntimeException error) { Work.warn("game-data gallery directory: " + path, error); }
+        return result;
+    }
+
+    /** Any regular non-link marker is valid; metadata I/O must never fail an install. */
+    static boolean ensureMarker(File root) {
+        File marker = new File(root, ".nomedia");
+        try {
+            if (gameDataLink(marker)) throw new IOException("Linked gallery marker");
+            if (!marker.exists()) marker.createNewFile();
+            if (gameDataLink(marker) || !marker.isFile()) throw new IOException("Invalid gallery marker");
+            return true;
+        } catch (IOException | RuntimeException error) {
+            Work.warn("game-data gallery marker: " + marker, error);
+            return false;
+        }
+    }
+
+    private static boolean verifiedGamePart(Context context, Spec.Distribution d, Spec.Part p,
+            File part, PortHooks hooks) throws IOException {
+        if (!"game".equals(p.id) || !present(p, part) || gameDataLink(part)
+                || !hooks.missing(context, d.id, p.id, part).isEmpty()
+                || hooks.installationProblem(context, d.id, p.id, part) != null) return false;
+        hooks.verifyInstallation(context, d.id, p.id, part);
+        return true;
+    }
+
+    /** Initial discovery verifies supplied parts; retries keep only their exact owning edition and path. */
+    static List<Launch.GameDataTarget> verifiedGameData(Context context, Spec spec, List<File> candidates) {
+        List<Launch.GameDataTarget> result = new ArrayList<>();
+        HashSet<String> seen = new HashSet<>();
+        PortHooks hooks = PortHooks.of(context);
+        for (File candidate : candidates) for (Spec.Distribution d : spec.distributions) for (Spec.Part p : d.parts) try {
+            if (!verifiedGamePart(context, d, p, candidate, hooks)) continue;
+            File part = candidate.getCanonicalFile();
+            for (File folder : gameDataDirectories(d.id, candidate)) if (seen.add(folder.getPath())) {
+                String relative = part.toPath().relativize(folder.toPath()).toString().replace(File.separatorChar, '/');
+                result.add(new Launch.GameDataTarget(d.id, p.id, part, relative, folder));
+            }
+        } catch (IOException | RuntimeException error) { Work.warn("game-data verification: " + candidate, error); }
+        return result;
+    }
+
+    /** No rediscovery of other parts, packs or backups during a scan/retry batch. */
+    static boolean revalidateGameData(Context context, Spec spec, Launch.GameDataTarget target) {
+        try {
+            Spec.Distribution d = spec.distribution(target.distribution);
+            Spec.Part p = d != null ? d.part(target.partId) : null;
+            if (p == null || !verifiedGamePart(context, d, p, target.part, PortHooks.of(context))) return false;
+            File expected = gameDataDirectory(d.id, target.part, target.relative);
+            return expected != null && expected.equals(target.folder) && ensureMarker(expected);
+        } catch (IOException | RuntimeException error) {
+            Work.warn("game-data gallery target: " + target.folder, error);
+            return false;
+        }
+    }
+
+    static void markInstalledGameData(Context context, File part) {
+        if (context == null) return;
+        try {
+            for (Launch.GameDataTarget target : verifiedGameData(context, Spec.get(context), java.util.Collections.singletonList(part)))
+                ensureMarker(target.folder);
+        } catch (RuntimeException error) { Work.warn("game-data gallery install", error); }
+    }
+
+    /** Current choices only. Saved/default paths are never evidence that a game is still installed. */
+    static List<File> gameDataRoots(Context context, Spec spec) {
+        List<File> candidates = new ArrayList<>();
+        for (Spec.Distribution d : spec.distributions) for (Spec.Part p : d.parts) {
+            if (!"game".equals(p.id) || ambiguous(context, spec, d, p) || !mount(context, d, p).isEmpty()) continue;
+            File candidate = folder(context, spec, d, p);
+            if (!verifiedGameData(context, spec, java.util.Collections.singletonList(candidate)).isEmpty()) candidates.add(candidate);
+        }
+        return candidates;
     }
 
     /* ------------------------------------------------ where parts live now */
@@ -366,14 +510,20 @@ final class Install {
         List<ArchivePart> result = new ArrayList<>();
         for (Spec.Distribution d : distributions)
             for (Spec.Part p : d.parts) {
-                String root = root(names, p);
+                List<String> identityNames = names;
+                if ("petstories".equals(d.id) || "lifestories".equals(d.id)) {
+                    identityNames = new ArrayList<>();
+                    for (int i = 0; i < zip.entries.size(); ++i)
+                        if (zip.entries.get(i).directory() || zip.entries.get(i).size > 0) identityNames.add(names.get(i));
+                }
+                String root = root(identityNames, p);
                 if (root == null) continue;
                 ArchivePart plan = new ArchivePart(d, p, root);
                 for (int i = 0; i < zip.entries.size(); ++i) {
                     Zip.Entry e = zip.entries.get(i);
                     if (e.directory() || !names.get(i).startsWith(root)) continue;
                     String path = strip(relative(e.name), root.split("/", -1).length - 1);
-                    if (path.isEmpty() || !wanted(path, p.needed)) continue;
+                    if (path.isEmpty() || rootMarker(path) || !wanted(path, p.needed)) continue;
                     if (e.encrypted()) throw new Failure(Failure.ENCRYPTED, e.name);
                     if (!Zip.supported(e.method)) throw new Failure(Failure.METHOD, Zip.methodName(e.method));
                     plan.entries.add(e);
@@ -491,7 +641,7 @@ final class Install {
         return target;
     }
 
-    /** Swaps a finished "<target>.part" in: the old target moves aside first and goes last. */
+    /** Shipped Legacy/Castaway publication; Stories call the edition overload below. */
     static void commit(File staged, File target) throws IOException {
         File old = new File(target.getPath() + OLD);
         if (old.exists()) {
@@ -508,8 +658,6 @@ final class Install {
         if (had) delete(old);
     }
 
-    /** What an import interrupted with the process left: the staged copy goes; a target moved aside
-     *  but not replaced comes back. true if anything was found. */
     static boolean recover(File target) {
         boolean found = false;
         File staged = new File(target.getPath() + PART), old = new File(target.getPath() + OLD);
@@ -543,6 +691,74 @@ final class Install {
         return staged;
     }
 
+    static boolean stories(String edition) { return "petstories".equals(edition) || "lifestories".equals(edition); }
+
+    static File storiesScratch(File target, String edition, String suffix) {
+        if (!stories(edition)) return new File(target.getPath() + suffix);
+        return new File(target.getParentFile(), ".sims2-port-" + edition + "-" + target.getName() + suffix);
+    }
+
+    static File staging(File target, String edition) throws IOException {
+        if (!stories(edition)) return staging(target);
+        File staged = storiesScratch(target, edition, PART);
+        if (isLink(staged)) throw new Failure(Failure.UNSAFE, staged.getPath());
+        if (staged.exists()) delete(staged);
+        if (!staged.mkdirs()) throw new Failure(Failure.READ_ONLY, staged.getParent());
+        return staged;
+    }
+
+    static void commit(File staged, File target, String edition) throws IOException {
+        if (!stories(edition)) { commit(staged, target); return; }
+        if (!storiesReplacement(staged, edition)) throw new IOException("Incomplete Stories replacement");
+        File old = storiesScratch(target, edition, OLD);
+        if (isLink(old) || isLink(staged)) throw new Failure(Failure.UNSAFE, old.getPath());
+        if (old.exists()) {
+            if (!target.exists()) {
+                if (!old.renameTo(target)) throw new Failure(Failure.READ_ONLY, old.getPath());
+            } else throw new Failure(Failure.READ_ONLY, old.getPath());
+        }
+        boolean had = target.exists();
+        if (had && !target.renameTo(old)) throw new Failure(Failure.READ_ONLY, target.getPath());
+        if (!staged.renameTo(target)) {
+            if (had) old.renameTo(target);
+            throw new Failure(Failure.READ_ONLY, target.getPath());
+        }
+        if (!storiesReplacement(target, edition)) throw new IOException("Stories publication needs recovery");
+        if (had) delete(old);
+        if (old.exists()) throw new IOException("Stories backup removal needs retry");
+    }
+
+    static boolean storiesReplacement(File target, String edition) {
+        if (!stories(edition) || isLink(target) || !target.isDirectory()) return false;
+        String logo = "petstories".equals(edition) ? "Sims_Pet_Stories_logo_whtie.movie" : "LifeStoriesLogo.movie";
+        for (String path : new String[]{"TSData/Res/Movies/" + logo, "TSData/Res/Config/globalProps.xml", "TSData/Res/Objects/objects.package"}) {
+            File file = child(target, path);
+            for (File at = file; at != null; at = at.getParentFile()) if (isLink(at)) return false;
+            if (file == null || isLink(file) || !file.isFile() || !file.canRead() || file.length() == 0) return false;
+        }
+        return true;
+    }
+
+    static boolean storiesRecoveryPending(File target, String edition) {
+        File staged = storiesScratch(target, edition, PART), old = storiesScratch(target, edition, OLD);
+        return staged.exists() || old.exists() || isLink(staged) || isLink(old);
+    }
+
+    static boolean recover(File target, String edition) {
+        if (!stories(edition)) return recover(target);
+        boolean found = false;
+        File staged = storiesScratch(target, edition, PART), old = storiesScratch(target, edition, OLD);
+        if (isLink(staged) || isLink(old)) return false;
+        if (staged.exists()) { delete(staged); found = true; }
+        if (old.exists()) {
+            if (!target.exists()) old.renameTo(target);
+            else if (storiesReplacement(target, edition)) delete(old);
+            // An empty/partial replacement is ambiguous: retain both and the private pending record.
+            found = true;
+        }
+        return found;
+    }
+
     /** Unpacks parts of one archive, checking every file's CRC-32; the job owns the archive. */
     static final class UnpackJob extends Work.Job {
         final Context context;
@@ -572,7 +788,7 @@ final class Install {
             if (problem != null) throw new IOException(problem);
             long free = Storage.free(target.getParentFile()), required = plan.size + (64L << 20);
             if (free < required) throw new Failure(Failure.FULL, null, required, free);
-            File staged = staging(target);
+            File staged = staging(target, plan.distribution.id);
             try {
                 byte[] buffer = new byte[1 << 20];
                 for (int i = 0; i < plan.entries.size(); ++i) {
@@ -594,7 +810,8 @@ final class Install {
                         }
                         o.getFD().sync();
                     }
-                    if (written != e.size || crc.getValue() != e.crc) throw new Failure(Failure.CORRUPT, path);
+                    if (written != e.size) throw new java.io.EOFException(path);
+                    if (crc.getValue() != e.crc) throw new Failure(Failure.CRC_MISMATCH, path);
                     if (e.time > 0) out.setLastModified(e.time);
                     ++itemsDone;
                 }
@@ -607,9 +824,10 @@ final class Install {
                     if (!absent.isEmpty()) throw new IOException(String.join(", ", absent));
                     PortHooks.of(context).verifyInstallation(context, served.distribution.id, served.part.id, staged);
                 }
-                commit(staged, target);
+                commit(staged, target, plan.distribution.id);
+                markInstalledGameData(context, target);
             } catch (IOException | RuntimeException failure) {
-                delete(staged);
+                if (stories(plan.distribution.id)) recover(target, plan.distribution.id); else delete(staged);
                 throw failure;
             }
         }
@@ -617,11 +835,13 @@ final class Install {
 
     /** Copies parts' folders (what each needs of them) into place. */
     static final class CopyJob extends Work.Job {
+        final Context context;
         final List<File> sources, targets;
         final List<List<Glob>> needed;
 
         CopyJob(Context context, List<File> sources, List<File> targets, List<List<Glob>> needed) {
             super(Texts.t(context, Texts.JOB_COPY), targets.get(0));
+            this.context = context != null ? context.getApplicationContext() : null;
             this.sources = sources;
             this.targets = targets;
             this.needed = needed;
@@ -665,6 +885,7 @@ final class Install {
                 }
                 check();
                 commit(staged, target);
+                markInstalledGameData(context, target);
             } catch (IOException | RuntimeException failure) {
                 delete(staged);
                 throw failure;
@@ -678,6 +899,7 @@ final class Install {
             for (File child : children) {
                 if (isLink(child)) continue;
                 String path = prefix + child.getName();
+                if (rootMarker(path)) continue;
                 if (child.isDirectory()) list(child, path + "/", out, needed);
                 else if (wanted(path, needed)) out.add(path);
             }
@@ -686,10 +908,12 @@ final class Install {
 
     /** Moves parts' folders into place: renames, when source and target share a volume. */
     static final class MoveJob extends Work.Job {
+        final Context context;
         final List<File> sources, targets;
 
         MoveJob(Context context, List<File> sources, List<File> targets) {
             super(Texts.t(context, Texts.JOB_MOVE), targets.get(0));
+            this.context = context != null ? context.getApplicationContext() : null;
             this.sources = sources;
             this.targets = targets;
         }
@@ -704,6 +928,7 @@ final class Install {
                 if (!source.renameTo(staged)) throw new Failure(Failure.READ_ONLY, source.getPath());
                 try {
                     commit(staged, target);
+                    markInstalledGameData(context, target);
                 } catch (IOException failure) {
                     staged.renameTo(source);
                     throw failure;

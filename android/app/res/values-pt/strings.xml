@@ -3,7 +3,7 @@
   <string name="rotate">Rodar</string>
   <string name="place">Colocar</string>
   <string name="cancel">Cancelar</string>
-  <string name="loading">A carregar Os Sims 2…</string>
+  <string name="loading">A carregar %1$s…</string>
   <string name="scale_busy">O jogo está ocupado. A escala não foi alterada; selecione-a novamente.</string>
   <string name="interface_settings">Definições da versão Android</string>
   <string name="close">Fechar</string>
@@ -147,4 +147,9 @@
   <string name="s2pack_invalid">Este ficheiro não é um Sims2Pack válido.</string>
   <string name="s2pack_no_siblings">Não foram encontrados outros ficheiros Sims2Pack.</string>
   <string name="s2pack_no_selected">Nenhum pacote selecionado.</string>
+  <string name="verbose_logging">Registo detalhado do jogo (requer reinício)</string>
+  <string name="single_core">Usar um núcleo de CPU (requer reinício)</string>
+    <string name="camera_sensitivity">Sensibilidade da câmara tátil: %1$d%%</string>
+    <string name="camera_inertia">Inércia da câmara tátil: %1$d%%</string>
+    <string name="camera_inertia_summary">A câmara continua brevemente o movimento após levantar os dedos. Com 0%%, para imediatamente.</string>
 </resources>

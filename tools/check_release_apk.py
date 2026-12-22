@@ -1,4 +1,4 @@
-"""Verify the merged or Legacy-only production APK using the packager's SDK and signing key.
+"""Verify Legacy-only, merged and opt-in Stories production APKs using the packager's SDK and signing key.
 
 Usage: python tools/check_release_apk.py path/to/sims2-both.apk
 No device or installed package is accessed.
@@ -16,6 +16,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 import build_game_apk as build
+import native_graph
 
 
 CS_MARKER = 'TSData/Res/Sound/Island.package'
@@ -97,7 +98,11 @@ def check(apk, legacy_only=False, min_version_code=None, version_name=None):
         names = set(archive.namelist())
         spec = json.loads(archive.read('assets/launcher/port.json'))
         games = {d['id']: d for d in spec['distributions']}
-        assert set(games) == ({'legacy'} if legacy_only else {'legacy', 'castaway'}), games.keys()
+        stories = set(games) - {'legacy', 'castaway'}
+        if legacy_only:
+            assert set(games) == {'legacy'}, games.keys()
+        else:
+            assert {'legacy', 'castaway'}.issubset(games) and stories.issubset({'petstories', 'lifestories'}), games.keys()
         assert games['legacy']['activity'] == 'org.sims2.port.GameActivity'
         if legacy_only:
             assert not any('castaway' in n.lower() for n in names), 'Castaway APK entry'
@@ -123,6 +128,18 @@ def check(apk, legacy_only=False, min_version_code=None, version_name=None):
         for abi, prefix in (('arm64-v8a', 'assets/native/'), ('armeabi-v7a', 'assets/native/armeabi-v7a/')):
             assert any(n.startswith(f'lib/{abi}/') and n.endswith('.so') for n in names), abi
             rows = [line.split() for line in archive.read(prefix + 'index.txt').decode('ascii').splitlines()]
+            expected_engines = {'libsims2.so'} | ({'libsimsps.so'} if 'petstories' in stories else set()) | ({'libsimsls.so'} if 'lifestories' in stories else set())
+            if native_graph.has_manifest(archive, prefix):
+                from verify_stories_edition_apk import validate_chunks
+                with tempfile.TemporaryDirectory(prefix='sims2-release-graph-') as graph_work:
+                    graph = native_graph.check_archive(archive, 'arm32' if abi == 'armeabi-v7a' else 'arm64', prefix, graph_work, validate_chunks)
+                expected_roots = {'legacy': 'libsims2.so'}
+                if not legacy_only: expected_roots['castaway'] = graph['roots'].get('castaway', '')
+                for edition in stories: expected_roots[edition] = 'libsimsps.so' if edition == 'petstories' else 'libsimsls.so'
+                assert graph['roots'] == expected_roots and all(graph['roots'].values()), 'Native graph selected editions/roots'
+                print(f'PASS {abi} complete native graph: {len(graph["modules"])} modules, generation {graph["generation"]}')
+            else:
+                assert len(rows) == len(expected_engines) and {row[0] for row in rows} == expected_engines, (abi, rows)
             engines = [row for row in rows if row and row[0] == 'libsims2.so']
             assert len(engines) == 1 and len(engines[0]) == 5, (abi, engines)
             row, digest, size = engines[0], hashlib.sha256(), 0
@@ -152,6 +169,17 @@ def check(apk, legacy_only=False, min_version_code=None, version_name=None):
                 assert int.from_bytes(first[18:20], 'little') == (40 if abi == 'armeabi-v7a' else 183), (abi, first)
             assert size == int(row[1]) and digest.hexdigest() == row[2], (abi, size, digest.hexdigest(), row)
             print(f'PASS {abi} decoded engine {size} bytes sha256 {digest.hexdigest()}')
+
+    if stories:
+        # Lazy import avoids the verifier's shared manifest/DEX parser import cycle.
+        import verify_stories_edition_apk as verifier
+        with tempfile.TemporaryDirectory(prefix='sims2-release-stories-') as temporary:
+            proof = verifier.check(apk, Path(temporary))
+        assert not proof['internal_development'], 'Production Stories must not use a dev-single-ABI exception'
+        expected = {(edition, abi) for edition in stories for abi in ('arm64', 'arm32')}
+        assert {(row['edition'], row['abi']) for row in proof['receipts']} == expected, 'Both Stories ABI receipts required'
+        assert all(row['bootstrap'] == '1' and row['arm32Ready'] == '1' for row in proof['receipts']), 'Every Stories engine must be ready'
+        print('PASS Stories entries/private owners, both ABI engines/receipts, contracts, helper libraries and exact chunk hashes')
 
     certificate = run(build.TOOLS / 'apksigner.bat', 'verify', '--verbose', '--print-certs', apk)
     assert re.search(r'^Number of signers: 1$', certificate, re.M), certificate
