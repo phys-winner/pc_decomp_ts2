@@ -7,7 +7,6 @@
   <string name="scale_busy">Das Spiel ist beschäftigt. Die Größe wurde nicht geändert; erneut wählen.</string>
   <string name="interface_settings">Port-Einstellungen</string>
   <string name="close">Schließen</string>
-  <string name="field_too_long">Dieses Feld enthält mehr als 128 Zeichen. Mit den ursprünglichen Spielsteuerungen bearbeiten.</string>
   <string name="edit_text">Text im Spiel</string>
   <string name="done">Fertig</string>
   <string name="invalid_text">Text ist zu lang oder enthält ein ungültiges Zeichen</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Kleidung</string>
   <string name="swipe_hair">Frisur</string>
   <string name="swipe_cosmetics">Kosmetik</string>
-  <string name="swipe_face_preset">Gesichtsvorlagen</string>
   <string name="swipe_brows">Augenbrauen</string>
   <string name="swipe_eyes">Augen</string>
   <string name="swipe_nose">Nase</string>
   <string name="swipe_mouth">Mund</string>
   <string name="swipe_chin">Kinn und Kiefer</string>
-  <string name="swipe_face_shape">Gesichtsform</string>
+  <string name="swipe_full_face">Ganzes Gesicht</string>
   <string name="swipe_glasses">Brille</string>
   <string name="swipe_makeup">Make-up</string>
   <string name="swipe_costume">Maskenschminke</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Empfindlichkeit der Touch-Kamera: %1$d%%</string>
     <string name="camera_inertia">Trägheit der Touch-Kamera: %1$d%%</string>
     <string name="camera_inertia_summary">Die Kamera bewegt sich nach dem Loslassen kurz weiter. Bei 0%% stoppt sie sofort.</string>
+    <string name="build_remove">Entfernen</string>
+    <string name="build_whole_room">Ganzer Raum</string>
+    <string name="build_rectangle">Rechteck</string>
+    <string name="build_upper_level">Obere Ebene</string>
+    <string name="build_opposite">Umkehren</string>
+    <string name="settings_edition_limits">Die Einstellungen gelten für alle Ausgaben. In dieser Ausgabe noch nicht verfügbar: Standardlayouts für UI-Mods, FSR 1 für Oberflächentexturen, kubische Audiointerpolation.</string>
 </resources>

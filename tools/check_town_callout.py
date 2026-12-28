@@ -115,14 +115,28 @@ def source(touch_source, current):
     prelude += 'uint64_t void_monotonic_ns(void){return 1000000000ull;}\n'
     prelude = prelude.replace('return a>=0x10000 && (uint64_t)a+n<=0x30000;',
         'return (a>=0x10000 && (uint64_t)a+n<=0x30000) || (a>=0xA0000000 && (uint64_t)a+n<=0xA1210000);')
+    # Product helpers of other modules that the whole sims2_touch.c body now calls: the shared
+    # pie/UI-target/tip/build-mode stand-ins (inert, outside this check's scope) plus the exact
+    # product preview-freeze bodies for the binding-less Legacy path and the real camera
+    # ground-delta body (T.PRELUDE's tanf stand-in flags any unexpected camera call as bad=209).
+    prelude += T.STUBS
+    prelude += ('static uint32_t preview_approved;\n'
+                'void s2_preview_approve(uint32_t object){preview_approved=object;}\n'
+                'int s2_preview_frozen_state(unsigned state,uint32_t object,uint32_t approved){return state==3&&object&&object!=approved;}\n'
+                'int s2_pie_hits(uint32_t pie,double factor,int x,int y){(void)pie;(void)factor;(void)x;(void)y;return 0;}\n')
     state = u[u.index('typedef struct {', u.index('/* ------------------------------------------------------------ messages */')):
               u.index('static void timers_post_due(void);')]
     state += i[i.index('typedef struct { uint32_t msg, wparam, lparam, warp_hwnd; } pending_t;'):i.index('void void_input_screen_size(')]
     # Current queue state slice includes message-depth declarations.
-    actual = ''.join(function(core, sig) for sig in ('void void_regs_save(', 'void void_regs_load('))
+    # sims2_touch.c delegates the ground-delta formula to android/host/camera_motion.c:
+    # compile the production body so the touch code under test calls the real function.
+    camera = (B.ROOT / 'android/host/camera_motion.c').read_text(encoding='utf-8')
+    actual = 'int s2_camera_ground_delta(const float matrix[9], float fov, float distance, float dx, float dy, uint64_t size, float movement[2]);\n'
+    actual += function(camera, 'int s2_camera_ground_delta(')
+    actual += ''.join(function(core, sig) for sig in ('void void_regs_save(', 'void void_regs_load('))
     actual += '\n'.join(line for line in touch.splitlines() if not line.startswith('#include'))
     actual += ''.join(function(u, sig) for sig in ('static queue_t *queue_for(', 'static void queue_post(', 'static void queue_push(',
-        'void void_post_message(', 'static int matches(', 'static int queue_take(', 'static void store_msg(',
+        'void void_post_message(', 'static int matches(', 'static int queue_first(', 'static int queue_take(', 'static void store_msg(',
         'static void message_returned(', 'static uint32_t send_message_owned(', 'static uint32_t send_message(', 'static uint32_t dispatch_message('))
     actual += ''.join(function(i, sig) for sig in ('static void pend(', 'int void_input_touch_barrier(', 'void void_input_pump('))
     utility = T.CHECK[:T.CHECK.index('uint32_t void_call_guest(')]

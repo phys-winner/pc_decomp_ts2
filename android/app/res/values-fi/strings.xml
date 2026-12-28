@@ -7,7 +7,6 @@
   <string name="scale_busy">Peli on varattu. Skaalausta ei muutettu; valitse se uudelleen.</string>
   <string name="interface_settings">Android-version asetukset</string>
   <string name="close">Sulje</string>
-  <string name="field_too_long">Kentässä on yli 128 merkkiä. Muokkaa sitä pelin alkuperäisillä toiminnoilla.</string>
   <string name="edit_text">Pelin teksti</string>
   <string name="done">Valmis</string>
   <string name="invalid_text">Teksti on liian pitkä tai sisältää virheellisen merkin</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Vaatteet</string>
   <string name="swipe_hair">Hiukset</string>
   <string name="swipe_cosmetics">Kosmetiikka</string>
-  <string name="swipe_face_preset">Valmiit kasvot</string>
   <string name="swipe_brows">Kulmakarvat</string>
   <string name="swipe_eyes">Silmät</string>
   <string name="swipe_nose">Nenä</string>
   <string name="swipe_mouth">Suu</string>
   <string name="swipe_chin">Leuka ja leukalinja</string>
-  <string name="swipe_face_shape">Kasvojen muoto</string>
+  <string name="swipe_full_face">Kasvot</string>
   <string name="swipe_glasses">Silmälasit</string>
   <string name="swipe_makeup">Meikki</string>
   <string name="swipe_costume">Naamiaismeikki</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Kosketuskameran herkkyys: %1$d%%</string>
     <string name="camera_inertia">Kosketuskameran hitaus: %1$d%%</string>
     <string name="camera_inertia_summary">Kamera jatkaa liikettä hetken sormien nostamisen jälkeen. Arvolla 0%% se pysähtyy heti.</string>
+    <string name="build_remove">Poista</string>
+    <string name="build_whole_room">Koko huone</string>
+    <string name="build_rectangle">Suorakulmio</string>
+    <string name="build_upper_level">Ylempi kerros</string>
+    <string name="build_opposite">Päinvastoin</string>
+    <string name="settings_edition_limits">Asetukset ovat yhteiset kaikille versioille. Ei vielä saatavilla tässä versiossa: tavalliset asettelut käyttöliittymämodeille, FSR 1 käyttöliittymätekstuureille, kuutiollinen äänen interpolointi.</string>
 </resources>

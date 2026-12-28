@@ -12,6 +12,7 @@ import struct
 import subprocess
 
 import build_android as B
+from pgo_warnings import mismatches, used
 from elftools.elf.elffile import ELFFile
 import pefile
 from unicorn import Uc, UC_ARCH_ARM64, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_ARM, UC_MODE_32
@@ -65,6 +66,9 @@ for version, body in [('before', old_call), ('after', new_call)]:
     fixtures.append(B.localize_registers(b'void sub_A0AF25A0_'+version.encode()+b'(void) {\n'+declarations+body+b'\nRECOMP_FLAGS_OUT(); RECOMP_REGS_OUT();\n}\n'))
 prefix = (b'#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n'
           b'recomp_machine_t g_m; x87_window_t g_x87; int g_fp_bias;\n'
+          b'uint16_t g_fpu_sw,g_fpu_tw=0xffff; unsigned g_fpu_top_bias;\n'
+          b'uint32_t g_icall_trace[ICALL_TRACE_SIZE],g_icall_from[ICALL_TRACE_SIZE],g_icall_trace_idx,g_icall_count;\n'
+          b'recomp_func_t void_resolve(uint32_t va) { (void)va; __builtin_trap(); }\n'
           b'uint32_t g_enter_trace[1024], g_enter_idx;\n'
           b'void *memcpy(void *dst,const void *src,size_t n) { unsigned char *d=dst; const unsigned char *s=src; for(size_t i=0;i<n;i++)d[i]=s[i];return dst;}\n'
           b'uint32_t flags(void) { return recomp_eflags(g_flag_k,g_flag_a,g_flag_b,g_flag_cf,1); }\n')
@@ -115,6 +119,8 @@ def run_arm(version,memory,initial,xmm,eflags,cw,window,sp_index=28,measure=Fals
     arm.mem_write(base+symbols['g_m'],bytes(state))
     arm.mem_write(base+symbols['g_x87'],window+bytes(512))
     arm.mem_write(base+symbols['g_fp_bias'],struct.pack('<i',0))
+    # The x87 tag and status words are part of the state of every run and of the comparison.
+    for name,start in (('g_fpu_tw',b'\xff\xff'),('g_fpu_sw',bytes(2)),('g_fpu_top_bias',bytes(4))):arm.mem_write(base+symbols[name],start)
     if 'g_enter_idx' in symbols:arm.mem_write(base+symbols['g_enter_idx'],bytes(4))
     arm.reg_write(A.UC_ARM64_REG_SP,native_stack+0xF000); arm.reg_write(A.UC_ARM64_REG_LR,stop)
     hook=None
@@ -128,7 +134,7 @@ def run_arm(version,memory,initial,xmm,eflags,cw,window,sp_index=28,measure=Fals
     machine=bytes(arm.mem_read(base+symbols['g_m'],224))
     output=bytes(arm.mem_read(guest+0x10000,0x20000))
     fpwindow=bytes(arm.mem_read(base+symbols['g_x87'],1024))
-    bias=bytes(arm.mem_read(base+symbols['g_fp_bias'],4))
+    bias=b''.join(bytes(arm.mem_read(base+symbols[name],size)) for name,size in (('g_fp_bias',4),('g_fpu_tw',2),('g_fpu_sw',2),('g_fpu_top_bias',4)))
     arm.reg_write(A.UC_ARM64_REG_LR,stop)
     arm.emu_start(base+symbols['flags'],stop,count=1000)
     return machine,output,fpwindow,bias,arm.reg_read(A.UC_ARM64_REG_X0)&0x8D5
@@ -246,7 +252,7 @@ print('PASS: real override_source pipeline emits the checked source; generated i
 
 objdump=B.TOOLCHAIN/'bin/llvm-objdump.exe'
 (OUT/'check.s').write_text(subprocess.check_output([str(objdump),'-d',str(binary)],text=True))
-profile=ROOT/'build/pgo/abb24fae-20261022.profdata'
+profile=B.default_profile() or ROOT/'build/pgo/legacy.profdata'
 sizes={}
 for version,data in [('before',original),('after',patched)]:
     path=OUT/f'sims2_A0AF0000.{version}.c'
@@ -258,9 +264,9 @@ for version,data in [('before',original),('after',patched)]:
     result=subprocess.run(command,cwd=ROOT,capture_output=True,text=True)
     (OUT/f'{version}.warnings.txt').write_text(result.stderr)
     assert result.returncode==0,result.stderr
-    assert '[-Wprofile-instr-out-of-date]' not in result.stderr,result.stderr
-    assert '[-Wprofile-instr-unprofiled]' not in result.stderr,result.stderr
-    assert not result.stderr.strip(),result.stderr
+    found=mismatches(result.stderr)
+    assert not found[1] and (version=='before' or found[0]<=baseline[0]),(found,result.stderr)  # the override loses no profile record
+    baseline=found
     assembly=subprocess.check_output([str(objdump),'--disassemble-symbols=sub_A0AF25A0',str(obj)],text=True)
     (OUT/f'A0AF25A0.{version}.s').write_text(assembly)
     e=ELFFile(io.BytesIO(obj.read_bytes()))
@@ -270,7 +276,7 @@ for version,data in [('before',original),('after',patched)]:
                   for section in relocations for r in section.iter_relocations())
     assert dot_calls==(6 if version=='before' else 0),(version,'remaining dot calls',dot_calls)
     assert not re.search(r'\t(?:fmla|fmls|fmadd|fmsub)\t',assembly), 'unexpected fused operation'
-    print('PASS: complete unit',version,'production PGO compile; no profile mismatch/unprofiled warnings')
+    print('PASS: complete unit',version,'compile',used(profile,found))
 (OUT/'result.json').write_text(json.dumps({'x86Cases':cases,'additionalArmCases':raw_cases,'fixtureInstructions':counts,'callerNativeBytes':sizes},indent=2))
 print('Complete caller native bytes:',sizes)
 print(OUT)

@@ -348,7 +348,7 @@ def build(force=False):
             ui_failed += 1
             continue
         work.append(("frag", r["glsl"], path, owner, "spv_ui"))
-    with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 8) - 2)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, int(os.environ.get("FULL_JOBS", str((os.cpu_count() or 8) - 2))))) as pool:
         futures = [(job, pool.submit(glslc, job[0], job[1], job[2])) for job in work]
         for job, future in futures:
             job[3][job[4]] = future.result()

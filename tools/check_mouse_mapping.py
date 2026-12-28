@@ -19,13 +19,25 @@ from unicorn import arm64_const as A
 def main():
     source = (ROOT / 'android/host/android_main.c').read_text(encoding='utf-8')
     signatures = ('static int view_to_game(',
+                  'static void view_open(',
+                  'JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeTouchPanCas(',
+                  'JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeTouchCamera(',
+                  'static float pan_shift(',
+                  'JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeTouchPan(',
+                  'static void pointer_place(',
+                  'JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeMouseButton(',
                   'JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeTouchHitKind(',
+                  'JNIEXPORT jfloatArray JNICALL Java_org_sims2_port_GameActivity_nativeTouchUiPick(',
                   'JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeTouchGameSize(',
                   'JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeTouchCursor(',
                   'JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeMouseMove(',
                   'JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeMouseWarp(')
     bodies = '\n'.join(function(source, signature) for signature in signatures)
+    bodies = '#include "view_map.h"\n' + function((ROOT / 'android/render/s2r_present.c').read_text(encoding='utf-8'), 'void s2r_fit(') + bodies
     prelude = r'''
+void *memset(void *d,int c,__SIZE_TYPE__ n);void *memcpy(void *d,const void *s,__SIZE_TYPE__ n);
+#define JNI_FALSE 0
+#define JNI_TRUE 1
 #include <stdint.h>
 #include "sims2_settings.h"
 #define JNIEXPORT
@@ -34,8 +46,11 @@ def main():
 typedef int jint,jboolean;
 typedef float jfloat;
 typedef int64_t jlong;
-typedef void JNIEnv;
 typedef void *jclass,*jobject;
+typedef float *jfloatArray;
+typedef const struct jni_table *JNIEnv;
+struct jni_table {jfloatArray (*NewFloatArray)(JNIEnv *,int);void (*SetFloatArrayRegion)(JNIEnv *,jfloatArray,int,int,const jfloat *);};
+#define abs(x) __builtin_abs(x)
 static float fminf(float a,float b){return a<b?a:b;}
 static float fmaxf(float a,float b){return a>b?a:b;}
 static long lroundf(float v){long r;__asm__("fcvtas %x0, %s1":"=r"(r):"w"(v));return r;}
@@ -58,6 +73,28 @@ static void void_input_mouse_warp(int x,int y){++warps;cursor_x=x;cursor_y=y;cla
 void s2_touch_camera_pointer_intent(void){}
 unsigned s2_touch_context(void){return context;}
 int s2_touch_pick(int x,int y){++picks;picked_x=x;picked_y=y;return mock_area;}
+/* The pick knows Back by a side of one or two game pixels (touch_drawer_query); its button is at drawer_x, drawer_y. */
+static int ui_x,ui_y,ui_side,ui_picks,castaway,drawer_x,drawer_y;
+int s2_is_castaway(void){return castaway;}
+unsigned s2_touch_layout_epoch(void){return 1;}
+int s2_touch_ui_pick(int x,int y,int side,uint64_t *point){
+ ++ui_picks;ui_x=x;ui_y=y;ui_side=side;if(side<=0)return 0;
+ if(side<=2){*point=(uint64_t)(uint32_t)drawer_y<<32|(uint32_t)drawer_x;return 1|131072;}
+ return 2;
+}
+/* A pan or a stick, as the engine receives it, and the buttons of the mouse. */
+static float panned[4],turned[2],cas_panned;static int pans,presses,lifts;
+int s2_touch_pan(float x,float y,float xx,float yy){if(!(x>=0 && x<=1 && y>=0 && y<=1 && xx>=0 && xx<=1 && yy>=0 && yy<=1))return 0;
+ ++pans;panned[0]=x;panned[1]=y;panned[2]=xx;panned[3]=yy;return 1;}
+int s2_touch_camera(float x,float y,float turn,float zoom,float pitch){turned[0]=x;turned[1]=y;return turn==.25f && zoom==.5f && pitch==.125f;}
+int s2_touch_ui_command(unsigned kind,uint32_t value){memcpy(&cas_panned,&value,4);return kind==S2_UI_CAS_PAN && cas_panned>=-1 && cas_panned<=1;}
+static void void_input_mouse_button(int b,int down){if(down)++presses;else ++lifts;}
+static int floor_clicks;void s2_touch_floor_click(int b,int down){(void)b;(void)down;++floor_clicks;}
+void *memset(void *d,int c,__SIZE_TYPE__ n){volatile char *p=d;while(n--)*p++=(char)c;return d;}
+void *memcpy(void *d,const void *s,__SIZE_TYPE__ n){volatile char *p=d;const char *q=s;while(n--)*p++=*q++;return d;}
+static float ui_result[3];
+static jfloatArray new_floats(JNIEnv *env,int n){return ui_result;}
+static void set_floats(JNIEnv *env,jfloatArray a,int at,int n,const jfloat *v){for(int i=0;i<n;++i)a[at+i]=v[i];}
 static unsigned query_prectx_logs;
 static void void_log(const char *format,...){(void)format;++query_prectx_logs;}
 '''
@@ -73,7 +110,89 @@ static int roundtrip(int x,int y){
 }
 static float normalized_x(float x){float s=fminf((float)surface_w/screen_w,(float)surface_h/screen_h);return(x*s+(surface_w-screen_w*s)*.5f)/surface_w;}
 static float normalized_y(float y){float s=fminf((float)surface_w/screen_w,(float)surface_h/screen_h);return(y*s+(surface_h-screen_h*s)*.5f)/surface_h;}
+static void ui_pick(float x,float y,float diameter){
+ struct jni_table table;table.NewFloatArray=new_floats;table.SetFloatArrayRegion=set_floats;JNIEnv env=&table;
+ ui_side=ui_x=ui_y=-1;Java_org_sims2_port_GameActivity_nativeTouchUiPick(&env,NULL,x,y,diameter);
+}
+static float distance(float a,float b){return a>b?a-b:b-a;}
+/* TouchLayer.back asks with the point .5,.5 and 1.5 view pixels. In split screen that corner is in a bar. */
+static uint32_t back_cases(void){
+ static const int sizes[][4]={{1300,600,1118,1080},{1300,600,2340,1080},{1300,600,1080,2340},{1300,600,2340,1000},{2340,1080,1118,1080},{2340,1080,1118,516}};
+ for(castaway=0;castaway<2;++castaway)for(unsigned i=0;i<sizeof sizes/sizeof sizes[0];++i){
+  int w=sizes[i][0],h=sizes[i][1];float sw=sizes[i][2],sh=sizes[i][3];setup(w,h,sizes[i][2],sizes[i][3]);
+  drawer_x=w-30;drawer_y=h-20;ui_pick(.5f/sw,.5f/sh,1.5f/sw);
+  CHECK((int)ui_result[0]==(1|131072));CHECK(ui_x>=0 && ui_x<=2 && ui_y>=0 && ui_y<=2);
+  CHECK(distance(ui_result[1],normalized_x(drawer_x))*sw<1 && distance(ui_result[2],normalized_y(drawer_y))*sh<1);
+  int before=ui_picks;                                   /* a finger is no Back, and in a bar it asks nothing */
+  ui_pick(.5f,.5f,48.f/sw);CHECK((int)ui_result[0]==2 && ui_side>2 && ui_picks==before+1);
+  if(normalized_y(0)>.01f || normalized_x(0)>.01f){ui_pick(.5f/sw,.5f/sh,48.f/sw);CHECK(!ui_result[0] && ui_picks==before+1);}
+  context=S2_TOUCH_LOADING;before=ui_picks;if(!castaway){ui_pick(.5f/sw,.5f/sh,1.5f/sw);CHECK((int)ui_result[0]==1 && ui_picks==before);}
+ }
+ castaway=0;setup(1300,600,1118,1080);
+ int before=ui_picks;ui_pick(__builtin_nanf(""),.5f,1.5f/1118);CHECK(!ui_result[0] && ui_picks==before);
+ surface_w=0;ui_pick(.5f,.5f,1.5f/1118);CHECK(!ui_result[0] && ui_picks==before);
+ return 0;
+}
+#define PRESS(down) Java_org_sims2_port_GameActivity_nativeMouseButton(NULL,NULL,0,down)
+#define POINT(x,y) Java_org_sims2_port_GameActivity_nativeMouseMove(NULL,NULL,x,y,0)
+#define PAN(a,b,c,d) Java_org_sims2_port_GameActivity_nativeTouchPan(NULL,NULL,a,b,c,d)
+/* Castaway's floor buttons hear every press that reaches the game, never one beside the picture; the other editions none. */
+static uint32_t floor_cases(void){
+ setup(1300,600,1118,1080);
+ for(castaway=0;castaway<2;++castaway){
+  floor_clicks=0;POINT(.5f,.5f);PRESS(1);PRESS(0);CHECK(floor_clicks==2*castaway);
+  POINT(.5f,.02f);PRESS(1);PRESS(0);CHECK(floor_clicks==2*castaway);
+ }
+ castaway=0;return 0;
+}
+/* Split screen: distances count from the picture, a press beside it does not arrive. */
+static uint32_t bar_cases(void){
+ static const int sizes[][4]={{1300,600,1118,1080},{1300,600,2340,1000},{1300,600,1080,2340},{2340,1080,1118,1080},{800,600,2340,1080}};
+ for(unsigned i=0;i<sizeof sizes/sizeof sizes[0];++i){
+  int w=sizes[i][0],h=sizes[i][1];setup(w,h,sizes[i][2],sizes[i][3]);
+  float bx=normalized_x(0)>.01f?.001f:.5f,by=normalized_y(0)>.01f?.001f:.5f;
+  CHECK(PAN(normalized_x(w*.4f),normalized_y(h*.4f),normalized_x(w*.5f),normalized_y(h*.6f)));
+  CHECK(distance(panned[2]-panned[0],.1f)<.001f && distance(panned[3]-panned[1],.2f)<.001f);
+  /* From the picture into the bar, along the bar and back: every step has its full distance. */
+  float step=.02f,sx=step*surface_w/(w*fminf((float)surface_w/w,(float)surface_h/h)),sy=step*surface_h/(h*fminf((float)surface_w/w,(float)surface_h/h));
+  for(int side=0;side<2;++side){
+   float x=side?1-bx:bx,y=side?1-by:by,d=side?-step:step;int before=pans;
+   CHECK(PAN(x,y,x+d,y+d) && pans==before+1);
+   CHECK(distance(panned[2]-panned[0],side?-sx:sx)<.001f && distance(panned[3]-panned[1],side?-sy:sy)<.001f);
+   CHECK(PAN(x+d,y+d,x,y) && distance(panned[3]-panned[1],side?sy:-sy)<.001f);
+  }
+  CHECK(!PAN(-.1f,.5f,.2f,.5f) && !PAN(.5f,.5f,.5f,1.1f) && !PAN(__builtin_nanf(""),.5f,.5f,.5f));
+  CHECK(Java_org_sims2_port_GameActivity_nativeTouchCamera(NULL,NULL,step,step,.25f,.5f,.125f));
+  CHECK(distance(turned[0],sx)<.0001f && distance(turned[1],sy)<.0001f);
+  CHECK(Java_org_sims2_port_GameActivity_nativeTouchPanCas(NULL,NULL,step) && distance(cas_panned,sy)<.0001f);
+  CHECK(Java_org_sims2_port_GameActivity_nativeTouchPanCas(NULL,NULL,1) && cas_panned==1);
+  /* Every pixel at the border of the picture still takes a press, a bar none. */
+  for(int n=0;n<4;++n){int down=presses;POINT(normalized_x(n&1?w-1:0),normalized_y(n&2?h-1:0));PRESS(1);CHECK(presses==down+1);PRESS(0);}
+  for(int side=0;side<2;++side){
+   float x=side?1-bx:bx,y=side?1-by:by;int down=presses,up=lifts;
+   POINT(x,y);CHECK(cursor_x>=0 && cursor_x<w && cursor_y>=0 && cursor_y<h);PRESS(1);PRESS(0);CHECK(presses==down && lifts==up);
+   Java_org_sims2_port_GameActivity_nativeMouseWarp(NULL,NULL,x,y);PRESS(1);PRESS(0);CHECK(presses==down && lifts==up);
+   POINT(.5f,.5f);PRESS(1);POINT(x,y);PRESS(0);CHECK(presses==down+1 && lifts==up+1);
+   POINT(x,y);PRESS(1);POINT(.5f,.5f);PRESS(0);CHECK(presses==down+1 && lifts==up+1);
+   POINT(x,y);Java_org_sims2_port_GameActivity_nativeMouseMove(NULL,NULL,3,3,1);PRESS(1);PRESS(0);CHECK(presses==down+2 && lifts==up+2);
+  }
+ }
+ /* The picture fills the window: the bits of every distance arrive untouched and the edge takes a press. */
+ static const int full[][4]={{1300,600,2340,1080},{2340,1080,1118,516},{1300,600,1300,602}};
+ for(unsigned i=0;i<3;++i){
+  setup(full[i][0],full[i][1],full[i][2],full[i][3]);
+  for(int n=0;n<1000;++n){float a=n/999.f,b=(n*7%1000)/999.f;
+   CHECK(PAN(a,b,b,a) && panned[0]==a && panned[1]==b && panned[2]==b && panned[3]==a);
+   CHECK(Java_org_sims2_port_GameActivity_nativeTouchCamera(NULL,NULL,a,b,.25f,.5f,.125f) && turned[0]==a && turned[1]==b);
+   CHECK(Java_org_sims2_port_GameActivity_nativeTouchPanCas(NULL,NULL,a) && cas_panned==a);}
+  for(int n=0;n<4;++n){int down=presses;POINT(n&1?1.f:0.f,n&2?1.f:0.f);PRESS(1);PRESS(0);CHECK(presses==down+1);}
+ }
+ return 0;
+}
 uint32_t selftest(void){
+ {uint32_t line=bar_cases();if(line)return line;}
+ {uint32_t line=floor_cases();if(line)return line;}
+ uint32_t failed=back_cases();if(failed)return failed;
  static const int sizes[][4]={{1212,540,2424,1080},{1600,900,2424,1080},{800,600,2424,1080},{2424,1080,2424,1080},{4096,2160,2424,1080},{1080,2424,1080,2424},{1,1,2424,1080}};
  for(unsigned i=0;i<sizeof sizes/sizeof sizes[0];++i){
   int w=sizes[i][0],h=sizes[i][1];setup(w,h,sizes[i][2],sizes[i][3]);++geometries;

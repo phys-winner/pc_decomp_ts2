@@ -7,7 +7,6 @@
   <string name="scale_busy">เกมกำลังทำงาน ขนาดยังไม่เปลี่ยน โปรดเลือกอีกครั้ง</string>
   <string name="interface_settings">การตั้งค่าเวอร์ชัน Android</string>
   <string name="close">ปิด</string>
-  <string name="field_too_long">ช่องนี้ยาวเกิน 128 อักขระ โปรดแก้ไขด้วยการควบคุมเดิมของเกม</string>
   <string name="edit_text">ข้อความในเกม</string>
   <string name="done">เสร็จสิ้น</string>
   <string name="invalid_text">ข้อความยาวเกินไปหรือมีอักขระที่ใช้ไม่ได้</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">เสื้อผ้า</string>
   <string name="swipe_hair">ทรงผม</string>
   <string name="swipe_cosmetics">เครื่องสำอาง</string>
-  <string name="swipe_face_preset">รูปหน้าสำเร็จรูป</string>
   <string name="swipe_brows">คิ้ว</string>
   <string name="swipe_eyes">ดวงตา</string>
   <string name="swipe_nose">จมูก</string>
   <string name="swipe_mouth">ปาก</string>
   <string name="swipe_chin">คางและกราม</string>
-  <string name="swipe_face_shape">รูปหน้า</string>
+  <string name="swipe_full_face">ใบหน้าเต็ม</string>
   <string name="swipe_glasses">แว่นตา</string>
   <string name="swipe_makeup">การแต่งหน้า</string>
   <string name="swipe_costume">แต่งหน้าแฟนซี</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">ความไวกล้องสัมผัส: %1$d%%</string>
     <string name="camera_inertia">ความเฉื่อยกล้องสัมผัส: %1$d%%</string>
     <string name="camera_inertia_summary">กล้องจะเคลื่อนต่อสั้น ๆ หลังยกนิ้ว ตั้งเป็น 0%% เพื่อหยุดทันที</string>
+    <string name="build_remove">ลบ</string>
+    <string name="build_whole_room">ทั้งห้อง</string>
+    <string name="build_rectangle">สี่เหลี่ยมผืนผ้า</string>
+    <string name="build_upper_level">ชั้นบน</string>
+    <string name="build_opposite">กลับทิศ</string>
+    <string name="settings_edition_limits">การตั้งค่าใช้ร่วมกันทุกรุ่น รุ่นนี้ยังไม่รองรับ: เค้าโครงปกติสำหรับม็อดส่วนติดต่อ, FSR 1 สำหรับพื้นผิวส่วนติดต่อ, การประมาณค่าเสียงแบบลูกบาศก์</string>
 </resources>

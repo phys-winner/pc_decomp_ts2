@@ -15,7 +15,8 @@ prepare writes into --out:
                               (with a minSdkVersion below 30 also the storage permissions of Android 8-10
                               and requestLegacyExternalStorage for Android 10)
   assets/launcher/port.json   the specification the launcher reads at run time
-  assets/launcher/build.json  versionName, versionCode, commit and build time
+  assets/launcher/build.json  versionName, versionCode, commit and build time (in a captured
+                              snapshot the commit comes from its build/capture-commit.json)
 and prints a JSON summary. A build script imports prepare() instead. Standard library only.
 
 probe compiles native/vulkan_probe.c into libportprobe.so with the Android NDK for the game's
@@ -440,9 +441,24 @@ def expand_manifest(text, spec, package):
 def git_commit(folder):
     try:
         result = subprocess.run(["git", "-C", str(folder), "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True, timeout=20)
-        return result.stdout.strip() if result.returncode == 0 else ""
+        if result.returncode == 0:
+            return result.stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        return ""
+        pass
+    # A release is built in a captured snapshot without .git: the capture stage
+    # (build/gen114/integ/snapshot_build.py) recorded the commit of the tree it
+    # copied, marked "-dirty" for tracked changes like the pub/ artifact names.
+    override = os.environ.get("PORT_BUILD_COMMIT")
+    if override:
+        return override.strip()
+    for parent in [Path(folder), *Path(folder).parents]:
+        capture = parent / "build" / "capture-commit.json"
+        if capture.is_file():
+            try:
+                return json.loads(capture.read_text(encoding="utf-8")).get("commit", "")
+            except (OSError, ValueError):
+                return ""
+    return ""
 
 
 def write_assets(spec, manifest_text, out, game_root):

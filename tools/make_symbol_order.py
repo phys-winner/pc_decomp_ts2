@@ -18,11 +18,13 @@ import argparse
 import collections
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFDATA = Path(r"C:\Users\Xilonen\AppData\Local\Android\Sdk\ndk\27.2.12479018\toolchains\llvm\prebuilt"
-                r"\windows-x86_64\bin\llvm-profdata.exe")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from build_android import TOOLCHAIN, default_profile  # noqa: E402
+PROFDATA = TOOLCHAIN / "bin/llvm-profdata.exe"
 
 
 def sampled():
@@ -60,7 +62,7 @@ def profiled(profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", default=str(ROOT / "build/pgo/order.txt"))
-    parser.add_argument("--profile", default=str(ROOT / "build/pgo/abb24fae-20261022.profdata"))
+    parser.add_argument("--profile", default=str(default_profile() or ROOT / "build/pgo/legacy.profdata"))
     args = parser.parse_args()
     order, seen = [], set()
     for name in sampled() + profiled(args.profile):

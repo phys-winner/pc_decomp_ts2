@@ -51,7 +51,15 @@ static void ui_setup(void){
  rect(0x1A000,5,2,30,10);children(0x1A000,0x1C300,0);
  MEM32(win_manager+0x38)=0x12000;MEM32(win_manager+0x34)=0;
 }
-static void paint(void){g_ecx=0x13000;sub_A05E01E5();}
+static void paint_at(uint32_t window){
+ /* The paint is entered through the dispatch in production: a return address
+  * sits on the guest stack and the lifted body's tail (jmp to the mov al,1;
+  * ret helper) pops it. Enter it the same way here. */
+ PUSH32(g_esp,RECOMP_RETADDR);
+ g_ecx=window;
+ sub_A05E01E5();
+}
+static void paint(void){paint_at(0x13000);}
 static int pan(float dy){uint32_t v;memcpy(&v,&dy,4);return s2_touch_ui_command(S2_UI_CAS_PAN,v);}
 static uint32_t pick_at(int x,int y){uint32_t p[2]={(uint32_t)x,(uint32_t)y};return void_call_guest_this(0xA09315A7,0x12000,2,p);}
 uint32_t selftest(void){
@@ -61,7 +69,7 @@ uint32_t selftest(void){
  REQUIRE(pan(.25f));drive();void_regs_save(&bank_after);REQUIRE(!memcmp(&bank_before,&bank_after,sizeof bank_before));
  REQUIRE((int)MEM32(0x130CC)==-150 && (int)MEM32(0x1A028)==252);
  REQUIRE(pick_at(20,255)==0x1A000 && !bad && !trap_calls);++ui_cases;
- void_regs b={0};g_ecx=0x13000;sub_A05E01E5();void_regs_save(&b);
+ void_regs b={0};paint();void_regs_save(&b);
  REQUIRE(!memcmp(&paint_bank,&b,sizeof b) && (int)MEM32(0x130CC)==-150 && !bad && !trap_calls);++ui_cases;
  for(unsigned i=0;i<100;++i){REQUIRE(pan(.0001f));drive();}
  REQUIRE(cas_pan_y>-147 && cas_pan_y<-145 && (int)MEM32(0x130CC)==-146);++ui_cases;

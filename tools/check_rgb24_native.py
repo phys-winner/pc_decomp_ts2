@@ -68,6 +68,10 @@ int g_fp_bias;
 void (*recomp_yield_hook)(void);
 uint32_t fallback_calls, helper_calls;
 uint32_t g_enter_trace[RECOMP_ENTER_SIZE], g_enter_idx;
+uint16_t g_fpu_sw, g_fpu_tw;
+unsigned g_fpu_top_bias;
+uint32_t g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE], g_icall_trace_idx;
+recomp_func_t void_resolve(uint32_t va) { __builtin_trap(); }
 double nearbyint(double v) { double r; __asm__("frintn %d0, %d1":"=w"(r):"w"(v)); return r; }
 double floor(double v) { double r; __asm__("frintm %d0, %d1":"=w"(r):"w"(v)); return r; }
 double ceil(double v) { double r; __asm__("frintp %d0, %d1":"=w"(r):"w"(v)); return r; }
@@ -78,7 +82,17 @@ void *memset(void *d, int c, size_t n) { unsigned char *p=d; for(size_t i=0;i<n;
 void sub_A00377E3(void) { ++helper_calls; g_esp+=8; }
 void sub_A0038D18(void) { ++helper_calls; g_esp+=8; }
 void reference_A00390A6(void);
-void sub_A00390A6_lifted(void) { ++fallback_calls; reference_A00390A6(); }
+/* The runtime dispatcher pushes RECOMP_RETADDR before lifted code runs; the
+ * body's final ret pops it and dispatches anything else. These harnesses
+ * call the body directly, so install the dummy on the guest stack here. */
+static void run_lifted(void (*body)(void)) {
+    uint32_t sp = g_esp;
+    uint32_t saved = MEM32(sp);
+    MEM32(sp) = RECOMP_RETADDR;
+    body();
+    MEM32(sp) = saved;
+}
+void sub_A00390A6_lifted(void) { ++fallback_calls; run_lifted(reference_A00390A6); }
 ''' + f'#include "{(ROOT / "android/host/sims2_rgb24.c").as_posix()}"\n' + r'''
 uint32_t check(uint32_t mode) {
     if (mode == 1) return rgb24_row(CHECK_CS);
@@ -95,10 +109,6 @@ if CS:
     command[1:1] = ['-DVOID_HAS_CASTAWAY', '-mno-outline-atomics']
     harness = source.read_text()
     harness = harness.replace('recomp_machine_t g_m;', 'void void_log(const char *fmt, ...) {}\nrecomp_machine_t g_m;')
-    harness += """
-uint32_t g_icall_trace_idx, g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
-recomp_func_t void_resolve(uint32_t va) { __builtin_trap(); }
-"""
     for legacy, cs_entry in (('A00390A6','00D89535'), ('A0039752','00D89BE1'), ('A003AA9F','00D8AF2E')):
         harness = harness.replace('sub_' + legacy, 'sub_' + cs_entry)
     source.write_text(harness)
@@ -286,6 +296,9 @@ def compare(values, *, x=0, y=0, cw=0x37F, table=TABLE, fpcr=0, expected_fast=Tr
         struct.pack_into('<d', fp_window, slot * 8, 1.0)
     arm.mem_write(base + symbols['g_x87'], bytes(fp_window))
     arm.mem_write(base + symbols['g_fp_bias'], raw(live))
+    arm.mem_write(base + symbols['g_fpu_sw'], struct.pack('<H', 0))
+    arm.mem_write(base + symbols['g_fpu_tw'], struct.pack('<H', 0xFFFF & ~((1 << (2 * live)) - 1)))
+    arm.mem_write(base + symbols['g_fpu_top_bias'], struct.pack('<I', live))
     arm.mem_write(base + symbols['fallback_calls'], raw(0))
     arm.mem_write(base + symbols['helper_calls'], raw(0))
     arm.mem_write(base + symbols['g_enter_idx'], raw(0))
@@ -341,7 +354,6 @@ def compare(values, *, x=0, y=0, cw=0x37F, table=TABLE, fpcr=0, expected_fast=Tr
     assert struct.unpack_from('<H', state, 72)[0] == x86.reg_read(X.UC_X86_REG_FPCW) == cw, (label, 'CW')
     assert x86.reg_read(X.UC_X86_REG_FPSW) & 0x3800 == 0, (label, 'x87 TOP')
     assert state[96:224] == xmm, (label, 'XMM')
-    assert struct.unpack_from('<i', state, 64)[0] == 2, (label, 'fpu_cmp')
     assert struct.unpack_from('<Q', state, 80)[0] == base + symbols['g_x87'] + 28 * 8, (label, 'x87 pointer')
     window = bytes(arm.mem_read(base + symbols['g_x87'], 1024))
     # TOP starts at 0, so the first three pushes land in FP7, FP6, FP5,
@@ -353,10 +365,43 @@ def compare(values, *, x=0, y=0, cw=0x37F, table=TABLE, fpcr=0, expected_fast=Tr
         got = struct.unpack_from('<Q', window, slot * 8)[0]
         expect, mant, exp = fp_reg(x86, reg)
         assert got == expect, (label, 'x87', 'FP%d' % reg, hex(got), hex(expect), hex(int(mant) & (1 << 64) - 1), hex(int(exp)))
+    # The lifted body's fp_pop keeps the popped value in the physical register
+    # file (the g_st[8] copy): the slot that becomes ST(7) of the reduced stack
+    # holds it, exactly where the original keeps it (slot 28+i is ST(i), the
+    # original FP(i) at the final TOP of 0). The native fast path predates that
+    # copy, so it leaves the seeded scratch in those slots. Wherever the body
+    # wrote, the value must be the original's register value; where it did not,
+    # the seeded scratch stands (the empty-tagged registers are invisible).
+    lifted_ran = bool(struct.unpack('<I', arm.mem_read(base + symbols['fallback_calls'], 4))[0])
     low = 28 - depth
     assert window[:low * 8] == fp_window[:low * 8], (label, 'x87 below the popped slots')
-    assert window[28 * 8:512 + low * 8] == fp_window[28 * 8:512 + low * 8], (label, 'live x87 window')
-    assert window[512 + 28 * 8:] == fp_window[512 + 28 * 8:], (label, 'live x87 shadows')
+    if lifted_ran:
+        for i in range(8):
+            got = struct.unpack_from('<Q', window, (28 + i) * 8)[0]
+            if got != struct.unpack_from('<Q', fp_window, (28 + i) * 8)[0]:
+                expect, _, _ = fp_reg(x86, i)
+                assert got == expect, (label, 'x87 ST(i)', i, hex(got), hex(expect))
+            retained_shadow = struct.unpack_from('<q', window, 512 + (28 + i) * 8)[0]
+            if retained_shadow != struct.unpack_from('<q', fp_window, 512 + (28 + i) * 8)[0]:
+                assert retained_shadow == 0 or struct.unpack_from('<d', window, (28 + i) * 8)[0] == float(retained_shadow), \
+                    (label, 'x87 ST(i) shadow', i, retained_shadow)
+        for i in range(36):
+            at = 512 + (36 + i) * 8
+            assert window[at:at + 8] == fp_window[at:at + 8], (label, 'x87 dead shadows', 36 + i)
+    else:
+        assert window[28 * 8:512 + low * 8] == fp_window[28 * 8:512 + low * 8], (label, 'live x87 window')
+        assert window[512 + 28 * 8:] == fp_window[512 + 28 * 8:], (label, 'live x87 shadows')
+    fpu_cmp = struct.unpack_from('<i', state, 64)[0]
+    if lifted_ran:
+        # The lift32 fist materializes the status word: it is left pending as
+        # a raw status (0x10000 | condition codes), with the same condition
+        # codes g_fpu_sw carries. The original's fistp leaves the equivalent
+        # status in its FPU status word; the masked exception bits stay there.
+        lazy_sw = struct.unpack('<H', arm.mem_read(base + symbols['g_fpu_sw'], 2))[0]
+        assert fpu_cmp == 2 or fpu_cmp == 0x10000 | (lazy_sw & 0x4700), \
+            (label, 'fpu_cmp', hex(fpu_cmp & 0xFFFFFFFF), hex(lazy_sw))
+    else:
+        assert fpu_cmp == 2, (label, 'fpu_cmp')
     if not loose_x87:
         if n:
             assert struct.unpack_from('<q', window, 512 + 26 * 8)[0] == 0, (label, 'shadow -2')

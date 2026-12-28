@@ -5,6 +5,7 @@ import io
 import lzma
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,39 @@ from build_android import CLANG, ROOT
 
 def check_package(base):
     def make_engine(payload, elf_class=2, machine=183):
-        return b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little') + payload
+        """A minimal but parseable ET_DYN engine. native_graph.elf_info reads the
+        .dynamic section, program headers and section list, so the fixture must
+        be a real ELF layout, not just an identification block."""
+        if elf_class == 2:
+            ehsize, phentsize, phsize, shentsize = 64, 56, 56, 64
+            dyn = struct.pack('<QQ', 0, 0)                    # DT_NULL
+            shdr = lambda name, typ, flags, off, size, link: struct.pack(
+                '<IIQQQQIIQQ', name, typ, flags, 0, off, size, link, 0, 8, 16)
+        else:
+            ehsize, phentsize, phsize, shentsize = 52, 32, 32, 40
+            dyn = struct.pack('<II', 0, 0)                    # DT_NULL
+            shdr = lambda name, typ, flags, off, size, link: struct.pack(
+                '<IIIIIIIIII', name, typ, flags, 0, off, size, link, 0, 8, 8)
+        shstrtab = b'\0.dynamic\0.rodata\0.shstrtab\0'
+        shoff = ehsize + phsize + len(dyn)
+        rodata_off = shoff + 4 * shentsize
+        shstr_off = rodata_off + len(payload)
+        total = shstr_off + len(shstrtab)
+        if elf_class == 2:
+            phdr = struct.pack('<IIQQQQQQ', 1, 5, 0, 0, 0, total, total, 0x1000)
+            ehdr = (b'\x7fELF' + bytes([2, 1, 1, 0]) + bytes(8)
+                    + struct.pack('<HHIQQQIHHHHHH', 3, machine, 1, 0, ehsize, shoff, 0,
+                                  ehsize, phentsize, 1, shentsize, 4, 3))
+        else:
+            phdr = struct.pack('<IIIIIIII', 1, 0, 0, 0, total, total, 5, 0x1000)
+            ehdr = (b'\x7fELF' + bytes([1, 1, 1, 0]) + bytes(8)
+                    + struct.pack('<HHIIIIIHHHHHH', 3, machine, 1, 0, ehsize, shoff, 0,
+                                  ehsize, phentsize, 1, shentsize, 4, 3))
+        sections = (shdr(0, 0, 0, 0, 0, 0)
+                    + shdr(1, 6, 3, ehsize + phsize, len(dyn), 3)   # .dynamic -> .shstrtab
+                    + shdr(10, 1, 2, rodata_off, len(payload), 0)
+                    + shdr(19, 3, 0, shstr_off, len(shstrtab), 0))
+        return ehdr + phdr + dyn + sections + payload + shstrtab
 
     default = base / 'build/arm64/libsims2.so'
     default.parent.mkdir(parents=True)

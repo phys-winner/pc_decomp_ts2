@@ -13,6 +13,7 @@ from elftools.elf.elffile import ELFFile
 
 import build_android as B
 
+TEST = B.ROOT / 'tools/test_game_resolution.c'
 OUT = B.ROOT / 'build/test/ui-scale'
 
 
@@ -42,10 +43,12 @@ def main():
     before = OUT / 'check-game-resolution.before-4k'
     if binary.exists() and not before.exists():
         shutil.copyfile(binary, before)
-    command = [str(B.CLANG), *B.HOST_FLAGS, '-Wl,--gc-sections',
+    command = [str(B.CLANG), *B.HOST_FLAGS, '-I' + str(B.ROOT), '-Wl,--gc-sections',
                '-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384',
-               str(B.ROOT / 'tools/test_game_resolution.c'), '-o', str(binary)]
-    sources = [B.ROOT / name for name in ('tools/test_game_resolution.c', 'android/host/sims2_settings.c', 'android/host/sims2_settings.h')]
+               str(TEST), '-o', str(binary)]
+    sources = [TEST] + [B.ROOT / name for name in ('android/host/sims2_settings.c', 'android/host/sims2_settings.h',
+                                                   'android/host/settings_xml.c', 'android/host/settings_xml.h',
+                                                   'android/host/settings_policy.c', 'android/host/settings_policy.h')]
     hashes = {str(p.relative_to(B.ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
     build = subprocess.run(command, cwd=B.ROOT, capture_output=True, text=True)
     (OUT / 'build-game-resolution.log').write_text(build.stdout + build.stderr, encoding='utf-8')

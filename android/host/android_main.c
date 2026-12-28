@@ -5,6 +5,9 @@
 #define _GNU_SOURCE
 #include "host.h"
 #include "stories_fill.h"
+#include "stories_text.h"
+#include "stories_tools.h"
+#include "ui_tips.h"
 #include "sims2_pie_timing.h"
 #include "hud.h"
 #include "input.h"
@@ -310,6 +313,7 @@ JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeSurface(JNIEnv *en
 }
 
 #include "lifecycle_policy.h"
+#include "view_map.h"
 static void request_pause_flush(void) { s2_lifecycle_pause_flush(); }
 
 /* onPause/onResume: the game itself waits in its present while it has no
@@ -359,7 +363,7 @@ JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeKey(JNIEnv *env, j
             void_log("[touch] floor key %02X", (unsigned)vk);
         }
     }
-    if (vk > 0 && vk < 256) void_input_key((uint32_t)vk, down);
+    if ((vk > 0 && vk < 256) || vk == VOID_KEY_CANCEL_TOOL) void_input_key((uint32_t)vk, down);
 }
 
 JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeText(JNIEnv *env, jclass cls, jstring text)
@@ -378,6 +382,8 @@ JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeText(JNIEnv *e
 JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeMouseButton(JNIEnv *env, jobject self, jint button, jboolean down)
 {
     (void)env; (void)self;
+    if (!pointer_button(button, down)) return;
+    if (s2_is_castaway()) s2_touch_floor_click(button, down);
     if (down && button >= 0 && button <= 7) s2_touch_camera_pointer_intent();
     void_input_mouse_button(button, down);
 }
@@ -436,10 +442,25 @@ JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeTouchSetUiScal
     return s2_touch_ui_command(S2_UI_SCALE, (uint32_t)scale) ? JNI_TRUE : JNI_FALSE;
 }
 
+/* The picture in the window of this moment (view_map.h). */
+static void view_open(struct view_map *v)
+{
+    int w, h;
+    void_input_screen_size(&w, &h);
+    pthread_mutex_lock(&window_lock);
+    int width = window ? ANativeWindow_getWidth(window) : w;
+    int height = window ? ANativeWindow_getHeight(window) : h;
+    pthread_mutex_unlock(&window_lock);
+    view_fit(v, w, h, width, height);
+}
+
 JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeTouchPanCas(JNIEnv *env, jclass cls, jfloat dy)
 {
     (void)env; (void)cls;
     uint32_t value;
+    struct view_map view;
+    view_open(&view);
+    if (view.bars && isfinite(dy)) dy = fmaxf(-1, fminf(1, dy * view.height / view.h));
     memcpy(&value, &dy, 4);
     return s2_touch_ui_command(S2_UI_CAS_PAN, value) ? JNI_TRUE : JNI_FALSE;
 }
@@ -447,12 +468,33 @@ JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeTouchPanCas(JN
 JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeTouchCamera(JNIEnv *env, jclass cls, jfloat dx, jfloat dy, jfloat radians, jfloat zoom, jfloat pitch)
 {
     (void)env; (void)cls;
+    struct view_map view;
+    view_open(&view);
+    if (view.bars) { dx = dx * view.width / view.w; dy = dy * view.height / view.h; }
     return s2_touch_camera(dx, dy, radians, zoom, pitch) ? JNI_TRUE : JNI_FALSE;
+}
+
+/* Moves both ends of a distance into 0..1. */
+static float pan_shift(float a, float b)
+{
+    float low = fminf(a, b), high = fmaxf(a, b);
+    return low < 0 ? -low : high > 1 ? 1 - high : 0;
 }
 
 JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeTouchPan(JNIEnv *env, jclass cls, jfloat from_x, jfloat from_y, jfloat to_x, jfloat to_y)
 {
     (void)env; (void)cls;
+    struct view_map view;
+    view_open(&view);
+    if (view.bars) {
+        if (!(from_x >= 0 && from_x <= 1 && from_y >= 0 && from_y <= 1 && to_x >= 0 && to_x <= 1 && to_y >= 0 && to_y <= 1))
+            return JNI_FALSE;
+        view_in(&view, &from_x, &from_y);
+        view_in(&view, &to_x, &to_y);
+        /* The finger may go on beside the picture: the same distance, moved to the edge. */
+        float sx = pan_shift(from_x, to_x), sy = pan_shift(from_y, to_y);
+        from_x += sx; to_x += sx; from_y += sy; to_y += sy;
+    }
     return s2_touch_pan(from_x, from_y, to_x, to_y) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -652,17 +694,23 @@ JNIEXPORT jfloatArray JNICALL Java_org_sims2_port_GameActivity_nativeTouchUiPick
     int cs = s2_is_castaway();
     unsigned epoch = s2_touch_layout_epoch();
     if (cs) kind = 0;
+    int w, h;
+    void_input_screen_size(&w, &h);
+    pthread_mutex_lock(&window_lock);
+    float sw = window ? (float)ANativeWindow_getWidth(window) : (float)w;
+    float sh = window ? (float)ANativeWindow_getHeight(window) : (float)h;
+    pthread_mutex_unlock(&window_lock);
+    /* Back asks with one pixel in the corner of the view (TouchLayer.back). In split screen the corner can lie in a
+     * bar, and one pixel can be several of the game: the question stays, at the nearest corner of the picture. */
+    int back = isfinite(diameter) && diameter > 0 && diameter * sw < 2;
     /* Both editions keep the same target diameter and game/view projection. */
-    if (!kind && isfinite(diameter) && diameter > 0 && diameter <= .25f && view_to_game(x, y, &gx, &gy)) {
+    if (!kind && isfinite(diameter) && diameter > 0 && diameter <= .25f &&
+        (view_to_game(x, y, &gx, &gy) || (back && gx >= 0 && gy >= 0))) {
         view_to_game(x < .5f ? x + diameter : x - diameter, y, &edge_x, &edge_y);
         uint64_t point = (uint64_t)(uint32_t)gy << 32 | (uint32_t)gx;
-        kind = s2_touch_ui_pick(gx, gy, abs(edge_x - gx), &point);
-        int w, h;
-        void_input_screen_size(&w, &h);
-        pthread_mutex_lock(&window_lock);
-        float sw = window ? (float)ANativeWindow_getWidth(window) : (float)w;
-        float sh = window ? (float)ANativeWindow_getHeight(window) : (float)h;
-        pthread_mutex_unlock(&window_lock);
+        int side = abs(edge_x - gx);
+        if (back && (side < 1 || side > 2)) side = 1;      /* what touch_drawer_query knows as Back */
+        kind = s2_touch_ui_pick(gx, gy, side, &point);
         if (w > 0 && h > 0 && sw > 0 && sh > 0) {
             float scale = fminf(sw / w, sh / h);
             values[1] = ((uint32_t)point * scale + (sw - w * scale) * .5f) / sw;
@@ -733,7 +781,7 @@ JNIEXPORT jbyteArray JNICALL Java_org_sims2_port_GameActivity_nativeTouchReadTex
 {
     (void)cls;
     int gx, gy;
-    uint8_t value[513];
+    uint8_t value[S2_TEXT_BYTES + 1];
     unsigned length;
     if (!view_to_game(x, y, &gx, &gy) || !s2_touch_text_read(gx, gy, value, &length)) return NULL;
     jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
@@ -743,13 +791,19 @@ JNIEXPORT jbyteArray JNICALL Java_org_sims2_port_GameActivity_nativeTouchReadTex
     return result;
 }
 
+JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeTextLimit(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    return (jint)s2_touch_text_limit();
+}
+
 JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeTouchReplaceText(JNIEnv *env, jclass cls, jbyteArray value)
 {
     (void)cls;
     if (!value) return S2_SLIDER_REJECTED;
     jsize length = (*env)->GetArrayLength(env, value);
-    if (length > 512) return S2_SLIDER_REJECTED;
-    uint8_t bytes[513];
+    if (length > S2_TEXT_BYTES) return S2_SLIDER_REJECTED;
+    uint8_t bytes[S2_TEXT_BYTES + 1];
     if (length) (*env)->GetByteArrayRegion(env, value, 0, length, (jbyte *)bytes);
     if ((*env)->ExceptionCheck(env)) return S2_SLIDER_REJECTED;
     return (jlong)s2_touch_text_replace(bytes, (unsigned)length);
@@ -830,6 +884,21 @@ JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeTouchFillKind(JNIE
     return s2_touch_fill_kind();
 }
 
+JNIEXPORT jint JNICALL Java_org_sims2_port_GameActivity_nativeBuildToolMode(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    return (jint)s2_build_mode_shown();
+}
+
+JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeTouchTooltip(JNIEnv *env, jclass cls, jfloat x, jfloat y, jboolean hold)
+{
+    (void)env; (void)cls;
+    int gx, gy;
+    if (!view_to_game(x, y, &gx, &gy) || !s2_ui_tip_request(gx, gy, hold)) return 0;
+    void_wait_broadcast();
+    return 1;
+}
+
 JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeTouchFillRoom(JNIEnv *env, jclass cls,
     jfloat x, jfloat y, jlong tool, jint context, jlong size, jlong epoch)
 {
@@ -877,6 +946,13 @@ JNIEXPORT jlong JNICALL Java_org_sims2_port_GameActivity_nativeTouchCursor(JNIEn
     return (jlong)(((uint64_t)ny << 32) | nx);
 }
 
+static void pointer_place(float x, float y)
+{
+    struct view_map view;
+    view_open(&view);
+    pointer_in_bar = !view_in(&view, &x, &y);
+}
+
 /* Relative motion in game pixels, or an absolute position in [0,1]. */
 JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeMouseMove(JNIEnv *env, jobject self, jfloat x, jfloat y, jboolean relative)
 {
@@ -885,6 +961,7 @@ JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeMouseMove(JNIEnv *
     if (relative) {
         if (x < -2147483648.0f || x >= 2147483648.0f || y < -2147483648.0f || y >= 2147483648.0f) return;
         int dx = (int)x, dy = (int)y;
+        pointer_in_bar = 0;
         if (dx || dy) s2_touch_camera_pointer_intent();
         void_input_mouse_move(dx, dy);
     } else {
@@ -892,6 +969,7 @@ JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeMouseMove(JNIEnv *
         uint32_t cx, cy;
         view_to_game(x, y, &nx, &ny);
         if (nx < 0 || ny < 0) return;
+        pointer_place(x, y);
         s2_touch_camera_pointer_intent();
         void_input_cursor(&cx, &cy);
         void_input_mouse_move(nx - (int)cx, ny - (int)cy);
@@ -928,6 +1006,7 @@ JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_nativeMouseWarp(JNIEnv *
     int nx, ny;
     view_to_game(x, y, &nx, &ny);
     if (nx < 0 || ny < 0) return;
+    pointer_place(x, y);
     s2_touch_camera_pointer_intent();
     void_input_mouse_warp(nx, ny);
 }

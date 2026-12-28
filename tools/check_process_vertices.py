@@ -9,7 +9,7 @@ are replaced with known inputs and poses. A GPU replay should start from each
 destination.before.bin, then save the whole destination as CASE.bin in the
 actual directory. Comparison checks raw POSITION/NORMAL/UV and untouched bytes.
 Build/device commands, including chmod after every executable push, are in
-tools/build_process_probe.py. Use serial abb24fae and /data/local/tmp/sims2.
+tools/build_process_probe.py. The device directory is /data/local/tmp/sims2.
 """
 import argparse
 import hashlib
@@ -19,7 +19,9 @@ from pathlib import Path
 import struct
 
 ROOT = Path(__file__).resolve().parents[1]
-CAPTURE = ROOT / 'build/test/processvertices/captured-abb24fae/call_1.bin'
+# Local capture folders may carry a suffix that names the measured phone.
+CAPTURE = next(iter(sorted((ROOT / 'build/test/processvertices').glob('captured*/call_1.bin'))),
+               ROOT / 'build/test/processvertices/captured/call_1.bin')
 OUT = ROOT / 'build/test/processvertices/regression'
 F32_REGISTERS = 8192
 ELEMENT = struct.Struct('<HHBBBB')

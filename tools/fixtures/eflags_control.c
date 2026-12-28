@@ -19,6 +19,8 @@ static uint8_t memory[4096] __attribute__((aligned(16)));
 VOID_HIDDEN recomp_machine_t g_m;
 VOID_HIDDEN x87_window_t g_x87;
 VOID_HIDDEN int g_fp_bias;
+VOID_HIDDEN uint16_t g_fpu_sw, g_fpu_tw = 0xFFFF;
+VOID_HIDDEN unsigned g_fpu_top_bias;
 VOID_HIDDEN uint64_t g_mm[8];
 VOID_HIDDEN recomp_ehframe_t *g_eh_frames;
 VOID_HIDDEN uint32_t g_eh_obj, g_eh_info;

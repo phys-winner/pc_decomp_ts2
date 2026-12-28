@@ -39,31 +39,39 @@ int s2_text_editable(const s2_text_binding *b,uint32_t window)
         void_dispatch_find(MEM32(api->primary+4))&&void_dispatch_find(MEM32(api->primary+8))&&
         s2_text_interface(b,window+0xE8,api);
 }
-int s2_text_get_shared(const s2_text_binding *b,uint32_t iface,uint32_t primary,uint8_t value[513],unsigned *length)
+int s2_text_get_shared(const s2_text_binding *b,uint32_t iface,uint32_t primary,uint8_t value[S2_TEXT_BYTES+1],unsigned *length)
 {
     const s2_editor_api *api=s2_text_editor_api(b,primary);
     if(!s2_text_interface(b,iface,api))return 0;
     uint32_t object=api==b->editors?iface:api==b->editors+1?iface+0x18:MEM32(iface+4);
     if(!object){value[0]=0;*length=0;return 1;}
-    unsigned n=void_call_guest_this(api->length,object,0,0);if(n>512)return 0;
+    unsigned n=void_call_guest_this(api->length,object,0,0);if(n>S2_TEXT_BYTES)return 0;
     uint32_t bytes=void_call_guest_this(api->get,object,0,0);
     if(n&&(!bytes||bytes>UINT32_MAX-n||!void_vm_readable(bytes,n)))return 0;
     if(n)memcpy(value,GPTR(bytes),n);value[n]=0;
     if(!s2_text_valid_utf8(value,n))return 0;*length=n;return 1;
 }
+unsigned s2_text_limit(uint32_t flags,uint32_t max_glyphs)
+{
+    unsigned limit=max_glyphs>=1&&max_glyphs<=S2_TEXT_UNITS?max_glyphs:S2_TEXT_DEFAULT_LIMIT;
+    return flags&0x200u?limit:limit|S2_TEXT_MULTILINE; /* 0x200: singleline */
+}
+unsigned s2_text_limit_shared(const s2_text_binding *b,uint32_t iface,uint32_t primary)
+{
+    if(!b||s2_text_editor_api(b,primary)!=b->editors||!b->max_glyphs||!void_vm_readable(iface+b->max_glyphs,4))return S2_TEXT_DEFAULT_LIMIT;
+    return s2_text_limit(MEM32(iface+0x50),MEM32(iface+b->max_glyphs));
+}
 int s2_text_set_shared(const s2_text_binding *b,uint32_t window,uint32_t iface,uint32_t bytes,unsigned length)
 {
     const s2_editor_api *api=s2_text_editor_api(b,text_type(window));
     if(!s2_text_editable(b,window)||iface!=window+0xE8||!s2_text_interface(b,iface,api)||
-       length>512||!void_vm_readable(bytes,length+1)||MEM8(bytes+length)||!s2_text_valid_utf8(GPTR(bytes),length))return 0;
+       length>S2_TEXT_BYTES||!void_vm_readable(bytes,length+1)||MEM8(bytes+length)||!s2_text_valid_utf8(GPTR(bytes),length))return 0;
     uint32_t args[]={bytes,length,1};
     if(api==b->editors)void_call_guest_this(api->set,iface,3,args);
     else if(api==b->editors+1)void_call_guest_this(api->set,iface,1,args);
     else{
         uint32_t string=MEM32(iface+4);if(!string)return 0;
-        /* GZString::Set has THREE stack arguments in CS and PS; LS exposes
-         * that same three-argument operation at +20 rather than +24. */
-        void_call_guest_this(api->set,string,3,args);
+        void_call_guest_this(api->set,string,1,args); /* cRZString::operator=(const char *), slot +10 */
         if(text_type(window)==api->primary&&void_vm_readable(api->primary+b->refresh_slot,4)){
             uint32_t refresh=MEM32(api->primary+b->refresh_slot);
             if(void_dispatch_find(refresh))void_call_guest_this(refresh,window,0,0);
@@ -78,7 +86,7 @@ int s2_text_valid_utf8(const uint8_t *s, unsigned n)
     for (unsigned i = 0; i < n;) {
         unsigned c = s[i++], count, minimum;
         if (!c) return 0;
-        if (c < 0x80) { if (++units > 128) return 0; continue; }
+        if (c < 0x80) { if (++units > S2_TEXT_UNITS) return 0; continue; }
         if (c >= 0xC2 && c <= 0xDF) { c &= 31; count = 1; minimum = 0x80; }
         else if (c >= 0xE0 && c <= 0xEF) { c &= 15; count = 2; minimum = 0x800; }
         else if (c >= 0xF0 && c <= 0xF4) { c &= 7; count = 3; minimum = 0x10000; }
@@ -91,7 +99,7 @@ int s2_text_valid_utf8(const uint8_t *s, unsigned n)
         }
         if (c < minimum || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) return 0;
         units += c > 0xFFFF ? 2 : 1;
-        if (units > 128) return 0;
+        if (units > S2_TEXT_UNITS) return 0;
     }
     return 1;
 }

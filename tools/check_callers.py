@@ -155,7 +155,7 @@ uint32_t selftest(void) {
     for trace in (False, True):
         binary = OUT / ('check_callers_trace.elf' if trace else 'check_callers.elf')
         subprocess.run([str(build.CLANG), '--target=aarch64-linux-android30', '-O2', '-std=gnu11',
-                        '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fno-pic', '-fno-pie',
+                        '-ffreestanding', '-D__uint32_t=uint32_t', '-fno-builtin', '-fno-stack-protector', '-fno-pic', '-fno-pie',
                         '-nostdlib', '-no-pie', '-Wl,-e,selftest', '-Wl,--build-id=none',
                         '-Iandroid/runtime', *(['-DRECOMP_TRACE'] if trace else []), str(source), '-o', str(binary)], cwd=ROOT, check=True)
         mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)

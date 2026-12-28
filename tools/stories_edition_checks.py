@@ -38,7 +38,7 @@ def packaging():
             if selected:
                 assert fps["only"] == ["legacy", "castaway"] + list(selected)
                 shared_host = {"adaptive_ui", "screen_resolution", "frame_rate_limit", "render_aa", "render_msaa",
-                               "render_upscaler", "ui_fsr", "fps_counter", "adpf", "mali_g51_workaround",
+                               "render_upscaler", "ui_fsr", "fps_counter", "adpf",
                                "adreno6_sysmem", "mesa_gralloc_linear"}
                 assert all(edition not in option.get("only", []) for edition in selected for option in packed["options"]
                            if option["key"] != edition + "_language" and option["key"] not in shared_host)
@@ -232,7 +232,7 @@ def activity():
  public android.content.res.Resources getResources(){return new android.content.res.Resources();}}''',
         'android/content/DialogInterface.java': 'package android.content;public interface DialogInterface {interface OnClickListener {void onClick(DialogInterface d,int w);}interface OnCancelListener {void onCancel(DialogInterface d);}}',
         'android/R.java': 'package android;public class R {public static class id {public static final int content=1;}public static class attr {public static final int progressBarStyleHorizontal=1;}public static class string {public static final int ok=1;}}',
-        'org/sims2/port/R.java': 'package org.sims2.port;public class R {public static class string {public static final int loading=1,unpacking_engine=2,neighborhood_backup_progress=99,engine_start_failed=3;}}',
+        'org/sims2/port/R.java': 'package org.sims2.port;public class R {public static class style {public static final int PortGame=1;}public static class string {public static final int loading=1,unpacking_engine=2,neighborhood_backup_progress=99,engine_start_failed=3;}}',
         'android/view/View.java': 'package android.view;public class View {}',
         'android/widget/FrameLayout.java': 'package android.widget;public class FrameLayout extends android.view.View {public FrameLayout(Object c){}}',
         'android/widget/LinearLayout.java': 'package android.widget;public class LinearLayout extends android.view.View {public static final int VERTICAL=1;public LinearLayout(Object c){}public void setOrientation(int i){}public void setGravity(int g){}public void setBackgroundColor(int c){}public void setPadding(int a,int b,int c,int d){}public void addView(android.view.View v){}}',
@@ -258,7 +258,7 @@ def activity():
  public Builder setMessage(String s){message=s;return this;}public Builder setPositiveButton(int i,android.content.DialogInterface.OnClickListener l){return this;}
  public Builder setOnCancelListener(android.content.DialogInterface.OnCancelListener l){return this;}public AlertDialog show(){return new AlertDialog();}}}''',
         'dalvik/system/PathClassLoader.java': 'package dalvik.system;public class PathClassLoader extends ClassLoader {public PathClassLoader(String d,String p,ClassLoader c){super(c);}public String findLibrary(String n){return "engine";}}',
-        'android/app/NativeActivity.java': '''package android.app;public class NativeActivity extends Activity {
+        'android/app/NativeActivity.java': '''package android.app;public class NativeActivity extends Activity {public void setTheme(int id){}
  public static int starts,restores;@Override protected void onCreate(android.os.Bundle state){
  assert getClassLoader() instanceof dalvik.system.PathClassLoader;
  if(((dalvik.system.PathClassLoader)getClassLoader()).findLibrary("engine").endsWith("libstoriesrestore.so")){restores++;return;}assert android.system.Os.env.get("PORT_OPTION_GAME_LANGUAGE").equals("russian");++starts;}}''',

@@ -1,5 +1,6 @@
 """Execute the Android locale mapping and one-time launcher migration on the JVM."""
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -16,7 +17,9 @@ STUBS = {
     'org/sims2/port/NeighborhoodRecovery.java': 'package org.sims2.port; final class NeighborhoodRecovery {static java.util.function.Consumer<android.app.AlertDialog> addAction(android.app.Activity a,android.app.AlertDialog.Builder d){return null;}}',
     'android/content/Intent.java': 'package android.content; public class Intent {}',
     'android/view/View.java': 'package android.view; public class View {}',
-    'android/content/Context.java': 'package android.content; public class Context {public static final int MODE_PRIVATE=0;public String getString(int r){return "warning";}final android.content.SharedPreferences p=new android.content.SharedPreferences();public android.content.SharedPreferences getSharedPreferences(String n,int mode){return p;}public java.io.File getFilesDir(){return new java.io.File(System.getProperty("java.io.tmpdir"),"prefs-files");}}',
+    'android/content/Context.java': 'package android.content; public class Context {public static final int MODE_PRIVATE=0;private String language="system";public android.content.res.Resources getResources(){return new android.content.res.Resources();}public Context createConfigurationContext(android.content.res.Configuration c){Context next=new Context();next.language=c.locale.toLanguageTag();return next;}public String getString(int r){return r==2?"limits "+language:"warning";}final android.content.SharedPreferences p=new android.content.SharedPreferences();public android.content.SharedPreferences getSharedPreferences(String n,int mode){return p;}public java.io.File getFilesDir(){return new java.io.File(System.getProperty("java.io.tmpdir"),"prefs-files");}}',
+    'android/content/res/Configuration.java': 'package android.content.res; public class Configuration {public java.util.Locale locale;public Configuration(){}public Configuration(Configuration c){locale=c.locale;}public void setLocale(java.util.Locale l){locale=l;}}',
+    'android/content/res/Resources.java': 'package android.content.res; public class Resources {public Configuration getConfiguration(){return new Configuration();}}',
     'android/os/Build.java': 'package android.os; public class Build { public static String[] SUPPORTED_64_BIT_ABIS = new String[]{"arm64-v8a"}; }',
     'android/content/SharedPreferences.java': 'package android.content; public class SharedPreferences {java.util.Map<String,Object> values=new java.util.HashMap<>();public boolean getBoolean(String k,boolean v){return (Boolean)values.getOrDefault(k,v);}public int getInt(String k,int v){return (Integer)values.getOrDefault(k,v);}public SharedPreferences edit(){return this;}public SharedPreferences putBoolean(String k,boolean v){values.put(k,v);return this;}public SharedPreferences putInt(String k,int v){values.put(k,v);return this;}public void apply(){}}',
     'android/os/Environment.java': 'package android.os; public class Environment {public static java.io.File getExternalStorageDirectory(){return new java.io.File(System.getProperty("java.io.tmpdir"));}}',
@@ -52,6 +55,8 @@ public class PreferencesCheck {public static void main(String[] args){
  for(String tag:new String[]{"nb-NO","nn-NO"})assert GamePreferences.systemLanguage(Locale.forLanguageTag(tag)).equals("norwegian");
  for(String tag:new String[]{"ar","uk","und",""})assert GamePreferences.systemLanguage(Locale.forLanguageTag(tag)).equals("english");
  GamePreferences prefs=new GamePreferences();android.content.Context c=new android.content.Context();
+ for(String tag:new String[]{"de","zh-Hant"}){Launch.languageCode=tag;for(String edition:new String[]{"petstories","lifestories"})assert prefs.settingsSummary(c,edition).equals("limits "+tag):tag;}
+ Launch.languageCode="en";assert prefs.settingsSummary(c,"legacy")==null&&prefs.settingsSummary(c,"castaway")==null;
  assert GamePreferences.uiSwipeControls();GamePreferences.initControls(c);assert GamePreferences.uiSwipeControls();
  GamePreferences.uiSwipeControls(false);assert !GamePreferences.uiSwipeControls();GamePreferences.initControls(c);assert !GamePreferences.uiSwipeControls();GamePreferences.uiSwipeControls(true);assert GamePreferences.uiSwipeControls();
  assert GamePreferences.cameraSensitivity()==100&&GamePreferences.cameraInertia()==0;
@@ -174,7 +179,7 @@ def global_control_stubs():
     values['org/sims2/port/launcher/OriginalTasteCompat.java']='package org.sims2.port.launcher;public class OriginalTasteCompat{public static boolean migrate(android.content.Context c){return true;}}'
     values['org/sims2/port/launcher/Work.java']='package org.sims2.port.launcher;final class Work{static void warn(String text,Throwable error){throw new AssertionError(text,error);}}'
     values['android/widget/Toast.java']='package android.widget;public class Toast{public static final int LENGTH_LONG=1;public static Toast makeText(android.content.Context c,String s,int n){throw new AssertionError(s);}public void show(){}}'
-    values['org/sims2/port/R.java']='package org.sims2.port;public final class R{public static class string{public static final int settings_save_failed=1;}}'
+    values['org/sims2/port/R.java']='package org.sims2.port;public final class R{public static class string{public static final int settings_save_failed=1,settings_edition_limits=2;}}'
     return values
 
 def main():
@@ -197,12 +202,17 @@ def main():
                  'offerEtc2(this, d.id, true, etc2, nativeBcUnsupported, already, converter)',
                  'startOfferEtc2(this, d.id)'):
         assert 'hooks.' + call in launcher, call
-    shared = (ROOT.parent / 'launcher/android/src/port/launcher/LauncherActivity.java').read_text(encoding='utf-8')
-    assert 'offerBeforeStart' in shared and 'playAfterTextures' in shared and 'rememberTextureOffer' in shared
-    shared_hooks = (ROOT.parent / 'launcher/android/src/port/launcher/PortHooks.java').read_text(encoding='utf-8')
-    assert 'startOfferEtc2' in shared_hooks and 'offerEtc2' in shared_hooks
-    probe = (ROOT.parent / 'launcher/tools/launcher.py').read_text(encoding='utf-8')
-    assert 'abi="arm64"' in probe and 'armv7a-linux-androideabi' in probe
+    # The packaged launcher always; the shared copy of the other ports beside this checkout when there is one.
+    folders = [ROOT / 'android/launcher', Path(os.environ.get('PORT_SHARED_LAUNCHER', ROOT.parent / 'launcher'))]
+    if not folders[1].is_dir():
+        print('NOTE no shared launcher at ' + str(folders.pop()) + ': only the packaged one is compared')
+    for folder in folders:
+        shared = (folder / 'android/src/port/launcher/LauncherActivity.java').read_text(encoding='utf-8')
+        assert 'offerBeforeStart' in shared and 'playAfterTextures' in shared and 'rememberTextureOffer' in shared, folder
+        shared_hooks = (folder / 'android/src/port/launcher/PortHooks.java').read_text(encoding='utf-8')
+        assert 'startOfferEtc2' in shared_hooks and 'offerEtc2' in shared_hooks, folder
+        probe = (folder / 'tools/launcher.py').read_text(encoding='utf-8')
+        assert 'abi="arm64"' in probe and 'armv7a-linux-androideabi' in probe, folder
     assert 'launch.language()' not in activity
     assert activity.index('System.getenv("S2_STEAM_LANGUAGE")') < activity.index('System.getenv("S2_LANGUAGE")') < activity.index('launch.option("game_language")')
     assert spec['app']['hooks'] == 'org.sims2.port.GamePreferences'
@@ -226,6 +236,11 @@ def main():
             assert not re.search(r"(?<!\\)'",value), (folder,key,'unescaped Android apostrophe')
         if folder!='values':
             assert rows['gestures_help']!=english['gestures_help'] and rows['gamepad_help']!=english['gamepad_help'], folder
+            assert rows.get('settings_edition_limits') not in (None,english['settings_edition_limits']), folder
+    preferences=(ROOT/'android/app/src/org/sims2/port/GamePreferences.java').read_text(encoding='utf-8')
+    summary=preferences[preferences.index('String settingsSummary('):];summary=summary[:summary.index('@Override')]
+    assert 'R.string.settings_edition_limits' in summary and 'Launch.language(context)' in summary, 'the launcher shows this text in its own language'
+    assert not re.search(r'"[^"]* [^"]*"',summary), 'no hard-coded sentence in the settings summary'
     print('PASS: base messages in all 21 game languages, with Android fallback for newer labels; Android quoting and format arguments; game locale independent of launcher locale')
     # Controls now use the same actual locked State store across game processes.
     STUBS.update(global_control_stubs())

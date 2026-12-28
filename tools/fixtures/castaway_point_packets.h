@@ -35,6 +35,52 @@ static int point_request(int detents)
     no_guest = 0;
     return accepted;
 }
+/* Quick taps in Build mode. The tap that waits for its answer is queued behind the click before it: the game's mouse
+ * capture for that click must not end the wait, anything else must. */
+static void quick_tap_tests(uint32_t owner, uint32_t object, uint32_t selection)
+{
+    enum { KEEP, MODE, TOOL, DIALOG, RELEASED, STRANGER, FOCUS, LIVE, CASES };
+    const uint32_t entry = MEM32(selection);
+    for (int change = KEEP; change < CASES; ++change) {
+        unsigned mode = change == LIVE ? 2 : 4;
+        MEM32(owner + 0x3C) = MEM32(owner + 0x40) = mode; MEM32(object) = change == LIVE ? 0x011ACBD8 : 0x011ACBE0;
+        s2_touch_cs_observe();
+        assert(cs_touch_query(11, 19, NULL) == 2 && s2_touch_cs_world_context() == (change == LIVE ? S2_TOUCH_LIVE : S2_TOUCH_BUILD));
+        assert(point_request(0)); point_barrier();
+        take_packet(0x200); s2_touch_cs_observe(); take_packet(0x201);
+        unsigned epoch = s2_touch_layout_epoch();
+        capture_window = main_window;
+        /* The next finger is down: its question waits behind the up. */
+        cs_touch.waiting = pick_pending = 1; pick_done = 0; pick_x = 11; pick_y = 19; pick_radius = 0;
+        if (!++pick_serial) ++pick_serial;
+        unsigned waiting = pick_serial;
+        if (change == MODE) MEM32(owner + 0x3C) = MEM32(owner + 0x40) = 2;
+        if (change == TOOL) MEM32(selection) = entry + 4;
+        if (change == DIALOG) MEM32(MANAGER + 0x38) = MEM32(MANAGER + 0x17C) = 1;
+        if (change == RELEASED) take_packet(0x202); /* the capture outlives the click */
+        if (change == STRANGER) capture_window = 0x7777;
+        if (change == FOCUS) focus_window = 0;
+        s2_touch_cs_observe();
+        if (change == KEEP) {
+            assert(s2_touch_layout_epoch() == epoch && !pick_done && pick_pending && s2_touch_cs_world_context() == S2_TOUCH_BUILD);
+            assert(!cs_packet.serial && cs_packet_world.scene && point_request(0)); /* one click each, in order */
+            take_packet(0x202); capture_window = 0; s2_touch_cs_observe();
+            assert(s2_touch_layout_epoch() == epoch && !pick_done);
+            cs_touch_barrier(waiting);
+            assert(pick_done == waiting && pick_result == 2 && s2_touch_layout_epoch() == epoch);
+            cs_touch.waiting = 0;
+            point_barrier(); take_packet(0x200); take_packet(0x201); take_packet(0x202); no_packet();
+        } else {
+            assert(s2_touch_layout_epoch() != epoch && pick_done == waiting && !pick_result && !cs_packet_world.scene);
+            cs_touch.waiting = pick_pending = 0;
+            MEM32(MANAGER + 0x38) = MEM32(MANAGER + 0x17C) = 0; MEM32(selection) = entry; focus_window = main_window;
+            if (change != RELEASED) take_packet(0x202);
+            capture_window = 0; no_packet();
+        }
+    }
+    MEM32(owner + 0x3C) = MEM32(owner + 0x40) = 3; MEM32(object) = 0x011ACBF4;
+    s2_touch_cs_observe();
+}
 static void packet_tests(void)
 {
     enum { SCENE = 0x1000, OWNER = 0x1300, MODE = 0x1400, ROUTER = 0x1500,
@@ -59,6 +105,7 @@ static void packet_tests(void)
         .w = 800, .h = 600, .x = 30, .y = 40, .wndproc = 0x0066FD40, .userdata = 0x99};
     window_count = 1; main_window = focus_window = windows[0].hwnd;
     packet_queue = queue_for(thread_id);
+    quick_tap_tests(OWNER, MODE, ENTRIES);
     assert(cs_touch_query(11, 19, NULL) == 2 && s2_touch_cs_world_context() == S2_TOUCH_BUY);
     assert(point_request(-2) && !point_request(1));
     point_barrier();

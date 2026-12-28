@@ -7,7 +7,6 @@
   <string name="scale_busy">遊戲忙碌中。縮放比例未變更，請重新選擇。</string>
   <string name="interface_settings">移植版設定</string>
   <string name="close">關閉</string>
-  <string name="field_too_long">此輸入欄超過128個字元。請使用遊戲原有操作進行編輯。</string>
   <string name="edit_text">遊戲文字</string>
   <string name="done">完成</string>
   <string name="invalid_text">文字過長或包含無效字元</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">服裝</string>
   <string name="swipe_hair">髮型</string>
   <string name="swipe_cosmetics">美容</string>
-  <string name="swipe_face_preset">預設臉孔</string>
   <string name="swipe_brows">眉毛</string>
   <string name="swipe_eyes">眼睛</string>
   <string name="swipe_nose">鼻子</string>
   <string name="swipe_mouth">嘴巴</string>
   <string name="swipe_chin">下巴與下顎</string>
-  <string name="swipe_face_shape">臉形</string>
+  <string name="swipe_full_face">全臉</string>
   <string name="swipe_glasses">眼鏡</string>
   <string name="swipe_makeup">妝容</string>
   <string name="swipe_costume">變裝妝容</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">觸控鏡頭靈敏度：%1$d%%</string>
     <string name="camera_inertia">觸控鏡頭慣性：%1$d%%</string>
     <string name="camera_inertia_summary">放開手指後鏡頭會短暫繼續移動。設為0%%時立即停止。</string>
+    <string name="build_remove">刪除</string>
+    <string name="build_whole_room">整個房間</string>
+    <string name="build_rectangle">矩形</string>
+    <string name="build_upper_level">上層</string>
+    <string name="build_opposite">反向</string>
+    <string name="settings_edition_limits">設定由所有版本共用。此版本尚未支援：模組使用的一般介面版面、介面材質的 FSR 1、立方音訊插值。</string>
 </resources>

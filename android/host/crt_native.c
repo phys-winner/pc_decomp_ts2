@@ -7,6 +7,7 @@
  * tools/build_android.py NATIVE_OVERRIDES renames the lifted bodies to
  * <name>_lifted; every call and the dispatch table bind to these. */
 #include "host.h"
+#include "edition_va.h"
 #include <string.h>
 
 /* memcpy and memmove share one body (vcruntime memcpy.asm):
@@ -101,7 +102,7 @@ void sub_A08212F0(void)
     g_esp += 16;
 }
 
-#ifdef VOID_HAS_CASTAWAY
+#if defined(VOID_HAS_CASTAWAY) || defined(STORIES_KERNELS)
 #include "sims2_cs_native_trace.h"
 
 /* CS cdecl call sites also observe scratch registers and arithmetic flags.

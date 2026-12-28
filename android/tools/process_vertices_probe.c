@@ -3,7 +3,7 @@
  * Only the guest allocator and synchronous render-queue adapters are local;
  * shader translation, input binding, GPU execution, and output scatter are
  * the same code compiled into the APK. Build with tools/build_process_probe.py.
- * That tool documents abb24fae replay paths under /data/local/tmp/sims2;
+ * That tool documents the replay paths under /data/local/tmp/sims2;
  * run chmod 755 after EVERY executable push, including replacement builds.
  */
 #include <EGL/egl.h>

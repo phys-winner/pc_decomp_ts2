@@ -93,6 +93,10 @@ int void_game_main(const char *game, const char *data, const char *images, int s
     if (!void_modules_init(images)) return 67;
     s2_lifetime_hooks_init();
     extern void s2_controls_init(void); s2_controls_init();
+    extern void s2_material_flush_init(void); s2_material_flush_init();
+    extern void s2_scene_start_init(void); s2_scene_start_init();
+    extern void s2_tool_release_init(void); s2_tool_release_init();
+    extern void void_input_script_start(void); void_input_script_start();
     void_machine_enter();
     if (fixture_entry==0xFFFFFFFFu) petstories_cpuid_audit();
     if (fixture_entry) petstories_fixture_run(fixture_entry);

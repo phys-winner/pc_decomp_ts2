@@ -3,10 +3,42 @@ import unittest
 import json
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 import share_lifted as s
 
 
 class SharingContracts(unittest.TestCase):
+    def scan_reason(self, **hooks):
+        """The sharing verdict of one Pet Stories body for a builder with the given rewrites."""
+        body = b'void sub_00401000(void) {\n    /* 0x00401000: fnstcw */\n    (void)0;\n}\n'
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder)/s.MODULES["PS"][0]).mkdir(parents=True)
+            (Path(folder)/s.MODULES["PS"][0]/"unit.c").write_bytes(body)
+            build = SimpleNamespace(direct_jump_tables=lambda text, image: text, _shs_image=None, _shs_iat=set(), **hooks)
+            image = SimpleNamespace(base=0x400000, end=0x2000000, signature=lambda va, text: ("x", 2, [], [va]))
+            before = s._SCAN
+            s._SCAN = (Path(folder), "PS", {0x401000}, build, image, [], set(), False)
+            try:
+                rows, counts = s.scan_file("unit.c")
+            finally:
+                s._SCAN = before
+        self.assertEqual(len(rows), 1, counts)
+        return rows[0][13]
+
+    def test_control_word_rewrite_keeps_the_body_private(self):
+        rewrite = lambda text: text.replace(b"(void)0;", b"MEM16(esp) = x87_control;")
+        self.assertEqual(self.scan_reason(x87_control_word=rewrite), "build_time_body_transformation")
+        self.assertIsNone(self.scan_reason(x87_control_word=lambda text: text))
+        self.assertIsNone(self.scan_reason())  # a builder without the rewrite
+
+    def test_cache_lock_keeps_the_body_private(self):
+        modules = []
+        def rewrite(text, module):
+            modules.append(module)
+            return text.replace(b"(void)0;", b"s2_cache_lock(esi);")
+        self.assertEqual(self.scan_reason(cache_locks=rewrite), "build_time_body_transformation")
+        self.assertEqual(modules, ["petstories"])
+
     def test_tokens_preserve_strings_and_boundaries(self):
         self.assertEqual(s.tokens('a + + b /* x */ "0x00401000 sub_00401000"'),
                          ['a','+','+','b','"0x00401000 sub_00401000"'])

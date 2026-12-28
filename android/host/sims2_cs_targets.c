@@ -150,6 +150,7 @@ void cs_publish_tool(void)
             s2_preview_publish(tool,preview_hand,preview_object);
             s2_touch_publish_sample(tool, vt, object, kind, 0, cost, (int)s2_fill_kind(tool));
             s2_fill_publish(tool,s2_touch_tool_token());
+            s2_build_tool_publish(s2_build_tool_mode(tool),tool,vt);
         }
     }
     if (vt != logged_vt || kind != logged_kind) {
@@ -248,8 +249,11 @@ int s2_cs_targets_query(int x, int y, int radius, uint64_t key, s2_world_targets
     pthread_mutex_lock(&target_lock);
     int cold=live && !live_scan_warmed;
     pthread_mutex_unlock(&target_lock);
-    uint64_t budget_ns=cold?UINT64_C(2000000000):UINT64_C(450000000);
-    long wait_ns=cold?2000000000L:500000000L;
+    /* After a new floor or wall the game rebuilds the lot once, a frame of about 0.5 s: the next quick tap in Build
+     * or Buy mode must outlive it. */
+    int build=(world.context&(S2_TOUCH_BUY|S2_TOUCH_BUILD))!=0;
+    uint64_t budget_ns=cold?UINT64_C(2000000000):build?UINT64_C(1000000000):UINT64_C(450000000);
+    long wait_ns=cold?2000000000L:build?1050000000L:500000000L;
     struct timespec until;
     if(clock_gettime(CLOCK_REALTIME,&until)) return 0;
     until.tv_sec+=wait_ns/1000000000L;

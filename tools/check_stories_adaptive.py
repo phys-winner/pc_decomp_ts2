@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 CS = dict(mouse=0x708CC1, game=0x592668, tool=0x5DC506, town=0x5D1482, scene=0x593C11, area0=0x6CA9FB, area1=0x6D53FE,
           init=0xF3F740)
 LISTENER = 0xF402B0   # called by the message handler (event), which itself has look-alikes
-KEYS = ('mouse', 'game', 'tool', 'town', 'scene', 'area0', 'area1', 'event', 'base', 'init', 'table', 'slot')
+KEYS = ('mouse', 'game', 'tool', 'town', 'scene', 'area0', 'area1', 'event', 'base', 'init', 'table', 'slot',
+        'vertices', 'indices', 'lot', 'record')
 VT = {'PS': (0x1153788, 0x1155548), 'LS': (0x10A3240, 0x10A5048)}   # root_vt / concrete_root_vt of controls_binding.c
 md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32); md.detail = True
 
@@ -47,6 +48,8 @@ def pattern(img, a, most):
 text = (ROOT / 'android/host/stories_features.c').read_text(encoding='utf-8')
 rows = re.search(r'adaptive_editions\[\]=\{(.*?)\n\};', text, re.S).group(1).strip().splitlines()
 cs = Image('CS')
+PS_LOT = dict(vertices=0x645FE0, indices=0x646200, lot=0xE35490, record=0xE34A10)   # read in the PS database; LS must match
+SURVIVES, LOT_SLOT = 0x20, 0xC   # resource vtable: survives Reset; lot object vtable: message handler
 for name, row in zip(('PS', 'LS'), rows):
     site = dict(zip(KEYS, (int(v.rstrip('u'), 16) for v in re.findall(r'0x[0-9A-F]+u?', row))))
     img = Image(name); assert len(site) == len(KEYS), row
@@ -66,11 +69,23 @@ for name, row in zip(('PS', 'LS'), rows):
     hand = int(re.search(name.lower() + r'_tools=\{(?:0x[0-9A-F]+,){3}0x([0-9A-F]+)', binding).group(1), 16)
     assert img.dw(hand + 0x20) == site['tool'], (name, 'Hand tool input slot', hex(img.dw(hand + 0x20)))
     code = img.b[img.sec[0][3]:img.sec[0][3] + img.sec[0][2]]
-    hooked = {site[k] for k in ('mouse', 'game', 'tool', 'scene', 'event')}
+    hooked = {site[k] for k in ('mouse', 'game', 'tool', 'scene', 'event', 'vertices', 'indices', 'lot')}
     base = 0x400000 + img.sec[0][1]
     direct = [hex(base + m.start()) for m in re.finditer(b'[\xe8\xe9]', code[:-5])
               if (base + m.start() + 5 + struct.unpack_from('<i', code, m.start() + 1)[0]) & 0xFFFFFFFF in hooked]
     assert not direct, (name, direct)
+    for key, address in PS_LOT.items():
+        hits = [img.va(m.start()) for m in pattern(Image('PS'), address, 0x3000).finditer(img.b)]
+        assert hits == [site[key]], (name, key, [hex(h) for h in hits], hex(site[key]))
+    refs = lambda a: [img.va(m.start()) for m in re.finditer(re.escape(struct.pack('<I', a)), img.b)]
+    for key in ('vertices', 'indices'):   # +18 "has a D3D object" tests +14, the field that the hook reads
+        vts = [r - SURVIVES for r in refs(site[key])]; assert len(vts) == 4, (name, key)
+        assert {img.b[img.off(img.dw(v + 0x18)):][:11] for v in vts} == {bytes.fromhex('8b511433c085d20f95c0c3')}, (name, key)
+    # Every lot object's handler ends in the same listener, whose rebuild calls the recorder that the hook calls.
+    lots = refs(site['lot']); assert len(lots) == {'PS': 15, 'LS': 13}[name] and all(img.va(img.off(r)) == r for r in lots), (name, len(lots))
+    o = img.off(site['lot']); at = img.b.index(b'\xe8', o + 0x20, o + 0x40)
+    body = site['lot'] + at - o + 5 + struct.unpack_from('<i', img.b, at + 1)[0]; o = img.off(body)
+    assert body + 0xAD + 5 + struct.unpack_from('<i', img.b, o + 0xAE)[0] == site['record'], (name, hex(body))
     print(f'{name}: {len(CS)} unique entries, SetArea slot {site["slot"]:#x}, listener table {site["table"]:#x}, '
           f'Hand {hand:#x}+0x20 -> tool input, no direct branch to a hook')
 print('Stories adaptive interface addresses: PASS')

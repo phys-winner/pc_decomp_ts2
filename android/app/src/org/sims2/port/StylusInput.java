@@ -45,7 +45,7 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
     private int pen=-1;                     // the pen's pointer id in it
     private int planned=NONE,held=NONE;     // the contact's button: waiting to press, pressed in the game
     private boolean hoverRight,side;        // a right press held from hover; the side button last seen
-    private boolean moved,textField;
+    private boolean moved,textField,textLabel;
     private boolean tapOrPan,panning,lifted;// a contact where a drag moves the camera: undecided, moving it; its tap lifted before the press
     private Origin origin;
     private final ArrayDeque<Input> inputs=new ArrayDeque<>();
@@ -179,10 +179,12 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
         int w=touch.getWidth(),h=touch.getHeight();
         int kind=w>0&&h>0?GameInput.nativeTouchHitKind(unit(x/w),unit(y/h)):0;
         textField=(kind&3)==HIT_UI&&(kind&HIT_TEXT)!=0;
+        textLabel=!input.right&&TouchLayer.textLabel(kind);
         boolean right=input.right;side=right;
-        cursor(x,y);
+        if(!textLabel)cursor(x,y);
         if(right&&hoverRight){hoverRight=false;held=RIGHT;pressedAt=SystemClock.uptimeMillis();return;}
         releaseHover();
+        if(textLabel){planned=NONE;return;}
         planned=right?RIGHT:LEFT;
         // Where a finger's drag moves the camera the pen's does too: nothing is pressed until it is a tap.
         tapOrPan=!right&&touch.stylusPans(kind);
@@ -245,6 +247,12 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
     private void finish(float x,float y){
         if((planned!=NONE||panning)&&!stablePanOrigin()){cancel();return;}
         drag(x,y);
+        if(textLabel){
+            textLabel=false;
+            int w=touch.getWidth(),h=touch.getHeight();
+            if(!moved&&w>0&&h>0&&touch.acceptsStylus())GameInput.touchTextRequested(unit(downX/w),unit(downY/h));
+            return;
+        }
         if(panning){endPan();return;}
         if(tapOrPan){
             // A tap where a drag would have moved the camera: the click goes where the pen touched,
@@ -281,6 +289,6 @@ final class StylusInput implements View.OnTouchListener,View.OnHoverListener {
     void cancel(){
         inputs.clear();handler.removeCallbacks(press);planned=NONE;pen=-1;tapOrPan=lifted=false;
         endPan();releaseHeld(false);releaseHover();
-        textField=false;side=false;anchorX=-1;
+        textField=textLabel=false;side=false;anchorX=-1;
     }
 }

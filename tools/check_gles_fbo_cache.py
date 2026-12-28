@@ -25,6 +25,8 @@ typedef int GLint, GLsizei;
 #define GL_DEPTH_STENCIL_ATTACHMENT 30
 #define GL_RENDERBUFFER 40
 #define LOGGL(...) ((void)0)
+#define DRAW_GL(label, call) do { call; } while (0)
+#define DRAW_GL_RET(label, call) (call)
 /* KEY */
 static unsigned next_name, next_status = GL_FRAMEBUFFER_COMPLETE;
 static unsigned char alive[8192];

@@ -7,6 +7,7 @@
 #include "settings_policy.h"
 #include "settings_commit.h"
 #include "stories_scale.h"
+#include "ui_panels.h"
 #include <math.h>
 #include <stdatomic.h>
 #include "input.h"
@@ -67,6 +68,7 @@ void s2_stories_display_init(const char *profile)
     s2_setting_migrate_profile(path);
     char *text=s2_xml_read(path,NULL);
     s2_stories_scale_start(s2_policy_ui_scale(property_int(text,"s2UIScale",300)));
+    extern void s2_stories_screen_start(void);s2_stories_screen_start();
     int w,h;s2_game_resolution(&w,&h);void_input_set_screen_size(w,h);
     static char command[1200];
     snprintf(command,sizeof command,"\"%s\" -w -r%dx%d",s2_game_image_path(),w,h);
@@ -427,10 +429,11 @@ typedef struct {
     uint32_t mouse, game_mouse, tool_point, town_point, scene_draw, area[2];
     uint32_t reset_event, reset_base, reset_init, reset_table;
     uint16_t area_slot;
+    uint32_t vertices_kept, indices_kept, lot_event, lot_record;
 } adaptive_sites;
 static const adaptive_sites adaptive_editions[]={
-    {0x006ED90Du,0x0058262Bu,0x005CA0ABu,0x005BFB9Au,0x00583B47u,{0x006AF3A2u,0x006B9E16u},0x00ED39C0u,0x00ED31B0u,0x00ED2510u,0x01211618u,0x100},
-    {0x006B9D18u,0x00565AA3u,0x005A3F59u,0x0059ADADu,0x00566EA1u,{0x0067BD52u,0x006862ACu},0x00E60AE0u,0x00E60330u,0x00E5F600u,0x0115CB20u,0xDC},
+    {0x006ED90Du,0x0058262Bu,0x005CA0ABu,0x005BFB9Au,0x00583B47u,{0x006AF3A2u,0x006B9E16u},0x00ED39C0u,0x00ED31B0u,0x00ED2510u,0x01211618u,0x100,0x00645FE0u,0x00646200u,0x00E35490u,0x00E34A10u},
+    {0x006B9D18u,0x00565AA3u,0x005A3F59u,0x0059ADADu,0x00566EA1u,{0x0067BD52u,0x006862ACu},0x00E60AE0u,0x00E60330u,0x00E5F600u,0x0115CB20u,0xDC,0x00612F50u,0x00613090u,0x00DC3990u,0x00DC2F10u},
 };
 #if defined(VOID_PETSTORIES)
 #define ADAPTIVE (&adaptive_editions[0])
@@ -440,6 +443,9 @@ static const adaptive_sites adaptive_editions[]={
 typedef void (*adaptive_fn)(void);
 int s2_font_drawing(void);
 static adaptive_fn adaptive_mouse,adaptive_game,adaptive_tool,adaptive_town,adaptive_scene,adaptive_reset;
+/* lot_retain: 0 kept, otherwise why the original full rebuild has to run. */
+enum { LOT_KEPT, LOT_FAILED, LOT_NO_BUFFER, LOT_PARTS, LOT_RECORD, LOT_REASONS };
+static adaptive_fn lot_vertices,lot_indices,lot_event;static unsigned lot_kept,lot_refused[LOT_REASONS];
 static int adaptive_on;
 static double adaptive_factor=1.0;
 static _Thread_local unsigned adaptive_scene_depth;
@@ -560,6 +566,47 @@ static void adaptive_reset_hook(void)
     void_log("[settings] %s UI resize: retained material definitions",binding()->edition);
     g_esp=sp+20;
 }
+/* Lot geometry on a UI scale change (PS 00663080 Reset): the game destroys every D3DPOOL_DEFAULT resource first, and each
+ * floor, wall and roof object then makes its buffers again from the lot data: 2-3 s on a phone. The port's Reset keeps the
+ * buffers and their contents, so before it they answer "I survive", as managed ones do. State blocks do not survive (the
+ * wrapper always says no), and they hold the buffers of a part: the original builder records them again. */
+static void lot_survives(adaptive_fn original)
+{
+    original();
+    if(s2_ui_reset_ahead())g_eax=1;
+}
+static void lot_vertices_hook(void){lot_survives(lot_vertices);}
+static void lot_indices_hook(void){lot_survives(lot_indices);}
+/* Resource wrappers: +14 is the D3D object, cleared when the game destroys it. */
+static int lot_alive(uint32_t resource){return resource&&void_vm_readable(resource,0x18)&&MEM32(resource+0x14)!=0;}
+static int lot_retain(uint32_t self)
+{
+    /* +BC indices, +C0 and optional +C4/+C8 vertices, +7C..+80 parts of 7C bytes. +12C: the build failed. +12D: it was finished
+     * for drawing (PS 00E35650, LS 00DC3B50 end with +12D = !+12C); an object without it is finished by its first drawing. */
+    if(!void_vm_writable(self,0x130)||MEM8(self+0x12C))return LOT_FAILED;
+    if(!lot_alive(MEM32(self+0xBC))||!lot_alive(MEM32(self+0xC0))||(MEM32(self+0xC4)&&!lot_alive(MEM32(self+0xC4)))||
+        (MEM32(self+0xC8)&&!lot_alive(MEM32(self+0xC8))))return LOT_NO_BUFFER;
+    uint32_t part=MEM32(self+0x7C),end=MEM32(self+0x80);int blocks=0;
+    if(end<part||(end-part)%0x7Cu||(end>part&&!void_vm_writable(part,end-part)))return LOT_PARTS;
+    for(;part!=end;part+=0x7Cu)for(unsigned slot=0x64;slot<=0x68;slot+=4){
+        uint32_t block=MEM32(part+slot);
+        if(!block)continue;
+        MEM32(part+slot)=0;blocks=1;
+        void_call_guest_this(MEM32(MEM32(block)+8),block,0,NULL);
+    }
+    uint32_t args[2]={1,1};
+    return !blocks||(void_call_guest_this(ADAPTIVE->lot_record,self,2,args)&255u)?LOT_KEPT:LOT_RECORD;
+}
+static void lot_event_hook(void)
+{
+    uint32_t self=g_ecx,sp=g_esp,event=void_vm_readable(sp,20)&&MEM32(sp+4)==0xCA7CCBBCu?MEM32(sp+12):0;
+    if(!event||!void_vm_readable(event,8)||MEM32(event+4)!=1||!s2_ui_dimensions_reset()){lot_event();return;}
+    void_regs saved;void_regs_save(&saved);
+    int refused=lot_retain(self);
+    void_regs_load(&saved);
+    if(refused){++lot_refused[refused];lot_event();return;}
+    ++lot_kept;g_eax=1;g_esp=sp+20;
+}
 static uint32_t adaptive_setter(uint32_t window)
 {
     uint32_t vt=window&&void_vm_readable(window,0x5C)?MEM32(window):0;
@@ -632,6 +679,13 @@ static void adaptive_keep_children(uint32_t root,int fullw,int fullh)
     memset(seen,0,sizeof seen);
     for(unsigned i=0;i<count;++i){seen[i].window=found[i].window;seen[i].l=found[i].l;seen[i].t=found[i].t;}
 }
+#if defined(VOID_PETSTORIES)
+static const s2_panel_sites panels={0x00596D80u,0x84,0x54,0xA0};
+#else
+static const s2_panel_sites panels={0x00576BD1u,0x7C,0xE4,0x56};
+#endif
+static adaptive_fn panel_width;
+static void panel_width_hook(void){s2_panel_note(&panels,g_ecx);panel_width();}
 /* Owner thread, idle manager. play = committed Live/Buy/Build lot mode. */
 int s2_stories_fit_tick(uint32_t root,int play)
 {
@@ -647,7 +701,19 @@ int s2_stories_fit_tick(uint32_t root,int play)
     else if(factor==1.0&&adaptive_factor==1.0)return 0;
     int moved=adaptive_apply(root,factor,lw,lh);
     if(!moved&&adaptive_factor>1.0)adaptive_keep_children(root,w,h);
+    if(adaptive_factor>1.0)for(unsigned n=0,i;n<16&&(i=s2_panel_over(&panels,MEM32(root+4),root))!=0;++n){
+        s2_panel_layout(&panels,i,root,binding()->edition);moved=1;
+    }
     return moved;
+}
+/* A HUD flyout keeps the layout (rule: s2_ui_flyout). */
+int s2_stories_modal_panel(uint32_t manager,uint32_t root,uint32_t window)
+{
+    if(adaptive_factor<=1.0||!s2_ui_flyout(manager,root,window))return 0;
+    int l=(int32_t)MEM32(window+0x24),t=(int32_t)MEM32(window+0x28),r=(int32_t)MEM32(window+0x2C),b=(int32_t)MEM32(window+0x30);
+    int w=(int32_t)MEM32(root+0x2C),h=(int32_t)MEM32(root+0x30);
+    void_log("[fit] %s panel %X %dx%d at %d,%d stays in %dx%d",binding()->edition,MEM32(window+0x10),r-l,b-t,l,t,w,h);
+    return 1;
 }
 /* Before RunModal: a dialog needs the full layout; keep a centred window
  * centred and clamp any other one (CS cs_fit_window). */
@@ -674,7 +740,14 @@ int s2_stories_modal_fit(uint32_t manager,uint32_t root,uint32_t window)
     return changed;
 }
 /* The game laid its root out for a new canvas. */
-void s2_ui_resized(void){adaptive_factor=1.0;adaptive_next=0;}
+void s2_ui_resized(void)
+{
+    adaptive_factor=1.0;adaptive_next=0;
+    const unsigned *no=lot_refused,again=no[LOT_FAILED]+no[LOT_NO_BUFFER]+no[LOT_PARTS]+no[LOT_RECORD];
+    if(lot_kept||again)void_log("[resize] %s lot geometry: %u objects kept, %u built again (%u failed before, %u without a buffer, %u parts, %u not recorded)",
+        binding()->edition,lot_kept,again,no[LOT_FAILED],no[LOT_NO_BUFFER],no[LOT_PARTS],no[LOT_RECORD]);
+    lot_kept=0;memset(lot_refused,0,sizeof lot_refused);
+}
 static int adaptive_hook(uint32_t va,adaptive_fn wrapper,adaptive_fn *original)
 {
     *original=void_dispatch_find(va);
@@ -686,12 +759,18 @@ void s2_stories_adaptive_init(void)
     const adaptive_sites *a=ADAPTIVE;const char *value=getenv("PORT_OPTION_ADAPTIVE_UI");
     int retained=void_dispatch_find(a->reset_base)&&void_dispatch_find(a->reset_init)&&void_vm_readable(a->reset_table+0xC,4)&&
         MEM32(a->reset_table+0xC)==a->reset_event&&adaptive_hook(a->reset_event,adaptive_reset_hook,&adaptive_reset);
+    /* All or nothing: a kept object needs kept buffers. */
+    int lot=void_dispatch_find(a->lot_record)&&void_dispatch_find(a->vertices_kept)&&
+        void_dispatch_find(a->indices_kept)&&void_dispatch_find(a->lot_event)&&
+        adaptive_hook(a->vertices_kept,lot_vertices_hook,&lot_vertices)&&adaptive_hook(a->indices_kept,lot_indices_hook,&lot_indices)&&
+        adaptive_hook(a->lot_event,lot_event_hook,&lot_event);
     int wanted=value&&!strcmp(value,"1"),hooks=0;
     if(wanted){
         hooks=adaptive_hook(a->mouse,adaptive_mouse_hook,&adaptive_mouse)+adaptive_hook(a->game_mouse,adaptive_game_hook,&adaptive_game)+
             adaptive_hook(a->tool_point,adaptive_tool_hook,&adaptive_tool)+adaptive_hook(a->scene_draw,adaptive_scene_hook,&adaptive_scene);
         adaptive_on=hooks==4&&void_dispatch_find(a->area[0])&&void_dispatch_find(a->area[1]);
+        if(adaptive_on&&!adaptive_hook(panels.width,panel_width_hook,&panel_width))void_log("[fit] %s panel width: no such function",binding()->edition);
     }
-    void_log("[settings] %s adaptive UI %s (hooks %d/4, material retain %d)",binding()->edition,adaptive_on?"on":wanted?"unavailable":"off",hooks,retained);
+    void_log("[settings] %s adaptive UI %s (hooks %d/4, material retain %d, lot retain %d)",binding()->edition,adaptive_on?"on":wanted?"unavailable":"off",hooks,retained,lot);
 }
 #endif

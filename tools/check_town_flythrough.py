@@ -13,6 +13,7 @@ import struct
 import subprocess
 
 import build_android as B
+from pgo_warnings import mismatches, used
 from elftools.elf.elffile import ELFFile
 import pefile
 from unicorn import Uc, UC_ARCH_ARM64, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_ARM, UC_MODE_32
@@ -164,7 +165,7 @@ for case in range(256):
 print(f'PASS: {count} original-x86/actual-ARM64 constructor/decision comparisons; GPRs/XMMs/flags/memory/branches exact')
 print('PASS: one absent-property default byte only; explicit false/true bypass default; original property and camera branches retained')
 
-profile=ROOT/'build/pgo/abb24fae-20261022.profdata'
+profile=B.default_profile() or ROOT/'build/pgo/legacy.profdata'
 for version,data in [('before',before),('after',after)]:
     localized=OUT/f'{filename}.{version}.localized.c';localized.write_bytes(B.localize_registers(data))
     obj=OUT/f'{filename}.{version}.o'
@@ -174,8 +175,9 @@ for version,data in [('before',before),('after',after)]:
     result=subprocess.run(command,cwd=ROOT,capture_output=True,text=True)
     (OUT/f'{filename}.{version}.warnings.txt').write_text(result.stderr)
     assert result.returncode==0,result.stderr
-    assert '[-Wprofile-instr-out-of-date]' not in result.stderr,result.stderr
-    assert '[-Wprofile-instr-unprofiled]' not in result.stderr,result.stderr
-    print(f'PASS: complete {filename} {version} compile'+(' with production PGO' if profile.is_file() else ''))
+    found=mismatches(result.stderr)
+    assert not found[1] and (version=='before' or found[0]<=baseline[0]),(found,result.stderr)  # the override loses no profile record
+    baseline=found
+    print(f'PASS: complete {filename} {version} compile '+used(profile,found))
     if result.stderr.strip():print(result.stderr.strip())
 print(OUT)

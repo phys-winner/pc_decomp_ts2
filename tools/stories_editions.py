@@ -116,7 +116,7 @@ def filter_configuration(spec, manifest, selected):
     optional = spec.pop("storiesEditions", {})
     if selected:
         shared_host_options = {"adaptive_ui", "screen_resolution", "frame_rate_limit", "render_aa", "render_msaa",
-            "render_upscaler", "ui_fsr", "fps_counter", "minimal_graphics", "neighborhood_backups", "adpf", "mali_g51_workaround", "adreno6_sysmem", "mesa_gralloc_linear"}
+            "render_upscaler", "ui_fsr", "fps_counter", "minimal_graphics", "neighborhood_backups", "adpf", "adreno6_sysmem", "mesa_gralloc_linear"}
         for option in spec["options"]:
             if "only" not in option:
                 option["only"] = [d["id"] for d in spec["distributions"]] + (list(selected) if option["key"] in shared_host_options else [])

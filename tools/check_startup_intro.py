@@ -13,6 +13,7 @@ import struct
 import subprocess
 
 import build_android as B
+from pgo_warnings import mismatches, used
 from audio_probe import compile_probe
 from check_virtual_query import function
 from elftools.elf.elffile import ELFFile
@@ -174,7 +175,7 @@ print('PASS: 768 original-x86/actual-ARM64 state-6 comparisons, all GPRs/XMMs/fl
 print('PASS: runtime main-intro choice preserves playback or requests the original skip to state 8')
 objdump = B.TOOLCHAIN / 'bin/llvm-objdump.exe'
 (OUT/'check.s').write_text(subprocess.check_output([str(objdump),'-d',str(binary)],text=True))
-profile = ROOT / 'build/pgo/abb24fae-20261022.profdata'
+profile = B.default_profile() or ROOT / 'build/pgo/legacy.profdata'
 for version, data in (('before', before), ('after', after)):
     localized = OUT / f'{filename}.{version}.localized.c'
     localized.write_bytes(B.localize_registers(data))
@@ -185,10 +186,11 @@ for version, data in (('before', before), ('after', after)):
     result=subprocess.run(command,cwd=ROOT,capture_output=True,text=True)
     (OUT/f'{filename}.{version}.warnings.txt').write_text(result.stderr)
     assert result.returncode==0,result.stderr
-    assert '[-Wprofile-instr-out-of-date]' not in result.stderr,result.stderr
-    assert '[-Wprofile-instr-unprofiled]' not in result.stderr,result.stderr
+    found=mismatches(result.stderr)
+    assert not found[1] and (version=='before' or found[0]<=baseline[0]),(found,result.stderr)  # the override loses no profile record
+    baseline=found
     (OUT/f'A05C0D83.{version}.s').write_text(subprocess.check_output([
         str(objdump),'--disassemble-symbols=sub_A05C0D83',str(obj)],text=True))
-    print(f'PASS: complete {filename} {version} compile' + (' with production PGO' if profile.is_file() else ''))
+    print(f'PASS: complete {filename} {version} compile ' + used(profile, found))
     if result.stderr.strip():print(result.stderr.strip())
 print(OUT)

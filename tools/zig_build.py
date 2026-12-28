@@ -3,6 +3,8 @@
 ZIG_JOBS_MAX controls machine-wide cooperating compile slots (default: 1).
 Locks live in the host temporary directory and are released by the OS on exit.
 Explicit -g flags or debug_info=True retain debug info; other Zig builds use -g0.
+zig cc defines NDEBUG by itself from -O1 up, unlike clang and gcc. C asserts are the
+point of these fixtures, so NDEBUG is undefined unless the command names it.
 """
 from contextlib import contextmanager
 import errno
@@ -61,6 +63,8 @@ def run(args, *popenargs, debug_info=None, **kwargs):
     if not is_zig:
         return subprocess.run(args, *popenargs, **kwargs)
     command = list(args)
+    if not any(re.match(r"^-[DU]NDEBUG(?:=|$)", str(flag)) for flag in command[2:]):
+        command.insert(2, "-UNDEBUG")
     explicit_debug = any(re.match(
         r"^-g(?:$|[0-9]|gdb|dwarf|codeview|line-tables-only|line-directives-only|modules|full|used)",
         str(flag)) for flag in command[2:])

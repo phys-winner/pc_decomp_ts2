@@ -17,7 +17,7 @@ static inline const s2_edition_identity *s2_edition(void)
         { S2_EDITION_BASE, "legacy", "C:\\Games\\The Sims 2 Legacy",
           "C:\\Games\\The Sims 2 Legacy\\EP9\\TSBin", "Sims2EP9.exe",
           "C:\\Games\\The Sims 2 Legacy\\EP9\\TSBin\\Sims2EP9.exe", "The Sims 2 Legacy",
-          "/Documents/EA Games/The Sims 2 Legacy/Neighborhoods", 0 },
+          "/Documents/EA Games/The Sims 2 Legacy/Neighborhoods", 1 },
         { S2_EDITION_CS, "castaway", "C:\\Games\\The Sims 2\\Castaway Stories",
           "C:\\Games\\The Sims 2\\Castaway Stories\\TSBin", "SimsCS.exe",
           "C:\\Games\\The Sims 2\\Castaway Stories\\TSBin\\SimsCS.exe", "The Sims Castaway Stories",
@@ -29,7 +29,7 @@ static inline const s2_edition_identity *s2_edition(void)
         { S2_EDITION_LS, "lifestories", "C:\\Games\\The Sims 2\\Life Stories",
           "C:\\Games\\The Sims 2\\Life Stories\\TSBin", "SimsLS.exe",
           "C:\\Games\\The Sims 2\\Life Stories\\TSBin\\SimsLS.exe", "The Sims Life Stories",
-          "/Documents/Electronic Arts/The Sims Life Stories/Neighborhoods", 0 },
+          "/Documents/Electronic Arts/The Sims Life Stories/Neighborhoods", 1 },
     };
 #ifdef S2_COMMON_HOST
     /* Common services borrow the root's exact process identity, including a

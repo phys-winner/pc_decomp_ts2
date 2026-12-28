@@ -105,6 +105,8 @@ def main():
         module=args.module_object.resolve()
         if not module.is_relative_to((root/"build").resolve()) or not module.is_file():
             parser.error("Lifted object snapshot must exist below build/")
+    import register_sync
+    register_sync.validate_module(module, args.abi, 'PS')
     response = out / "link.rsp"
     host_objects,host_library=shader_support.prepare_host_link(b,args.abi,[module]+[j[1] for j in jobs],support_library,args.jobs)
     link_objects,lifted_flags,lifted_record=share_lifted_build.prepare_link(b,args.abi,'PS',host_objects,out,args.jobs)
@@ -118,6 +120,8 @@ def main():
         command += shader_support.link_flags(support_library, host_library)
         shader_support.check_disk(out)
     command += lifted_flags
+    import stories_pgo
+    command += stories_pgo.link_flags(b, 'PS')
     result = subprocess.run(command, cwd=root, capture_output=True, text=True)
     (out / "link.log").write_text(result.stdout + result.stderr)
     print(result.stderr, flush=True)
@@ -126,8 +130,9 @@ def main():
     if support_library is not None:
         shader_support.receipt(b, exe, support_library, host_library)
     share_lifted_build.linked(exe,lifted_record)
+    register_sync.validate_module(module, args.abi, 'PS')
     receipt = {"target": str(exe.relative_to(root)), "bytes": exe.stat().st_size, "sha256": b.sha_file(exe),
-               "module_sha256": b.sha_file(module), "jobs": args.jobs, "host_sources": [str(p.relative_to(root)) for p, _ in sources if p.is_relative_to(root)],
+               "module_sha256": b.sha_file(module), "register_sync": register_sync.fingerprint(), "jobs": args.jobs, "host_sources": [str(p.relative_to(root)) for p, _ in sources if p.is_relative_to(root)],
                "ps_only": True, "abi": android_abi(args.abi), "link_command": command}
     (out / "engine.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print("LINKED " + str(exe), flush=True)

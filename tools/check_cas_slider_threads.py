@@ -17,6 +17,7 @@ import time
 
 from build_android import CLANG, ROOT
 from check_virtual_query import function
+from check_touch_context import module_code
 
 OUT = ROOT / 'build/test/cas-slider-abi'
 
@@ -123,7 +124,7 @@ static void sub_A0972F48(void){}
 unsigned s2_touch_context(void){return atomic_load(&touch_context)|touch_input_flags;}
 void s2_touch_input_context(unsigned flags){touch_input_flags=flags;}
 static void void_input_cursor(uint32_t *x,uint32_t *y){*x=*y=0;}
-''' + actual + checks
+''' + module_code() + actual + checks
 
 
 def main():

@@ -32,8 +32,8 @@ def main():
     # JNI declarations are platform-neutral; only this header is taken from the Android toolchain.
     jni=Path('/usr/lib/jvm/default-java/include/jni.h')
     if not jni.exists():
-        ndks=Path('/mnt/c/Users/Xilonen/AppData/Local/Android/Sdk/ndk')
-        jni=ndks/'27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include/jni.h'
+        header='AppData/Local/Android/Sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include/jni.h'
+        jni=next(iter(sorted(Path('/mnt/c/Users').glob('*/'+header))),jni)
     include=B.OUT/'include';include.mkdir(exist_ok=True)
     shutil.copyfile(jni,include/'jni.h')
     base=['-D_GNU_SOURCE','-DVOID_DESKTOP_TEST','-DVOID_HAS_CASTAWAY','-fno-strict-aliasing',

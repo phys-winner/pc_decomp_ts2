@@ -7,7 +7,6 @@
   <string name="scale_busy">Le jeu est occupé. L\'échelle n\'a pas changé ; choisissez-la à nouveau.</string>
   <string name="interface_settings">Paramètres du portage</string>
   <string name="close">Fermer</string>
-  <string name="field_too_long">Ce champ dépasse 128 caractères. Modifiez-le avec les commandes du jeu.</string>
   <string name="edit_text">Texte du jeu</string>
   <string name="done">Terminé</string>
   <string name="invalid_text">Texte trop long ou caractère non valide</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Vêtements</string>
   <string name="swipe_hair">Coiffure</string>
   <string name="swipe_cosmetics">Cosmétiques</string>
-  <string name="swipe_face_preset">Visages prédéfinis</string>
   <string name="swipe_brows">Sourcils</string>
   <string name="swipe_eyes">Yeux</string>
   <string name="swipe_nose">Nez</string>
   <string name="swipe_mouth">Bouche</string>
   <string name="swipe_chin">Menton et mâchoire</string>
-  <string name="swipe_face_shape">Forme du visage</string>
+  <string name="swipe_full_face">Visage</string>
   <string name="swipe_glasses">Lunettes</string>
   <string name="swipe_makeup">Maquillage</string>
   <string name="swipe_costume">Maquillage de déguisement</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Sensibilité de la caméra tactile : %1$d%%</string>
     <string name="camera_inertia">Inertie de la caméra tactile : %1$d%%</string>
     <string name="camera_inertia_summary">La caméra poursuit brièvement son mouvement après le retrait des doigts. À 0%%, elle s’arrête immédiatement.</string>
+    <string name="build_remove">Supprimer</string>
+    <string name="build_whole_room">Toute la pièce</string>
+    <string name="build_rectangle">Rectangle</string>
+    <string name="build_upper_level">Étage supérieur</string>
+    <string name="build_opposite">Inverser</string>
+    <string name="settings_edition_limits">Les réglages sont communs à toutes les éditions. Pas encore disponibles dans cette édition : dispositions standard pour les mods d’interface, FSR 1 pour les textures d’interface, interpolation audio cubique.</string>
 </resources>

@@ -24,14 +24,26 @@ uint32_t s2_arm32_image_delta;
 uint64_t g_mm[8];
 void (*recomp_yield_hook)(void);
 unsigned fallbacks;
+uint32_t g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE], g_icall_trace_idx;
+recomp_func_t void_resolve(uint32_t va) { (void)va; __builtin_trap(); }
 void void_log(const char *fmt,...) {}
 int void_vm_readable(uint32_t p,uint32_t n) { return !n || ((p>=0x10000 && (uint64_t)p+n<=0x300000) || (p==0xA0DF63D8 && n==8)); }
 int void_vm_writable(uint32_t p,uint32_t n) { return p>=0x10000 && (uint64_t)p+n<=0x300000; }
 void reference(void);
-void sub_A07445B1_lifted(void) { ++fallbacks;reference(); }
+/* The runtime dispatcher pushes RECOMP_RETADDR before lifted code runs; the
+ * body's final ret pops it and dispatches anything else. These harnesses
+ * call the body directly, so install the dummy on the guest stack here. */
+static void run_lifted(void (*body)(void)) {
+    uint32_t sp = g_esp;
+    uint32_t saved = MEM32(sp);
+    MEM32(sp) = RECOMP_RETADDR;
+    body();
+    MEM32(sp) = saved;
+}
+void sub_A07445B1_lifted(void) { ++fallbacks; run_lifted(reference); }
 '''+f'#include "{candidate.resolve().as_posix()}"\n'+'''
 uint32_t check(uint32_t mode) {
-    if(mode==2)reference();else if(mode==1)return convolve_row();else sub_A07445B1();
+    if(mode==2)run_lifted(reference);else if(mode==1)return convolve_row();else sub_A07445B1();
     return recomp_eflags(g_flag_k,g_flag_a,g_flag_b,g_flag_cf,1);
 }
 ''',encoding='utf-8')

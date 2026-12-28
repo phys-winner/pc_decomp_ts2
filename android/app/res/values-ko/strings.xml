@@ -7,7 +7,6 @@
   <string name="scale_busy">게임이 처리 중입니다. 배율이 변경되지 않았습니다. 다시 선택하세요.</string>
   <string name="interface_settings">Android 버전 설정</string>
   <string name="close">닫기</string>
-  <string name="field_too_long">이 입력란은 128자를 초과합니다. 게임의 원래 조작으로 편집하세요.</string>
   <string name="edit_text">게임 텍스트</string>
   <string name="done">완료</string>
   <string name="invalid_text">텍스트가 너무 길거나 잘못된 문자가 포함되어 있습니다</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">의상</string>
   <string name="swipe_hair">헤어스타일</string>
   <string name="swipe_cosmetics">화장품</string>
-  <string name="swipe_face_preset">얼굴 프리셋</string>
   <string name="swipe_brows">눈썹</string>
   <string name="swipe_eyes">눈</string>
   <string name="swipe_nose">코</string>
   <string name="swipe_mouth">입</string>
   <string name="swipe_chin">턱과 턱선</string>
-  <string name="swipe_face_shape">얼굴형</string>
+  <string name="swipe_full_face">전체 얼굴</string>
   <string name="swipe_glasses">안경</string>
   <string name="swipe_makeup">메이크업</string>
   <string name="swipe_costume">분장</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">터치 카메라 감도: %1$d%%</string>
     <string name="camera_inertia">터치 카메라 관성: %1$d%%</string>
     <string name="camera_inertia_summary">손가락을 떼면 카메라가 잠시 계속 움직입니다. 0%%이면 즉시 멈춥니다.</string>
+    <string name="build_remove">제거</string>
+    <string name="build_whole_room">방 전체</string>
+    <string name="build_rectangle">사각형</string>
+    <string name="build_upper_level">위층</string>
+    <string name="build_opposite">반대로</string>
+    <string name="settings_edition_limits">설정은 모든 에디션에 공통으로 적용됩니다. 이 에디션에서 아직 사용할 수 없는 기능: 모드용 기본 UI 레이아웃, 인터페이스 텍스처용 FSR 1, 큐빅 오디오 보간.</string>
 </resources>

@@ -69,10 +69,13 @@ enum {
     S2_OP_nativeSetMinimalGraphics = 65,
     S2_OP_nativeNeighborhoodActive = 66,
     S2_OP_nativeNeighborhoodBackground = 67,
+    S2_OP_nativeBuildToolMode = 68,
+    S2_OP_nativeTextLimit = 69,
+    S2_OP_nativeTouchTooltip = 70,
 };
 static inline int s2_controls_args_valid(unsigned operation,unsigned count)
 {
-    static const unsigned char sizes[]={0,2,2,3,2,1,0,0,2,4,0,4,6,3,0,0,3,3,0,0,0,1,0,0,0,7,1,1,7,0,6,1,0,1,1,5,4,1,6,0,0,7,5,0,4,2,0,1,0,0,1,2,0,1,0,0,1,0,0,0,0,0,0,0,0,1,1,0};
+    static const unsigned char sizes[]={0,2,2,3,2,1,0,0,2,4,0,4,6,3,0,0,3,3,0,0,0,1,0,0,0,7,1,1,7,0,6,1,0,1,1,5,4,1,6,0,0,7,5,0,4,2,0,1,0,0,1,2,0,1,0,0,1,0,0,0,0,0,0,0,0,1,1,0,0,0,3};
     return operation>0 && operation<sizeof sizes && count==sizes[operation];
 }
 #endif

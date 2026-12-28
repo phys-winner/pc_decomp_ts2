@@ -49,19 +49,24 @@ static void void_input_mouse_move(int x,int y){record(1,x,y);}
 static void void_input_mouse_warp(int x,int y){record(2,x,y);}
 static void void_input_mouse_button(int b,int d){record(3,b,d);}
 static void void_input_mouse_wheel(int d){record(4,d,0);}
+static int edition_castaway,floor_calls,floor_button,floor_down,input_at_floor;
+static int s2_is_castaway(void){return edition_castaway;}
+static void s2_touch_floor_click(int b,int d){++floor_calls;floor_button=b;floor_down=d;input_at_floor=calls;}
 '''
 
 WRAPPERS = r'''
 API void prepare(int w,int h,int sw,int sh,unsigned x,unsigned y,int has_window){
  fixture_w=w;fixture_h=h;fixture_sw=sw;fixture_sh=sh;cursor_x=x;cursor_y=y;
  window=has_window?(void *)1:0;calls=kind=first=second=0;intent_at_input=-1;
+ floor_calls=floor_button=floor_down=0;input_at_floor=-1;
  atomic_store(&camera_navigation_intent,1);
 }
+API void castaway(int on){edition_castaway=on;}
 API void move(float x,float y,int relative){Java_org_sims2_port_GameActivity_nativeMouseMove(0,0,x,y,(jboolean)relative);}
 API void warp(float x,float y){Java_org_sims2_port_GameActivity_nativeMouseWarp(0,0,x,y);}
 API void button(int b,int down){Java_org_sims2_port_GameActivity_nativeMouseButton(0,0,b,(jboolean)down);}
 API void wheel(int delta){Java_org_sims2_port_GameActivity_nativeMouseWheel(0,0,delta);}
-API int state(int n){switch(n){case 0:return atomic_load(&camera_navigation_intent);case 1:return calls;case 2:return kind;case 3:return first;case 4:return second;default:return intent_at_input;}}
+API int state(int n){switch(n){case 0:return atomic_load(&camera_navigation_intent);case 1:return calls;case 2:return kind;case 3:return first;case 4:return second;case 6:return floor_calls;case 7:return floor_button;case 8:return floor_down;case 9:return input_at_floor;default:return intent_at_input;}}
 '''
 
 
@@ -75,7 +80,10 @@ def main():
     at = touch.index(signature)
     setter = touch[at:touch.index('\n', at)] + '\n'
     names = ('nativeMouseMove', 'nativeMouseWarp', 'nativeMouseButton', 'nativeMouseWheel')
-    code = PRELUDE + setter + function(jni, 'static int view_to_game(')
+    present = (ROOT / 'android/render/s2r_present.c').read_text(encoding='utf-8')
+    code = PRELUDE + setter + '#include "view_map.h"\n' + function(present, 'void s2r_fit(')
+    for signature in ('static int view_to_game(', 'static void view_open(', 'static void pointer_place('):
+        code += function(jni, signature)
     for name in names:
         code += function(jni, 'JNIEXPORT void JNICALL Java_org_sims2_port_GameActivity_' + name + '(')
     code += WRAPPERS
@@ -84,7 +92,7 @@ def main():
         base = Path(directory)
         source, obj, library = base/'check.c', base/'check.obj', base/'check.dll'
         source.write_text(code, encoding='utf-8')
-        subprocess.run([str(CLANG), '--target=x86_64-pc-windows-msvc', '-std=c11', '-O2',
+        subprocess.run([str(CLANG), '--target=x86_64-pc-windows-msvc', '-std=c11', '-O2', '-I' + str(ROOT / 'android/host'),
                         '-fno-builtin', '-fno-stack-protector', '-c', str(source), '-o', str(obj)], check=True)
         subprocess.run([str(CLANG.with_name('ld.lld.exe')), '-flavor', 'link', '/dll', '/noentry',
                         '/out:'+str(library), str(obj)], check=True)
@@ -137,9 +145,17 @@ def main():
         for x,y in ((2147483648,0),(-2147483904,0),(0,2147483648),(0,-2147483904),
                     (float('nan'),1),(1,float('nan')),(float('inf'),0),(0,-float('inf'))):
             setup();dll.move(x,y,1);check('relative rejected '+repr((x,y)), False, False)
-        for b in range(-1,9):
-            setup();dll.button(b,1);check('button DOWN '+str(b), 0<=b<=7, expected=(3,b,1))
-            setup();dll.button(b,0);check('button UP '+str(b), False, expected=(3,b,0))
+        # Castaway also tells its floor buttons about the click, before the input is queued.
+        dll.castaway.argtypes = [C.c_int]
+        for edition in (0, 1):
+            dll.castaway(edition)
+            for b in range(-1,9):
+                for down in (1, 0):
+                    label = f"{'Castaway' if edition else 'other'} button {'DOWN' if down else 'UP'} {b}"
+                    setup();dll.button(b,down);check(label, bool(down) and 0<=b<=7, expected=(3,b,down))
+                    floor = [dll.state(i) for i in range(6, 10)]
+                    assert floor == ([1,b,down,0] if edition else [0,0,0,-1]), (label, floor)
+        dll.castaway(0)
         for delta in (0,1,-1,120,-120,-2147483648,2147483647):
             setup();dll.wheel(delta);check('wheel '+str(delta), delta!=0, expected=(4,delta,0))
     result = {'pass':True, 'cases':len(cases),

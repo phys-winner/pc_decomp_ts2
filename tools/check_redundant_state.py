@@ -44,6 +44,9 @@ static void d3d_dirty_range(d3d_device *d,size_t offset,size_t bytes){
 #define DIRTY(field) do { if(!d->recording)d3d_dirty_field(d,field); } while(0)
 static void void_log(const char *format,...){assert(format);}
 static int d3d_trace_active(void){return 0;}
+/* the shadow constant trace is a diagnostic (debug.s2.consttrace) and stays off */
+static int void_vm_readable(uint32_t at,uint32_t bytes){(void)at;(void)bytes;return 1;}
+static void trace_shadow_constant(d3d_device *d,const float *f,const char *origin){(void)d;(void)f;(void)origin;}
 #define ICALL_TRACE_SIZE 64
 static uint32_t g_icall_trace_idx,g_icall_from[ICALL_TRACE_SIZE];
 '''

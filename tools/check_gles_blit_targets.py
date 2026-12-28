@@ -15,7 +15,7 @@ prelude = r'''
 #include <string.h>
 typedef unsigned GLuint, GLenum;
 typedef int GLint, GLsizei;
-typedef struct { GLuint name, rb; int compressed, depth; } gl_tex;
+typedef struct { GLuint name, rb; int compressed, depth; uint32_t width, height; GLuint stencil_rb; uint32_t stencil_value; int stencil_late; uint32_t stencil_wanted; } gl_tex;
 typedef struct { void *backend; float scale; } s2r_image;
 typedef struct { s2r_image *img; uint32_t level, face; } s2r_target;
 typedef struct { int unused; } s2r_device;
@@ -40,6 +40,7 @@ state = r'''
 static struct {
     GLuint cur_fbo;
     int raster_valid;
+    uint32_t target_w, target_h;
     struct { gl_fbo_key key; GLuint fbo; } fbos[64];
     int fbo_count;
 } G;
@@ -106,10 +107,20 @@ static void glBlitFramebuffer(GLint x0,GLint y0,GLint x1,GLint y1,GLint dx0,GLin
     ++copies;
 }
 static void gl_check(const char *label) { (void)label; }
+/* A stencil clear that was put off (clear_rects) is written before the copy, on the framebuffer of its own buffer. */
+static unsigned late_writes; static GLuint last_late_fbo; static GLuint bound_depth_rb; static GLuint current_depth_rb(void) { return bound_depth_rb; }
+static void stencil_late_write(gl_tex *t) {
+    if (!t->stencil_late) return;
+    /* 1 is the pass, whose clears reach only the smallest attachment; the others are the buffers' own framebuffers. */
+    if(fixture_draw_fbo==1&&bound_depth_rb==t->rb)assert(G.target_w>=t->width&&G.target_h>=t->height);
+    else assert(fixture_draw_fbo==(t->rb==100?2u:expected_draw));
+    last_late_fbo=fixture_draw_fbo;
+    t->stencil_late=0;t->stencil_rb=t->rb;t->stencil_value=t->stencil_wanted;scissor=1;++late_writes;
+}
 '''
 checks = r'''
 int main(void) {
-    s2r_device dev={0};gl_tex from={100,100,0,0},to={200,200,0,0};
+    s2r_device dev={0};gl_tex from={100,100,0,0,640,480,0,0,0,0},to={200,200,0,0,640,480,0,0,0,0};
     s2r_image srcimg={&from,0.5f},dstimg={&to,0.75f};
     s2r_target src={&srcimg,0,0},dst={&dstimg,0,0};
     uint32_t rect[4]={0,0,640,480};expected_src_end=320;expected_dst_end=480;
@@ -139,7 +150,25 @@ int main(void) {
     expected_src_end=expected_dst_end=640;expected_filter=GL_NEAREST;
     memset(&G,0,sizeof G);G.cur_fbo=1;G.fbo_count=1;G.fbos[0].fbo=1;G.fbos[0].key.depth_rb=200;
     bound_depth=dst;destination_bound=1;selected_slot=4;expected_draw=1;
+    from.stencil_rb=100;from.stencil_value=1;to.stencil_rb=200;to.stencil_value=7;
     assert(gl_blit(&dev,&src,rect,&dst,rect,1));
+    /* The copy of a whole depth buffer carries the known stencil value (clear_rects); an unknown source ends it. */
+    assert(to.stencil_rb==200&&to.stencil_value==1);
+    from.stencil_rb=0;assert(gl_blit(&dev,&src,rect,&dst,rect,1));assert(!to.stencil_rb);
+    from.stencil_late=to.stencil_late=1;from.stencil_wanted=3;to.stencil_wanted=4;
+    assert(gl_blit(&dev,&src,rect,&dst,rect,1));assert(late_writes==2&&to.stencil_rb==200&&to.stencil_value==3);
+    /* Bound for the scene that asked for the clear: written before any framebuffer change. */
+    from.stencil_late=1;from.stencil_wanted=5;bound_depth_rb=100;
+    G.cur_fbo=1;G.target_w=640;G.target_h=480;glBindFramebuffer(GL_FRAMEBUFFER,1);
+    assert(gl_blit(&dev,&src,rect,&dst,rect,1));assert(late_writes==3&&last_late_fbo==1&&to.stencil_value==5);
+    /* The pass has a colour target smaller than its depth buffer: the clear needs the depth buffer's own framebuffer. */
+    from.stencil_late=1;from.stencil_wanted=6;
+    G.cur_fbo=1;G.target_w=640;G.target_h=240;glBindFramebuffer(GL_FRAMEBUFFER,1);
+    assert(gl_blit(&dev,&src,rect,&dst,rect,1));assert(late_writes==4&&last_late_fbo==2&&to.stencil_value==6);
+    G.cur_fbo=1;glBindFramebuffer(GL_FRAMEBUFFER,1);from.stencil_late=1;stencil_late_pass(&from);
+    assert(fixture_draw_fbo==1&&fixture_read_fbo==1&&G.cur_fbo==1&&late_writes==5); /* the pass goes on */
+    bound_depth_rb=0;
+    from.stencil_rb=0;
     /* Exact self-copy is a no-op; overlapping/stretched copies are rejected before GL. */
     unsigned before=binds;assert(gl_blit(&dev,&src,rect,&src,rect,1));assert(before==binds);
     uint32_t overlapping[4]={10,0,650,480};
@@ -151,12 +180,12 @@ int main(void) {
     expected_src_end=128;expected_dst_end=384;
     uint32_t small[4]={0,0,128,64},disjoint[4]={256,0,384,64};
     assert(gl_blit(&dev,&src,small,&src,disjoint,1));
-    assert(copies==8);
+    assert(copies==12);
     puts("PASS production GLES blits: bound destination/MRT selected without alias FBO; other MRTs preserved and draw buffers restored; masks/scissor reset; MSAA ends before alias; exact self-copy is a no-op, non-overlapping copy preserved, overlapping/stretched copy rejected; independent render scales retained");
     return 0;
 }
 '''
-bodies = '\n'.join(function(source, name) for name in ('static GLuint blit_bound_target(', 'static int gl_blit('))
+bodies = '\n'.join(function(source, name) for name in ('static void stencil_late_pass(', 'static GLuint blit_bound_target(', 'static int gl_blit('))
 compile_probe('gles-blit-targets', prelude + key + state + bodies + checks, {})
 if '--negative-controls' in sys.argv:
     old = 'GLuint bound = blit_bound_target(d, dst, &bound_slot, &restore);'
@@ -169,4 +198,14 @@ if '--negative-controls' in sys.argv:
         print('PASS negative control rejects alias-FBO destination writes')
     else:
         raise AssertionError('Fixture accepted alias-FBO destination writes')
+    fix = 'current_depth_rb() == s->rb) stencil_late_pass(s);'
+    mutant = bodies.replace(fix, 'current_depth_rb() == s->rb) stencil_late_write(s);')
+    assert mutant != bodies
+    try:
+        compile_probe('gles-blit-targets', prelude + key + state + mutant + checks, {})
+    except AssertionError as error:
+        assert 'G.target_w>=t->width' in str(error), str(error)
+        print('PASS negative control rejects a put-off clear cut off by a smaller colour target')
+    else:
+        raise AssertionError('Fixture accepted a put-off clear cut off by a smaller colour target')
     compile_probe('gles-blit-targets', prelude + key + state + bodies + checks, {})

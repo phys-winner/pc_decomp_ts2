@@ -26,6 +26,7 @@ static uint64_t void_monotonic_ns(void){return now;}
 static uint64_t void_audio_pause_state(void){return paused;}
 static int16_t void_input_key_state(uint32_t vk){return vk==(uint32_t)down_key?(int16_t)0x8000:0;}
 static void void_input_screen_size(int *w,int *h){*w=1280;*h=720;}
+static void void_input_cursor(uint32_t *x,uint32_t *y){*x=*y=0;}
 static void (*wake_hook)(void);
 static void void_wait_broadcast(void){void (*next)(void)=wake_hook;wake_hook=0;if(next)next();}
 static uint32_t void_galloc(uint32_t n){assert(n==8);return allocation_fail?0:0x110000;}

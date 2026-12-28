@@ -20,6 +20,8 @@ OUT=ROOT/'build/test/native-text-v15'
 PRELUDE=r'''
 #include <stdint.h>
 #include "sims2_settings.h"
+#include "stories_text.h"
+#include "../../tools/fixtures/family_name_none.h"
 typedef unsigned long long size_t;
 #define NULL ((void *)0)
 #define atomic_load(p) __c11_atomic_load(p,5)
@@ -111,6 +113,7 @@ def main():
     actual=(ROOT/'android/host/sims2_text.c').read_text(encoding='utf-8')
     helper='uint32_t s2_ui_pick(uint32_t root,int x,int y){uint32_t p[2]={(uint32_t)x,(uint32_t)y};return void_call_guest_this(MEM32(MEM32(root)+0xBC),root,2,p);}\nuint32_t s2_ui_mouse_pick(uint32_t root,int x,int y){return s2_ui_pick(root,x,y);}\n'
     utf8=function((ROOT/'android/host/stories_text.c').read_text(encoding='utf-8'),'int s2_text_valid_utf8(')
+    utf8+=function((ROOT/'android/host/stories_text.c').read_text(encoding='utf-8'),'unsigned s2_text_limit(')
     source=PRELUDE+helper+utf8+'\n'.join(line for line in actual.splitlines() if not line.startswith('#include'))+CHECK
     cfile=OUT/'threads.c';cfile.write_text(source,encoding='utf-8')
     cases=[]

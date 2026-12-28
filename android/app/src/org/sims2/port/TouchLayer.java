@@ -77,8 +77,11 @@ final class TouchLayer extends View {
     static final int TOWN=64,LIVE=128,BUY=256,BUILD=512,TEXT_FOCUS=1024;
     private static final int BLOCKERS=MODAL|OPTIONS|CHOOSER|LOADING|LOT_INFO;
     private static final int ESC=0x1B;
+    /** VOID_KEY_CANCEL_TOOL in input.h: the tool drops its drag and stays chosen. Not Escape: in Legacy the release that follows overtakes it, in the other games
+     *  it also opens the "..." drawer or the hotkey help when a build tool is chosen. */
+    private static final int CANCEL=0x21B;
     private static final int ROTATE=1,FILL=2,HEIGHT=3;
-    private static final int TOWN_LOT_TOOL=7;
+    private static final int TOWN_LOT_TOOL=7; // A lot or a decoration that is held over the town.
     private final Handler handler=new Handler(Looper.getMainLooper());
     private final CameraMotion cameraMotion=new CameraMotion();
     private long cameraInputStamp,cameraToolStamp;
@@ -135,6 +138,7 @@ final class TouchLayer extends View {
     private boolean objectTwist,catalogDrag,singleCamera,tapMoved,floorSwipe,floorDone;
     private int pointer=-1,second=-1,originKind,context,originContext,tool;
     private int optionReturnContext;
+    private boolean rewardsShown; // Legacy: the Buy context of the last tick was the rewards panel.
     private int originFillKind,originWidth,originHeight,commandKind;
     private boolean scrollHorizontal,widgetSwipe,chooserPaged;
     static final int MORE_BUTTON=128,SWIPE_HORIZONTAL=256,SWIPE_VERTICAL=512;
@@ -142,6 +146,9 @@ final class TouchLayer extends View {
     /** An open pie menu would select the item nearest the tap's direction; the native pick moves
      *  this tap outside the menu, where the original closes it. The finger never hovers the menu. */
     private static final int PIE_DISMISS=16384;
+    /** The household name on a family card (android/host/family_name.c): opens the text editor without a mouse press. */
+    private static final int TEXT_LABEL=1|16|131072;
+    static boolean textLabel(int kind){return (kind&TEXT_LABEL)==TEXT_LABEL;}
     private static final int DRAWER_EXIT=131072; // The button that closes the "..." drawer. A Legacy drag source has the bit too, always together with 4
     /** A tap on an open pie menu's item. A right press cancels the menu (A05C818D), so no long
      *  press; the menu selects on button up, so a slow tap still selects. */
@@ -167,6 +174,7 @@ final class TouchLayer extends View {
     private static final String[] TIME_LABELS={"Ⅱ","1×","2×","3×"};
     private final Runnable longPress=()->{
         if(retired||blocked||pointer<0||dragging||multi||consumed||commandSerial!=0)return;
+        if(modifiedPress())return; // stays a press of the original tool, however long
         longPressed=true;chordPossible=false;
         if((originKind&MORE_BUTTON)!=0&&stableOrigin()){
             consumed=true;GameInput.touchCheatsRequested();return;
@@ -178,10 +186,12 @@ final class TouchLayer extends View {
         if(!consumed&&(originKind&HOLD_BUTTON)!=0&&(originKind&(4|16))==0&&stableOrigin()){
             // An original button held like a mouse button: it acts on release over it (and repeats while held).
             consumed=true;startCapture(downX,downY);heldButton=true;
+            GameInput.nativeTouchTooltip(downX/getWidth(),downY/getHeight(),true);
         }
         if(!consumed&&(originKind&3)==1&&(originKind&(4|16))==0&&stableOrigin()){
             consumed=true;pending=new Click(downX,downY,originKind,originContext,originToken);
             pending.button=1;handler.postDelayed(pending.press,0);
+            GameInput.nativeTouchTooltip(downX/getWidth(),downY/getHeight(),true);
         }
         if((originFillKind==1||originFillKind==2)&&(originKind&3)==2&&(int)originToken==3
                 &&originContext==BUILD&&!held&&pending==null&&keys.isEmpty()&&stableOrigin()){
@@ -190,6 +200,8 @@ final class TouchLayer extends View {
         }
         performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
     };
+    /** A latched Ctrl or Shift button already says what the build tool does; the long-press room fill needs both keys up. */
+    private boolean modifiedPress(){return BuildButtons.latched()&&originContext==BUILD&&(originKind&3)==2;}
     private void catalogHold(){
         GameInput.nativeTouchCatalogInfo(downX/originWidth,downY/originHeight,originContext,originSize,originEpoch);
     }
@@ -212,18 +224,27 @@ final class TouchLayer extends View {
     }
     void syncContext(int value){
         if(ownPress(value))return;
-        if((context&~TEXT_FOCUS)!=(value&~TEXT_FOCUS)){swipeNotice=null;handler.removeCallbacks(hideSwipe);invalidate();}
+        // The rewards tab of the Sim panel reports Buy, and the context is empty while the HUD changes size:
+        // the caption of a tab swipe stays while the context is the one its own tab leads to.
+        int page=value&~TEXT_FOCUS;boolean tab=((int)(seenSwipe>>>40)&15)==1&&(page==0||page==((int)seenSwipe==0x8B85BA4E?BUY:LIVE));
+        if((context&~TEXT_FOCUS)!=page&&!tab){
+            swipeNotice=null;handler.removeCallbacks(hideSwipe);invalidate();
+        }
         if(context!=value&&flinging)stopFling();
         if((value&OPTIONS)!=0&&(context&OPTIONS)==0&&(context&(TOWN|LIVE|BUY|BUILD))!=0)
-            optionReturnContext=context&(TOWN|LIVE|BUY|BUILD);
+            optionReturnContext=rewardsShown?LIVE:context&(TOWN|LIVE|BUY|BUILD); // The rewards panel belongs to Live.
+        if((value&OPTIONS)==0)rewardsShown=!castaway&&(value&BUY)!=0&&GameInput.nativeTouchRewards();
         if(preview!=null&&preview.mode!=value)preview=null;
         if(fillArmed&&value!=originContext)releaseAll();
         if(cameraContact&&(value&(BLOCKERS|TEXT_FOCUS|CAS))!=0)releaseAll();
         if((context&~TEXT_FOCUS)!=(value&~TEXT_FOCUS)&&(held||pending!=null||camera||uiPan||singleCamera||cameraContact))releaseAll();
-        context=value;
+        context=value;if(value!=0||!GameInput.mouseHeld())toolMode=value;
     }
+    /** The last mode and tool the game reported: the Stories games report neither while a pen or a mouse holds a button on the lot. */
+    private int toolMode,toolUsed;
     void syncToolToken(long value){
         if(ownPress(value))return;
+        if(value!=0||!GameInput.mouseHeld())toolUsed=(int)value;
         // A Hand pickup already has a world anchor. Adopt it without moving the mouse:
         // native keeps an owned object's exact wall/floor location frozen until a new world preview.
         boolean pickup=token!=value&&(int)token==1&&(int)value==2&&originToken==token
@@ -256,12 +277,13 @@ final class TouchLayer extends View {
     boolean acceptsStylus(){return !retired&&!blocked&&commandSerial==0;}
     boolean fingerOwnsCursor(){return stream||pending!=null||held;}
     private long buildUntil;
-    /** Build mode for the Ctrl button. The Stories games report no mode (0) while the original manager holds the
-     *  mouse for a press, on a catalog button or on the lot. Ctrl has to last through that press. */
+    /** Build mode for the Remove and Shift buttons. The Stories games report no mode (0) while the original manager
+     *  holds the mouse for a press, on a catalog button or on the lot, and until the game has worked off its release:
+     *  building a dragged wall takes a slow phone more than a second. The buttons have to last through all of it. */
     boolean buildMode(int mode){
         long now=android.os.SystemClock.uptimeMillis();
         if(!castaway||mode!=0)buildUntil=mode==BUILD?now+500:0;
-        else if(now<buildUntil&&GameInput.mouseHeld())buildUntil=now+500;
+        else if(now<buildUntil&&GameInput.mouseHeld())buildUntil=now+3000;
         return now<buildUntil;
     }
     /** StylusInput: whether a drag from a point of this hit kind moves the camera, as a finger's does
@@ -316,7 +338,7 @@ final class TouchLayer extends View {
     }
     void takePendingCommand(TouchLayer previous){
         commandSerial=previous.commandSerial;commandKind=previous.commandKind;commandStartedAt=previous.commandStartedAt;previous.commandSerial=0;previous.commandStartedAt=0;
-        optionReturnContext=previous.optionReturnContext;
+        optionReturnContext=previous.optionReturnContext;rewardsShown=previous.rewardsShown;
     }
     void releaseLocal(){if(cancelStylus!=null)cancelStylus.run();swipeNotice=null;clear(false,false);retired=true;blocked=true;}
     void releaseAll(){
@@ -324,7 +346,15 @@ final class TouchLayer extends View {
         releaseFingerInput();
     }
     /** Pen takeover clears finger state while retaining a hover-origin right press. */
-    void releaseFingerInput(){clear(!retired,heldWorld||(pending!=null&&pending.down&&pending.capturesWorld()));}
+    void releaseFingerInput(){clear(!retired,toolDrags());}
+    private static final int RELEASE_MS=150; // longer than a slow frame of the game
+    private long worldEnd=-RELEASE_MS;private boolean worldCancelled;
+    /** Any button of ours that has just come up, not only one of a drag on the lot. */
+    private void worldEnded(boolean cancelled){worldEnd=android.os.SystemClock.uptimeMillis();worldCancelled=cancelled;}
+    /** A press that a build tool can take: on the lot, and on a panel under a tool that draws. The panel answers as UI there, but the
+     *  original gives such a press to the tool all the same. */
+    private static boolean toolPress(int kind,int mode,int tool){return(mode&(BUY|BUILD))!=0&&((kind&3)==2?tool>=2:(kind&5)==5&&tool>=3);}
+    private boolean toolDrags(){return heldWorld||pending!=null&&pending.down&&pending.capturesWorld();}
     private void clear(boolean send,boolean escape){
         stopCameraMotion();
         endShift();
@@ -337,11 +367,12 @@ final class TouchLayer extends View {
         }
         if(send)cameraContact(false);else cameraContact=false;
         if(send){
-            if(escape)GameInput.nativeKey(ESC,true);
+            if(escape){worldEnded(true);GameInput.nativeKey(CANCEL,true);}
+            else if(held||pending!=null&&pending.down)worldEnded(false);
             if(held)GameInput.nativeMouseButton(0,false);
             if(pending!=null&&pending.down)GameInput.nativeMouseButton(pending.button,false);
             for(int vk:keys.keySet())GameInput.nativeKey(vk,false);
-            if(escape)GameInput.nativeKey(ESC,false);
+            if(escape)GameInput.nativeKey(CANCEL,false);
         }
         keys.clear();pending=pickupAnchor=null;preview=null;held=heldWorld=heldButton=dragging=camera=uiPan=false;
         timeVisible=false;invalidate();
@@ -350,16 +381,37 @@ final class TouchLayer extends View {
     }
     void back(){
         if(retired||blocked||pending!=null&&pending==backClick)return; // The click of the last Back is still held.
+        BuildButtons.unlatch();
         stopCameraMotion();
         stopFling();
         cameraContact(false);
         if(commandSerial!=0){releaseAll();GameInput.touchNotice(GameInput.text(R.string.wait_command));return;}
         if(fillArmed){releaseAll();GameInput.touchNotice(GameInput.text(R.string.fill_disarmed));return;}
+        // Back ends whatever holds a mouse button and does nothing more. Its own key in the same frame would act before the game hands out the
+        // release: the old tool or widget would keep the mouse, and every later tap would go to it instead of the HUD.
+        if(toolDrags()){releaseAll();return;}
+        if(GameInput.mouseHeld()){
+            // A tap is still down: end it. The key waits, so that no release and no key share a frame.
+            if(pending!=null&&pending.down){releaseAll();handler.postDelayed(this::back,RELEASE_MS);return;}
+            // A scroll bar, a held button, a Sim that is turned; a pen or a mouse, which may draw with a tool.
+            boolean draws=!held&&toolPress(2,toolMode,toolUsed);
+            if(draws)GameInput.nativeKey(CANCEL,true);
+            releaseAll();worldEnded(draws);
+            if(draws)GameInput.nativeKey(CANCEL,false);
+            return;
+        }
+        // The same for a drag that has just ended. The newer games act on the key at once, so it waits until the release is through; after a cancel Back has done its work.
+        long wait=worldEnd+RELEASE_MS-android.os.SystemClock.uptimeMillis();
+        if(castaway&&wait>0){if(!worldCancelled)handler.postDelayed(this::back,wait);return;}
         handler.removeCallbacksAndMessages(null);
         // An open pie closes on Escape, but then loses the next click: close it as a click outside it does.
         int pieMode=GameInput.nativeTouchContext();
-        // The Legacy town does not report its drawer: ask there each time, with no drawer the answer is no button.
-        boolean drawer=(pieMode&(OPTIONS|MODAL|TEXT_FOCUS|LOADING))==OPTIONS&&(pieMode&(TOWN|LIVE|BUY|BUILD))!=0||!castaway&&pieMode==TOWN;
+        // The Legacy town and Create-a-Sim do not report their drawer: ask there each time, with no drawer the answer is no button.
+        // A game text field behind the drawer can still have the focus (the family's name when the screen opens). The Android editor is a dialog
+        // with a Back of its own.
+        int drawerMode=pieMode&~TEXT_FOCUS;
+        boolean drawer=(drawerMode&(OPTIONS|MODAL|LOADING))==OPTIONS&&(drawerMode&(TOWN|LIVE|BUY|BUILD))!=0||!castaway&&drawerMode==TOWN||(drawerMode&~OPTIONS)==CAS
+                ||castaway&&drawerMode==BUY&&GameInput.nativeTouchRewards(); // The Stories leave the rewards panel with its Live button.
         if((drawer||(pieMode&LIVE)!=0&&(pieMode&(OPTIONS|TEXT_FOCUS|LOADING))==0)&&getWidth()>0&&getHeight()>0){
             // A one-pixel target: an enlarged one would snap the corner onto a nearby HUD button.
             float[] p=GameInput.nativeTouchUiPick(.5f/getWidth(),.5f/getHeight(),1.5f/getWidth());
@@ -373,7 +425,12 @@ final class TouchLayer extends View {
                 pending.press.run();return;
             }
         }
-        if(castaway){releaseAll();GameInput.backEscape();controllerKey(ESC);return;}
+        if(castaway){
+            boolean choice=canCancelObject();
+            releaseAll();GameInput.backEscape();controllerKey(ESC);
+            if(choice)GameInput.nativeTouchClearCatalog();
+            return;
+        }
         // F5 only opens Options; return with the original world-mode shortcut.
         int mode=GameInput.nativeTouchContext();final int backKey;boolean clearCatalog=false;
         if((mode&(OPTIONS|MODAL|TEXT_FOCUS))==OPTIONS){
@@ -385,12 +442,10 @@ final class TouchLayer extends View {
             backKey=(mode==BUY||mode==BUILD)&&selected>=2&&selected<=6&&!GameInput.nativeTouchRewards()?0x48:ESC;
             clearCatalog=(mode==BUY||mode==BUILD)&&selected==2&&backKey==0x48;
         }
-        boolean abortCapture=backKey!=ESC&&(heldWorld||(pending!=null&&pending.down&&pending.capturesWorld()));
-        GameInput.nativeKey(abortCapture?ESC:backKey,true);
+        GameInput.nativeKey(backKey,true);
         if(held)GameInput.nativeMouseButton(0,false);
         if(pending!=null&&pending.down)GameInput.nativeMouseButton(pending.button,false);
         for(int vk:keys.keySet())if(vk!=backKey)GameInput.nativeKey(vk,false);
-        if(abortCapture){GameInput.nativeKey(ESC,false);GameInput.nativeKey(backKey,true);}
         if(clearCatalog)GameInput.nativeTouchClearCatalog();
         clear(false,false);keys.put(backKey,1);handler.postDelayed(()->key(backKey,false),90);
     }
@@ -414,7 +469,7 @@ final class TouchLayer extends View {
     }
     private boolean townLotGesture(){return originContext==TOWN&&(int)originToken==TOWN_LOT_TOOL;}
     private boolean navigation(){
-        if(castaway)return (originContext&(TOWN|LIVE|BUY|BUILD|CAS))!=0;
+        if(castaway)return (originContext&(TOWN|LIVE|BUY|BUILD|CAS))!=0&&!townLotGesture();
         return (originContext&(TOWN|CAS))!=0&&!townLotGesture()||tool==1||((originContext&LIVE)!=0&&tool==0);
     }
     private boolean cameraAllowed(){return navigation()||townLotGesture()||((originContext&(BUY|BUILD))!=0&&tool>=2&&originToken!=0);}
@@ -504,7 +559,7 @@ final class TouchLayer extends View {
     }
     void cancelObjectPreview(){
         if(!canCancelObject())return;
-        releaseAll();controllerKey(ESC);GameInput.nativeTouchClearCatalog();
+        releaseAll();controllerKey(castaway?CANCEL:ESC);GameInput.nativeTouchClearCatalog();
     }
     private boolean testingCheats;
     void testingCheats(boolean enabled){testingCheats=enabled;}
@@ -539,7 +594,7 @@ final class TouchLayer extends View {
         final int width=getWidth(),height=getHeight();
         final Preview placement;
         final Runnable press,release;
-        boolean capturesWorld(){return(kind&3)==2&&(mode&(BUY|BUILD))!=0&&(int)expected>=2;}
+        boolean capturesWorld(){return toolPress(kind,mode,(int)expected);}
         boolean worldMatches(){
             return !retired&&getWidth()==width&&getHeight()==height&&GameInput.nativeTouchContext()==mode
                     &&(castaway&&mode!=BUY&&mode!=BUILD||GameInput.nativeTouchToolToken()==expected)&&GameInput.nativeTouchGameSize()==size
@@ -565,6 +620,9 @@ final class TouchLayer extends View {
             if(button==0&&(kind&3)==2&&(int)expected==1&&(mode==BUY||mode==BUILD))pickupAnchor=this;
             tapTrace("down world="+worldTap+" kind="+kind+" mode="+mode+" expected="+Long.toHexString(expected)+" aim="+aimX+","+aimY);
             GameInput.nativeMouseButton(button,true);down=true;handler.postDelayed(release,90);
+            // Asked for with the press: the engine shows it once the tap is over. The release may not come through here,
+            // as the Stories games report another context while they hold the mouse, and that ends this click early.
+            if(button==0&&(kind&(3|16|PIE_ITEM|PIE_DISMISS))==1)GameInput.nativeTouchTooltip(x/getWidth(),y/getHeight(),false);
         }
         Click(float x,float y,int kind,int mode,long expected){
             this(x,y,kind,mode,expected,null);
@@ -578,7 +636,7 @@ final class TouchLayer extends View {
                 tapTrace("up button="+button);
                 GameInput.nativeMouseButton(button,false);
                 if(shifted)scheduleShiftLift();
-                down=false;pending=null;
+                down=false;pending=null;worldEnded(false);
                 if(button==0&&(kind&MORE_BUTTON)!=0)GameInput.touchCheatMenuHint();
                 if((kind&16)!=0&&!blocked&&!retired)GameInput.touchTextRequested(x/getWidth(),y/getHeight());
             };
@@ -588,6 +646,9 @@ final class TouchLayer extends View {
                 if(getWidth()!=width||getHeight()!=height||GameInput.nativeTouchGameSize()!=size
                         ||GameInput.nativeTouchLayoutEpoch()!=epoch){pending=null;return;}
                 cameraContact(false);
+                if(textLabel(kind)){
+                    pending=null;GameInput.touchTextRequested(x/width,y/height);return;
+                }
                 /* Hand (1), held object (2) and sledge (5) in Buy/Build: one
                  * original point at the finger. That places or picks up.
                  * The multi-target list is the live pie. Tool 0 keeps it. */
@@ -602,7 +663,7 @@ final class TouchLayer extends View {
                     if(!GameInput.nativeCsPoint(x/width,y/height,0,epoch)&&(int)expected==1)pickupAnchor=null;
                     return;
                 }
-                if(castaway&&(kind&3)==2&&(mode&CAS)==0){
+                if(castaway&&(kind&3)==2&&(mode&CAS)==0&&!(mode==TOWN&&(int)expected==TOWN_LOT_TOOL)){
                     GameActivity.WorldTarget[] targets=GameInput.nativeTouchTargets(x/width,y/height,GamePreferences.targetRadius());
                     if(targets==null||targets.length==0||!worldMatches()){tapTrace("drop targets="+(targets==null?-1:targets.length)+" matches="+worldMatches()+" context="+GameInput.nativeTouchContext()+" tool="+Long.toHexString(GameInput.nativeTouchToolToken()));pending=null;return;}
                     tapTrace("choices="+targets.length);
@@ -657,6 +718,12 @@ final class TouchLayer extends View {
                 mouseDown(worldTap);
             };
         }
+        /** The next touch comes before a build or placement tap is over, often even before its press: the tap is complete, not cancelled. */
+        void finishWorld(){
+            handler.removeCallbacks(press);if(!down)press.run();
+            handler.removeCallbacks(release);if(pending==this&&down)release.run();
+            if(pending==this)releaseAll();
+        }
         void finishUi(){
             handler.removeCallbacks(press);handler.removeCallbacks(release);if(!down)press.run();
             handler.removeCallbacks(release);if(pending==this&&down)release.run();
@@ -677,7 +744,7 @@ final class TouchLayer extends View {
         return (originKind&HOLD_BUTTON)!=0&&(originKind&(4|8|16|256|512))==0
                 &&Math.hypot(x-gestureX,y-gestureY)<=threshold*3;
     }
-    void controllerKey(int vk){if(!blocked&&!retired){key(vk,true);handler.postDelayed(()->key(vk,false),90);}}
+    void controllerKey(int vk){if(!blocked&&!retired){BuildButtons.unlatch();key(vk,true);handler.postDelayed(()->key(vk,false),90);}}
     void controllerRotate(int direction){rotateObjectPreview(direction);}
     void controllerClick(float x,float y,boolean right){
         if(blocked||retired||pointer>=0||pending!=null||commandSerial!=0)return;
@@ -707,13 +774,13 @@ final class TouchLayer extends View {
             point(x+step*scale,y);
         }
         // CAS model rotation is a native mouse drag, not cancellable build geometry.
-        heldWorld=(originKind&3)==2&&(originContext&CAS)==0;
+        heldWorld=(originKind&3)==2&&(originContext&CAS)==0||toolPress(originKind,originContext,(int)originToken);
     }
     private void cancelWorldCapture(){
         if(castaway)endCsDrag(CS_CANCEL);
         cameraContact(false);
         handler.removeCallbacks(longPress);
-        if(heldWorld){key(ESC,true);GameInput.nativeMouseButton(0,false);held=heldWorld=false;handler.postDelayed(()->key(ESC,false),90);}
+        if(heldWorld){worldEnded(true);key(CANCEL,true);GameInput.nativeMouseButton(0,false);held=heldWorld=false;handler.postDelayed(()->key(CANCEL,false),90);}
         consumed=multi=true;camera=uiPan=false;
     }
     private void endCsDrag(int phase){
@@ -798,9 +865,9 @@ final class TouchLayer extends View {
             {R.string.swipe_personality,R.string.swipe_interests,R.string.swipe_memories,R.string.swipe_chemistry,R.string.swipe_hobbies},
             {R.string.swipe_personality,R.string.swipe_interests,R.string.swipe_behaviors,R.string.swipe_memories},
             {R.string.swipe_basics,R.string.swipe_head,R.string.swipe_hair,R.string.swipe_cosmetics,R.string.swipe_clothing,R.string.swipe_personality},
-            {R.string.swipe_face_preset,R.string.swipe_brows,R.string.swipe_eyes,R.string.swipe_nose,R.string.swipe_mouth,R.string.swipe_chin,R.string.swipe_face_shape},
+            {R.string.swipe_hair,R.string.swipe_brows,R.string.swipe_eyes,R.string.swipe_nose,R.string.swipe_mouth,R.string.swipe_chin,R.string.swipe_full_face},
             {R.string.swipe_brows,R.string.swipe_glasses,R.string.swipe_makeup,R.string.swipe_costume,R.string.swipe_stubble,R.string.swipe_facial_hair,R.string.swipe_jewelry},
-            {R.string.swipe_basics,R.string.swipe_breed,R.string.swipe_personality,R.string.swipe_collar,R.string.swipe_coat,R.string.swipe_body,R.string.swipe_personality}
+            {R.string.swipe_basics,R.string.swipe_breed,R.string.swipe_coat,R.string.swipe_collar,R.string.swipe_coat,R.string.swipe_body,R.string.swipe_personality}
         };
         if(family==0||family==1){
             int[] ids=family==0?new int[]{0x27D7258F,0x57E01CC1,0x37E01CC3,0x47E01CC5}
@@ -943,7 +1010,7 @@ final class TouchLayer extends View {
         if(a!=MotionEvent.ACTION_DOWN&&velocity!=null)velocity.addMovement(e);
         if(a!=MotionEvent.ACTION_DOWN){trackChord(e);trackTap(e);}
         if(a==MotionEvent.ACTION_DOWN){
-            if(pending!=null){if((pending.kind&3)==1)pending.finishUi();else releaseAll();}
+            if(pending!=null){if((pending.kind&3)==1)pending.finishUi();else if(pending.capturesWorld())pending.finishWorld();else releaseAll();}
             // Finishing a text-field UI click may have opened the Android editor synchronously.
             if(retired||blocked)return true;
             if(pointer>=0||held)releaseAll();
@@ -956,7 +1023,7 @@ final class TouchLayer extends View {
             if(!castaway)syncToolToken(GameInput.nativeTouchToolToken());
             else {
                 long next=GameInput.nativeTouchToolToken();
-                if((int)next==2&&next!=token||(context&(BUY|BUILD|CAS))!=0)syncToolToken(next);
+                if((int)next==2&&next!=token||(context&(BUY|BUILD|CAS))!=0||next!=token&&((int)next==TOWN_LOT_TOOL||tool==TOWN_LOT_TOOL))syncToolToken(next);
             }
             if(retired||blocked){cameraContact(false);return true;}
             if(tapTraceCount<160)tapTrace("gesture down="+e.getX()+","+e.getY()+" kind="+originKind+" context="+context+" token="+Long.toHexString(token));
@@ -979,7 +1046,8 @@ final class TouchLayer extends View {
             if(stopOnly){cameraContact(false);consumed=true;return true;}
             if((originKind&3)==0){logTouchDrop("kind0");consumed=true;return true;}
             // No warp or long press: cursor motion alone would highlight a pie item by direction.
-            if((originKind&PIE_DISMISS)!=0)return true;
+            // A text label likewise: the family card closes when the cursor leaves its picture.
+            if((originKind&PIE_DISMISS)!=0||textLabel(originKind))return true;
             if((originKind&3)==2&&!navigation()&&(tool<2||token==0)){consumed=true;GameInput.touchNotice(GameInput.text(R.string.choose_tool));return true;}
             // Navigation has explicit finger coordinates; mouse motion would run object-interaction tests.
             // The HUD's transparent container (wants strip) pans like the lot; hovering it would leave a tooltip open.
@@ -1164,9 +1232,10 @@ final class TouchLayer extends View {
                     // A still finger releases a held button over it (an enlarged target may lie outside it).
                     if(heldButton&&!tapMoved)point(downX,downY);
                     else point(e.getX(idx),(originContext&CAS)!=0&&(originKind&3)==2?downY:e.getY(idx));
+                    worldEnded(false);
                     GameInput.nativeMouseButton(0,false);held=heldWorld=heldButton=false;
                 }
-                else if(!consumed&&!longPressed&&!multi&&(!tapMoved&&(e.getEventTime()-chordTime<450||(originKind&(PIE_ITEM|PIE_DISMISS))!=0)
+                else if(!consumed&&!longPressed&&!multi&&(!tapMoved&&(e.getEventTime()-chordTime<450||(originKind&(PIE_ITEM|PIE_DISMISS))!=0||textLabel(originKind)||modifiedPress())
                         ||tool==2&&(originKind&3)==2
                         ||sloppyButton(e.getX(idx),e.getY(idx)))
                         &&(!dragging||(tool==2&&(originKind&3)==2)||sloppyButton(e.getX(idx),e.getY(idx)))){

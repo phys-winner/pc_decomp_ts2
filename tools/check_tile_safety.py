@@ -307,6 +307,8 @@ typedef unsigned GLuint, GLenum;
 typedef int GLint, GLsizei;
 typedef struct { int render_target, depth_stencil, has_stencil; } s2r_image;
 typedef struct { int depth; GLuint rb, name; GLenum target; uint32_t levels; } gl_tex;
+#define DRAW_GL(label, call) do { call; } while (0)
+#define DRAW_GL_RET(label, call) (call)
 #define GL_FRAMEBUFFER 1
 #define GL_SCISSOR_TEST 2
 #define GL_TRUE 1

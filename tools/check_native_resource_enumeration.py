@@ -12,6 +12,7 @@ import hashlib
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--trace',action='store_true',help='Verify generated tracing retains every original call and bypasses all batches')
 parser.add_argument('--build-device',action='store_true',help='Build a self-contained physical probe; never invokes adb')
+parser.add_argument('--profile',type=Path,help='PGO profile of the production objects to compare with (default: the one the builder takes)')
 args=parser.parse_args()
 if args.trace and args.build_device:parser.error('--build-device measures the normal generated build; omit --trace')
 ROOT=Path(__file__).resolve().parents[1];OUT=ROOT/'build/test/native-resource-enumeration'/('trace' if args.trace else 'normal');OUT.mkdir(parents=True,exist_ok=True)
@@ -36,10 +37,16 @@ pred=function((ROOT/'generated/sims2-x86/sims2_A01F0000.c').read_text(),'void su
 (OUT/'predicate.c').write_bytes(B.localize_registers(('#include "recomp_types.h"\n'+pred).encode()))
 guard=function((ROOT/'android/host/core.c').read_text(),'int void_native_call_allowed(')
 (OUT/'guard.c').write_text('#include "host.h"\nextern int fixture_count_thunks,fixture_trace_n;\n#define count_thunks fixture_count_thunks\n#define trace_n fixture_trace_n\n'+guard)
-profile=ROOT/'build/pgo/abb24fae-20261022.profdata'
+profile=args.profile.resolve() if args.profile else B.default_profile()
+# Production arm64 generated flags (build_android main() for this ABI and profile): the module
+# set plus the hot outliner switch, the arm64 unwind-table removal and the PGO flags. The release
+# also sets RECOMP_DENSITY=1; run this check with it to measure the code of the release.
+# Without them the probe clone is never byte-identical to the production object: unwind-table
+# removal alone changes frame layout/register allocation in the lifted body.
+generated_flags=B.production_flags('arm64',profile)
 commands=[]
 for name,source in (('original',OUT/'original.c'),('patched',clone),('predicate',OUT/'predicate.c')):
- commands.append([str(B.CLANG),*B.GENERATED_FLAGS,*(['-DRECOMP_TRACE'] if args.trace else []),'-DRECOMP_LOCAL_REGS','-DRECOMP_PLAIN_MEMORY','-fprofile-instr-use='+profile.as_posix(),'-Wno-profile-instr-unprofiled','-c',str(source),'-o',str(OUT/(name+'.o'))])
+ commands.append([str(B.CLANG),*generated_flags,*(['-DRECOMP_TRACE'] if args.trace else []),'-Wno-profile-instr-unprofiled','-c',str(source),'-o',str(OUT/(name+'.o'))])
 for name,source in (('skip',helper),('guard',OUT/'guard.c'),('model',ROOT/'android/tools/resource_enum_fixture.c')):
  commands.append([str(B.CLANG),*B.HOST_FLAGS,'-fno-builtin','-fno-stack-protector','-mno-outline-atomics','-c',str(source),'-o',str(OUT/(name+'.o'))])
 commands.append([str(B.CLANG),'--target='+B.TARGET,'-nostdlib',*[str(OUT/(name+'.o')) for name in ('original','patched','predicate','skip','guard','model')],'-Wl,--gc-sections,-e,run_original,-u,run_patched,-u,reset,-u,s2_resource_skip_enable,-u,s2_resource_skip,-u,get_resource_stats','-o',str(OUT/'proof.elf')])
@@ -119,7 +126,7 @@ for mode,total in enumerate((256,64,64,32)):
   put(table+16*bucket_count+8,total_rows)
   put(predicate,vtable);put(predicate+4,1);put(predicate+8,selected);put(vtable+12,0xA01F3D31 if unknown else 0xA01F3D30)
   put(out,0x1A000);put(out+4,0x1A010);put(out+8,0x1A020)
-  put(sp,stop);put(sp+4,0 if out_null else out);put(sp+8,0 if pred_null else predicate)
+  put(sp,0xDEAD0000);put(sp+4,0 if out_null else out);put(sp+8,0 if pred_null else predicate) # RECOMP_RETADDR: the 0.6-dev lifted ret dispatches any other value; stop would trap in void_resolve
   state=bytearray(rng.randbytes(sizes['g_m']));gpr=[rng.getrandbits(32) for _ in range(8)];gpr[1]=self;gpr[3]=sp
   struct.pack_into('<8I',state,0,*gpr);struct.pack_into('<4I',state,32,8,0x202|(rng.getrandbits(12)&0x8D5),0,0)
   struct.pack_into('<3I',state,48,0x12345678,backedges,case+mode*1000+101)

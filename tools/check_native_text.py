@@ -28,6 +28,7 @@ static unsigned scale=200,width=1212,height=540,held_keys,queued_kind,queued_ser
 static unsigned setter_mode,first_setter_va,last_setter_args,read_getters,qi_calls;
 static uint64_t during_receipt;static unsigned nested_busy,retained_during_setter;
 uint32_t g_icall_trace[ICALL_TRACE_SIZE],g_icall_from[ICALL_TRACE_SIZE],g_icall_trace_idx,g_icall_count;
+uint16_t g_fpu_sw;uint16_t g_fpu_tw=0xffff;unsigned g_fpu_top_bias; /* 0.6-dev: saved/restored by core.c void_regs_save/load */
 void (*recomp_yield_hook)(void);
 static uint32_t active_vtable;
 static void value_set(const uint8_t *s,unsigned n){
@@ -91,7 +92,7 @@ uint32_t cases,checks;
 static const uint8_t cyrillic[]={0xD0,0xA1,0xD0,0xB5,0xD0,0xBC,0xD1,0x8C,0xD1,0x8F,0x20,0xD0,0x81,0xD0,0xB6,0};
 static void setup(unsigned type,const uint8_t *value,unsigned length){
     memset(GPTR(0x10000),0,0x20000);memset(&g_m,0,sizeof g_m);memset(&g_x87,0,sizeof g_x87);
-    g_stp=g_stbuf+X87_CENTRE;g_fp_bias=3;g_eax=0xAA;g_ecx=0xBB;g_edx=0xCC;g_ebx=0xDD;
+    g_stp=g_stbuf+X87_CENTRE;g_fp_bias=3;g_fpu_sw=0;g_fpu_tw=0xffff;g_fpu_top_bias=(unsigned)X87_DEPTH(g_stp);g_eax=0xAA;g_ecx=0xBB;g_edx=0xCC;g_ebx=0xDD;
     g_esp=0x2E000;g_ebp=0x2F000;g_esi=0xEE;g_edi=0xFF;g_fs_base=0x1234;g_cur_func=0xABCD;
     g_flag_k=FK_CMP;g_flag_a=123;g_flag_b=45;g_flag_cf=1;g_mxcsr=0x1F80;g_fpu_cw=0x27F;void_fpu_cmp=1;
     g_eh_frames=(void *)(uintptr_t)0x1111;g_eh_obj=222;g_eh_info=333;
@@ -194,13 +195,18 @@ uint32_t selftest(void){
         }
         setup(type,(const uint8_t *)"old",3);context=0;REQUIRE(read_value((const uint8_t *)"old",3));REQUIRE(unchanged_bank_replace((const uint8_t *)"save",4,S2_SLIDER_CHANGED));++cases;
     }
-    uint8_t bytes[513];memset(bytes,'A',sizeof bytes);
-    REQUIRE(valid_utf8(bytes,128));REQUIRE(!valid_utf8(bytes,129));REQUIRE(valid_utf8(NULL,0));
+    /* 0.6-dev product caps (stories_text.h): 4096 bytes, 2048 UTF-8 units per value; the
+     * validator/byte-boundary cases below are re-pointed at those documented limits. */
+    static uint8_t bytes[S2_TEXT_BYTES + 4];memset(bytes,'A',sizeof bytes);
+    REQUIRE(valid_utf8(bytes,128));REQUIRE(valid_utf8(bytes,129));REQUIRE(valid_utf8(NULL,0));
+    REQUIRE(valid_utf8(bytes,S2_TEXT_UNITS));REQUIRE(!valid_utf8(bytes,S2_TEXT_UNITS+1));
     const uint8_t *invalid[]={ (const uint8_t *)"\0",(const uint8_t *)"\xC0\x80",(const uint8_t *)"\xED\xA0\x80",(const uint8_t *)"\xF4\x90\x80\x80",(const uint8_t *)"\xE2\x82",(const uint8_t *)"\x80",(const uint8_t *)"\xF0\x80\x80\x80"};
     unsigned lengths[]={1,2,3,4,2,1,4};
     for(unsigned i=0;i<7;++i){REQUIRE(!valid_utf8(invalid[i],lengths[i]));REQUIRE((s2_touch_text_replace(invalid[i],lengths[i])&255)==S2_SLIDER_REJECTED);++cases;}
-    for(unsigned i=0;i<64;++i){bytes[i*4]=0xF0;bytes[i*4+1]=0x9F;bytes[i*4+2]=0x98;bytes[i*4+3]=0x80;}
-    REQUIRE(valid_utf8(bytes,256));memcpy(bytes+256,bytes,4);REQUIRE(!valid_utf8(bytes,260));
+    /* Each complete astral scalar consumes two UTF-16 units: test the exact limit
+     * and one whole scalar beyond it, rather than a truncated UTF-8 sequence. */
+    for(unsigned i=0;i<S2_TEXT_UNITS/2;++i){bytes[i*4]=0xF0;bytes[i*4+1]=0x9F;bytes[i*4+2]=0x98;bytes[i*4+3]=0x80;}
+    REQUIRE(valid_utf8(bytes,S2_TEXT_UNITS*2));memcpy(bytes+S2_TEXT_UNITS*2,bytes,4);REQUIRE(!valid_utf8(bytes,S2_TEXT_UNITS*2+4));
     for(unsigned type=0;type<2;++type){
         setup(type,(const uint8_t *)"old",3);REQUIRE(read_value((const uint8_t *)"old",3));
         REQUIRE(unchanged_bank_replace(bytes,256,S2_SLIDER_CHANGED));REQUIRE(refs==1&&setters==1&&!bad);++cases;
@@ -208,7 +214,11 @@ uint32_t selftest(void){
     for(unsigned i=0;i<128;++i){bytes[i*3]=0xE4;bytes[i*3+1]=0xB8;bytes[i*3+2]=0xAD;}
     REQUIRE(valid_utf8(bytes,384));
     setup(0,bytes,384);REQUIRE(read_value(bytes,384));s2_touch_cancel_text();s2_touch_text_pump(manager);REQUIRE(refs==1&&!bad);++cases;
-    REQUIRE((s2_touch_text_replace(bytes,513)&255)==S2_SLIDER_REJECTED);REQUIRE((s2_touch_text_replace(NULL,1)&255)==S2_SLIDER_REJECTED);++cases;
+    /* The byte cap alone rejects a still-valid value: 1365 CJK (4095 bytes) + 2 ASCII, 1367 units. */
+    for(unsigned i=0;i<1365;++i){bytes[i*3]=0xE4;bytes[i*3+1]=0xB8;bytes[i*3+2]=0xAD;}
+    bytes[S2_TEXT_BYTES-1]=bytes[S2_TEXT_BYTES]='A';
+    REQUIRE(valid_utf8(bytes,S2_TEXT_BYTES+1));
+    REQUIRE(s2_touch_text_replace(bytes,S2_TEXT_BYTES+1)==S2_SLIDER_REJECTED);REQUIRE((s2_touch_text_replace(NULL,1)&255)==S2_SLIDER_REJECTED);++cases;
     REQUIRE(s2_touch_text_status(0)==0);REQUIRE(s2_touch_text_status(0xDEADBEEFu)==0xDEADBEEF00000000ull);++cases;
     return 0;
 }
@@ -227,6 +237,11 @@ def source():
                               'return (a>=0x10000 && (uint64_t)a+n<=0x30000)||(a>=0xA0E50000u && (uint64_t)a+n<=0xA0E60000u);')
     prelude = prelude.replace('int16_t void_input_key_state(uint32_t key){(void)key;return 0;}', 'static unsigned held_keys;int16_t void_input_key_state(uint32_t key){(void)key;return held_keys;}')
     prelude = prelude.replace('int s2_ui_scale(void){return 200;}', 'static unsigned scale;int s2_ui_scale(void){return scale;}')
+    # 0.6-dev product: sims2_text.c uses the stories_text.h limits and the two shared helpers
+    # on its Legacy paths; compile the exact production bodies (no Stories binding here).
+    prelude = prelude.replace('#include "ui_tips.h"', '#include "ui_tips.h"\n#include "stories_text.h"', 1)
+    stories_text = (B.ROOT / 'android/host/stories_text.c').read_text(encoding='utf-8')
+    prelude += function(stories_text, 'int s2_text_valid_utf8(') + function(stories_text, 'unsigned s2_text_limit(')
     prelude += r'''
 static uint32_t manager;static unsigned width,height,queue_accept,queued_kind,queued_serial,allocations,frees,fail_alloc;
 uint32_t s2_touch_owner_manager(void){return manager;}

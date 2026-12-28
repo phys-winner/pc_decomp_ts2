@@ -28,11 +28,12 @@ final class TouchControlSettings {
     }
     static void append(Context context,LinearLayout content,TouchLayer touch,Runnable refresh){
         option(context,content,touch,R.string.ui_swipe_controls,GamePreferences::uiSwipeControls,GamePreferences::uiSwipeControls,refresh);
-        if(!touch.castaway){ // Castaway, Pet and Life Stories have neither the height commands nor the tools menu.
+        if(!touch.castaway){ // Castaway, Pet and Life Stories cannot raise objects.
             option(context,content,touch,R.string.object_height_buttons,GamePreferences::objectHeightButtons,GamePreferences::objectHeightButtons,refresh);
             TextView height=new TextView(context);height.setTextColor(android.graphics.Color.BLACK);height.setText(GameInput.text(R.string.object_height_buttons_summary));content.addView(height);
-            option(context,content,touch,R.string.show_game_tools,GamePreferences::showGameTools,GamePreferences::showGameTools,refresh);
         }
+        if(!touch.castaway||!(touch.getContext() instanceof GameActivity)) // Castaway has no tools menu.
+            option(context,content,touch,R.string.show_game_tools,GamePreferences::showGameTools,GamePreferences::showGameTools,refresh);
         option(context,content,touch,R.string.verbose_logging,GamePreferences::verboseLogging,GamePreferences::verboseLogging,refresh);
         option(context,content,touch,R.string.single_core,GamePreferences::singleCore,GamePreferences::singleCore,refresh);
         TextView label=new TextView(context);label.setTextColor(android.graphics.Color.BLACK);label.setText(GameInput.text(R.string.target_area_diameter,GamePreferences.targetRadius()*2));content.addView(label);

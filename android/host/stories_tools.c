@@ -4,6 +4,7 @@
 #include "stories_tools.h"
 #include "stories_fill.h"
 #include "sims2_settings.h"
+#include "input.h"
 static uint32_t tool_type(uint32_t object)
 { return object&&void_vm_readable(object,4)?MEM32(object):0; }
 const s2_tool_binding *s2_tools_binding(void)
@@ -25,37 +26,89 @@ int s2_tools_selection(const s2_tool_binding *b,uint32_t tool,uint32_t *selectio
  * by dragging, 4 changes the terrain, 5 is the sledgehammer. The Stories have no RTTI: identities come from resource ids and
  * strings that only one Base tool class uses, and from the vtable order, which is Base's order reversed in all three images.
  * Zero = no such tool. Eyedropper, ObjectDesign and ObjectForSale stay 0: a tap uses them and a drag moves the camera. */
-unsigned s2_build_tool_kind(uint32_t tool)
+static unsigned tool_row(uint32_t tool,unsigned *mode)
 {
-    static const struct {uint32_t vt[3];unsigned kind;} tools[]={
-        {{0x11A3FA0,0x112DFF0,0x1083D28},3}, /* Wall */
-        {{0x11A4F68,0x112F178,0x1084E60},3}, /* FloorPattern */
-        {{0x11A3D08,0x112DD88,0x1083AB0},3}, /* Wallpaper */
-        {{0x11A3BA0,0x112DC28,0x1083950},3}, /* DeckFoundation */
-        {{0x11A1500,0x112E1A0,0x1083ED0},3}, /* Water */
-        {{0x11A1618,0,0},3},{{0x11A1738,0,0},3},{{0x11A1858,0,0},3}, /* Castaway's other tools of the Water class family */
-        {{0x11A2CB8,0x112CD08,0},3},         /* CurvedPool */
-        {{0x11A2F08,0x112CF38,0x1082C98},3}, /* Roof */
-        {{0x11A2B18,0x112CB98,0x1082AA8},3}, /* RoofPattern */
-        {{0x11A29F0,0x112CA78,0x1082988},3}, /* AutoRoof */
-        {{0x11A38B8,0x112D948,0x1083678},3}, /* Awning */
-        {{0x11A35A8,0x112D5D0,0x1083310},3}, /* ModularStairs */
-        {{0x11A1DD0,0x112BE90,0x1082058},3}, /* StairsRailing */
-        {{0x11A1AD0,0,0},3},                 /* GardenPlot */
-        {{0x11A3300,0x112D328,0x1083080},3}, /* Fireplace */
-        {{0x11A30F8,0x112D120,0x1082E88},3}, /* Elevator */
-        {{0x11A4630,0x112E850,0x1084558},3}, /* FloorLevel */
-        {{0x11A36F0,0x112D718,0x1083450},3}, /* FloorVisibility */
-        {{0x11A4178,0x112E398,0x10840B8},4}, /* TerrainPaint */
-        {{0x11A4460,0x112E680,0x1084388},4}, /* TerrainSculpt */
-        {{0x11A28C8,0x112C950,0},4},         /* FlattenLot */
-        {{0x11A2170,0x112C230,0},5},         /* SledgeHammer */
+    static const struct {uint32_t vt[3];unsigned kind,mode;} tools[]={
+        {{0x11A3FA0,0x112DFF0,0x1083D28},3,S2_BUILD_WALL}, /* Wall */
+        {{0x11A4F68,0x112F178,0x1084E60},3,S2_BUILD_FLOOR}, /* FloorPattern */
+        {{0x11A3D08,0x112DD88,0x1083AB0},3,S2_BUILD_WALLPAPER}, /* Wallpaper */
+        {{0x11A3BA0,0x112DC28,0x1083950},3,S2_BUILD_DECK}, /* DeckFoundation */
+        {{0x11A1500,0x112E1A0,0x1083ED0},3,S2_BUILD_REMOVE}, /* Water */
+        {{0x11A1618,0,0},3,S2_BUILD_REMOVE},{{0x11A1738,0,0},3,S2_BUILD_REMOVE},{{0x11A1858,0,0},3,S2_BUILD_REMOVE}, /* Castaway's other tools of the Water class family */
+        {{0x11A2CB8,0x112CD08,0},3,S2_BUILD_REMOVE},         /* CurvedPool */
+        {{0x11A2F08,0x112CF38,0x1082C98},3,S2_BUILD_REMOVE}, /* Roof */
+        {{0x11A2B18,0x112CB98,0x1082AA8},3,S2_BUILD_PLAIN}, /* RoofPattern */
+        {{0x11A29F0,0x112CA78,0x1082988},3,S2_BUILD_PLAIN}, /* AutoRoof */
+        {{0x11A38B8,0x112D948,0x1083678},3,S2_BUILD_REMOVE}, /* Awning */
+        {{0x11A35A8,0x112D5D0,0x1083310},3,S2_BUILD_REMOVE}, /* ModularStairs */
+        {{0x11A1DD0,0x112BE90,0x1082058},3,S2_BUILD_REMOVE}, /* StairsRailing */
+        {{0x11A1AD0,0,0},3,S2_BUILD_REMOVE},                 /* GardenPlot */
+        {{0x11A3300,0x112D328,0x1083080},3,S2_BUILD_REMOVE}, /* Fireplace */
+        {{0x11A30F8,0x112D120,0x1082E88},3,S2_BUILD_REMOVE}, /* Elevator */
+        {{0x11A4630,0x112E850,0x1084558},3,S2_BUILD_PLAIN}, /* FloorLevel */
+        {{0x11A36F0,0x112D718,0x1083450},3,S2_BUILD_REMOVE}, /* FloorVisibility */
+        {{0x11A4178,0x112E398,0x10840B8},4,S2_BUILD_REMOVE}, /* TerrainPaint */
+        {{0x11A4460,0x112E680,0x1084388},4,S2_BUILD_SCULPT}, /* TerrainSculpt */
+        {{0x11A28C8,0x112C950,0},4,S2_BUILD_PLAIN},         /* FlattenLot */
+        {{0x11A2170,0x112C230,0},5,S2_BUILD_PLAIN},         /* SledgeHammer */
     };
     unsigned edition=s2_edition()->id;uint32_t vt=tool_type(tool);
     if(!vt||edition<S2_EDITION_CS||edition>S2_EDITION_LS)return 0;
-    for(unsigned n=0;n<sizeof tools/sizeof *tools;++n)if(tools[n].vt[edition-S2_EDITION_CS]==vt)return tools[n].kind;
+    for(unsigned n=0;n<sizeof tools/sizeof *tools;++n)if(tools[n].vt[edition-S2_EDITION_CS]==vt){*mode=tools[n].mode;return tools[n].kind;}
     return 0;
 }
+unsigned s2_build_tool_kind(uint32_t tool){unsigned mode,kind=tool_row(tool,&mode);return kind?kind:s2_decoration_tool_kind(tool);}
+unsigned s2_build_tool_mode(uint32_t tool){unsigned mode=S2_BUILD_REMOVE;tool_row(tool,&mode);return mode;}
+/* cTSUserToolPlopNeighborhoodObject. Its message handler (vt+28) turns the held decoration by 10 degrees for the game's own
+ * ',' and '.' keys. Only flora and props carry an angle (Legacy A06B29FF asks vt+10 for 0 or 3); a new decoration is held
+ * at once, a placed one after a click. The pointer alone is no hold: it is also the decoration under the cursor.
+ * Pet and Life Stories have the class, but their town always hides its catalogue (PS 5DEE1D and LS 5B7AA4 push 0). */
+static const struct decoration_tool {uint32_t vt,flora,prop,move;uint16_t held,object,angle;} decoration_tools[]={
+    [S2_EDITION_BASE]={0xA0DEB5D4,0xA0DD4710,0xA0DD4934,0xA06B2826,0xA8,0xE4,0x84},
+    [S2_EDITION_CS]={0x11A1F08,0x11F0200,0x11F0278,0x49CA89,0x88,0xBC,0x60},
+};
+static const struct decoration_tool *decoration_tool(uint32_t tool)
+{
+    unsigned edition=s2_edition()->id;
+    return tool&&edition<sizeof decoration_tools/sizeof *decoration_tools&&tool_type(tool)==decoration_tools[edition].vt?&decoration_tools[edition]:0;
+}
+unsigned s2_decoration_tool_kind(uint32_t tool)
+{
+    const struct decoration_tool *t=decoration_tool(tool);
+    if(!t||!void_vm_readable(tool+t->object,4)||!MEM8(tool+t->held))return 0;
+    uint32_t object=tool_type(MEM32(tool+t->object));
+    return object&&(object==t->flora||object==t->prop)?7:0;
+}
+/* Pressing the mouse moves the held decoration to the ground under the cursor. A click picks a tall one up by its top, whose
+ * ground lies far behind it, and the finger never moves the mouse afterwards: without this a sign that was only turned would
+ * jump there. The tool also keeps the angle of its last decoration, or 0, as the start of the next turn; begin with the
+ * angle of this one. held+1: button down (the press has moved it already), held+2: it was placed before, held+4: where it
+ * stood, held+16: its angle. */
+void s2_decoration_hold(uint32_t tool)
+{
+    static uint32_t held_tool,held_object,held_x,held_y;
+    const struct decoration_tool *t=decoration_tool(tool);
+    if(!s2_decoration_tool_kind(tool)||!MEM8(tool+t->held+2)){held_object=0;return;}
+    uint32_t object=MEM32(tool+t->object),x,y;void_input_cursor(&x,&y);
+    if(object!=held_object||tool!=held_tool){
+        held_tool=tool;held_object=object;held_x=x;held_y=y;MEM32(tool+t->angle)=MEM32(tool+t->held+16);
+    }
+    if(x!=held_x||y!=held_y){held_x=~0u;return;}
+    if(MEM8(tool+t->held+1)&&void_dispatch_find(t->move)){
+        uint32_t place[]={tool+t->held+4,1};void_call_guest_this(t->move,tool,2,place);
+    }
+}
+static _Atomic unsigned build_mode;
+static uint32_t build_tool,build_vt;
+static unsigned build_serial;
+void s2_build_mode_publish(unsigned mode){build_mode=(build_serial<<17)|(mode&255);}
+void s2_build_tool_publish(unsigned mode,uint32_t tool,uint32_t vt)
+{
+    /* Only valid samples call this. A manager capture must not erase the identity: the same tool returns after Up. */
+    if(tool!=build_tool||vt!=build_vt){build_tool=tool;build_vt=vt;build_serial=(build_serial+1)&32767;}
+    s2_build_mode_publish(mode);
+}
+unsigned s2_build_mode_shown(void){return build_mode|((unsigned)(86*s2_ui_factor()+.5)&511)<<8;}
 static unsigned mode_context(uint32_t mode)
 {
     switch(mode){case 2:return S2_TOUCH_LIVE;case 3:case 11:return S2_TOUCH_BUY;
@@ -101,6 +154,15 @@ int s2_tools_snapshot(const s2_control_binding *b,uint32_t scene,s2_tool_scope *
     else if(!kind)kind=s2_build_tool_kind(tool);
     *out=(s2_tool_scope){owner,mode_object,mode,scene,router,slot,tool,selection,object,context,kind};
     return s2_tools_same(b,out);
+}
+void s2_decoration_pump(const s2_control_binding *b)
+{
+    /* The published scope is empty while the manager holds the mouse, which is when the press has to be seen. */
+    uint32_t owner=void_vm_readable(b->owner_global,4)?MEM32(b->owner_global):0;s2_tool_scope scope;
+    if(tool_type(owner)!=b->owner_vt||!void_vm_readable(owner,0x74)||mode_context(MEM32(owner+b->owner_mode))!=S2_TOUCH_TOWN)return;
+    void_regs saved;void_regs_save(&saved);
+    if(s2_tools_snapshot(b,MEM32(owner+b->owner_scene)-b->scene_interface,&scope))s2_decoration_hold(scope.tool);
+    void_regs_load(&saved);
 }
 int s2_tools_cost(const s2_tool_binding *b,uint32_t tool)
 {

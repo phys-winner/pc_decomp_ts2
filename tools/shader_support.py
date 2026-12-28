@@ -108,6 +108,23 @@ def audit(build, library, require_state=False):
     return {"exports": sorted(exports), "imports": sorted(imports), "contract": CONTRACT, "host_state_abi": 1 if STATE_EXPORTS <= exports else 0}
 
 
+def prefix_maps(build):
+    """Recorded paths carry no build-machine folders: glslang asserts expand the NDK path of the
+    shaderc sources into libsimssupport.so (__FILE__ under -g0 too). -ffile-prefix-map covers both
+    the debug and the macro forms; both slash spellings are mapped. Only the support library's own
+    objects take these flags, so the lifted code's fingerprints (build.COMMON) stay unchanged."""
+    import os
+    ndk = Path(os.environ.get('ANDROID_NDK', build.NDK))
+    sdk = Path(os.environ.get('ANDROID_SDK', ndk.parent.parent))
+    prefixes = [(ndk, 'ndk'), (sdk, 'sdk'), (Path.home(), '~'), (build.ROOT, '.')]
+    result = []
+    for absolute, alias in prefixes:
+        windows = str(Path(absolute))
+        for spelling in dict.fromkeys((windows, Path(windows).as_posix())):
+            result += [f'-ffile-prefix-map={spelling}={alias}', f'-fmacro-prefix-map={spelling}={alias}']
+    return result
+
+
 def build_library(build, abi, jobs=4, directory=None):
     root = build.ROOT
     directory = Path(directory or root / 'build/native-support').resolve() / abi
@@ -123,6 +140,7 @@ def build_library(build, abi, jobs=4, directory=None):
         build.RENDER_GEN = previous
     triple = 'armv7a-linux-androideabi26' if abi == 'arm32' else 'aarch64-linux-android26'
     common = [f for f in build.COMMON if not f.startswith(('--target=', '-flto'))] + ['--target=' + triple]
+    common += prefix_maps(build)
     imported = consumer_flags(build)
     mojo = [f for f in build.MOJO_FLAGS if f not in build.COMMON] + common + imported
     cxx = common + build.EMULATED_TLS + ['-O2', '-std=c++17', '-fno-exceptions', '-fno-rtti',

@@ -121,8 +121,16 @@ __declspec(dllexport) unsigned state(unsigned k){
 '''
 
 
+STUBS=r'''
+/* The modules which sims2_touch.c calls come from check_touch_context.module_code(). The Stories' fill request and
+   getenv diagnostics are outside this check's scope. */
+char *getenv(const char *name){(void)name;return 0;}
+uint64_t s2_fill_request(int x,int y,uint64_t token,unsigned context,uint64_t size,unsigned epoch){(void)x;(void)y;(void)token;(void)context;(void)size;(void)epoch;return S2_SLIDER_REJECTED;}
+'''
+
 def source():
     s=R.source();s=s[:s.index('static uint64_t expected_token;')]
+    s=s.replace('static void sub_A0972F48(void){}',STUBS+'static void sub_A0972F48(void){}',1)
     s='static unsigned fill_kind,painter_slot,mode_slot;static _Atomic unsigned fill_restore,fill_effect,manager_add,manager_release,scene_add,scene_release,capture_release;static void fill_callback_change(void);\n'+s
     s=R.replace_function(s,'static uint32_t void_call_guest_this(',GUEST)
     s=s.replace('if(n!=44)bad=112;', 'if(n!=8)bad=112;')

@@ -6,6 +6,7 @@
 #include "sims2_pie_timing.h"
 #include <wctype.h>
 #include "input.h"
+#include "tool_cancel.h"
 #ifdef VOID_HAS_CASTAWAY
 #include "sims2_cs_drag.h"
 #endif
@@ -157,6 +158,7 @@ WINAPI_EXPORT(U32, UnregisterClassW, 2) { return unregister_class(ARG(0), 1); }
 /* ------------------------------------------------------------ messages */
 typedef struct {
     uint32_t hwnd, msg, wparam, lparam, time, x, y;
+    unsigned posted; /* PostMessage/PostThreadMessage by the game */
 #ifdef VOID_HAS_CASTAWAY
     unsigned host_mouse, point_serial, drag_serial, drag_phase;
 #endif
@@ -180,9 +182,16 @@ static __thread struct { qmsg_t msg; uint32_t address, pump; int pending; } drag
 #endif
 static uint32_t ui_scale_resize_size;
 static __thread int ui_scale_resize_active;
-static __thread int ui_scale_material_resize;
+static __thread int ui_scale_material_resize, ui_scale_reset_state; /* 0 no Reset yet, 1 only the size changed, 2 more */
 int s2_ui_only_resize(void) { return ui_scale_resize_active; }
-void s2_ui_device_reset(int dimensions_only) { ui_scale_material_resize = ui_scale_resize_active && dimensions_only; }
+void s2_ui_device_reset(int dimensions_only)
+{
+    ui_scale_material_resize = ui_scale_resize_active && dimensions_only;
+    ui_scale_reset_state = dimensions_only && ui_scale_reset_state != 2 ? 1 : 2;
+}
+/* A UI scale change is on its way to Reset / has reset the device and changed only the size. */
+int s2_ui_reset_ahead(void) { return ui_scale_resize_active && !ui_scale_reset_state; }
+int s2_ui_dimensions_reset(void) { return ui_scale_resize_active && ui_scale_reset_state == 1; }
 int s2_stories_recent_pixel(int32_t lx, int32_t ly, int32_t *x, int32_t *y);
 int s2_ui_take_material_resize(void)
 {
@@ -203,7 +212,7 @@ static queue_t *queue_for(uint32_t thread)
     return &queues[queue_count++];
 }
 
-static void queue_post(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp, unsigned input, int warp)
+static void queue_post(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp, unsigned input, int warp, unsigned posted)
 {
     pthread_mutex_lock(&user_lock);
     queue_t *q = queue_for(thread);
@@ -213,7 +222,7 @@ static void queue_post(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wp
 #endif
     if (q && q->count < limit) {
         qmsg_t *m = &q->items[(q->head + q->count++) % 1024];
-        *m = (qmsg_t){.hwnd = hwnd, .msg = msg, .wparam = wp, .lparam = lp, .time = void_tick_ms()};
+        *m = (qmsg_t){.hwnd = hwnd, .msg = msg, .wparam = wp, .lparam = lp, .time = void_tick_ms(), .posted = posted};
 #ifdef VOID_HAS_CASTAWAY
         m->host_mouse = input && msg >= 0x0200u && msg <= 0x020Au;
 #endif
@@ -236,7 +245,7 @@ static void queue_post(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wp
 
 static void queue_push(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
 {
-    queue_post(thread, hwnd, msg, wp, lp, 0, 0);
+    queue_post(thread, hwnd, msg, wp, lp, 0, 0, 0);
 }
 
 /* A second press of the same button within the double-click time (500 ms)
@@ -276,21 +285,21 @@ void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lp
 #endif
     /* MSG.pt of a mouse message is where the button went down, not where the
      * cursor is when the backlog is posted (a later tap moved it already). */
-    queue_post(w->thread, w->hwnd, msg, wparam, lparam, 1, 0);
+    queue_post(w->thread, w->hwnd, msg, wparam, lparam, 1, 0, 0);
 }
 
 #ifdef VOID_HAS_CASTAWAY
 void void_cs_post_input(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
 {
     window_t *w = find_window(hwnd);
-    if (w) queue_post(w->thread, hwnd, dblclk_translate(w, msg, lp), wp, lp, 1, 0);
+    if (w) queue_post(w->thread, hwnd, dblclk_translate(w, msg, lp), wp, lp, 1, 0, 0);
 }
 
 void void_cs_post_recenter(uint32_t hwnd, uint32_t wp, uint32_t point)
 {
     window_t *w = find_window(hwnd);
     if (w && hwnd == main_window && capture_window == hwnd && focus_window == hwnd)
-        queue_post(w->thread, hwnd, 0x0200u, wp, point, 1, 1);
+        queue_post(w->thread, hwnd, 0x0200u, wp, point, 1, 1, 0);
 }
 
 uint32_t void_cs_drag_window(unsigned id)
@@ -301,6 +310,18 @@ uint32_t void_cs_drag_window(unsigned id)
 }
 
 uint32_t void_cs_input_window(void) { return void_cs_drag_window(0); }
+
+/* The same window while the game holds the mouse for the click `serial`: its down is out, its up is still queued. */
+uint32_t void_cs_point_window(unsigned serial)
+{
+    pthread_mutex_lock(&user_lock);
+    queue_t *q = queue_for(void_thread_id());
+    int held = serial && q && q->left_owed == serial && !drag_capture;
+    pthread_mutex_unlock(&user_lock);
+    window_t *w = held ? find_window(main_window) : NULL;
+    return w && capture_window == w->hwnd && w->visible && w->wndproc == 0x0066FD40u && w->userdata &&
+        w->thread == void_thread_id() && focus_window == w->hwnd ? w->hwnd : 0;
+}
 
 uint32_t void_cs_text_window(uint32_t *userdata, int idle)
 {
@@ -364,7 +385,7 @@ int void_cs_queue_point(unsigned serial, int x, int y, int detents)
     int px = detents ? sx : x, py = detents ? sy : y;
     if (x < 0 || y < 0 || x >= w->w || y >= w->h || px != (int16_t)px || py != (int16_t)py) return 0;
     extern int s2_touch_cs_point_shift(unsigned serial);
-    int shift = !detents && s2_touch_cs_point_shift(serial) ? 4 : 0;
+    int shift = detents ? 0 : s2_touch_cs_point_shift(serial); /* MK_SHIFT | MK_CONTROL */
     qmsg_t move = {.hwnd = w->hwnd, .msg = 0x0200u, .wparam = (uint32_t)shift,
         .lparam = (uint32_t)(uint16_t)py << 16 | (uint16_t)px,
         .time = void_tick_ms(), .x = sx, .y = sy, .host_mouse = 1};
@@ -435,10 +456,27 @@ static int matches(const qmsg_t *m, uint32_t hwnd, uint32_t lo, uint32_t hi)
     return 1;
 }
 
-/* Remove the first matching message into out. Caller holds user_lock. */
-static int queue_take(queue_t *q, uint32_t hwnd, uint32_t lo, uint32_t hi, int remove, qmsg_t *out)
+/* Windows returns posted messages before queued mouse and keyboard input (and before
+ * WM_TIMER). A modal window of the game ends with a posted message and then reads its
+ * result from the window: input that overtakes the message changes the result (a pie menu
+ * picked an entry outside its list and crashed). Returns where the search starts. */
+static int queue_first(const queue_t *q, uint32_t hwnd, uint32_t lo, uint32_t hi)
 {
     for (int i = 0; i < q->count; ++i) {
+        const qmsg_t *m = &q->items[(q->head + i) % 1024];
+        int key = m->msg >= 0x100u && m->msg <= 0x109u;
+        if (m->posted) {
+            if (matches(m, hwnd, lo, hi)) return i;
+        } else if (!m->posted && !key && !(m->msg >= 0x200u && m->msg <= 0x20Eu) && m->msg != 0x0113u &&
+                   m->msg != VOID_TOUCH_QUERY_MESSAGE && matches(m, hwnd, lo, hi)) return 0;
+    }
+    return 0;
+}
+
+/* Remove the next matching message into out. Caller holds user_lock. */
+static int queue_take(queue_t *q, uint32_t hwnd, uint32_t lo, uint32_t hi, int remove, qmsg_t *out)
+{
+    for (int i = queue_first(q, hwnd, lo, hi); i < q->count; ++i) {
         qmsg_t *m = &q->items[(q->head + i) % 1024];
         if (!matches(m, hwnd, lo, hi)) continue;
         *out = *m;
@@ -449,7 +487,8 @@ static int queue_take(queue_t *q, uint32_t hwnd, uint32_t lo, uint32_t hi, int r
         if (m->point_serial && (i || !remove)) continue;
         if (m->drag_serial && (i || !remove || hwnd || lo || hi || !s2_cs_drag_pump())) continue;
         if (!m->drag_serial && s2_cs_drag_defer() && (m->host_mouse || m->point_serial ||
-            (m->msg >= 0x100 && m->msg <= 0x109))) continue;
+            (m->msg >= 0x100 && m->msg <= 0x109) ||
+            (m->msg == VOID_TOUCH_QUERY_MESSAGE && m->wparam == VOID_TOOL_CANCEL_COOKIE))) continue;
         if (m->msg == VOID_TOUCH_QUERY_MESSAGE && m->wparam == VOID_CS_POINT_COOKIE && (i || !remove))
             out->lparam = 0;
         if (remove && m->host_mouse) q->mouse_keys = m->wparam & 0x13u;
@@ -652,7 +691,7 @@ WINAPI_EXPORT(U32, MsgWaitForMultipleObjects, 5)
 
 WINAPI_EXPORT(U32, PostThreadMessageA, 4)
 {
-    queue_push(ARG(0), 0, ARG(1), ARG(2), ARG(3));
+    queue_post(ARG(0), 0, ARG(1), ARG(2), ARG(3), 0, 0, 1);
     return 1;
 }
 
@@ -660,7 +699,7 @@ WINAPI_EXPORT(U32, PostMessageA, 4)
 {
     window_t *w = find_window(ARG(0));
     if (!w && ARG(0)) { void_set_last_error(1400u); return 0; }
-    queue_push(w ? w->thread : void_thread_id(), ARG(0), ARG(1), ARG(2), ARG(3));
+    queue_post(w ? w->thread : void_thread_id(), ARG(0), ARG(1), ARG(2), ARG(3), 0, 0, 1);
     return 1;
 }
 
@@ -711,7 +750,7 @@ static uint32_t send_message_owned(uint32_t hwnd, uint32_t msg, uint32_t wparam,
     int previous_resize = ui_scale_resize_active;
     ui_scale_resize_active = hwnd == main_window && msg == WM_SIZE && !wparam &&
         ui_scale_resize_size && ui_scale_resize_size == lparam;
-    if (ui_scale_resize_active) ui_scale_resize_size = 0;
+    if (ui_scale_resize_active) { ui_scale_resize_size = 0; ui_scale_reset_state = 0; }
     ++message_depth;
     uint64_t resize_start = hwnd == main_window && msg == WM_SIZE ? void_monotonic_ns() : 0;
 #ifdef VOID_HAS_CASTAWAY
@@ -808,6 +847,13 @@ static uint32_t dispatch_message(uint32_t m)
         }
         return 0;
     }
+    if (MEM32(m + 4) == VOID_TOUCH_QUERY_MESSAGE && MEM32(m + 8) == VOID_TOOL_CANCEL_COOKIE) {
+        if (!s2_tool_cancel()) {               /* no such call: the Escape key, as a window gets it */
+            send_message(MEM32(m), 0x0100u, 0x1Bu, 0x00010001u);
+            send_message(MEM32(m), 0x0101u, 0x1Bu, 0xC0010001u);
+        }
+        return 0;
+    }
     if (MEM32(m + 4) == 0x0113u) {             /* WM_TIMER */
         pthread_mutex_lock(&user_lock);
         timer_delivered(MEM32(m), MEM32(m + 8));
@@ -843,7 +889,8 @@ WINAPI_EXPORT(U32, TranslateMessage, 1)
     uint32_t ch = void_input_vk_char(vk);
     if (!ch) return 0;
     window_t *w = find_window(MEM32(m));
-    queue_push(w ? w->thread : void_thread_id(), MEM32(m), msg == WM_KEYDOWN ? WM_CHAR : WM_SYSCHAR, ch, MEM32(m + 12));
+    /* Posted, as in Windows: it must reach the window before a message that its key-down handler posts to end a dialog. */
+    queue_post(w ? w->thread : void_thread_id(), MEM32(m), msg == WM_KEYDOWN ? WM_CHAR : WM_SYSCHAR, ch, MEM32(m + 12), 0, 0, 1);
     return 1;
 }
 

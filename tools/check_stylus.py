@@ -81,6 +81,7 @@ final class TouchLayer extends android.view.View {
     boolean productionStylusPans(int kind){throw new AssertionError("production method not installed");}
     void releaseAll(){if(cancelStylus!=null)cancelStylus.run();releaseFingerInput();}
     void releaseFingerInput(){releases++;}
+    // production TEXT_LABEL
 }""",
     "org/sims2/port/GameActivity.java": """package org.sims2.port;
 import java.util.*;
@@ -246,6 +247,15 @@ public class StylusCheck {
         GameActivity.events.clear();touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,200));touch(one(MotionEvent.ACTION_MOVE,PEN,0,1100,200));
         Handler.advance(100);touch(one(MotionEvent.ACTION_UP,PEN,0,1100,200));Handler.advance(100);
         for(String s:GameActivity.events)assert !s.startsWith("text"):GameActivity.events;
+    }
+    static void textLabelTap(){
+        // A name the original shows as plain text: its card closes under a moved cursor, so no move and no press.
+        fresh();GameActivity.hitKind=1|16|131072;
+        touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,200));Handler.advance(30);touch(one(MotionEvent.ACTION_UP,PEN,0,1001,200));
+        Handler.advance(100);expect(GameActivity.events,"text 0.500 0.200");
+        GameActivity.events.clear();touch(one(MotionEvent.ACTION_DOWN,PEN,0,1000,200));touch(one(MotionEvent.ACTION_MOVE,PEN,0,1100,200));
+        Handler.advance(100);touch(one(MotionEvent.ACTION_UP,PEN,0,1100,200));Handler.advance(100);
+        for(String s:GameActivity.events)assert !s.startsWith("text")&&!s.endsWith("down"):GameActivity.events;
     }
     static void penDragMovesCamera(){
         fresh();t.pans=true;
@@ -424,7 +434,7 @@ public class StylusCheck {
     public static void main(String[] args){
         lifecycleCancellation();cameraTapInvalidation();fingerTakesHoverPress();
         hoverOnlyMoves();steadyHoverTap();tapWithoutHoverSettles();upBeforeSettlePresses();penDrag();fingersStayTouchLayers();
-        sideButtonContactIsRight();hoverSideButtonClicks();blockedSendsNothing();penJoinsFingerGesture();textFieldTap();
+        sideButtonContactIsRight();hoverSideButtonClicks();blockedSendsNothing();penJoinsFingerGesture();textFieldTap();textLabelTap();
         penDragMovesCamera();cameraTapClicks();cameraPanEnds();
         rapidContactsRespectHold();rapidContactsPreserveSettle();nonCameraDeferredInvalidation();castawayPlainLeftDrag();
         System.out.println("Stylus PASS: hover moves only, steady/settled/quick taps, pen drag, finger streams untouched, side-button right press (contact, hover, carried, exit grace), blocked/cancelled input, pen over finger gesture, text field tap, camera drag (world, HUD background), camera-context taps, camera stop on context change/cancel, lifecycle cancellation, camera tap context/tool/size/layout invalidation, immediate finger takeover, a: early lift and queued contacts preserve 50 ms settle, b: new DOWN preserves old 90 ms hold before next press, d: non-camera deferred context/tool/size/layout invalidation, f: Castaway plain left drag without nativeTouchPan");
@@ -443,6 +453,9 @@ def main():
     sources['org/sims2/port/GameInput.java']=recording_bridge((ROOT/'android/app/src/org/sims2/port/StylusInput.java').read_text(encoding='utf-8'))
     sources["org/sims2/port/TouchLayer.java"] = sources["org/sims2/port/TouchLayer.java"].replace(
         "void releaseAll(){if(cancelStylus!=null)cancelStylus.run();releaseFingerInput();}", layer[start:end])
+    label = layer[layer.index("private static final int TEXT_LABEL="):]
+    label = label[:label.index("{return") + label[label.index("{return"):].index("}") + 1]
+    sources["org/sims2/port/TouchLayer.java"] = sources["org/sims2/port/TouchLayer.java"].replace("// production TEXT_LABEL", label)
     # Exercise the actual edition guard, so the Castaway regression cannot pass on a stub-only policy.
     start = layer.index("boolean stylusPans(int kind){")
     end = layer.index("\n    }", start) + len("\n    }")

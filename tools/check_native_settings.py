@@ -1,6 +1,6 @@
 """Actual changed()/shared-native transaction -> real locked Java store, fresh JVM per call."""
 from pathlib import Path
-import json,subprocess,sys,tempfile
+import concurrent.futures,json,subprocess,sys,tempfile
 import audio_probe
 from check_touch import JDK
 from check_virtual_query import function
@@ -121,7 +121,7 @@ static int actual_store(const char *key,int value,int mode,void *unused){
  assert(!(xml_seed==3&&mode==1&&!strcmp(key,"VOXVolume"))); /* No guessed precedence for two typed aliases. */
  if(missing_voice&&mode==2&&!strcmp(key,"VOXVolume"))return -1; /* Recorded boundary: absent canonical voice request. */
  (void)unused;++store_calls;char number[32],action[8];snprintf(number,sizeof number,"%d",value);snprintf(action,sizeof action,"%d",mode);
- const char *args[]={JAVA,"-ea","-cp",CLASSES,"org.sims2.port.NativeStoreProbe",DIRECTORY,key,number,action,RECEIPT,NULL};
+ const char *args[]={JAVA,JVM_FAST "-ea","-cp",CLASSES,"org.sims2.port.NativeStoreProbe",DIRECTORY,key,number,action,RECEIPT,NULL};
  assert(_spawnv(_P_WAIT,JAVA,args)==0);FILE *f=fopen(RECEIPT,"r");assert(f);int saved=-100;assert(fscanf(f,"%d",&saved)==1);assert(!fclose(f));return saved;
 }
 static void observed(const char *key,uint32_t value){++observations;changed(key,value);}
@@ -347,13 +347,20 @@ with tempfile.TemporaryDirectory(prefix='native-settings-',dir=root/'build/gen11
     for path,text in java.items():
         target=classes/path;target.parent.mkdir(parents=True,exist_ok=True);target.write_text(text,encoding='utf-8');files.append(str(target))
     subprocess.run([str(JDK/'bin/javac.exe'),'--release','8','-encoding','UTF-8','-d',str(classes),*files],check=True)
+    # Every store gets its own process (about 1000 per architecture, 0.17 s each): no parallel collector or optimizing
+    # compiler, so that a loaded machine is not flooded by their threads; the architectures run side by side.
+    FAST=['-XX:+UseSerialGC','-XX:TieredStopAtLevel=1','-XX:-UsePerfData']
     targets=[('x64','x86_64-pc-windows-msvc',8),('x86','i686-pc-windows-msvc',4)]
     # `--arch x64` / `--arch x86`: one half, so that both can run side by side; without it the check covers both.
     if '--arch' in sys.argv:
         only=sys.argv[sys.argv.index('--arch')+1];targets=[row for row in targets if row[0]==only];assert targets,only
-    for architecture,target,bytes_ in targets:
+    audio_probe.ROOT=folder  # Per-run output: concurrent/retried probes cannot lock each other.
+    def probe(row):
+        architecture,target,bytes_=row
         state=folder/architecture;state.mkdir()
         defines='\n'.join('#define '+key+' '+json.dumps(str(value)) for key,value in dict(JAVA=JDK/'bin/java.exe',CLASSES=classes,DIRECTORY=state,RECEIPT=state/'result.txt').items())
-        source=defines+f'\n#define POINTER_BYTES {bytes_}\n'+prelude+recorders+'\n'.join(parts)+'\n'+changed+harness
-        audio_probe.ROOT=root/'build/gen114/parityport/out/host-fixtures'
-        audio_probe.compile_probe('native-settings-'+architecture,source,{},compiler_override=audio_probe.CLANG,extra_flags=('/clang:--target='+target,),architecture=architecture,run_timeout=120)
+        source=defines+'\n#define JVM_FAST '+''.join(json.dumps(flag)+',' for flag in FAST)+f'\n#define POINTER_BYTES {bytes_}\n'+prelude+recorders+'\n'.join(parts)+'\n'+changed+harness
+        # Measured 2026-12-26: one probe (x64) needs ~196 s solo (fresh JVM per store call;
+        # some spawns take 10-20 s). 120 s was a false hang, not a stuck probe.
+        audio_probe.compile_probe('native-settings-'+architecture,source,{},compiler_override=audio_probe.CLANG,extra_flags=('/clang:--target='+target,),architecture=architecture,run_timeout=900)
+    with concurrent.futures.ThreadPoolExecutor(len(targets)) as pool:list(pool.map(probe,targets))

@@ -18,6 +18,7 @@ from check_native_text_threads import PRELUDE
 STUBS = r'''
 #define VOID_HAS_CASTAWAY 1
 #include "sims2_settings.h"
+#include "../../tools/fixtures/family_name_none.h"
 static uint32_t current_thread, current_hwnd, context, awake, miss_dispatch, mwidth, mheight, drag, hit, held;
 static _Atomic unsigned marker, nset, refs, frees, bad, block, blocked, unblock, cs_lot_context;
 static unsigned callback_mode, value_len, arena;

@@ -3,6 +3,7 @@
  * overhead rather than on work. Each keeps what the guest observes: the
  * memory it writes, its result and the registers its callers rely on. */
 #include "host.h"
+#include "edition_va.h"
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
@@ -522,8 +523,8 @@ static float quant_float_rz(double v)
 
 static int quant_row(int alpha, int cs)
 {
-    const uint32_t scale = cs ? 0x011AB654u : 0xA0D9C79Cu;
-    const uint32_t first_table = cs ? 0x01405D98u : 0xA10518B0u;
+    const uint32_t scale = cs ? EDITION_VA(0x011AB654u) : 0xA0D9C79Cu;
+    const uint32_t first_table = cs ? EDITION_VA(0x01405D98u) : 0xA10518B0u;
     uint32_t self = g_ecx, sp = g_esp, in = MEM32(sp + 12);
     uint32_t n = MEM32(self + 0x68), x = MEM32(sp + 4), y = MEM32(sp + 8);
     uint32_t size = alpha ? 1u : 4u, frame = alpha ? 84u : 96u;
@@ -565,7 +566,7 @@ static int quant_row(int alpha, int cs)
             if (v && (v < 0x33800000u || v > 0x3F800000u)) return 0;
         }
     uint32_t _flag_k, _flag_a, _flag_b, _cf;
-    RECOMP_ENTER(cs ? (alpha ? 0x00D8AF2Eu : 0x00D89BE1u) : (alpha ? 0xA003AA9Fu : 0xA0039752u));
+    RECOMP_ENTER(cs ? (alpha ? EDITION_VA(0x00D8AF2Eu) : EDITION_VA(0x00D89BE1u)) : (alpha ? 0xA003AA9Fu : 0xA0039752u));
     (void)_flag_k; (void)_flag_a; (void)_flag_b; (void)_cf;
     uint64_t fpsr = void_host_fpsr();
     uint32_t bp = sp - 4u, saved = g_fpu_cw | (alpha ? y & 0xFFFF0000u : 0u);
@@ -641,7 +642,7 @@ static void __attribute__((no_profile_instrument_function)) sims2_alpha_row(void
 void sub_A0039752(void) __attribute__((alias("sims2_rgbx_row")));
 void sub_A003AA9F(void) __attribute__((alias("sims2_alpha_row")));
 
-#ifdef VOID_HAS_CASTAWAY
+#if defined(VOID_HAS_CASTAWAY) || defined(STORIES_KERNELS)
 #include "sims2_cs_native_trace.h"
 
 /* Indexed lookup 00779080 calls 00777940 with three copied arguments.
@@ -731,7 +732,7 @@ void sub_00779080(void)
     MEM32(sp - 8) = MEM32(sp + 12);
     MEM32(sp - 12) = MEM32(sp + 8);
     MEM32(sp - 16) = key;
-    MEM32(sp - 20) = 0x00779099;
+    MEM32(sp - 20) = EDITION_VA(0x00779080u) + 0x19u;
     uint32_t cx = self, dx = key;
     uint32_t row = cs_find_resource(self, sp, &cx, &dx);
     uint32_t result = 0, flags = 0;
@@ -916,7 +917,7 @@ static inline int pipeline_unchanged(uint32_t sp, uint32_t self, uint32_t *descr
     return 1;
 }
 
-#ifdef VOID_HAS_CASTAWAY
+#if defined(VOID_HAS_CASTAWAY) || defined(STORIES_KERNELS)
 void sub_00692ED0_lifted(void);
 void sub_00692ED0(void)
 {
@@ -927,7 +928,7 @@ void sub_00692ED0(void)
         return;
     }
     uint32_t _flag_k, _flag_a, _flag_b, _cf;
-    RECOMP_ENTER(0x00692ED0u);
+    RECOMP_ENTER(EDITION_VA(0x00692ED0u));
     (void)_flag_k; (void)_flag_a; (void)_flag_b; (void)_cf;
     MEM32(sp - 4) = g_ebx;
     MEM32(sp - 8) = g_ebp;

@@ -132,7 +132,8 @@ void s2_cs_controls_mode_changed(uint32_t owner, uint32_t previous, uint32_t nex
     }
     if (next!=6 || !owner || !void_vm_readable(owner,0x74) || MEM32(owner)!=0x011ACC80u ||
         !void_vm_readable(0x014440ECu,4) || MEM32(0x014440ECu)!=owner) return;
-    unsigned context=previous==2 ? S2_TOUCH_LIVE : previous==3 || previous==11 ? S2_TOUCH_BUY :
+    /* The rewards panel (11) belongs to Live: its Live button is lit, and Back from Options must not end in Buy. */
+    unsigned context=previous==2 || previous==11 ? S2_TOUCH_LIVE : previous==3 ? S2_TOUCH_BUY :
         previous==4 ? S2_TOUCH_BUILD : 0;
     uint32_t scene=MEM32(owner+0x6C);
     if (context && scene>=0xE8) options_origin=(struct cs_options_origin){owner,scene,context};

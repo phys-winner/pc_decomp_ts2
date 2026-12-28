@@ -6,7 +6,7 @@ from check_touch import JDK,method
 root=Path(__file__).resolve().parents[1]
 sources=dict(STUBS);sources.update(global_control_stubs())
 sources.update({
- 'android/content/Context.java':'''package android.content;public class Context{public static final int MODE_PRIVATE=0;public java.io.File files=new java.io.File(System.getProperty("java.io.tmpdir"),"prefs-files");private android.content.SharedPreferences old=new android.content.SharedPreferences();public android.content.SharedPreferences getSharedPreferences(String k,int m){return old;}public java.io.File getFilesDir(){return files;}public String getString(int n){return "save failed";}}''',
+ 'android/content/Context.java':'''package android.content;public class Context{public static final int MODE_PRIVATE=0;public java.io.File files=new java.io.File(System.getProperty("java.io.tmpdir"),"prefs-files");private android.content.SharedPreferences old=new android.content.SharedPreferences();public android.content.SharedPreferences getSharedPreferences(String k,int m){return old;}public java.io.File getFilesDir(){return files;}public android.content.res.Resources getResources(){return new android.content.res.Resources();}public Context createConfigurationContext(android.content.res.Configuration c){return this;}public String getString(int n){return n==14?"edition limits":"save failed";}}''',
  'org/sims2/port/launcher/Work.java':'''package org.sims2.port.launcher;class Work{static void warn(String s,Throwable e){}}''',
  'org/sims2/port/launcher/Spec.java':'''package org.sims2.port.launcher;class Spec{String hooks="";boolean sharedEditionSettings=true;Object option(String k){return new Object();}java.io.File resolve(android.content.Context c,String p){return new java.io.File(System.getProperty("java.io.tmpdir"),"Sims2/userdata");}static Spec get(android.content.Context c){return new Spec();}}''',
  'org/sims2/port/launcher/EditionChoices.java':'''package org.sims2.port.launcher;class EditionChoices{static final String INTRO="intro.global";}''',
@@ -17,13 +17,14 @@ sources.update({
  'android/widget/LinearLayout.java':'''package android.widget;public class LinearLayout extends android.view.View{public java.util.List<android.view.View> items=new java.util.ArrayList<>();public LinearLayout(android.content.Context c){}public void addView(android.view.View v){items.add(v);}}''',
  'android/widget/SeekBar.java':'''package android.widget;public class SeekBar extends android.view.View{public interface OnSeekBarChangeListener{void onProgressChanged(SeekBar b,int v,boolean user);void onStartTrackingTouch(SeekBar b);void onStopTrackingTouch(SeekBar b);}private OnSeekBarChangeListener listener;private int progress,max;public SeekBar(android.content.Context c){}public void setMax(int v){max=v;}public int getProgress(){return progress;}public void setProgress(int v){progress=Math.max(0,Math.min(max,v));if(listener!=null)listener.onProgressChanged(this,progress,false);}public void user(int v){progress=v;listener.onProgressChanged(this,v,true);}public void setOnSeekBarChangeListener(OnSeekBarChangeListener l){listener=l;}public void stop(){listener.onStopTrackingTouch(this);}}''',
  'android/widget/Toast.java':'''package android.widget;public class Toast{public static final int LENGTH_LONG=1;public static int shown;public static Toast makeText(android.content.Context c,String s,int n){++shown;return new Toast();}public void show(){}}''',
- 'org/sims2/port/TouchLayer.java':'''package org.sims2.port;class TouchLayer{final boolean castaway;TouchLayer(){this(false);}TouchLayer(boolean stories){castaway=stories;}static String old="";int area,releases;static String readText(java.io.File f){return old;}void releaseAll(){++releases;}void showTargetArea(int r){area=r;}}''',
+ 'org/sims2/port/TouchLayer.java':'''package org.sims2.port;class TouchLayer{final boolean castaway;final android.content.Context context;TouchLayer(){this(false,new GameActivity());}TouchLayer(boolean stories,android.content.Context context){castaway=stories;this.context=context;}android.content.Context getContext(){return context;}static String old="";int area,releases;static String readText(java.io.File f){return old;}void releaseAll(){++releases;}void showTargetArea(int r){area=r;}}''',
  'org/sims2/port/GameInput.java':'''package org.sims2.port;class GameInput{static String text(int n,Object...args){return n+":"+(args.length>0?args[0]:"");}}''',
- 'org/sims2/port/R.java':'''package org.sims2.port;public class R{public static class string{public static final int settings_save_failed=1,ui_swipe_controls=2,object_height_buttons=3,object_height_buttons_summary=4,show_game_tools=5,target_area_diameter=6,verbose_logging=7,single_core=8,scale_value=9,scale_busy=10,camera_sensitivity=11,camera_inertia=12,camera_inertia_summary=13;}}''',
+ 'org/sims2/port/R.java':'''package org.sims2.port;public class R{public static class string{public static final int settings_save_failed=1,ui_swipe_controls=2,object_height_buttons=3,object_height_buttons_summary=4,show_game_tools=5,target_area_diameter=6,verbose_logging=7,single_core=8,scale_value=9,scale_busy=10,camera_sensitivity=11,camera_inertia=12,camera_inertia_summary=13,settings_edition_limits=14;}}''',
 })
 for name in ('LegacyIntro.java',):sources['org/sims2/port/launcher/'+name]=(LAUNCHER/name).read_text(encoding='utf-8').replace('port.launcher','org.sims2.port.launcher')
 sources['org/sims2/port/launcher/OriginalTasteCompat.java']=(root/'android/app/src/org/sims2/port/launcher/OriginalTasteCompat.java').read_text(encoding='utf-8')
 sources['org/sims2/port/GamePreferences.java']=(root/'android/app/src/org/sims2/port/GamePreferences.java').read_text(encoding='utf-8')
+sources['org/sims2/port/GameActivity.java']='package org.sims2.port;class GameActivity extends android.content.Context{}' # Legacy and Castaway run in it, the Stories do not
 sources['org/sims2/port/TouchControlSettings.java']=(root/'android/app/src/org/sims2/port/TouchControlSettings.java').read_text(encoding='utf-8')
 submit=method((root/'android/app/src/org/sims2/port/GameActivity.java').read_text(encoding='utf-8'),'private void submitScale()')
 sources['org/sims2/port/ScaleOwner.java']='''package org.sims2.port;
@@ -51,8 +52,10 @@ public class SharedControlsCheck{
   android.content.Context fresh=new android.content.Context();GamePreferences.initControls(fresh);assert GamePreferences.timeHintShown();
   TouchLayer touch=new TouchLayer();LinearLayout view=new LinearLayout(c);TouchControlSettings.append(c,view,touch,()->{});
   boolean height=GamePreferences.objectHeightButtons(),tools=GamePreferences.showGameTools();
-  LinearLayout stories=new LinearLayout(c);TouchControlSettings.append(c,stories,new TouchLayer(true),()->{});
-  assert stories.items.size()==10:"switches without effect in Castaway, Pet and Life Stories: "+stories.items.size();
+  LinearLayout stories=new LinearLayout(c);TouchControlSettings.append(c,stories,new TouchLayer(true,new GameActivity()),()->{});
+  assert stories.items.size()==10:"switches without effect in Castaway: "+stories.items.size();
+  stories=new LinearLayout(c);TouchControlSettings.append(c,stories,new TouchLayer(true,c),()->{});
+  assert stories.items.size()==11:"Pet and Life Stories have the tools menu, but no object height: "+stories.items.size();
   assert GamePreferences.objectHeightButtons()==height&&GamePreferences.showGameTools()==tools;
   assert view.items.size()==13;CheckBox swipe=(CheckBox)view.items.get(0);assert swipe.isChecked();
   swipe.performClick();assert !swipe.isChecked()&&!GamePreferences.uiSwipeControls();
@@ -75,7 +78,7 @@ public class SharedControlsCheck{
   owner.submit();assert owner.desiredScale==225&&owner.scaleControl.getProgress()==125&&!owner.scaleRequested&&owner.nativeCalls==0&&owner.scaleStatus.value.toString().endsWith(":225");assert blocked.delete();
   radius.stop();assert touch.area==0&&touch.releases>=2;
   assert new GamePreferences().settingsSummary(c,"legacy")==null;
-  assert new GamePreferences().settingsSummary(c,"petstories").contains("not available");
+  assert new GamePreferences().settingsSummary(c,"petstories").equals("edition limits");
   System.out.println("PASS actual shared control widgets: durable failures restore checkbox/radius/preview/Base scale; explicit INI tastes migrate without overwriting shared intent; hint failures retry");
  }
 }'''

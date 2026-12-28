@@ -13,7 +13,9 @@ typedef int pthread_cond_t;
 static int pthread_mutex_lock(int *p){assert(!*p);*p=1;return 0;}
 static int pthread_mutex_unlock(int *p){assert(*p);*p=0;return 0;}
 static int pthread_cond_broadcast(int *p){(void)p;return 0;}
-static int pthread_cond_timedwait(int *p,int *lock,const struct timespec *t){(void)p;(void)t;assert(*lock);return 1;}
+static int pthread_cond_timedwait(int *p,int *lock,const struct timespec *t){(void)p;(void)t;assert(*lock);
+    extern void (*wait_serves)(void);if(wait_serves){wait_serves();return 0;}return 1;}
+void (*wait_serves)(void);
 #ifndef CLOCK_REALTIME
 #define CLOCK_REALTIME 0
 #endif
@@ -37,15 +39,24 @@ static uint32_t void_thread_id(void){return 1;}
 static void void_log(const char *text,...){(void)text;}
 static void void_wait_broadcast(void){}
 static void s2_lifecycle_low_memory(void){}
-static void void_input_screen_size(int *w,int *h){*w=1280;*h=720;}
-static unsigned clicks,moves,wheels,sets;
+static int screen_w=1280,screen_h=720;
+static void void_input_screen_size(int *w,int *h){*w=screen_w;*h=screen_h;}
+/* The window of the activity; none unless a case sets one. */
+typedef struct {int w,h;} ANativeWindow;
+static ANativeWindow window_mock;static unsigned window_refs;
+void *void_android_window_acquire(uint32_t *serial){*serial=1;if(!window_mock.w)return NULL;++window_refs;return &window_mock;}
+static int ANativeWindow_getWidth(ANativeWindow *w){return w->w;}
+static int ANativeWindow_getHeight(ANativeWindow *w){return w->h;}
+static void ANativeWindow_release(ANativeWindow *w){assert(w==&window_mock&&window_refs);--window_refs;}
+int s2_stories_input_extent(int *w,int *h){(void)w;(void)h;return 0;}
+static unsigned clicks,releases,moves,wheels,sets;
 static int cursor_x=400,cursor_y=300,di_x,di_y;
 // Same semantics as android/host/input.c: the Win32 cursor is clamped to the screen, the DirectInput step is the requested one.
 static void void_input_cursor(uint32_t *x,uint32_t *y){*x=(uint32_t)cursor_x;*y=(uint32_t)cursor_y;}
-static void void_input_mouse_warp(int x,int y){cursor_x=x<0?0:x>=1280?1279:x;cursor_y=y<0?0:y>=720?719:y;}
+static void void_input_mouse_warp(int x,int y){cursor_x=x<0?0:x>=screen_w?screen_w-1:x;cursor_y=y<0?0:y>=screen_h?screen_h-1:y;}
 static void void_input_mouse_move(int x,int y){if(!x&&!y)return;di_x+=x;di_y+=y;cursor_x+=x;cursor_y+=y;
-    if(cursor_x<0)cursor_x=0;if(cursor_y<0)cursor_y=0;if(cursor_x>=1280)cursor_x=1279;if(cursor_y>=720)cursor_y=719;moves++;}
-static void void_input_mouse_button(int button,int down){assert(button==0);if(down)clicks++;}
+    if(cursor_x<0)cursor_x=0;if(cursor_y<0)cursor_y=0;if(cursor_x>=screen_w)cursor_x=screen_w-1;if(cursor_y>=screen_h)cursor_y=screen_h-1;moves++;}
+static void void_input_mouse_button(int button,int down){assert(button==0);if(down)clicks++;else releases++;}
 static void void_input_mouse_wheel(int amount){wheels+=(unsigned)abs(amount);}
 static struct {uint32_t va;void_fn fn;} dispatch[256];
 static unsigned dispatch_count;
@@ -71,7 +82,7 @@ static uint64_t input_generation=1;
 static int change_input_during_pick,expire_during_pick;
 static uint64_t void_input_generation(void){return input_generation;}
 static int void_input_point_if_generation(int x,int y,int detents,uint64_t generation);
-static uint32_t next_hit=SCENE;
+static uint32_t next_hit=SCENE;static int picked_x,picked_y;
 static int pie_item_at_point,pie_label_only;
 static int near_button_hit;
 static uint32_t void_galloc(uint32_t size){assert(size<=513);return 0xD8000;}
@@ -83,6 +94,7 @@ static void s2_setting_hooks_init(void);
 static int void_files_neighborhood_active(int interaction){assert(interaction==1);return 1;}
 static int16_t void_input_key_state(uint32_t key){(void)key;return 0;}
 static unsigned key_downs,key_ups;
+#define VOID_KEY_CANCEL_TOOL 0x21Bu /* input.h */
 static void void_input_key(uint32_t vk,int down){assert(vk==0x74);if(down)key_downs++;else{assert(key_downs==key_ups+1);key_ups++;}}
 static unsigned help_shows;
 static void help_original(void){help_shows++;g_eax=0;g_esp+=4;}
@@ -96,8 +108,10 @@ int s2_ui_scale_resize(int value){assert(value==shared_scale_mock);++resize_coun
 static int fill_fixture_active;static unsigned fill_fixture_refs[4],fill_fixture_downs,fill_fixture_ups;
 /* INSERT HEADERS AND PRODUCTION HERE */
 /* The adaptive layout is off here; tools/check_stories_adaptive.py proves its bindings. */
-double s2_ui_factor(void){return 1.0;}
+static double test_ui_factor=1.0;
+double s2_ui_factor(void){return test_ui_factor;}
 int s2_stories_fit_tick(uint32_t root,int play){(void)root;(void)play;return 0;}
+int s2_stories_modal_panel(uint32_t manager,uint32_t root,uint32_t window){(void)manager;(void)root;(void)window;return 0;}
 int s2_stories_modal_fit(uint32_t manager,uint32_t root,uint32_t window){(void)manager;(void)root;(void)window;return 0;}
 void s2_stories_adaptive_init(void){}
 static int loading_mock;
@@ -166,7 +180,7 @@ static uint32_t void_call_guest_this(uint32_t target,uint32_t object,int n,const
             }
             if(target==a->set){
                 uint32_t expected=k==2?TEXTSTRING:w+0xE8;if(object!=expected)continue;
-                assert(n==(k==1?1:3));if(k!=1)assert(args[2]==1);
+                assert(n==(k==0?3:1));if(k==0)assert(args[2]==1);
                 text_bytes=k==1?(unsigned)strlen((char *)GPTR(args[0])):args[1];assert(text_bytes<=512);
                 memcpy(GPTR(TEXTDATA),GPTR(args[0]),text_bytes);MEM8(TEXTDATA+text_bytes)=0;++text_native_sets;
                 if(text_native_mutate)++text_native_epoch;return 1;
@@ -209,7 +223,7 @@ static uint32_t void_call_guest_this(uint32_t target,uint32_t object,int n,const
     if(target==0x500300){assert(object==ROOT&&n==2);return 0;}
     if(target==0x576500||target==0x559BF9){assert(object==BUTTON&&n==3&&args[0]==7);return pie_item_at_point||(pie_label_only&&args[1]==400&&args[2]==288);}
     if(target==GETTER){assert(object==GAME&&n==0);return VIEW;}
-    if(target==binding->root_pick){assert(object==ROOT&&n==2&&args[0]<1280&&args[1]<720);if(change_input_during_pick)++input_generation;if(expire_during_pick)now+=1000000;
+    if(target==binding->root_pick){assert(object==ROOT&&n==2&&args[0]<(uint32_t)screen_w&&args[1]<(uint32_t)screen_h);picked_x=(int)args[0];picked_y=(int)args[1];if(change_input_during_pick)++input_generation;if(expire_during_pick)now+=1000000;
         if(near_button_hit&&args[0]>=MEM32(BUTTON+0x24)&&args[0]<MEM32(BUTTON+0x2C)&&args[1]>=MEM32(BUTTON+0x28)&&args[1]<MEM32(BUTTON+0x30))return BUTTON;
         return next_hit;}
     if(target==binding->camera_basis){assert(object==CAMERA&&n==4);float q[4]={0,0,0,1};memcpy(GPTR(args[1]),q,sizeof q);return 0;}
@@ -404,6 +418,111 @@ static void widget_cases(const s2_control_binding *b,int owner_cases)
     s2_controls_cancel();s2_controls_pump();assert(!bar2_refs&&!editor_refs&&!bar_refs&&!scroll_owner);
     next_hit=SCENE;
 }
+/* The tab strip of the simulator panel, as in the live trees of both games (build/gen153/C/hud-ps.txt): with the panel
+ * closed no tab is pressed. Then the tools menu and the floor buttons. */
+static void panel_window(uint32_t w,uint32_t vt,uint32_t id,uint32_t parent,int l,int t,int r,int b)
+{
+    memset(GPTR(w),0,0x100);MEM32(w)=vt;MEM32(w+4)=MANAGER;MEM32(w+0x10)=id;MEM32(w+0x58)=parent;MEM32(w+0xD8)=3;
+    MEM32(w+0x24)=(uint32_t)l;MEM32(w+0x28)=(uint32_t)t;MEM32(w+0x2C)=(uint32_t)r;MEM32(w+0x30)=(uint32_t)b;
+}
+static void panel_children(uint32_t w,uint32_t at,const uint32_t *child,unsigned count)
+{
+    MEM32(w+0x54)=at;MEM32(at)=at+16;uint32_t last=at+16;
+    for(unsigned i=0;i<count;++i){uint32_t node=at+32+i*16;MEM32(last)=node;MEM32(node+8)=child[i];last=node;}
+    MEM32(last)=at+16;
+}
+static struct request panel_scroll(int amount)
+{
+    struct request r=command(S2_OP_nativeTouchScroll);r.args[0]=bits(515.f/1279);r.args[1]=bits(425.f/719);r.args[2]=amount;
+    r.args[3]=observed.context;r.args[4]=(int64_t)observed.size;r.args[5]=observed.epoch;return r;
+}
+static void panel_cases(const s2_control_binding *b)
+{
+    enum {STRIP=0x130000,TAB=0x131000,HUD=0x132000,PANEL=0x133000,TOOLS=0x134000,PAGE=0x135000,LISTS=0x138000};
+    static const uint32_t tabs[]={0x8B85BA4E,0x47DEFBF2,0x57DEFBF4,0x17DEFBF5,0x0D8AB291};
+    static const int top[]={439,415,384,359,328},bottom[]={464,434,409,381,354};
+    unsigned kept=clicks,children=MEM32(ROOT+0x54);uint32_t buttons[5],hud=HUD,strip=STRIP;
+    panel_window(HUD,0x1134B60,0x77D986A1,ROOT,5,186,852,466);panel_window(STRIP,0x1134828,0xA94E97F4,HUD,477,322,540,469);
+    for(unsigned i=0;i<5;++i){buttons[i]=TAB+i*0x200;panel_window(buttons[i],b->menu_button_vt,tabs[i],STRIP,505,top[i],525,bottom[i]);}
+    panel_children(ROOT,LISTS,&hud,1);panel_children(HUD,LISTS+0x100,&strip,1);panel_children(STRIP,LISTS+0x200,buttons,5);
+    s2_controls_pump();assert(observed.context==S2_TOUCH_LIVE);
+    next_hit=buttons[1]; /* the finger is on the fourth tab */
+    struct request pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(515.f/1279);pick.args[1]=bits(425.f/719);pick.args[2]=bits(48.f/1280);
+    process(&pick);assert((pick.result&(512|256|65536|3))==(512|65536|1));
+    pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(480.f/1279);pick.args[1]=bits(425.f/719);pick.args[2]=bits(48.f/1280);
+    process(&pick);assert(!(pick.result&512)); /* beside the strip: the enlarged target must not promise a swipe */
+    struct request r=panel_scroll(1);process(&r);assert(r.result&&clicks==kept+1&&cursor_x==515&&cursor_y==341); /* closed, down: the first */
+    r=panel_scroll(-1);process(&r);assert(r.result&&clicks==kept+2&&cursor_y==451);                              /* closed, up: the last */
+    MEM32(buttons[4]+0xE8)=1;r=panel_scroll(1);process(&r);assert(r.result&&clicks==kept+3&&cursor_y==370);
+    int64_t before=s2_swipe_feedback();s2_swipe_pump(observed.context);assert(s2_swipe_feedback()==before);
+    MEM32(buttons[4]+0xE8)=0;MEM32(buttons[3]+0xE8)=1;s2_swipe_pump(observed.context);
+    assert((uint32_t)s2_swipe_feedback()==0x17DEFBF5&&((s2_swipe_feedback()>>32)&0xFFF)==0x152); /* family 1, five tabs, the second */
+    MEM32(buttons[3]+0xE8)=0;MEM32(buttons[0]+0xE8)=1;r=panel_scroll(1);process(&r);assert(r.result&&clicks==kept+3); /* already the last */
+
+    /* The page of the Wants panel lies over the tabs and takes the original pick. A tab under the finger still wins
+     * against the button beside the strip, and a point outside every tab goes to that button. */
+    {
+        uint32_t panels[]={STRIP,PAGE};panel_window(PAGE,0x10A4A60,0x2E9E02BA,HUD,338,322,529,469);panel_children(HUD,LISTS+0x100,panels,2);
+        panel_window(BUTTON,b->menu_button_vt,0x9601,ROOT,527,416,547,434);uint32_t tops[]={HUD,BUTTON};panel_children(ROOT,LISTS,tops,2);
+        next_hit=PAGE;near_button_hit=1;
+        pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(515.f/1279);pick.args[1]=bits(425.f/719);pick.args[2]=bits(48.f/1280);
+        process(&pick);assert((pick.result&3)==1&&fabsf(pick.point[1]*1279-515)<1&&fabsf(pick.point[2]*719-424)<1);
+        MEM32(PAGE+0x58)=ROOT; /* the same page as a panel of its own: it is no overlay of the strip */
+        pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(515.f/1279);pick.args[1]=bits(425.f/719);pick.args[2]=bits(48.f/1280);
+        process(&pick);assert((pick.result&3)==1&&fabsf(pick.point[1]*1279-537)<1);
+        near_button_hit=0;panel_children(ROOT,LISTS,&hud,1);panel_children(HUD,LISTS+0x100,&strip,1);
+    }
+
+    panel_window(PANEL,0x1134B60,0xF15C6B85,ROOT,0,272,190,472);panel_window(BUTTON,b->menu_button_vt,0x2001,PANEL,7,368,67,393);
+    next_hit=BUTTON;pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(30.f/1279);pick.args[1]=bits(380.f/719);pick.args[2]=bits(48.f/1280);
+    MEM32(PANEL+0x10)=0x4BDEFFAB;process(&pick);assert(!floor_button_used); /* portraits use the id 2000 too */
+    MEM32(PANEL+0x10)=0xF15C6B85;pick.result=0;process(&pick);assert((pick.result&65536)&&!floor_button_used); /* touched, not yet used */
+    floor_click(0,0);floor_click(1,1);assert(!floor_button_used);floor_click(0,1);assert(floor_button_used==1);
+
+    static const uint32_t ids[2][2]={{0x37D986A2,0xCC607036},{0x17D986A3,0xA3}};
+    unsigned context=observed.context;uint32_t panel=PANEL,tool=TOOLS;
+    for(unsigned build=0;build<2;++build){
+        panel_window(PANEL,0x1134B60,ids[build][0],ROOT,85,193,1005,469);panel_window(TOOLS,b->menu_button_vt,ids[build][1],PANEL,161,431,185,463);
+        panel_children(ROOT,LISTS,&panel,1);panel_children(PANEL,LISTS+0x100,&tool,1);next_hit=TOOLS;
+        observed.context=build?S2_TOUCH_BUILD:S2_TOUCH_BUY;
+        struct request menu=command(S2_OP_nativeTouchToolMenu);menu.args[0]=6;menu.args[1]=observed.context;
+        menu.args[2]=(int64_t)observed.size;menu.args[3]=observed.epoch;struct request again=menu;
+        process(&menu);assert(menu.result&&cursor_x==173&&cursor_y==447);
+        again.generation=input_generation;unsigned count=clicks;
+        for(unsigned bad=0;bad<7;++bad){
+            menu=again;if(bad==0)menu.args[0]=5;else if(bad==1)menu.args[0]=9;else if(bad==2)menu.args[1]^=S2_TOUCH_BUY|S2_TOUCH_BUILD;
+            else if(bad==3)menu.args[3]++;else if(bad==4)MEM32(TOOLS+0xD8)=1;else if(bad==5)next_hit=SCENE;else MEM32(PANEL+0xD8)=0;
+            process(&menu);assert(!menu.result&&clicks==count);MEM32(TOOLS+0xD8)=MEM32(PANEL+0xD8)=3;next_hit=TOOLS;
+        }
+    }
+    /* Options is a mode of the owner itself (6). Over the rewards panel (11, a Buy context) the drawer belongs to Live. */
+    {
+        const uint32_t owner=MEM32(b->owner_global),mode_object=MEM32(owner+b->owner_mode_object),mode_vt=MEM32(mode_object),drawer=PANEL;
+        static const struct {unsigned mode,shown,kept;} modes[]={{2,S2_TOUCH_LIVE,S2_TOUCH_LIVE},{11,S2_TOUCH_BUY,S2_TOUCH_LIVE},
+            {3,S2_TOUCH_BUY,S2_TOUCH_BUY},{11,S2_TOUCH_BUY,S2_TOUCH_LIVE},{4,S2_TOUCH_BUILD,S2_TOUCH_BUILD}};
+        for(unsigned n=0;n<sizeof modes/sizeof *modes;++n){
+            panel_window(PANEL,0x1134B60,0xA2,ROOT,0,272,190,472);panel_children(ROOT,LISTS,&drawer,1);
+            MEM32(owner+b->owner_mode)=MEM32(owner+b->owner_requested)=modes[n].mode;
+            MEM32(mode_object)=modes[n].mode==2?b->live_mode_vt:b->tools->mode_vt[modes[n].mode]?b->tools->mode_vt[modes[n].mode]:0x123456;
+            s2_controls_pump();assert(observed.context==modes[n].shown);
+            MEM32(owner+b->owner_mode)=MEM32(owner+b->owner_requested)=6;MEM32(PANEL+0x10)=0xA240;
+            for(unsigned tick=0;tick<9;++tick)s2_controls_pump();
+            assert(observed.context==(S2_TOUCH_OPTIONS|modes[n].kept));
+        }
+        /* An open page hides the icons: their panel A200 still tells. A button of the build catalogue has the same id and is no drawer. */
+        for(unsigned kind=0;kind<3;++kind){
+            const uint32_t icons=STRIP;panel_window(PANEL,kind?0x1134B60:b->button_vt,0xA200,ROOT,0,272,190,472);
+            panel_window(STRIP,0x1134B60,kind==1?0xA240:0xA241,PANEL,0,272,190,472);MEM32(STRIP+b->window_flags)=2;
+            if(kind)panel_children(PANEL,LISTS+0x800,&icons,1);
+            for(unsigned tick=0;tick<9;++tick)s2_controls_pump();
+            assert(!(observed.context&S2_TOUCH_OPTIONS)==(kind!=1));
+        }
+        MEM32(PANEL+0x10)=0xA2;MEM32(owner+b->owner_mode)=MEM32(owner+b->owner_requested)=2;MEM32(mode_object)=mode_vt;s2_controls_pump();
+    }
+    observed.context=context;MEM32(ROOT+0x54)=children;memset(GPTR(BUTTON),0,0x100);
+    next_hit=SCENE;clicks=kept;floor_button_used=0;s2_controls_cancel();s2_controls_pump();
+    printf("PASS %s panel swipes (closed and open), tabs under the Wants page, floor button, tools menu and the mode behind Options\n",s2_edition()->distribution);
+}
 static void preview_cases(const s2_control_binding *b)
 {
     const s2_tool_binding *t=b->tools;assert(t);
@@ -435,6 +554,11 @@ static void preview_cases(const s2_control_binding *b)
         uint32_t vt=build[n][b->edition-S2_EDITION_CS];if(!vt)continue;
         MEM32(TOOL)=vt;s2_controls_pump();
         assert(observed.context==S2_TOUCH_BUILD&&(uint32_t)shown_tool_token==build[n][3]&&s2_build_tool_kind(TOOL)==build[n][3]);
+        unsigned stable_build=s2_build_mode_shown();
+        MEM32(MANAGER+b->manager_capture)=ROOT; s2_controls_pump();
+        assert(!shown_tool_token && s2_build_mode_shown()==stable_build);
+        MEM32(MANAGER+b->manager_capture)=0; s2_controls_pump();
+        assert(shown_tool_token && s2_build_mode_shown()==stable_build);
         for(unsigned ed=0;ed<3;++ed)if(ed!=(unsigned)b->edition-S2_EDITION_CS&&build[n][ed]){MEM32(TOOL)=build[n][ed];assert(!s2_build_tool_kind(TOOL));}
     }
     MEM32(TOOL)=t->object_vt;s2_controls_pump();
@@ -612,15 +736,171 @@ static void pointer_cases(void)
     }
     printf("PASS %s pointer input: absolute -0.1,1.2 and relative moves keep the cursor in range, DirectInput step == cursor step, on_input clamp\n",s2_edition()->distribution);
 }
+/* The Java entry points (input_call, input_query) with the picture fitted into a window: every position, distance and
+ * size of the wire counts from the window, the game counts from the picture. */
+uint64_t s2_frame_stats_read(uint32_t *intervals,unsigned count){(void)intervals;(void)count;return 0;}
+void s2_frame_stats_gpu_get(char text[300]){text[0]=0;}
+int s2_policy_fps_limit(void){return 0;}
+int s2r_selected_backend(void){return 0;}
+int s2_cheat_testing_enabled(void){return 0;}
+int s2_setting_java_bind(JNIEnv *env,jobject activity){(void)env;(void)activity;return 1;}
+jboolean Java_org_sims2_port_GameActivity_nativeNeighborhoodActive(JNIEnv *env,jclass c,jboolean on){(void)env;(void)c;return on;}
+jboolean Java_org_sims2_port_GameActivity_nativeNeighborhoodBackground(JNIEnv *env,jclass c){(void)env;(void)c;return 0;}
+static jlong wire_args[8];static jsize wire_count;static float wire_point[3];
+static jsize JNICALL jni_length(JNIEnv *env,jarray a){(void)env;(void)a;return wire_count;}
+static void JNICALL jni_longs(JNIEnv *env,jlongArray a,jsize at,jsize n,jlong *out){(void)env;(void)a;assert(!at&&n==wire_count);memcpy(out,wire_args,(size_t)n*sizeof *out);}
+static jfloatArray JNICALL jni_new_floats(JNIEnv *env,jsize n){(void)env;assert(n==3);return (jfloatArray)wire_point;}
+static void JNICALL jni_floats(JNIEnv *env,jfloatArray a,jsize at,jsize n,const jfloat *in){(void)env;(void)a;assert(!at&&n==3);memcpy(wire_point,in,sizeof wire_point);}
+static struct request served;
+static void serve(void)
+{
+    assert(control_lock&&request.state==1);request.state=2;served=request;control_lock=0;process(&served);
+    control_lock=1;served.state=3;request=served;
+}
+static const struct JNINativeInterface jni_table={.GetArrayLength=jni_length,.GetLongArrayRegion=jni_longs,.NewFloatArray=jni_new_floats,.SetFloatArrayRegion=jni_floats};
+static int64_t java(int op,int n,const int64_t *args)
+{
+    JNIEnv env=&jni_table;wire_count=n;memset(wire_args,0,sizeof wire_args);for(int i=0;i<n;++i)wire_args[i]=args[i];
+    memset(&served,0,sizeof served);picked_x=picked_y=-1;
+    if(op==S2_OP_nativeTouchUiPick||op==S2_OP_nativeReadText||op==S2_OP_nativeTouchReadText||op==S2_OP_nativeTouchTargets)
+        return input_query(&env,NULL,op,(jlongArray)wire_args)!=NULL;
+    return input_call(&env,NULL,op,(jlongArray)wire_args,NULL);
+}
+#define JAVA(op,...) java(S2_OP_##op,(int)(sizeof((int64_t[]){__VA_ARGS__})/sizeof(int64_t)),(int64_t[]){__VA_ARGS__})
+#define FILL_TOKEN ((int64_t)((UINT64_C(7)<<32)|3))
+struct view_case {int game_w,game_h,window_w,window_h;};
+/* Where the window shows a game pixel: the rectangle of the renderers. */
+static float seen_x(const struct view_case *c,float gx)
+{int32_t x,y,w,h;s2r_fit((uint32_t)c->game_w,(uint32_t)c->game_h,(uint32_t)c->window_w,(uint32_t)c->window_h,&x,&y,&w,&h);return (gx*w/c->game_w+x)/c->window_w;}
+static float seen_y(const struct view_case *c,float gy)
+{int32_t x,y,w,h;s2r_fit((uint32_t)c->game_w,(uint32_t)c->game_h,(uint32_t)c->window_w,(uint32_t)c->window_h,&x,&y,&w,&h);return (gy*h/c->game_h+y)/c->window_h;}
+static void near_point(int x,int y,int wx,int wy){if(abs(x-wx)>1||abs(y-wy)>1){printf("point %d,%d, expected %d,%d\n",x,y,wx,wy);fflush(stdout);}assert(abs(x-wx)<=1&&abs(y-wy)<=1);}
+static void view_case_run(const struct view_case *c)
+{
+    const int w=c->game_w,h=c->game_h;const unsigned context=observed.context;const uint64_t size=observed.size;
+    screen_w=w;screen_h=h;window_mock=(ANativeWindow){c->window_w,c->window_h};
+    observed.size=((uint64_t)(uint32_t)h<<32)|(uint32_t)w;wait_serves=serve;near_button_hit=0;
+    const float fit=fminf((float)c->window_w/w,(float)c->window_h/h);
+    const int side_bars=c->window_w-w*fit>2,top_bars=c->window_h-h*fit>2;
+    /* What the player sees at a game pixel is what the touch reaches: the corners, the rows near the edges, the middle. */
+    const int points[][2]={{20,20},{w-20,20},{20,h-20},{w-20,h-20},{w/2,h/2},{w/3,h-20},{w/2,20}};
+    for(unsigned i=0;i<sizeof points/sizeof *points;++i){
+        const int gx=points[i][0],gy=points[i][1];const int64_t x=bits(seen_x(c,(float)gx)),y=bits(seen_y(c,(float)gy));
+        const int64_t epoch=observed.epoch,mode=(int64_t)observed.context;const int64_t area=(int64_t)observed.size;
+        next_hit=SCENE;
+        assert(JAVA(nativeTouchHitKind,x,y)==2);near_point(picked_x,picked_y,gx,gy);
+        assert(JAVA(nativeTouchUiPick,x,y,bits(48.f/c->window_w)));near_point(picked_x,picked_y,gx,gy);
+        assert(wire_point[0]==2&&fabsf(wire_point[1]-real(x))*c->window_w<=2&&fabsf(wire_point[2]-real(y))*c->window_h<=2);
+        /* 48 view pixels stay 48 view pixels of the picture. */
+        assert(fabsf(real(served.args[2])*w*fit-48)<1);
+        JAVA(nativeTouchTargets,x,y,24);near_point(picked_x,picked_y,gx,gy);
+        const unsigned clicked=clicks;
+        assert(JAVA(nativeCsPoint,x,y,0,epoch));near_point(cursor_x,cursor_y,gx,gy);assert(clicks==clicked+1);
+        JAVA(nativeTouchScroll,x,y,1,mode,area,epoch);near_point(picked_x,picked_y,gx,gy);
+        JAVA(nativeTouchFling,x,y,1,mode,area,epoch,1);near_point(picked_x,picked_y,gx,gy);
+        observed.context=S2_TOUCH_BUY;
+        JAVA(nativeTouchCatalogInfo,x,y,S2_TOUCH_BUY,area,epoch);near_point(picked_x,picked_y,gx,gy);
+        observed.context=context;
+        JAVA(nativeReadText,x,y);near_point((int)lroundf(real(served.args[0])*(w-1)),(int)lroundf(real(served.args[1])*(h-1)),gx,gy);
+        JAVA(nativeTouchReadText,x,y);near_point((int)lroundf(real(served.args[0])*(w-1)),(int)lroundf(real(served.args[1])*(h-1)),gx,gy);
+        tip_x=tip_y=-1;assert(JAVA(nativeTouchTooltip,x,y,0));near_point(tip_x,tip_y,gx,gy);
+        fill_shown=1;fill_token=FILL_TOKEN;fill_request.state=0;
+        assert(JAVA(nativeTouchFillRoom,x,y,FILL_TOKEN,S2_TOUCH_BUILD,area,epoch)!=S2_SLIDER_REJECTED);near_point(fill_request.x,fill_request.y,gx,gy);
+        fill_request.state=0;
+        cursor_x=cursor_y=0;JAVA(nativeMouseMove,x,y,0);near_point(cursor_x,cursor_y,gx,gy);
+        cursor_x=cursor_y=0;JAVA(nativeMouseWarp,x,y);near_point(cursor_x,cursor_y,gx,gy);
+    }
+    /* A button found beside the finger: Java gets back the point of the window where the button is seen. */
+    const uint32_t kept[]={MEM32(BUTTON+0x24),MEM32(BUTTON+0x28),MEM32(BUTTON+0x2C),MEM32(BUTTON+0x30)};
+    MEM32(BUTTON+0x24)=(uint32_t)w/2-10;MEM32(BUTTON+0x28)=(uint32_t)h-30;MEM32(BUTTON+0x2C)=(uint32_t)w/2+10;MEM32(BUTTON+0x30)=(uint32_t)h-10;
+    near_button_hit=1;next_hit=SCENE;
+    JAVA(nativeTouchUiPick,bits(seen_x(c,(float)(w/2-12))),bits(seen_y(c,(float)(h-20))),bits(48.f/c->window_w));
+    assert((int)wire_point[0]==(1|65536)&&fabsf(wire_point[1]-seen_x(c,(float)(w/2)))*c->window_w<=2&&
+        fabsf(wire_point[2]-seen_y(c,(float)(h-20)))*c->window_h<=2);
+    near_button_hit=0;
+    /* The camera follows the finger: a pan of a tenth of the picture is a tenth, whatever the window. The same for a stick. */
+    float moved[2];
+    JAVA(nativeTouchPan,bits(seen_x(c,w*.4f)),bits(seen_y(c,h*.4f)),bits(seen_x(c,w*.5f)),bits(seen_y(c,h*.5f)));
+    assert(served.result==1);moved[0]=real(served.args[2])-real(served.args[0]);moved[1]=real(served.args[3])-real(served.args[1]);
+    assert(fabsf(moved[0]-.1f)<.0005f&&fabsf(moved[1]-.1f)<.0005f);
+    JAVA(nativeTouchCamera,bits(.1f*w*fit/c->window_w),bits(.1f*h*fit/c->window_h),0,0,0);
+    assert(served.result==1&&fabsf(real(served.args[0])-.1f)<.0005f&&fabsf(real(served.args[1])-.1f)<.0005f);
+    /* Outside the window nothing is asked, as before. */
+    served.id=0;assert(!JAVA(nativeTouchPan,bits(-.1f),bits(.5f),bits(.2f),bits(.5f))&&!served.result);
+    /* Back: one view pixel in the corner of the window finds the button of the drawer, also from a bar. */
+    observed.context=S2_TOUCH_LIVE|S2_TOUCH_OPTIONS;MEM32(BUTTON+0x10)=0x37D97B25u;next_hit=BUTTON;near_button_hit=1;
+    JAVA(nativeTouchUiPick,bits(.5f/c->window_w),bits(.5f/c->window_h),bits(1.5f/c->window_w));
+    assert((int)wire_point[0]==(1|131072));
+    assert(fabsf(wire_point[1]-seen_x(c,(float)(w/2)))*c->window_w<=2&&fabsf(wire_point[2]-seen_y(c,(float)(h-20)))*c->window_h<=2);
+    /* A finger is no Back, however small the picture. */
+    next_hit=SCENE;JAVA(nativeTouchUiPick,bits(seen_x(c,w*.5f)),bits(seen_y(c,h*.5f)),bits(48.f/c->window_w));assert(!((int)wire_point[0]&131072));
+    near_button_hit=0;MEM32(BUTTON+0x10)=0;observed.context=context;
+    for(unsigned i=0;i<4;++i)MEM32(BUTTON+0x24+i*4)=kept[i];
+    /* Beside the picture. */
+    const float bars[][2]={{side_bars?.001f:.5f,top_bars?.001f:.5f},{side_bars?.999f:.5f,top_bars?.999f:.5f}};
+    for(unsigned i=0;i<2&&(side_bars||top_bars);++i){
+        const int64_t x=bits(bars[i][0]),y=bits(bars[i][1]);const unsigned clicked=clicks,released=releases;
+        next_hit=BUTTON;
+        assert(!JAVA(nativeTouchHitKind,x,y)&&picked_x<0);
+        JAVA(nativeTouchUiPick,x,y,bits(48.f/c->window_w));assert(!wire_point[0]&&picked_x<0);
+        assert(!JAVA(nativeCsPoint,x,y,0,observed.epoch)&&!JAVA(nativeTouchTooltip,x,y,0)&&picked_x<0);
+        assert(JAVA(nativeTouchFillRoom,x,y,FILL_TOKEN,S2_TOUCH_BUILD,(int64_t)observed.size,observed.epoch)==S2_SLIDER_REJECTED);
+        /* Mouse and pen: the cursor waits at the edge, the press and its release do not arrive. */
+        JAVA(nativeMouseMove,x,y,0);JAVA(nativeMouseButton,0,1);JAVA(nativeMouseButton,0,0);
+        assert(clicks==clicked&&releases==released&&cursor_x>=0&&cursor_x<w&&cursor_y>=0&&cursor_y<h);
+        /* A drag that began in the picture ends in the bar; one that began in the bar never starts. */
+        JAVA(nativeMouseMove,bits(.5f),bits(.5f),0);JAVA(nativeMouseButton,0,1);JAVA(nativeMouseMove,x,y,0);JAVA(nativeMouseButton,0,0);
+        assert(clicks==clicked+1&&releases==released+1);
+        JAVA(nativeMouseMove,x,y,0);JAVA(nativeMouseButton,0,1);JAVA(nativeMouseMove,bits(.5f),bits(.5f),0);JAVA(nativeMouseButton,0,0);
+        assert(clicks==clicked+1&&releases==released+1);
+        JAVA(nativeMouseButton,0,1);JAVA(nativeMouseButton,0,0);assert(clicks==clicked+2&&releases==released+2);
+        /* The camera keeps following a finger that has left the picture; the HUD at the edge does not stop it. */
+        const float back=i?-.05f:.05f;
+        JAVA(nativeTouchPan,x,y,bits(bars[i][0]+back),bits(bars[i][1]+back));assert(served.result==1);
+        /* The window changes while the button is down: the release still arrives. */
+        JAVA(nativeMouseMove,bits(.5f),bits(.5f),0);JAVA(nativeMouseButton,0,1);window_mock.h+=400;JAVA(nativeMouseMove,x,y,0);
+        JAVA(nativeMouseButton,0,0);window_mock.h-=400;assert(clicks==clicked+3&&releases==released+3);
+    }
+    if(!side_bars&&!top_bars){
+        /* The picture fills the window: the bits of the wire arrive untouched. */
+        for(unsigned i=0;i<1000;++i){
+            const int64_t x=bits((float)i/999),y=bits((float)(i*7%1000)/999),d=bits(48.f/c->window_w);
+            next_hit=SCENE;JAVA(nativeTouchUiPick,x,y,d);assert(served.args[0]==x&&served.args[1]==y&&served.args[2]==d);
+            JAVA(nativeTouchPan,x,y,y,x);assert(served.args[0]==x&&served.args[1]==y&&served.args[2]==y&&served.args[3]==x);
+        }
+    }
+    assert(!window_refs);next_hit=BUTTON;near_button_hit=0;wait_serves=NULL;screen_w=1280;screen_h=720;window_mock=(ANativeWindow){0,0};
+    observed.context=context;observed.size=size;
+}
+static void view_cases(void)
+{
+    static const struct view_case list[]={
+        {1300,600,1118,1080},{1300,600,2340,1080},{1300,600,1080,2340},{1300,600,2340,1000},{800,600,2340,1080},
+        {2340,1080,1118,1080},{2340,1080,1118,516},{1300,600,1300,602}};
+    const struct fill_request was_fill=fill_request;const unsigned was_clicks=clicks,was_wheels=wheels,was_sets=sets;const int x=cursor_x,y=cursor_y;const uint64_t generation=input_generation;
+    for(unsigned i=0;i<sizeof list/sizeof *list;++i)view_case_run(&list[i]);
+    clicks=was_clicks;wheels=was_wheels;sets=was_sets;cursor_x=x;cursor_y=y;input_generation=generation;
+    fill_request=was_fill;s2_fill_publish(0,0);
+    printf("PASS %s fitted picture: every wire position, size and distance, Back from a bar, no press beside the picture, untouched bits in full screen\n",s2_edition()->distribution);
+}
 int main(void)
 {
+    s2_build_tool_publish(S2_BUILD_FLOOR,0x100,0x200);
+    unsigned build_identity=s2_build_mode_shown()>>17;
+    s2_build_tool_publish(S2_BUILD_FLOOR,0x100,0x200);
+    assert((s2_build_mode_shown()>>17)==build_identity);
+    s2_build_tool_publish(S2_BUILD_FLOOR,0x101,0x200);
+    assert((s2_build_mode_shown()>>17)!=build_identity); /* same mode, different tool */
+    test_ui_factor=3.0;
+    assert(((s2_build_mode_shown()>>8)&511)==258); /* upper UI scale still fits the width field */
+    test_ui_factor=1.0;
 #ifdef TEST_LS
     assert(!_putenv_s("PORT_DISTRIBUTION","lifestories"));
 #else
     assert(!_putenv_s("PORT_DISTRIBUTION","petstories"));
 #endif
     assert(s2_controls_args_valid(S2_OP_nativeTouchCamera,5)&&!s2_controls_args_valid(S2_OP_nativeTouchCamera,4));
-    assert(!s2_controls_args_valid(0,0)&&!s2_controls_args_valid(S2_OP_nativeNeighborhoodBackground+1,0));
+    assert(!s2_controls_args_valid(0,0)&&!s2_controls_args_valid(S2_OP_nativeTouchTooltip+1,0));
     assert(raw_ui_hit(.5f,.5f)==(1|4)&&!raw_ui_hit(-.1f,.5f));
     paused=1;assert(!raw_ui_hit(.5f,.5f));paused=0;
     memory=calloc(1,BYTES);assert(memory);
@@ -747,10 +1027,37 @@ int main(void)
             int exit=i<3?m==i:m==3;assert(((leave.result&131072)!=0)==exit);
             if(exit)assert(fabsf(leave.point[1]-404.f/1279)<.00001f&&fabsf(leave.point[2]-280.f/719)<.00001f);
         }
+        { // The rewards panel is a Buy context with or without the drawer: the Live button leaves it, no other one does.
+            const s2_tool_scope kept_scope=shown_scope;shown_scope.owner=OWNER;
+            for(unsigned mode=10;mode<12;++mode)for(unsigned drawer=0;drawer<2;++drawer)for(unsigned i=0;i<6;++i){
+                shown_scope.mode=mode;observed.context=S2_TOUCH_BUY|(drawer?S2_TOUCH_OPTIONS:0);MEM32(BUTTON+0x10)=ids[i];next_hit=BUTTON;leave.result=0;process(&leave);
+                assert(((leave.result&131072)!=0)==(mode==11?i==0:drawer&&i==1));
+            }
+            shown_scope=kept_scope;
+        }
+        { // Create-a-Sim reports no drawer: its visible panel tells, and one of the two household tabs closes it.
+            enum {NP=0xA6300,DRAWER=0xA6400};const uint32_t tabs[]={0xCCB70000u,0xCCB70003u,0xCCB70001u,0xCCB70002u};
+            MEM32(NN)=NP;MEM32(NP)=NH;MEM32(NP+8)=DRAWER;MEM32(DRAWER)=GAME_VT;MEM32(DRAWER+4)=MEM32(BUTTON+4);
+            MEM32(DRAWER+0x58)=ROOT;MEM32(DRAWER+0x10)=0xA240;MEM32(DRAWER+b->window_flags)=3;
+            /* The family's name has the focus when the screen opens; the drawer over it closes all the same. */
+            for(unsigned focus=0;focus<2;++focus)for(unsigned open=0;open<2;++open)for(unsigned i=0;i<4;++i){
+                MEM32(DRAWER+b->window_flags)=open?3:2;observed.context=S2_TOUCH_CAS|(focus?S2_TOUCH_FOCUSED_TEXT:0);MEM32(BUTTON+0x10)=tabs[i];next_hit=BUTTON;leave.result=0;process(&leave);
+                assert(((leave.result&131072)!=0)==(open&&i<2));
+            }
+            /* The same with a page open: the icons are hidden, their panel is not. Without the icons A200 is another window. */
+            enum {ICONS=0xA6500,IL=0xA6600,IH=0xA6610,IN=0xA6620};MEM32(DRAWER+0x10)=0xA200;MEM32(DRAWER+b->window_flags)=3;
+            MEM32(DRAWER+0x54)=IL;MEM32(IL)=IH;MEM32(IH)=IN;MEM32(IN)=IH;MEM32(IN+8)=ICONS;MEM32(ICONS+4)=MEM32(BUTTON+4);
+            MEM32(ICONS+0x58)=DRAWER;MEM32(ICONS+b->window_flags)=2;observed.context=S2_TOUCH_CAS;MEM32(BUTTON+0x10)=tabs[0];
+            for(unsigned icons=0;icons<2;++icons){
+                MEM32(ICONS+0x10)=icons?0xA240:0xA241;next_hit=BUTTON;leave.result=0;process(&leave);assert(((leave.result&131072)!=0)==icons);
+            }
+            MEM32(NN)=NH;
+        }
         next_hit=SCENE;near_button_hit=0;leave.result=0;process(&leave);assert(!(leave.result&131072));
         next_hit=BUTTON;observed.context=S2_TOUCH_BUILD;leave.result=0;process(&leave);assert(!(leave.result&131072));
         observed.context=seen;MEM32(BUTTON+0x10)=0;
     }
+    view_cases();
     near_button_hit=0;next_hit=BUTTON;MEM32(ROOT+0x54)=0;
     MEM32(BUTTON)=b->pie_vt;MEM32(BUTTON+0x160)=7;MEM32(b->pie_vt+4)=ADDREF;MEM32(b->pie_vt+8)=RELEASE;void_dispatch_add(ADDREF,original);void_dispatch_add(RELEASE,original);
     MEM32(b->concrete_root_vt+(b->edition==S2_EDITION_LS?0xF4:0x128))=0x500300;
@@ -781,6 +1088,7 @@ int main(void)
     MEM32(OS+8)=BUTTON;near.result=0;process(&near);assert(!near.result&&!pie_refs);
     MEM32(OS+8)=SCENE;MEM32(ROOT+0x54)=0; // No surviving recipient: cancellation must fail closed.
     catalog_cases(b);widget_cases(b,1);text_cases(b,1);
+    {static unsigned char kept[0x300];memcpy(kept,GPTR(BUTTON),sizeof kept);panel_cases(b);memcpy(GPTR(BUTTON),kept,sizeof kept);}
     pointer_cases();
     preview_cases(b);target_owner_cases(b);freeze_cases(b);caf_cases(b,1);scale_cases();fill_owner_cases(b);
     next_hit=SCENE;s2_controls_cancel();assert(s2_controls_epoch()!=epoch);process(&pan);assert(!pan.result&&sets==before);

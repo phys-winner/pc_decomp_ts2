@@ -20,7 +20,7 @@ ROOT=Path(__file__).resolve().parents[1]
 STORE=ROOT/'build/gen114/size/production'
 LIBRARY='libsimslifted.so'
 EDITION={'B':'legacy','CS':'castaway','PS':'petstories','LS':'lifestories'}
-HOST_INPUTS=('petstories_audio.h','lifestories_audio.h','stories_features.h','petstories_runtime.h','lifestories_runtime.h')
+HOST_INPUTS=('petstories_audio.h','lifestories_audio.h','stories_features.h','stories_kernels.h','petstories_runtime.h','lifestories_runtime.h')
 _SELECTION={}
 _ACTIVE={}
 _PACK_ROOTS={}
@@ -83,7 +83,10 @@ def generation_lock(directory):
 
 def inputs():
     import share_lifted as s
+    import register_sync
+    hot = register_sync.frozen_hot(ROOT)
     files=set()
+    files.update(Path(row['path']) if Path(row['path']).is_absolute() else ROOT/row['path'] for row in hot.values() if row['sha256'])
     for folder,catalog in s.MODULES.values():
         directory=ROOT/folder;report=directory/'report.json'
         if not report.is_file():raise ValueError('Lift every edition before enabling sharing: '+folder)
@@ -93,9 +96,9 @@ def inputs():
     files.update((ROOT/'android/runtime').glob('*.h'))
     files.update(ROOT/'android/host'/name for name in HOST_INPUTS)
     files.update((ROOT/'build/pgo').glob('*symbols.txt'))
-    for name in ('hot-functions.txt','order.txt'):
+    for name in ('hot-functions.txt','order.txt','castaway.hot.txt','petstories.hot.txt','lifestories.hot.txt'):  # gen153: Stories hot lists change the plan, so they join the fingerprint
         if (ROOT/'build/pgo'/name).is_file():files.add(ROOT/'build/pgo'/name)
-    files.update(ROOT/'tools'/name for name in ('share_lifted.py','share_lifted_build.py','share_lifted_link.py','share_lifted_production.py','share_elf.py','density.py','build_android.py','build_petstories_module.py','build_lifestories_module.py','castaway_drag_sites.py','ts2_extender_patches.py'))
+    files.update(ROOT/'tools'/name for name in ('share_lifted.py','share_lifted_build.py','map_stories_kernels.py','share_lifted_link.py','share_lifted_production.py','share_elf.py','density.py','build_android.py','build_petstories_module.py','build_lifestories_module.py','castaway_drag_sites.py','ts2_extender_patches.py'))
     files.update(ROOT/'tools'/name for name in ('common_functions.py','liftlib.py','lift_sims2.py','petstories_flags.py','sse_ext.py','control_flow_targets.py'))
     files.update(ROOT/name for name in ('port.json','config/Castaway.json','config/PetStories.json','config/LifeStories.json'))
     mode=os.environ.get('RECOMP_SHARE_ARM32_MODE','identity')
@@ -119,6 +122,7 @@ def inputs():
     cfg=dict(format=1,arm32_mode=mode,rebase_b=mode=='identity',density=os.environ.get('RECOMP_DENSITY','0'),
              density_disp=os.environ.get('RECOMP_DENSITY_DISP','0'),density_cold_addr=os.environ.get('RECOMP_DENSITY_COLD_ADDR','0'))
     import build_android
+    cfg['register_sync_hot']=hot
     cfg['compiler_sha256']=sha(build_android.CLANG)
     if cfg['density_disp']!='0':raise ValueError('Shared DISP needs the documented guard/observer proof; use its default OFF')
     fingerprint=hashlib.sha256(json.dumps(dict(files=rows,config=cfg),sort_keys=True).encode()).hexdigest()
@@ -185,7 +189,7 @@ def census_key(snapshot):
     """Scanner inputs; native builders hash unrelated UI/control headers themselves."""
     import ast
     manifest=json.loads((snapshot/'manifest.json').read_bytes())
-    native={'petstories_audio.h','lifestories_audio.h','stories_features.h'}
+    native={'petstories_audio.h','lifestories_audio.h','stories_features.h','stories_kernels.h'}
     rows=[]
     for original in manifest['files']:
         path=original['path']
@@ -195,7 +199,7 @@ def census_key(snapshot):
             tree=ast.parse((snapshot/path).read_text(encoding='utf-8'))
             definitions={node.name:node for node in tree.body if isinstance(node,(ast.FunctionDef,ast.ClassDef))}
             if path.endswith('/share_lifted.py'):
-                names={'sha','tokens','restore_tokens','definitions','Image','canonical','audit','scan_native','native_targets','scan_init','scan_file','census'}
+                names={'sha','tokens','restore_tokens','definitions','Image','canonical','audit','kernel_section','kernel_targets','scan_native','native_targets','scan_init','scan_file','census'}
             else:names={'Image','override_source','direct_jump_tables'}
             # Retain import-time constants/branches (including native override
             # tables), and every statically reachable scanner helper. main's
@@ -245,7 +249,7 @@ def args_for(directory,abi,jobs):
     return SimpleNamespace(output=directory,editions=['B','CS','PS','LS'],jobs=min(jobs,8),all_entries=True,
         min_editions=2,limit=0,sample=False,dispatch_only=False,layout='unique',abi=abi,state='import',
         cohort='production32' if abi=='arm32' else 'production64',address_bases=True,shared_only=True,
-        call_policy='slots',include_hot=False,inherit_census=None,library_name=LIBRARY)
+        call_policy='slots',include_hot=False,inherit_census=None,library_name=LIBRARY,stories_hot='auto')
 
 def ensure(abi,jobs=4):
     import share_lifted as s
@@ -326,6 +330,8 @@ def compile_flags(abi):
 
 def filter_source(abi,edition,data):
     if not enabled():return data
+    import register_sync
+    register_sync.assert_unshared(register_sync.hot_names(edition, ROOT) or (), selection(abi,edition))
     from share_lifted_link import fold_source
     return fold_source(data,selection(abi,edition))[0]
 
@@ -361,6 +367,8 @@ def prepare_link(build,abi,edition,objects,out,jobs=4):
     if previous and previous['fingerprint']!=generation_id:raise ValueError('Sharing inputs changed during edition compilation; refuse a mixed-generation link')
     _ACTIVE[abi]=record
     chosen=selection(abi,edition)
+    import register_sync
+    register_sync.assert_unshared(register_sync.hot_names(edition, ROOT) or (), chosen)
     stage=Path(out)/'shared-lifted';stage.mkdir(parents=True,exist_ok=True)
     result=[];needed=set();dispatch=None
     # The binding adapter also references g_m. Its hidden undefined declaration

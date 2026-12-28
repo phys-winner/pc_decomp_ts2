@@ -3,6 +3,7 @@
 #include "input.h"
 #include "sims2_settings.h"
 #include "stories_text.h"
+#include "family_name.h"
 #include <stdatomic.h>
 #include <time.h>
 
@@ -11,15 +12,18 @@ static pthread_mutex_t text_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t text_ready = PTHREAD_COND_INITIALIZER;
 static unsigned text_serial, text_state, text_kind, text_result, text_epoch_request, text_abandoned;
 static int text_x, text_y;
-static uint8_t text_value[513], text_readback[513];
+static uint8_t text_value[S2_TEXT_BYTES + 1], text_readback[S2_TEXT_BYTES + 1];
 static unsigned text_length, text_readback_length;
 static struct timespec text_expiry;
+static _Atomic unsigned text_limit;
+unsigned s2_touch_text_limit(void) { return atomic_load(&text_limit); }
 static _Atomic unsigned text_epoch;
+static unsigned text_name_epoch; /* owner thread: of the open household name session */
 static struct {
     uint32_t window, iface, root, vtable, release;
     unsigned epoch, context, length;
     int x, y, scale, width, height;
-    uint8_t value[513];
+    uint8_t value[S2_TEXT_BYTES + 1];
 #ifdef VOID_HAS_CASTAWAY
     uint32_t cs_thread, cs_manager;
     unsigned cs_native_epoch;
@@ -106,7 +110,7 @@ static uint32_t text_field(uint32_t manager, int x, int y, uint32_t *root)
     return hit == *root && (MEM32(*root + 0xE8) & 3) == 3 ? field : 0;
 }
 
-static int text_get(uint32_t iface, uint32_t vtable, uint8_t value[513], unsigned *length)
+static int text_get(uint32_t iface, uint32_t vtable, uint8_t value[S2_TEXT_BYTES + 1], unsigned *length)
 {
     uint32_t data, n;
 #ifdef VOID_HAS_CASTAWAY
@@ -123,7 +127,7 @@ static int text_get(uint32_t iface, uint32_t vtable, uint8_t value[513], unsigne
         data = void_call_guest_this(0xA01ACD4Fu, string, 0, NULL);
         n = void_call_guest_this(0xA0149D00u, string, 0, NULL);
     }
-    if (n > 512 || (n && (!data || !void_vm_readable(data, n + 1) || MEM8(data + n)))) return 0;
+    if (n > S2_TEXT_BYTES || (n && (!data || !void_vm_readable(data, n + 1) || MEM8(data + n)))) return 0;
     if (n) memcpy(value, GPTR(data), n);
     value[n] = 0;
     if (!valid_utf8(value, n)) return 0;
@@ -152,6 +156,15 @@ static int text_same(uint32_t manager, unsigned epoch)
     uint32_t root = 0;
     return text_field(manager, text_session.x, text_session.y, &root) == text_session.window &&
         root == text_session.root && MEM32(text_session.window) == text_session.vtable;
+}
+
+static unsigned text_field_limit(uint32_t iface, uint32_t vtable)
+{
+#ifdef VOID_HAS_CASTAWAY
+    if (cs_editor(vtable)) return s2_text_limit_shared(s2_text_binding_current(), iface, vtable);
+#endif
+    return vtable == 0xA0E56138u && void_vm_readable(iface + 0x14C, 4) ?
+        s2_text_limit(MEM32(iface + 0x68), MEM32(iface + 0x14C)) : S2_TEXT_DEFAULT_LIMIT;
 }
 
 static int text_begin(uint32_t manager, int x, int y, unsigned epoch)
@@ -212,6 +225,7 @@ static int text_begin(uint32_t manager, int x, int y, unsigned epoch)
 #ifdef VOID_HAS_CASTAWAY
     if (cs) cs_text_trace("focus", window, text_session.length);
 #endif
+    atomic_store(&text_limit, text_field_limit(iface, vtable));
     return 1;
 }
 
@@ -221,7 +235,7 @@ static unsigned text_write(uint32_t manager, unsigned epoch, const uint8_t *valu
     if (text_session.window && text_session.cs_thread && text_session.cs_thread != void_thread_id()) return S2_SLIDER_REJECTED;
 #endif
     if (!text_same(manager, epoch)) { text_release(); return S2_SLIDER_REJECTED; }
-    uint8_t old[513]; unsigned old_length;
+    uint8_t old[S2_TEXT_BYTES + 1]; unsigned old_length;
     if (!text_get(text_session.iface, text_session.vtable, old, &old_length) ||
         old_length != text_session.length || memcmp(old, text_session.value, old_length)) {
         text_release(); return S2_SLIDER_REJECTED;
@@ -286,7 +300,7 @@ static unsigned text_queue(unsigned kind, int x, int y, const uint8_t *value, un
     return serial;
 }
 
-int s2_touch_text_read(int x, int y, uint8_t value[513], unsigned *length)
+int s2_touch_text_read(int x, int y, uint8_t *value, unsigned *length)
 {
     struct timespec until, expiry;
     if (!text_deadline(&until, &expiry)) return 0;
@@ -309,7 +323,7 @@ int s2_touch_text_read(int x, int y, uint8_t value[513], unsigned *length)
 
 uint64_t s2_touch_text_replace(const uint8_t *value, unsigned length)
 {
-    if ((!value && length) || length > 512 || !valid_utf8(value, length)) return S2_SLIDER_REJECTED;
+    if ((!value && length) || length > S2_TEXT_BYTES || !valid_utf8(value, length)) return S2_SLIDER_REJECTED;
     struct timespec until, expiry;
     if (!text_deadline(&until, &expiry)) return S2_SLIDER_REJECTED;
     pthread_mutex_lock(&text_lock);
@@ -346,23 +360,36 @@ void s2_touch_text_owner(unsigned kind, unsigned serial, uint32_t manager)
     }
     text_state = TEXT_STARTED;
     int x = text_x, y = text_y; unsigned epoch = text_epoch_request, length = text_length;
-    uint8_t value[513]; memcpy(value, text_value, length + 1);
+    uint8_t value[S2_TEXT_BYTES + 1]; memcpy(value, text_value, length + 1);
     pthread_mutex_unlock(&text_lock);
     unsigned result;
-    if (kind == S2_UI_TEXT_READ) result = text_begin(manager, x, y, epoch) ? S2_SLIDER_CHANGED : S2_SLIDER_REJECTED;
+    unsigned root_offset = 0x44;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) root_offset = 0x40;
+#endif
+    uint32_t root = manager && void_vm_readable(manager, 0x48) ? MEM32(manager + root_offset) : 0;
+    int named = kind == S2_UI_TEXT_READ ? s2_family_name_read(manager, root, x, y, value, &length) : s2_family_name_active();
+    if (named && kind == S2_UI_TEXT_READ) {
+        text_release();
+        text_name_epoch = epoch;
+        atomic_store(&text_limit, S2_FAMILY_NAME_LIMIT);
+        result = S2_SLIDER_CHANGED;
+    } else if (named) result = s2_family_name_write(manager, text_name_epoch == epoch ? root : 0, value, length);
+    else if (kind == S2_UI_TEXT_READ) result = text_begin(manager, x, y, epoch) ? S2_SLIDER_CHANGED : S2_SLIDER_REJECTED;
     else result = text_write(manager, epoch, value, length);
     pthread_mutex_lock(&text_lock);
     int stale = epoch != atomic_load(&text_epoch);
 #ifdef VOID_HAS_CASTAWAY
-    if (text_session.cs_thread && text_session.cs_native_epoch != s2_cs_text_native_epoch()) stale = 1;
+    /* a household name has no field session: the one before it must not make it stale */
+    if (!named && text_session.cs_thread && text_session.cs_native_epoch != s2_cs_text_native_epoch()) stale = 1;
 #endif
     if (kind == S2_UI_TEXT_READ && (text_abandoned || stale)) {
         pthread_mutex_unlock(&text_lock); text_release(); pthread_mutex_lock(&text_lock);
         result = S2_SLIDER_REJECTED;
     }
     if (kind == S2_UI_TEXT_READ && result == S2_SLIDER_CHANGED) {
-        text_readback_length = text_session.length;
-        memcpy(text_readback, text_session.value, text_readback_length + 1);
+        text_readback_length = named ? length : text_session.length;
+        memcpy(text_readback, named ? value : text_session.value, text_readback_length + 1);
     }
     if (text_serial == serial) { text_result = result; text_state = TEXT_DONE; }
     pthread_cond_broadcast(&text_ready);

@@ -7,7 +7,6 @@
   <string name="scale_busy">Il gioco è occupato. La scala non è cambiata; selezionala di nuovo.</string>
   <string name="interface_settings">Impostazioni del porting</string>
   <string name="close">Chiudi</string>
-  <string name="field_too_long">Questo campo supera 128 caratteri. Modificalo con i comandi originali del gioco.</string>
   <string name="edit_text">Testo di gioco</string>
   <string name="done">Fine</string>
   <string name="invalid_text">Testo troppo lungo o carattere non valido</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Abbigliamento</string>
   <string name="swipe_hair">Capelli</string>
   <string name="swipe_cosmetics">Cosmetici</string>
-  <string name="swipe_face_preset">Volti predefiniti</string>
   <string name="swipe_brows">Sopracciglia</string>
   <string name="swipe_eyes">Occhi</string>
   <string name="swipe_nose">Naso</string>
   <string name="swipe_mouth">Bocca</string>
   <string name="swipe_chin">Mento e mandibola</string>
-  <string name="swipe_face_shape">Forma del viso</string>
+  <string name="swipe_full_face">Viso completo</string>
   <string name="swipe_glasses">Occhiali</string>
   <string name="swipe_makeup">Trucco</string>
   <string name="swipe_costume">Trucco da costume</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Sensibilità della telecamera touch: %1$d%%</string>
     <string name="camera_inertia">Inerzia della telecamera touch: %1$d%%</string>
     <string name="camera_inertia_summary">La telecamera continua brevemente a muoversi dopo aver sollevato le dita. Con 0%% si ferma subito.</string>
+    <string name="build_remove">Rimuovi</string>
+    <string name="build_whole_room">Tutta la stanza</string>
+    <string name="build_rectangle">Rettangolo</string>
+    <string name="build_upper_level">Piano superiore</string>
+    <string name="build_opposite">Inverti</string>
+    <string name="settings_edition_limits">Le impostazioni sono comuni a tutte le edizioni. Non ancora disponibili in questa edizione: layout standard per le mod dell’interfaccia, FSR 1 per le texture dell’interfaccia, interpolazione audio cubica.</string>
 </resources>

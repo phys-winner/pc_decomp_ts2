@@ -12,6 +12,7 @@ import pefile
 from unicorn import Uc, UC_ARCH_ARM64, UC_ARCH_X86, UC_MODE_ARM, UC_MODE_32, UC_HOOK_CODE
 from unicorn import arm64_const as A, x86_const as X
 import build_android as B
+from pgo_warnings import mismatches
 
 ROOT=Path(__file__).resolve().parents[1]
 CS = '--castaway' in sys.argv
@@ -54,6 +55,10 @@ int g_fp_bias;
 void (*recomp_yield_hook)(void);
 uint32_t fallback_calls, helper_calls;
 uint32_t g_enter_trace[RECOMP_ENTER_SIZE], g_enter_idx;
+uint16_t g_fpu_sw, g_fpu_tw;
+unsigned g_fpu_top_bias;
+uint32_t g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE], g_icall_trace_idx;
+recomp_func_t void_resolve(uint32_t va) { __builtin_trap(); }
 double nearbyint(double v) { double r; __asm__("frintn %d0, %d1":"=w"(r):"w"(v)); return r; }
 double floor(double v) { double r; __asm__("frintm %d0, %d1":"=w"(r):"w"(v)); return r; }
 double ceil(double v) { double r; __asm__("frintp %d0, %d1":"=w"(r):"w"(v)); return r; }
@@ -64,12 +69,22 @@ void sub_A00377E3(void) { ++helper_calls; g_esp+=8; }
 void sub_A0038D18(void) { ++helper_calls; g_esp+=8; }
 void sub_A0039034(void) { ++helper_calls; g_esp+=8; }
 void reference_A0039752(void), reference_A003AA9F(void);
-void sub_A0039752_lifted(void) { ++fallback_calls; reference_A0039752(); }
-void sub_A003AA9F_lifted(void) { ++fallback_calls; reference_A003AA9F(); }
+/* The runtime dispatcher pushes RECOMP_RETADDR before lifted code runs; the
+ * body's final ret pops it and dispatches anything else. These harnesses
+ * call the body directly, so install the dummy on the guest stack here. */
+static void run_lifted(void (*body)(void)) {
+    uint32_t sp = g_esp;
+    uint32_t saved = MEM32(sp);
+    MEM32(sp) = RECOMP_RETADDR;
+    body();
+    MEM32(sp) = saved;
+}
+void sub_A0039752_lifted(void) { ++fallback_calls; run_lifted(reference_A0039752); }
+void sub_A003AA9F_lifted(void) { ++fallback_calls; run_lifted(reference_A003AA9F); }
 '''+f'#include "{ROOT.as_posix()}/android/host/sims2_fast.c"\n'+'''
 uint32_t check(uint32_t alpha, uint32_t mode) {
     if(mode==1) return quant_row(alpha, CHECK_CS);
-    if(mode==2) { if(alpha)reference_A003AA9F();else reference_A0039752(); }
+    if(mode==2) { run_lifted(alpha?reference_A003AA9F:reference_A0039752); }
     else { if(alpha)sub_A003AA9F();else sub_A0039752(); }
     return recomp_eflags(g_flag_k,g_flag_a,g_flag_b,g_flag_cf,1);
 }
@@ -83,10 +98,6 @@ if CS:
     command[1:1] = ['-DVOID_HAS_CASTAWAY', '-mno-outline-atomics']
     harness = source.read_text()
     harness = harness.replace('recomp_machine_t g_m;', 'void void_log(const char *fmt, ...) {}\nrecomp_machine_t g_m;')
-    harness += """
-uint32_t g_icall_trace_idx, g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
-recomp_func_t void_resolve(uint32_t va) { __builtin_trap(); }
-"""
     for legacy, cs_entry in (('A00390A6','00D89535'), ('A0039752','00D89BE1'), ('A003AA9F','00D8AF2E')):
         harness = harness.replace('sub_' + legacy, 'sub_' + cs_entry)
     source.write_text(harness)
@@ -122,6 +133,40 @@ regs=[X.UC_X86_REG_EAX,X.UC_X86_REG_ECX,X.UC_X86_REG_EDX,X.UC_X86_REG_ESP,
 rng=random.Random(RGBX)
 def bits(v):return struct.unpack('<I',struct.pack('<f',v))[0]
 def raw(v):return struct.pack('<I',v)
+def ext_bits(mant, exp):
+    """80-bit x87 register as the float64 the ARM window stores, or raise."""
+    mant &= (1 << 64) - 1
+    sign = (int(exp) >> 15) & 1
+    e = int(exp) & 0x7FFF
+    if mant == 0:
+        return sign << 63
+    if e == 0x7FFF:
+        frac = (mant >> 11) & ((1 << 52) - 1)
+        if (mant & ((1 << 63) - 1)) == 0:
+            frac = 0
+        elif frac == 0:
+            frac = 1 << 51
+        return (sign << 63) | (0x7FF << 52) | frac
+    top = mant.bit_length() - 1
+    unbiased = (e - 16383) - (63 - top)
+    shift = top - 52
+    if shift >= 0:
+        frac = (mant >> shift) & ((1 << 52) - 1)
+        lost = mant & ((1 << shift) - 1) if shift else 0
+    else:
+        frac = (mant << -shift) & ((1 << 52) - 1)
+        lost = 0
+    if lost:
+        raise AssertionError(('x87 value is not a float64', hex(mant), hex(int(exp)), hex(lost)))
+    ef = unbiased + 1023
+    if not 0 < ef < 2047:
+        raise AssertionError(('x87 exponent', hex(mant), hex(int(exp)), ef))
+    return (sign << 63) | (ef << 52) | frac
+
+
+def fp_reg(uc, index):
+    value = uc.reg_read(getattr(X, 'UC_X86_REG_FP%d' % index))
+    return ext_bits(value[0], value[1])
 cases=0
 pixels_checked=0
 rejections=0
@@ -173,6 +218,9 @@ def compare(alpha,values,*,x=0,y=0,cw=0x37F,table=TABLE,fpcr=0,expected_fast=Tru
     for i in range(live):struct.pack_into('<d',fp_window,(28+i)*8,1+i/8)
     arm.mem_write(base+symbols['g_x87'],bytes(fp_window))
     arm.mem_write(base+symbols['g_fp_bias'],raw(live))
+    arm.mem_write(base+symbols['g_fpu_sw'],struct.pack('<H',0))
+    arm.mem_write(base+symbols['g_fpu_tw'],struct.pack('<H',0xFFFF & ~((1<<(2*live))-1)))
+    arm.mem_write(base+symbols['g_fpu_top_bias'],struct.pack('<I',live))
     arm.mem_write(base+symbols['fallback_calls'],raw(0));arm.mem_write(base+symbols['helper_calls'],raw(0))
     arm.mem_write(base+symbols['g_enter_idx'],raw(0));arm.mem_write(base+symbols['g_enter_trace'],bytes(4096))
     arm.mem_write(base+symbols['recomp_yield_hook'],struct.pack('<Q',stop if hook else 0))
@@ -220,10 +268,34 @@ def compare(alpha,values,*,x=0,y=0,cw=0x37F,table=TABLE,fpcr=0,expected_fast=Tru
     assert struct.unpack_from('<H',state,72)[0]==x86.reg_read(X.UC_X86_REG_FPCW)==cw,(label,'CW')
     assert x86.reg_read(X.UC_X86_REG_FPSW)&0x3800==0,(label,'x87 TOP')
     assert state[96:224]==xmm,(label,'XMM')
-    assert struct.unpack_from('<i',state,64)[0]==2,(label,'fpu_cmp')
     if expected_fast:assert struct.unpack_from('<I',state,52)[0]==(backedges+n)&0xFFFFFFFF,(label,'backedges')
     assert struct.unpack_from('<Q',state,80)[0]==base+symbols['g_x87']+28*8,(label,'x87 pointer')
-    assert arm.mem_read(base+symbols['g_x87']+28*8,64)==fp_window[28*8:36*8],(label,'live x87 window')
+    # The lifted body's fp_pop keeps the popped value in the physical register
+    # file (the g_st[8] copy): slot 28+i, the ARM ST(i), holds it exactly where
+    # the original leaves FP(i) at the final TOP of 0. The native fast path
+    # predates that copy and leaves the seeded scratch. Wherever the body
+    # wrote, the value must be the original's register value; where it did
+    # not, the seeded scratch stands (empty-tagged registers are invisible).
+    lifted_ran = bool(struct.unpack('<I', arm.mem_read(base+symbols['fallback_calls'], 4))[0])
+    for i in range(8):
+        at = (28 + i) * 8
+        got = struct.unpack_from('<Q', bytes(arm.mem_read(base+symbols['g_x87']+at, 8)), 0)[0]
+        if got == struct.unpack_from('<Q', fp_window, at)[0]:
+            continue
+        assert lifted_ran, (label, 'lifted-only x87 window write', i, hex(got))
+        expect = fp_reg(x86, i)
+        assert got == expect, (label, 'x87 ST(i)', i, hex(got), hex(expect))
+    fpu_cmp = struct.unpack_from('<i', state, 64)[0]
+    if lifted_ran:
+        # The lift32 fist materializes the status word: it is left pending as
+        # a raw status (0x10000 | condition codes), with the same condition
+        # codes g_fpu_sw carries; the original keeps the equivalent status in
+        # its FPU status word.
+        lazy_sw = struct.unpack('<H', arm.mem_read(base+symbols['g_fpu_sw'], 2))[0]
+        assert fpu_cmp == 2 or fpu_cmp == 0x10000 | (lazy_sw & 0x4700), \
+            (label, 'fpu_cmp', hex(fpu_cmp & 0xFFFFFFFF), hex(lazy_sw))
+    else:
+        assert fpu_cmp == 2, (label, 'fpu_cmp')
     for i in range(live):assert x86.reg_read(getattr(X,'UC_X86_REG_FP'+str(i)))==((8+i)<<60,0x3FFF),(label,'live original x87')
     assert arm.reg_read(A.UC_ARM64_REG_FPCR)==fpcr,(label,'host FPCR')
     calls=struct.unpack('<I',arm.mem_read(base+symbols['fallback_calls'],4))[0]
@@ -319,7 +391,7 @@ if __name__=='__main__':
     assert small.returncode==0,small.stdout+small.stderr
     print(small.stdout.strip())
     if CS: sys.exit(0)
-    profile=ROOT/'build/pgo/abb24fae-20261022.profdata'
+    profile=B.default_profile() or ROOT/'build/pgo/legacy.profdata'
     B.OUT=OUT/'patched'
     patched,_=B.override_source(ROOT/'generated'/chunk,True)
     for kind,path,flags in (
@@ -339,14 +411,9 @@ if __name__=='__main__':
             baseline=subprocess.run([str(B.CLANG),*flags,'-fprofile-instr-use='+str(profile),'-c',str(old),'-o',str(OUT/'baseline.o')],cwd=ROOT,capture_output=True,text=True)
             (OUT/'baseline.warnings.txt').write_text(baseline.stderr)
             assert baseline.returncode==0,baseline.stderr
-            def mismatches(warnings):
-                if not warnings: return 0
-                match = re.fullmatch(r'warning: profile data may be out of date: of \d+ functions, (\d+) (?:has|have) mismatched data that will be ignored \[-Wprofile-instr-out-of-date\]\n1 warning generated\.\n', warnings)
-                assert match, warnings
-                return int(match[1])
             baseline_mismatches = mismatches(baseline.stderr)
             assert mismatches(r.stderr) == baseline_mismatches, (r.stderr,baseline.stderr)
-            print(f'PASS native PGO: {baseline_mismatches} mismatches with and without row writers')
+            print(f'PASS native PGO: {baseline_mismatches[0]} mismatches with and without row writers')
         else:
             # Current shared heap instrumentation changes trained CFG hashes.
             # Compare the same current unit with just the two row overrides off.
@@ -360,19 +427,14 @@ if __name__=='__main__':
                                        '-c', str(baseline_path), '-o', str(OUT/'generated-before-rows.o')],
                                       cwd=ROOT, capture_output=True, text=True)
             assert baseline.returncode == 0, baseline.stderr
-            def profile_mismatches(warnings):
-                if not warnings.strip(): return 0
-                match = re.fullmatch(r'warning: profile data may be out of date: of \d+ functions, (\d+) (?:has|have) mismatched data that will be ignored \[-Wprofile-instr-out-of-date\]\n1 warning generated\.\n', warnings)
-                assert match, warnings
-                return int(match[1])
-            generated_mismatches = profile_mismatches(baseline.stderr)
-            assert profile_mismatches(r.stderr) == generated_mismatches, (r.stderr, baseline.stderr)
-            print(f'PASS generated PGO: {generated_mismatches} mismatches with and without row overrides')
+            generated_mismatches = mismatches(baseline.stderr)
+            assert mismatches(r.stderr) == generated_mismatches, (r.stderr, baseline.stderr)
+            print(f'PASS generated PGO: {generated_mismatches[0]} mismatches with and without row overrides')
     objdump=B.TOOLCHAIN/'bin/llvm-objdump.exe'
     (OUT/'native.s').write_text(subprocess.check_output([str(objdump),'-d',str(OUT/'native.o')],text=True))
     import json
     (OUT/'results.json').write_text(json.dumps(dict(cases=cases,pixels_checked=pixels_checked,
         no_effect_rejections=rejections,operation_counts=operations,
         small_yield_no_effect_rejections=6,
-        generated_preexisting_profile_hash_mismatches=generated_mismatches,native_new_warnings=0,native_preexisting_profile_hash_mismatches=baseline_mismatches),indent=2))
+        generated_preexisting_profile_hash_mismatches=generated_mismatches[0],native_new_warnings=0,native_preexisting_profile_hash_mismatches=baseline_mismatches[0]),indent=2))
     print(OUT)

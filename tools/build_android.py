@@ -24,6 +24,7 @@ import ts2_extender_patches
 import castaway_drag_sites
 import shader_support
 import object_reuse
+import register_sync
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("sims2", "ijl15")
@@ -48,6 +49,8 @@ EMULATED_TLS = ["-femulated-tls"]
 # None: do not annotate. A frozenset is the loaded hot list (cold lifted
 # functions are those absent from it). Set from main() before override_source.
 HOT_FUNCTIONS = None
+CASTAWAY_HOT = None
+OLD_PROFILE = "legacy-20261022.profdata"  # stale since the lifter changed; until legacy.profdata exists
 CASTAWAY_ONLY = False
 REUSE_OBJECTS = None
 _COLD_DEF = re.compile(rb"^void (sub_[0-9A-Fa-f]+)\(void\) \{\r?$", re.M)
@@ -62,13 +65,18 @@ COMMON = ["--target=" + TARGET, "-fno-strict-aliasing", "-fwrapv", "-fvisibility
 # One default-off switch for every edition/ABI; flags enter object fingerprints.
 DENSITY_FLAGS = ["-DRECOMP_DENSITY=1"] if os.environ.get("RECOMP_DENSITY") == "1" else []
 
+def register_sync_flags():
+    """Modes 0/1 differ only in staged C; runtime diagnostics are modes 2/3."""
+    return ["-DRECOMP_REG_SYNC=0"] if register_sync.mode() in ("0", "1") else register_sync.compile_flags()
+
+
 def density_runtime_flags(abi):
     # Thumb identity mode needs its zero-delta startup contract. ARM64's
     # extra reservation belongs only to the experimental displacement mode.
     return (["-DRECOMP_DENSITY_RUNTIME=1"] if DENSITY_FLAGS and
             (abi == "arm32" or os.environ.get("RECOMP_DENSITY_DISP") == "1") else [])
 
-GENERATED_FLAGS = COMMON + ["-O2", "-w", "-DRECOMP_GENERATED_CODE", "-Iandroid/runtime"] + DENSITY_FLAGS
+GENERATED_FLAGS = COMMON + ["-O2", "-w", "-DRECOMP_GENERATED_CODE", "-Iandroid/runtime"] + DENSITY_FLAGS + register_sync_flags()
 HOST_FLAGS = COMMON + ["-O2", "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unused-variable",
                        "-DRECOMP_TRACE", "-Iandroid/runtime", "-Iandroid/host"] + density_runtime_flags("arm64")
 # MojoShader (zlib), pinned in dependencies.json; only the profiles the host uses.
@@ -301,6 +309,8 @@ NATIVE_OVERRIDES = (
     "sub_A08212F0",   # std::find over bytes (__std_find_trivial_impl, SSE2/AVX2 forms) (crt_native.c)
     "sub_A001E89E",   # D3DXAssembleShader: repeat statistics around the lifted body (sims2_shaderasm.c)
     "sub_A0229E45",   # a job queue's pump: no spinning on an empty queue (sims2_fast.c)
+    "sub_A0806C00", "sub_A0809E60",   # scans over the lot's walls: far ones are dropped natively (sims2_walls.c)
+    "sub_A07E28D0", "sub_A07E4680", "sub_A07DDC40",   # level and height of the ground under a point (sims2_ground.c)
     # EA SND's PC output driver without DirectSound: the mixer renders into the
     # AAudio low-latency FIFO at the device rate (sims2_audio.c, audio.c).
     "sub_A00E9ACB",   # SND driver probe: stereo output
@@ -590,16 +600,20 @@ def native_cs_blend_rows(text):
     return b"extern int s2_cs_blend_row(void), s2_cs_blend_mode;" + newline + text[:start] + body + text[end.end():]
 
 
-def native_normal_map_rows(text, castaway=False):
+def native_normal_map_rows(text, castaway=False, sites=None):
     """D3DXComputeNormalMap's pixel and height loops run natively: android/host/sims2_normalmap.c
-    computes the row and leaves the loop's state, or returns 0 and the lifted loop runs."""
-    if castaway:
+    computes the row and leaves the loop's state, or returns 0 and the lifted loop runs.
+    sites: the addresses in Pet Stories or Life Stories (map_stories_kernels.normal_map_sites)."""
+    stories, castaway = sites is not None, castaway or sites is not None
+    if stories:
+        pass
+    elif castaway:
         sites = b"00D3D3AE 00D3D891 00D3DC21 00D3D838 00D3D888 0x1199500 0x1199500"
     else:
         sites = b"A001D884 A001DD67 A001E0F7 A001DD0E A001DD5E (-0x5F25FC18) 0xa0da03e8"
     sites = dict(zip(b"owner pixel pixel_end height height_end operand address".split(), sites.split()))
     marker = (b"void sub_%(owner)s(void) {" % sites)
-    if marker not in text and not castaway:
+    if marker not in text and (stories or not castaway):
         return text
     if text.count(marker) != 1:
         raise ValueError("duplicate D3DXComputeNormalMap body")
@@ -647,6 +661,48 @@ def native_normal_map_rows(text, castaway=False):
             declarations = declarations.replace(name, b"s2_cs_" + name[3:])
             body = body.replace(name, b"s2_cs_" + name[3:])
     return declarations + text[:start] + body + text[end.end():]
+
+
+X87_CONTROL_LOAD = re.compile(rb"(_fpu_cw = MEM16\([^;\n]*\))(; /\* 0x[0-9A-F]+: fldcw )")
+X87_STATE_LOAD = re.compile(rb"(lift32_env\(ADDR\([^;\n]*\), [01], 1, [01], 0x[0-9A-F]+u\);)")
+
+
+def x87_control_word(text):
+    """Bit 6 of the x87 control word is always 1 in a processor, whatever fldcw, fldenv or frstor loaded.
+
+    The C runtime's _controlfp loads 023F; a processor reads that back as 027F. sin, cos, acos, floor and
+    some thirty more test (word & 7F) == 7F before their SSE2 code and took the slow x87 fallback instead.
+    The bit is set on every load, so every later store (also fnstenv, fnsave and the native rows that keep
+    the word) has it. The rest of the runtime starts with 027F and never clears it."""
+    text = X87_CONTROL_LOAD.sub(rb"\1 | 0x40u\2", text)
+    return X87_STATE_LOAD.sub(rb"\1 _fpu_cw |= 0x40u;", text)
+
+
+def native_light_loops(text):
+    """The two loops that choose an object's lights run natively: android/host/sims2_lights.c does the whole
+    loop and leaves its lists, or returns 0 and the lifted loop runs."""
+    for owner, entry, exit_, call in ((b"A0AA2F40", b"A0AA3262", b"A0AA3378", b"s2_lights_changed"),
+                                      (b"A0AA0130", b"A0AA02A6", b"A0AA039C", b"s2_lights_all")):
+        marker = b"void sub_%s(void) {" % owner
+        if marker not in text:
+            continue
+        if text.count(marker) != 1:
+            raise ValueError("duplicate light choice body")
+        start = text.index(marker)
+        end = FUNCTION_END.search(text, start)
+        if end is None:
+            raise ValueError("unterminated light choice body")
+        body = text[start:end.end()]
+        newline = b"\r\n" if b"\r\n" in body else b"\n"
+        enter, leave = b"L_%s:" % entry + newline, b"L_%s:" % exit_ + newline
+        if body.count(enter) != 1 or body.count(leave) != 1:
+            raise ValueError("light choice loop layout changed")
+        body = body.replace(enter, enter + b"    RECOMP_REGS_OUT(); if (%s()) { RECOMP_REGS_IN(); goto L_%s; }" % (call, exit_) + newline)
+        # debug.s2.lights=check: the lifted loop ran after a native trial; compare the lists.
+        body = body.replace(leave, leave + b"    if (s2_lights_pending) { RECOMP_REGS_OUT(); s2_lights_check(); }" + newline)
+        text = (b"extern int %s(void), s2_lights_pending;" % call + newline + b"extern void s2_lights_check(void);" + newline +
+                text[:start] + body + text[end.end():])
+    return text
 
 
 DOT_INLINE_CALLS = (0xA0AF26A9, 0xA0AF2739, 0xA0AF2754, 0xA0AF2841, 0xA0AF2856, 0xA0AF286B)
@@ -1056,13 +1112,16 @@ def heaptrack_calls(text):
 
 def load_hot_functions(path):
     """Symbols that stay at -O2. Missing file: one warning, no minsize attributes."""
-    global HOT_FUNCTIONS
+    global HOT_FUNCTIONS, CASTAWAY_HOT
     path = Path(path)
+    if path.resolve() != (ROOT / "build/pgo/hot-functions.txt").resolve():
+        raise ValueError("Use the frozen register-sync hot list")
+    CASTAWAY_HOT = register_sync.hot_names('CS', ROOT)
     if not path.is_file():
         print("[warn] cold minsize off: build/pgo/hot-functions.txt is missing", flush=True)
         HOT_FUNCTIONS = None
         return
-    HOT_FUNCTIONS = frozenset(line for line in path.read_text(encoding="utf-8").splitlines() if line)
+    HOT_FUNCTIONS = register_sync.hot_names("B", ROOT)
 
 
 def cold_minsize(text, hot):
@@ -1204,6 +1263,7 @@ def override_source(source, local_xmm):
                     text = text.replace(push, b"    if (!ecx) goto L_A0640D5F;\n" + push, 1)
                 text = touch_camera_hover_guard(text)
                 text = native_normal_map_rows(text)
+                text = native_light_loops(text)
                 if source.name == "sims2_A0670000.c":
                     # Compare the cTSMainToolbar floor around the UCP button handler's setter.
                     call = b"    RECOMP_ICALL(MEM32(edx + 0x6C)); /* 0xA06739F9: call dword ptr [edx + 0x6c] */"
@@ -1220,10 +1280,12 @@ def override_source(source, local_xmm):
                     flags.append("-Iandroid/host")
         if module == "castaway":
             text = castaway_incoming_flag_sites(text, source.name)
+        text = x87_control_word(text)
         if local_xmm:
             text = localize_registers(text)
         if module in ("sims2", "castaway", "ijl15"):
             text = heaptrack_calls(text)
+        text = cache_locks(text, module)
         # Last transform, Legacy lifted modules only. Castaway and the dispatch
         # table stay on the translation-unit -O2 (hot functions keep -O2 via the list).
         if module in ("sims2", "ijl15") and HOT_FUNCTIONS is not None:
@@ -1237,6 +1299,112 @@ def override_source(source, local_xmm):
     if not patched.is_file() or patched.read_bytes() != text:
         patched.write_bytes(text)
     return patched, flags + ["-I" + source.parent.relative_to(ROOT).as_posix()]
+
+
+# cTSPersistSystem keeps its resource caches under one lock, which every method takes that adds, looks up, removes or
+# lists a resource. Only its trim and its flush (functions of a second interface) do not, in all four games, while its
+# loader thread adds resources during a load. An insert keeps a place in the hash map while it allocates or rebuilds the
+# table, and the trim erased, inserted and looked up in the middle of it: stale table contents followed as nodes (crash
+# of 2026-12-27), writes through freed nodes, keys entered twice, a loop in the node list.
+# {lifted module: (this - lock, {trim, flush: (first statement under the lock, first after it, cache calls)},
+#                  (cache's own trim, resource->Release(), the statement after it))}
+CACHE_LOCKS = {
+    "sims2": (0x20, {"A01DF160": ("A01DF199", "A01DF1CF", "0x5C"), "A01DEF30": ("A01DEF69", "A01DEF8D", "0x44")},
+              ("A01FB870", "A01FBAD6", "A01FBADE")),
+    "castaway": (0x1C, {"007102E0": ("0071030E", "00710341", "0x5C"), "00710260": ("0071028E", "007102B2", "0x44")},
+                 ("00734420", "00734670", "00734677")),
+    "petstories": (0x1C, {"006F51F0": ("006F521E", "006F5251", "0x5C"), "006F5170": ("006F519E", "006F51C2", "0x44")},
+                   ("00718E50", "007190A0", "007190A7")),
+    "lifestories": (0x1C, {"006C0F10": ("006C0F3E", "006C0F71", "0x5C"), "006C0E90": ("006C0EBE", "006C0EE2", "0x44")},
+                    ("006E35A0", "006E37F0", "006E37F7")),
+}
+
+
+def cache_locks(text, module):
+    """Trim and flush take the manager's lock around the cache calls and let go of it while a resource is released:
+    destructors may want other locks, and nothing of the map is kept there (android/host/threads.c, s2_cache_*)."""
+    if module not in CACHE_LOCKS:
+        return text
+    distance, managers, (trim, release, released) = CACHE_LOCKS[module]
+    first = re.search(rb"\nvoid sub_([0-9A-F]{8})(?:_lifted)?\(void\) \{", text)
+    for va in (*managers, trim):    # a unit holds the functions of 32 KB: one that lost its function is an error, not a skip
+        if first and int(first[1], 16) >> 15 == int(va, 16) >> 15 and not re.search(rb"\nvoid sub_%s(?:_lifted)?\(void\) \{" % va.encode(), text):
+            raise ValueError("resource cache function sub_%s is missing" % va)
+    native = "{ RECOMP_REGS_OUT(); %s; RECOMP_REGS_IN(); }   /* cache_locks */"
+    lock = native % "extern void s2_cache_%%s(uint32_t); s2_cache_%%s(esi - 0x%Xu)" % distance
+    for va, (first, after, slot) in managers.items():
+        text = guarded_calls(text, va, first, after, slot, 3, lock % ("lock", "lock"), lock % ("unlock", "unlock"))
+    return guarded_calls(text, trim, release, released, "0x8", 1,
+                         native % "extern uint32_t s2_cache_release(void); cache_lock = s2_cache_release()",
+                         native % "extern void s2_cache_released(uint32_t); s2_cache_released(cache_lock)",
+                         "uint32_t cache_lock = 0;   /* cache_locks */")
+
+
+def guarded_calls(text, va, first, after, slot, count, before, behind, declaration=None):
+    """Put a statement before the one at first and one before that at after, with exactly count virtual calls between."""
+    head = re.search(rb"\nvoid sub_%s(?:_lifted)?\(void\) \{\r?\n" % va.encode(), text)
+    if not head:
+        return text
+    body = text[head.start():re.compile(rb"\n\}\r?\n").search(text, head.end()).start()]
+    start, end = (re.findall(rb"\n    [^\n]*/\* 0x%s: " % pc.encode(), body) for pc in (first, after))
+    enter = re.findall(rb"\n    RECOMP_ENTER\(0x%su\);\r?\n" % va.encode(), body)
+    call = re.compile(rb"RECOMP_ICALL\(MEM32\(e[a-d]x \+ %s\)\);" % slot.encode())
+    if len(start) != 1 or len(end) != 1 or len(enter) != 1 or b"s2_cache_" in body:
+        raise ValueError("resource cache function sub_%s changed" % va)
+    start, end = body.index(start[0]) + 1, body.index(end[0]) + 1
+    held = body[start:end]
+    if len(call.findall(held)) != count or len(call.findall(body)) != count or b"return;" in held:
+        raise ValueError("resource cache calls of sub_%s changed" % va)
+    newline = b"\r\n" if enter[0].endswith(b"\r\n") else b"\n"
+    before, behind = (b"    " + line.encode() + newline for line in (before, behind))
+    changed = body[:start] + before + held + behind + body[end:]
+    if declaration:
+        changed = changed.replace(enter[0], enter[0] + b"    " + declaration.encode() + newline, 1)
+    return text[:head.start()] + changed + text[head.start() + len(body):]
+
+
+def default_profile():
+    """The trained profile of Legacy and Castaway (their function names are disjoint), or None."""
+    for name in ("legacy.profdata", OLD_PROFILE):
+        if (ROOT / "build/pgo" / name).is_file():
+            return ROOT / "build/pgo" / name
+    return None
+
+
+NO_OUTLINER_FLAGS = ["-mllvm", "-enable-machine-outliner=never"]
+NO_UNWIND_FLAGS = ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
+
+
+def profile_flags(profile, abi):
+    # The profile's digest joins the flags, so objects follow a new profile.
+    flags = ["-fprofile-instr-use=" + Path(profile).as_posix(), "-DVOID_PGO_PROFILE_" + sha_file(profile)[:16]]
+    if abi == "arm64" and Path(profile).name != OLD_PROFILE:
+        # Blocks the training never ran go to a section of their own. A lifted function is
+        # several KB and mostly such blocks: the hot half then fits the instruction caches.
+        flags += ["-fsplit-machine-functions"]
+    return flags
+
+
+def production_flags(abi, profile):
+    """GENERATED_FLAGS as main() leaves them for a default build with the hot list; for the object probes of the checks."""
+    return (GENERATED_FLAGS + NO_OUTLINER_FLAGS + (NO_UNWIND_FLAGS if abi == "arm64" else []) +
+            ["-DRECOMP_LOCAL_REGS", "-DRECOMP_PLAIN_MEMORY"] + (profile_flags(profile, abi) if profile else []))
+
+
+def sync_registers(prepared, args):
+    """tools/register_sync.py over the hot bodies, when it is switched on. Whole-program, so it runs between the
+    per-file transforms and the removal of the shared functions. {staged source: rewritten source}."""
+    result = {}
+    if register_sync.mode() == "0" or args.pgo_generate or args.global_regs:
+        return result
+    groups = (("castaway", ("castaway", "ijl15"), CASTAWAY_HOT),) if CASTAWAY_ONLY else (
+        ("legacy", ("sims2", "ijl15"), HOT_FUNCTIONS), ("castaway", ("castaway",), CASTAWAY_HOT))
+    for engine, modules, hot in groups:
+        files = [source for origin, source, _ in prepared
+                 if origin.parent.name[:-len("-x86")] in modules and origin.name != "recomp_dispatch.c"]
+        if files and hot:
+            result.update(register_sync.prune(files, hot, OUT / "register-sync" / engine))
+    return result
 
 
 def sha_file(path):
@@ -1378,7 +1546,7 @@ def main():
                              "names the output, the script command 'profile' writes it)")
     parser.add_argument("--pgo-use", metavar="PROFDATA", default=None,
                         help="Optimise the generated code with a merged profile (llvm-profdata merge); "
-                             "default build/pgo/abb24fae-20261022.profdata when present")
+                             "default build/pgo/legacy.profdata when present")
     parser.add_argument("--no-pgo", action="store_true", help="Build without the profile")
     parser.add_argument("--no-cold-minsize", action="store_true",
                         help="Compile every lifted function at -O2 (default: minsize on functions "
@@ -1441,15 +1609,16 @@ def main():
         # alignment the compiler may assume. alignof and struct layout stay
         # put, so it is not applied to host or renderer code.
         GENERATED_FLAGS = COMMON + ["-O2", "-w", "-DRECOMP_GENERATED_CODE", "-Iandroid/runtime",
-                                    "-fmax-type-align=1"] + DENSITY_FLAGS
+                                    "-fmax-type-align=1"] + DENSITY_FLAGS + register_sync_flags()
         HOST_FLAGS = COMMON + ["-O2", "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unused-variable",
                                "-D_FILE_OFFSET_BITS=64", "-DRECOMP_TRACE", "-Iandroid/runtime", "-Iandroid/host"] + density_runtime_flags("arm32")
         MOJO_FLAGS = COMMON + ["-O2", "-w", "-DMOJOSHADER_FLIP_RENDERTARGET", "-DMOJOSHADER_DEPTH_CLIPPING",
                                "-DSUPPORT_PROFILE_HLSL=0", "-DSUPPORT_PROFILE_ARB1=0", "-DSUPPORT_PROFILE_ARB1_NV=0",
                                "-DSUPPORT_PROFILE_METAL=0", "-DSUPPORT_PROFILE_SPIRV=0", "-DSUPPORT_PROFILE_GLSPIRV=0",
                                "-DSUPPORT_PROFILE_GLSL120=0", "-I" + MOJO_DIR, "-Iandroid/runtime"]
-        # The checked-in profile is ARM64 counter data.
-        if args.pgo_use is None and not args.pgo_generate:
+        # Fresh instrumentation counts are architecture independent; default_profile()
+        # serves both ABIs. The stale historical profile remains arm64-only.
+        if args.pgo_use is None and not args.pgo_generate and default_profile() is not None and default_profile().name == OLD_PROFILE:
             args.no_pgo = True
     from prepare_dependencies import prepare
     prepare("mojoshader", "dlmalloc")
@@ -1481,8 +1650,8 @@ def main():
     # The first location gains ~12% (42-51 fps against 38-45) from the
     # profile, the map's settled phase more; a build without it is an explicit
     # choice, since it recompiles every generated object.
-    if args.pgo_use is None and not args.no_pgo and not args.pgo_generate and (ROOT / "build/pgo/abb24fae-20261022.profdata").is_file():
-        args.pgo_use = str(ROOT / "build/pgo/abb24fae-20261022.profdata")
+    if args.pgo_use is None and not args.no_pgo and not args.pgo_generate and default_profile() is not None:
+        args.pgo_use = str(default_profile())
     if args.no_pgo:
         args.pgo_use = None
     if not args.no_cold_minsize:
@@ -1491,13 +1660,13 @@ def main():
         # minsize without the machine outliner: outlined sequences shrink the
         # stripped arm64 library (-9%) but remove the repetition xz packs (APK
         # entry +7.6%); without it both shrink. Thumb-2 does not outline by default.
-        GENERATED_FLAGS = GENERATED_FLAGS + ["-mllvm", "-enable-machine-outliner=never"]
+        GENERATED_FLAGS = GENERATED_FLAGS + NO_OUTLINER_FLAGS
     if args.abi == "arm64":
         # Lifted frames carry no unwind tables (arm32 never had them): guest C++
         # EH leaves through _longjmp (android/host/eh.c), nothing unwinds through
         # lifted code but the diagnostic void_backtrace, which then stops at the
         # first lifted frame. -6 MB stripped, -1 MB xz.
-        GENERATED_FLAGS = GENERATED_FLAGS + ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
+        GENERATED_FLAGS = GENERATED_FLAGS + NO_UNWIND_FLAGS
     # The default generated code keeps registers in locals and accesses guest
     # memory plainly (first location on the Redmi Note 8 Pro: 37-43 fps against
     # 33-39 with both off). The upstream modes build in their own directories
@@ -1526,9 +1695,7 @@ def main():
         GENERATED_FLAGS = GENERATED_FLAGS + ["-fprofile-instr-generate"]
     if args.pgo_use:
         profile = Path(args.pgo_use).resolve()
-        # The profile's digest joins the flags, so objects follow a new profile.
-        GENERATED_FLAGS = GENERATED_FLAGS + ["-fprofile-instr-use=" + profile.as_posix(),
-                                             "-DVOID_PGO_PROFILE_" + sha_file(profile)[:16]]
+        GENERATED_FLAGS = GENERATED_FLAGS + profile_flags(profile, args.abi)
     os.chdir(ROOT)
     has_castaway = "castaway" in available_modules()
     if args.abi == "arm32" and os.environ.get("RECOMP_EP9_REBASE", "0") == "1" and not CASTAWAY_ONLY:
@@ -1590,12 +1757,14 @@ def main():
         # override_source restores full bodies (and writes them). Outlining is a
         # second pass over those outputs, before any compile job is recorded.
         staged = []
-        for source in generated_sources():
-            module = source.parent.name
-            obj = OUT / "obj" / module / (source.stem + ".o")
-            digest = gen_digest if source.name == "recomp_dispatch.c" else module_digest[module[:-len("-x86")]]
-            origin = source
-            source, extra = override_source(source, local_xmm=not args.global_regs)
+        preparation_started = time.monotonic()
+        prepared = [(origin, *override_source(origin, local_xmm=not args.global_regs)) for origin in generated_sources()]
+        pruned = sync_registers(prepared, args)
+        for origin, source, extra in prepared:
+            module = origin.parent.name
+            obj = OUT / "obj" / module / (origin.stem + ".o")
+            digest = gen_digest if origin.name == "recomp_dispatch.c" else module_digest[module[:-len("-x86")]]
+            source = pruned.get(source, source)
             if "-Iandroid/host" in extra:
                 digest += sha_file(ROOT / "android/host/sims2_extender.h")
                 digest += sha_file(ROOT / "android/host/guest_jmp.h")
@@ -1632,6 +1801,11 @@ def main():
         if len(generated_jobs) != len({str(job[1]) for job in generated_jobs}):
             raise SystemExit("duplicate generated compile job")
         jobs.extend(generated_jobs)
+        if args.pgo_use and Path(args.pgo_use).name != OLD_PROFILE and register_sync.mode() not in ("check", "poison"):
+            import pgo_profile
+            print("[pgo timing] full-job preparation", round(time.monotonic()-preparation_started,2), "seconds", flush=True)
+            pgo_profile.verify(CLANG, TOOLCHAIN / "bin/llvm-profdata.exe", args.pgo_use,
+                               [(source, flags) for source, _, flags, _ in generated_jobs], ROOT, OUT / "pgo-profile.json", args.jobs, edition="castaway" if args.castaway_only else "legacy")
         fold_receipt = outlined.receipt
         print(outlined.log, flush=True)
     # This host specialization's clone is also required by --host-only links.
@@ -1785,6 +1959,7 @@ def main():
     result = subprocess.run(link, cwd=ROOT, capture_output=True, text=True)
     if result.returncode:
         (OUT / "link-errors.log").write_text(result.stderr, encoding="utf-8")
+        print(f"link failed ({result.returncode}, 0x{result.returncode & 0xFFFFFFFF:08X})")
         print(result.stderr[-6000:])
         sys.exit(1)
     headers = subprocess.run([str(TOOLCHAIN / "bin/llvm-readelf.exe"), "-lW", str(output)], capture_output=True, text=True).stdout

@@ -323,10 +323,13 @@ void void_log(const char *s,...){
  va_end(ap);
 }
 ''')
-    actual = ''.join(function(core, s) for s in ('void void_regs_save(', 'void void_regs_load('))
+    camera = (B.ROOT / 'android/host/camera_motion.c').read_text(encoding='utf-8')
+    actual = T.STUBS + 'int s2_camera_ground_delta(const float matrix[9], float fov, float distance, float dx, float dy, uint64_t size, float movement[2]);\n'
+    actual += function(camera, 'int s2_camera_ground_delta(')
+    actual += ''.join(function(core, s) for s in ('void void_regs_save(', 'void void_regs_load('))
     actual += '\n'.join(line for line in touch.splitlines() if not line.startswith('#include'))
     actual += ''.join(function(u, s) for s in ('static queue_t *queue_for(', 'static void queue_post(', 'static void queue_push(',
-        'void void_post_message(', 'static int matches(', 'static int queue_take(', 'static void store_msg(',
+        'void void_post_message(', 'static int matches(', 'static int queue_first(', 'static int queue_take(', 'static void store_msg(',
         'static void message_returned(', 'static uint32_t send_message_owned(', 'static uint32_t send_message(', 'static uint32_t dispatch_message('))
     actual += ''.join(function(i, s) for s in ('static void pend(', 'int void_input_touch_barrier(', 'void void_input_pump('))
     actual += ''.join(function(threads, s) for s in ('uint32_t void_call_guest(', 'uint32_t void_call_guest_this('))
@@ -372,8 +375,9 @@ def main():
             uc.mem_write(base + r['r_offset'], (base + r['r_addend']).to_bytes(8, 'little'))
     uc.reg_write(A.UC_ARM64_REG_TPIDR_EL0, stack + 0x100)
     uc.reg_write(A.UC_ARM64_REG_SP, stack + 0xF000); uc.reg_write(A.UC_ARM64_REG_LR, stop)
-    uc.emu_start(base + symbols['selftest'], stop, count=100000000)
-    assert uc.reg_read(A.UC_ARM64_REG_PC) == stop
+    budget = 1000000000  # the selftest needs a little over 1e8 instructions since C6; the limit only ends a hang
+    uc.emu_start(base + symbols['selftest'], stop, count=budget)
+    assert uc.reg_read(A.UC_ARM64_REG_PC) == stop, f'no return within {budget} instructions, PC {uc.reg_read(A.UC_ARM64_REG_PC):X}'
     failure=uc.reg_read(A.UC_ARM64_REG_X0)
     traps={name:int.from_bytes(uc.mem_read(base+symbols[name],4),'little') for name in ('trap_calls','first_trap_va','last_trap_va')}
     if args.expect_v14d_failure:

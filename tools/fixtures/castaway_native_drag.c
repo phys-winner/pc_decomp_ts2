@@ -46,6 +46,7 @@ static uint32_t void_tick_ms(void) { return (uint32_t)(ns / 1000000u); }
 static uint64_t void_monotonic_ns(void) { return ns; }
 static uint32_t void_thread_id(void) { return 7; }
 static int s2_is_castaway(void) { return 1; }
+static int s2_is_stories(void) { return 1; }
 static char rejection[1024];
 static unsigned rejection_count;
 static void void_log(const char *fmt, ...)
@@ -79,12 +80,13 @@ int s2_touch_cs_point_shift(unsigned serial) { (void)serial; return 0; }
 #define WM_SIZE 5u
 #define WM_DESTROY 2u
 #define WM_SHOWWINDOW 0x18u
-static __thread int ui_scale_resize_active;
+static __thread int ui_scale_resize_active, ui_scale_reset_state;
 static uint32_t ui_scale_resize_size;
 static void s2_ui_resized(void) { assert(0); }
 static void timer_delivered(uint32_t h, uint32_t id) { (void)h; (void)id; assert(0); }
 void s2_touch_cs_point_barrier(unsigned s) { (void)s; assert(0); }
 static void s2_touch_barrier(unsigned s) { (void)s; assert(0); }
+static int s2_tool_cancel(void) { assert(0); return 0; }
 static uint32_t void_call_guest(uint32_t va, int n, const uint32_t *p, int pops);
 static int void_vm_readable(uint32_t a, uint32_t n) { return a && (uint64_t)a + n <= sizeof memory; }
 

@@ -57,6 +57,11 @@ public class InputCheck{
   e.action=12;e.state=1;t.generic.event(t,e);e.state=0;e.action=1;t.touch.event(t,e);
   expect("move","0=true","move","1=true","move","1=false","move","0=false");
   e.action=0;e.state=4;t.touch.event(t,e);t.cancelStylus.run();expect("move","2=true","2=false");
+  // Back or a dialog let the button go while the hand still holds it: it presses again only after it has been up.
+  e.action=2;t.touch.event(t,e);expect("move");e.state=0;t.touch.event(t,e);expect("move");e.state=4;t.touch.event(t,e);t.cancelStylus.run();expect("move","2=true","2=false");
+  // A second release forgets nothing; once the button has been up, the next press counts.
+  t.cancelStylus.run();t.touch.event(t,e);expect("move");e.state=0;t.touch.event(t,e);expect("move");
+  e.state=4;t.touch.event(t,e);t.cancelStylus.run();expect("move","2=true","2=false");
   e.action=8;e.state=0;e.scroll=-1.5f;t.generic.event(t,e);expect("move","wheel-180");
   e.source=InputDevice.SOURCE_STYLUS;e.action=0;assert !t.touch.event(t,e);e.action=2;assert !t.touch.event(t,e);
   e.action=1;assert !t.touch.event(t,e);e.action=0;e.state=32;assert t.touch.event(t,e);

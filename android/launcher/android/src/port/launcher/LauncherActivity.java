@@ -137,6 +137,9 @@ public final class LauncherActivity extends Activity {
     private List<MisplacedSaves.Finding> misplacedPending;
 
     private LinearLayout gameActions;
+    private LinearLayout modNotice;
+    private ModCheck modCheck;
+    private ModCheckScreen modScreen;
     private LinearLayout main, side, permissions, distributions, files, renderer, options, texturesBox, space, update, about, work;
     private final Map<Integer, TextView> notes = new HashMap<>();
     private final Map<Integer, LinearLayout> notices = new HashMap<>();
@@ -496,6 +499,7 @@ public final class LauncherActivity extends Activity {
         finishAfterLaunch = false;
         if (ui == null) return;
         visible = true;
+        if (modCheck != null) modCheck.onShown();   // a shown launcher re-checks the mods folder
         if (layoutWide != ui.wide()) build();
         if (!initializing && Launch.migrationPending() && (!spec.allFilesAccess || Storage.allFiles(this)))
             initialize(true);
@@ -649,6 +653,8 @@ public final class LauncherActivity extends Activity {
         gameActions = holder(main);
         hooks.addLauncherActions(this, gameActions);
         gameActions.setVisibility(View.GONE);
+        modNotice = holder(main);
+        modNotice.setVisibility(View.GONE);
         renderer = holder(side);
         texturesBox = holder(side);
         options = holder(side);
@@ -829,6 +835,7 @@ public final class LauncherActivity extends Activity {
             case Texts.PLAY: refreshDistributions(idle); break;
             case Texts.GAME_FILES: {
                 refreshFiles(idle);
+                modCheckLine();
                 String conflict = idle ? installationConflict() : null;
                 if (conflict != null) note(conflict, true);
                 break;
@@ -1351,6 +1358,7 @@ public final class LauncherActivity extends Activity {
     }
 
     private boolean startEdition(Spec.Distribution d) {
+        if (modCheck != null) modCheck.cancel();
         String renderer = effectiveRenderer(d);
         String problem = rendererProblem(d, renderer);
         if (problem != null) {
@@ -3680,6 +3688,7 @@ public final class LauncherActivity extends Activity {
         }
         if (importSaves != null && exportSaves != null) card.addView(ui.buttons(importSaves, exportSaves));
         else if (importSaves != null) card.addView(ui.buttons(importSaves));
+        addModCheck(card, idle);
     }
 
     /** Profile walks run only on a worker, after the first launcher frame. */
@@ -3865,6 +3874,63 @@ public final class LauncherActivity extends Activity {
             .setNegativeButton(Texts.t(this, Texts.MISPLACED_NEVER), (dialog, which) -> rememberMisplaced(findings, true))
             .setOnCancelListener(dialog -> rememberMisplaced(findings, false))
             .setOnDismissListener(dialog -> misplacedDialog = null));
+    }
+
+    /* --------------------------------------------------------- mod check */
+
+    /** One instance per edition; switching editions cancels the previous check quietly. */
+    private ModCheck modCheck() {
+        if (modCheck == null || !modCheck.edition().equals(selected.id)) {
+            if (modCheck != null) modCheck.cancel();
+            modCheck = new ModCheck(this, selected.id, qaProfile(),
+                () -> handler.post(this::modCheckChanged));
+        }
+        return modCheck;
+    }
+
+    private String qaProfile() {
+        String requested = getIntent().getStringExtra("userdata");
+        return requested != null && requested.matches("userdata-qa-[A-Za-z0-9_-]{1,64}") ? requested : null;
+    }
+
+    private void modCheckChanged() {
+        modCheckLine();
+        if (!isFinishing() && !isDestroyed()) refresh(Texts.SPACE);
+    }
+
+    /** The one quiet line on the main screen, only when there are new problems; nothing otherwise. */
+    private void modCheckLine() {
+        if (modNotice == null || isFinishing() || isDestroyed()) return;
+        ModCheck check = modCheck();
+        if (visible && !finishAfterLaunch) check.startAutomatic();
+        int problems = check.problemCount();
+        modNotice.removeAllViews();
+        if (problems <= 0) { modNotice.setVisibility(View.GONE); return; }
+        TextView line = ui.label(ModCheckTexts.plural(this, ModCheckTexts.MAIN, problems), 13, Ui.WARNING);
+        line.setContentDescription(ModCheckTexts.plural(this, ModCheckTexts.MAIN, problems) + ". "
+            + ModCheckTexts.t(this, ModCheckTexts.TITLE));
+        line.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        line.setFocusable(true);
+        line.setOnClickListener(v -> openModCheck(false));
+        modNotice.addView(line);
+        modNotice.setVisibility(View.VISIBLE);
+    }
+
+    private void addModCheck(LinearLayout card, boolean idle) {
+        if (!ModCheck.supported(selected.id)) return;
+        ModCheck check = modCheck();
+        TextView button = ui.button(ModCheckTexts.t(this, ModCheckTexts.CHECK), Ui.SECONDARY, () -> openModCheck(true));
+        Ui.enable(button, (idle && !scanningFiles) || check.running());
+        card.addView(ui.buttons(button));
+        String line = check.statusLine(this);
+        if (!line.isEmpty()) card.addView(ui.label(line, 12, ui.muted));
+    }
+
+    private void openModCheck(boolean scan) {
+        if (modScreen != null && modScreen.showing()) return;
+        modScreen = new ModCheckScreen(this, ui, modCheck());
+        modScreen.show();
+        if (scan) modCheck().startScan();
     }
 
     private File saveProfile(String edition) {
@@ -4185,16 +4251,17 @@ public final class LauncherActivity extends Activity {
         String mode = effectiveRenderer(selected);
         Long caps = Launch.textureCaps(this, spec.mode(mode), gpu);
         String formats = String.join(", ", originalFormats());
+        Failure.Explanation game = failure != null || Launch.running(this, selected) ? null : Failure.game(this, spec, selected);
+        Failure.Explanation launcher = failure != null ? null : Failure.launcher(this);
+        long failed = failure == null && game == null && launcher == null ? 0
+            : Math.max(1, State.getLong(State.read(this, State.launch(selected.id)), "time", 1));
         String report = Diagnostics.report(this, Texts.of(this, selected.title), gpuText,
             mode == null ? "not checked" : mode, textureState() + " " + formats + " · missing: "
                 + (caps == null ? "unknown" : TextureFormats.missing(caps, originalFormats())),
-            lastError.isEmpty() ? "" : "Historical error [" + (lastErrorTime.isEmpty() ? "time unknown" : lastErrorTime)
-                + "]: " + lastError);
+            Diagnostics.earlierError(lastError, lastErrorTime, failed));
         if (failure != null) {
             Failure.copied(this, Diagnostics.copy(this, report + "\n\n" + failure.report(this)));
         } else {
-            Failure.Explanation game = Launch.running(this, selected) ? null : Failure.game(this, spec, selected);
-            Failure.Explanation launcher = Failure.launcher(this);
             if (game != null) report += "\n\n" + game.report(this);
             if (launcher != null) report += "\n\n" + launcher.report(this);
             boolean copied = Diagnostics.copy(this, report);

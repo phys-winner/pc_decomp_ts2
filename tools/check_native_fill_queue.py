@@ -65,7 +65,12 @@ uint32_t selftest(void){
 def source():
  s=Q.source().rsplit(Q.CHECK,1)[0]
  s=s.replace('if(size!=44)bad=208;', 'if(size!=8)bad=208;')
- s=s.replace('recomp_func_t void_resolve(uint32_t va){',EXTRA+'\nrecomp_func_t void_resolve(uint32_t va){')
+ STUBS=(
+ 'char *getenv(const char *name){(void)name;return 0;}\n'
+ 'static uint32_t preview_approved;\n'
+ 'void s2_preview_approve(uint32_t object){preview_approved=object;}\n'
+ 'uint64_t s2_fill_request(int x,int y,uint64_t token,unsigned context,uint64_t size,unsigned epoch){(void)x;(void)y;(void)token;(void)context;(void)size;(void)epoch;return S2_SLIDER_REJECTED;}\n')
+ s=s.replace('recomp_func_t void_resolve(uint32_t va){',EXTRA+'\n'+STUBS+'\nrecomp_func_t void_resolve(uint32_t va){')
  mappings={0xA0685954:'fill_mode_guest',0xA078DC91:'fill_event_guest',0xA0145240:'fill_manager_add',0xA01A85B0:'fill_manager_release',0xA05B84E8:'fill_view_add',0xA05BBE91:'fill_view_release',0xA097340A:'fill_capture_clear'}
  s=s.replace('case 0xA0957FE3:return sub_A0957FE3;', ''.join(f'case 0x{va:X}:return {name};' for va,name in mappings.items())+'case 0xA0957FE3:return sub_A0957FE3;',1)
  # The common setup itself is retained; remove only its original selftest.

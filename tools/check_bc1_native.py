@@ -53,9 +53,13 @@ source.write_text('''#include "host.h"
 recomp_machine_t g_m;
 x87_window_t g_x87;
 int g_fp_bias;
+uint16_t g_fpu_sw, g_fpu_tw;
+unsigned g_fpu_top_bias;
 void (*recomp_yield_hook)(void);
 uint32_t g_enter_trace[RECOMP_ENTER_SIZE], g_enter_idx;
+uint32_t g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE], g_icall_trace_idx;
 uint32_t fallback_calls;
+recomp_func_t void_resolve(uint32_t va) { (void)va; __builtin_trap(); }
 void void_log(const char *fmt, ...) { (void)fmt; }
 double nearbyint(double v) { double r; __asm__("frintn %d0, %d1":"=w"(r):"w"(v)); return r; }
 double floor(double v) { double r; __asm__("frintm %d0, %d1":"=w"(r):"w"(v)); return r; }
@@ -135,7 +139,10 @@ def run(mode, colors, color_key, dither, regs, cw, stack_fill):
     arm.mem_write(guest + COLORS, colors)
     arm.mem_write(guest + OUT_BLOCK - 8, bytes(range(24)))
     arm.mem_write(guest + SP - 0x800, stack_fill)
-    arm.mem_write(guest + SP, struct.pack('<4I', 0xA0084EE5, OUT_BLOCK, color_key, dither))
+    # The lifted fallback pops the return address at [SP] and dispatches
+    # anything that is not RECOMP_RETADDR; the runtime dispatcher pushes the
+    # dummy before entering lifted code, so both entry paths get it here.
+    arm.mem_write(guest + SP, struct.pack('<4I', 0xDEAD0000, OUT_BLOCK, color_key, dither))
     machine = bytearray(machine0)
     struct.pack_into('<8I', machine, 0, COLORS, regs[0], regs[1], SP, regs[2], regs[3], regs[4], regs[5])
     struct.pack_into('<H', machine, 72, cw)
@@ -144,6 +151,9 @@ def run(mode, colors, color_key, dither, regs, cw, stack_fill):
     arm.mem_write(base + symbols['g_m'], bytes(machine))
     arm.mem_write(base + symbols['g_x87'], bytes(1024))
     arm.mem_write(base + symbols['g_fp_bias'], struct.pack('<i', 0))
+    arm.mem_write(base + symbols['g_fpu_sw'], struct.pack('<H', 0))
+    arm.mem_write(base + symbols['g_fpu_tw'], struct.pack('<H', 0xFFFF))
+    arm.mem_write(base + symbols['g_fpu_top_bias'], struct.pack('<I', 0))
     arm.mem_write(base + symbols['fallback_calls'], struct.pack('<I', 0))
     arm.mem_write(base + symbols['g_enter_idx'], struct.pack('<I', 0))
     arm.mem_write(base + symbols['recomp_yield_hook'], struct.pack('<Q', 0))

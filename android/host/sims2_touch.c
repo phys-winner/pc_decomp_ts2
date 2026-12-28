@@ -10,6 +10,8 @@
 #include "controls_binding.h"
 #include "pie_hit.h"
 #include "ui_targets.h"
+#include "ui_tips.h"
+#include "family_name.h"
 #include "sims2_extender.h"
 #include "sims2_cheats.h"
 #ifdef VOID_HAS_CASTAWAY
@@ -59,6 +61,7 @@ struct cs_modal_scope {
     const struct cs_modal_scope *previous;
     uint32_t window;
     unsigned depth;
+    int panel; /* a HUD flyout that kept the layout */
 };
 static struct {
     uint32_t manager, thread, root;
@@ -83,6 +86,7 @@ static struct {
     unsigned serial, epoch;
     uint64_t physical, expires;
     int x, y, width, height, detents, queued, shift;
+    uint32_t keys; /* MK_SHIFT | MK_CONTROL of the latched build buttons */
 } cs_packet;
 static unsigned cs_packet_serial;
 static struct {
@@ -280,8 +284,14 @@ uint64_t s2_touch_swipe_feedback(void)
     unsigned version = atomic_load(&swipe_version);
     if (version & 1) return 0;
     uint64_t receipt = atomic_load(&shown_swipe);
-    return (atomic_load(&shown_swipe_context) & ~S2_TOUCH_FOCUSED_TEXT) == (s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT) &&
-        atomic_load(&shown_swipe_epoch) == s2_touch_layout_epoch() && atomic_load(&swipe_version) == version ? receipt : 0;
+    unsigned shown = atomic_load(&shown_swipe_context) & ~S2_TOUCH_FOCUSED_TEXT, now = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
+    unsigned changes = s2_touch_layout_epoch() - atomic_load(&shown_swipe_epoch);
+    /* The rewards tab of the Sim panel reports Buy. A swipe to it or from it changes the mode itself
+     * (the old mode ends, the new one starts: up to two epochs), and its caption belongs to the new page. */
+    if ((receipt >> 40 & 15) == 1 && changes <= 2 && ((uint32_t)receipt == 0x8B85BA4Eu ?
+        shown == S2_TOUCH_LIVE && now == S2_TOUCH_BUY && s2_touch_rewards() : shown == S2_TOUCH_BUY && now == S2_TOUCH_LIVE))
+        now = shown, changes = 0;
+    return shown == now && !changes && atomic_load(&swipe_version) == version ? receipt : 0;
 }
 
 void s2_touch_camera_contact(int active) { atomic_store(&camera_contact, active != 0); }
@@ -289,6 +299,11 @@ void s2_touch_camera_pointer_intent(void) { atomic_store(&camera_navigation_inte
 
 void s2_touch_note_floor_button(void) { atomic_store(&floor_button_used, 1); }
 int s2_touch_floor_button_used(void) { return atomic_load(&floor_button_used); }
+/* Castaway: "Go Up a Floor" and "Go Down a Floor" of the main panel, the ids of the Stories (stories_controls.c).
+ * The last touch began on one (cs_touch_barrier); its click counts as the use. */
+static _Atomic int cs_floor_touched;
+void s2_touch_floor_click(int button, int down)
+{ if (!button && down && atomic_load(&cs_floor_touched)) atomic_store(&floor_button_used, 1); }
 
 void s2_touch_camera_hover_enable(int enabled)
 {
@@ -408,6 +423,11 @@ int s2_touch_ui_command(unsigned kind, uint32_t value)
             if (!serial) ++serial;
             if ((accepted = void_input_touch_barrier(serial))) {
                 pick_serial = serial;
+                /* A target query of Buy and Build mode waits 1 s (sims2_cs_targets.c). */
+                if (kind == CS_TARGET_COMMAND && (atomic_load(&cs_lot_context) & (S2_TOUCH_BUY | S2_TOUCH_BUILD))) {
+                    expiry.tv_nsec += 500000000;
+                    if (expiry.tv_nsec >= 1000000000) { ++expiry.tv_sec; expiry.tv_nsec -= 1000000000; }
+                }
                 cs_text_command.marker = serial; cs_text_command.request = value;
                 cs_text_command.kind = kind; cs_text_command.expiry = expiry;
             }
@@ -1046,6 +1066,22 @@ static int touch_text(uint32_t window)
     return !strcmp(type, ".?AVcGZWinTextEdit@@") || !strcmp(type, ".?AVcGZWinLineInput@@");
 }
 
+/* The labels of the Ctrl and Shift buttons: see S2_BUILD_REMOVE in stories_tools.h. */
+static unsigned touch_build_mode(const char *type)
+{
+    static const struct { const char *name; unsigned mode; } known[] = {
+        {".?AVcTSUserToolFloorPattern@@", S2_BUILD_FLOOR}, {".?AVcTSUserToolWallpaper@@", S2_BUILD_WALLPAPER},
+        {".?AVcTSUserToolWall@@", S2_BUILD_WALL}, {".?AVcTSUserToolDeckFoundation@@", S2_BUILD_DECK},
+        {".?AVcTSUserToolTerrainSculpt@@", S2_BUILD_SCULPT}, {".?AVcTSUserToolFlattenLot@@", S2_BUILD_PLAIN},
+        {".?AVcTSUserToolAutoRoof@@", S2_BUILD_PLAIN}, {".?AVcTSUserToolRoofPattern@@", S2_BUILD_PLAIN},
+        {".?AVcTSUserToolRoofAngle@@", S2_BUILD_PLAIN}, {".?AVcTSUserToolFloorLevel@@", S2_BUILD_PLAIN},
+        {".?AVcTSUserToolFloorElevation@@", S2_BUILD_PLAIN}, {".?AVcTSUserToolEyedropper@@", S2_BUILD_PLAIN},
+        {".?AVcTSUserToolObjectDesign@@", S2_BUILD_PLAIN}, {".?AVcTSUserToolSledgeHammer@@", S2_BUILD_PLAIN},
+    };
+    for (unsigned i = 0; i < sizeof known / sizeof *known; ++i) if (!strcmp(type, known[i].name)) return known[i].mode;
+    return S2_BUILD_REMOVE;
+}
+
 static int touch_tool_kind(const char *type)
 {
     static const struct { const char *name; int kind; } known[] = {
@@ -1581,9 +1617,14 @@ static int touch_swipe_apply(uint32_t window, int amount, unsigned context, uint
         if (group == 4) for (unsigned row = 0; row < sizeof touch_vertical_ids / sizeof touch_vertical_ids[0]; ++row)
             if (ids == touch_vertical_ids[row] + 1) family = row + 2;
         if (family == 4) {
-            int human = 0;
-            for (unsigned n = 0; n < 9; ++n) if (buttons[n] && MEM32(buttons[n] + 0x10) == 0x8C6B0000u) human = 1;
-            if (!human) family = 7;
+            /* A pet's steps have the coat (..04) above the collar (..03), a Sim's have clothing (..04) below
+             * make-up (..03). This holds in every UI script of every edition; ..00 and ..02 occur in both. */
+            int coat = 0;
+            for (unsigned n = 0; n < 9; ++n) if (buttons[n]) {
+                uint32_t id = MEM32(buttons[n] + 0x10);
+                if (id == 0x8C6B0004u) coat = 1;
+                else if (id == 0x8C6B0003u) { if (coat) family = 7; break; }
+            }
         }
         for (unsigned n = 0; n < 9; ++n) if (buttons[n]) { ++count; if ((int)n == next) position = count; }
         s2_touch_swipe_publish(MEM32(target + 0x10), family, position, count, epoch);
@@ -1782,16 +1823,25 @@ static void touch_window_center(uint32_t window, double factor, int *x, int *y)
 }
 
 /* Legacy: the town ignores Escape while the drawer is open, only its "..." button closes it. The town's
- * context does not report the drawer, so look for its panel (UI script A99D8A11/49001028). In a lot
- * F1/F2/F3 close it. A window above the button takes its pick: then no exit, and Java sends Escape. */
+ * context does not report the drawer, so look for its panel (UI script A99D8A11/49001028): A200 is there with the
+ * icons and with an open page (then the context has S2_TOUCH_OPTIONS), its part A240 with the icons only. In a lot
+ * F1/F2/F3 close it. A window above the button takes its pick: then no exit, and Java sends Escape.
+ * Create-a-Sim (CB980E50) is alike, but its "..." is a tab: only another tab closes the drawer. The household's
+ * tab does nothing else; it is CCB70003 in a college and CCB70000 anywhere else (A05E06CB), the other one is hidden. */
 static uint32_t touch_drawer_exit(unsigned context, uint32_t manager, uint32_t root, int *x, int *y)
 {
-    if (context != S2_TOUCH_TOWN || s2_touch_context() != context || !manager || manager != s2_touch_owner_manager() ||
+    /* A text field behind the drawer can still have the focus: the family's name has it when the screen opens. */
+    unsigned mode = context & ~(unsigned)(S2_TOUCH_FOCUSED_TEXT | S2_TOUCH_OPTIONS);
+    if ((mode != S2_TOUCH_TOWN && mode != S2_TOUCH_CAS) || s2_touch_context() != context || !manager || manager != s2_touch_owner_manager() ||
         !void_vm_readable(manager, 0x48) || MEM32(manager + 0x44) != root || MEM32(manager + 0x34)) return 0;
     unsigned budget = 2048, epoch = s2_touch_layout_epoch();
-    if (!touch_visible_window(manager, root, 0xE8, 0xA240u, 0, &budget)) return 0;
+    if (!touch_visible_window(manager, root, 0xE8, 0xA200u, 0, &budget)) return 0;
     budget = 2048;
-    uint32_t button = touch_visible_window(manager, root, 0xE8, 0x2BF08BECu, 0, &budget);
+    uint32_t button = touch_visible_window(manager, root, 0xE8, mode == S2_TOUCH_CAS ? 0xCCB70000u : 0x2BF08BECu, 0, &budget);
+    if (!button && mode == S2_TOUCH_CAS) {
+        budget = 2048;
+        button = touch_visible_window(manager, root, 0xE8, 0xCCB70003u, 0, &budget);
+    }
     if (!button || !touch_ui_button(button)) return 0;
     int width, height, bx, by;
     void_input_screen_size(&width, &height);
@@ -2271,11 +2321,14 @@ static int cs_owned_window(uint32_t window, uint32_t manager)
 
 /* Slot 0 is the interface entry on every real Castaway window (button
  * 011CA9E8 starts at 006CE445, menu button 011CB600 at 00525E46). A zero
- * slot is not a click handler. winflag_ignoremouse stays on +E8. */
+ * slot is not a click handler. Every window flag, winflag_ignoremouse too,
+ * is in +D8 (getter vt+148 = 006C889D). +E8 is Legacy's flag offset; here it
+ * belongs to the derived class. In a list row (0121E030) it is a heap pointer,
+ * so testing bit 0x200000 there refused rows by their allocation address. */
 static int cs_click_method(uint32_t window)
 {
     if (!window || !void_vm_readable(window, 0xEC)) return 0;
-    if ((MEM32(window + 0xE8) & 0x200000u) || (MEM32(window + 0xD8) & 0x200003u) != 3) return 0;
+    if ((MEM32(window + 0xD8) & 0x200003u) != 3) return 0;
     uint32_t vt = MEM32(window);
     if (vt < 0x01195000u || vt > 0x0137A000u - 4 || !void_vm_readable(vt, 4)) return 0;
     uint32_t method = MEM32(vt);
@@ -2367,6 +2420,9 @@ void sub_00708B5B(void)
 }
 
 void s2_cs_modal_fit(int enter, uint32_t window) __attribute__((weak));
+int s2_cs_modal_panel(uint32_t manager, uint32_t root, uint32_t window) __attribute__((weak));
+/* A dialog that opens over a HUD flyout: the flyout does not hold back the layout change. */
+static int cs_panel_over;
 void sub_00709813_lifted(void);
 void sub_00709813(void)
 {
@@ -2376,14 +2432,19 @@ void sub_00709813(void)
     uint32_t fit_window = void_vm_readable(g_esp, 8) ? MEM32(g_esp + 4) : 0;
     /* Resize before RunModal installs its scope. During the modal the root
      * is frozen; neighborhood mode otherwise keeps the 360-high HUD layout.
-     * Pie menus keep their world anchor and never ask for a dialog fit. */
+     * Pie menus keep their world anchor and never ask for a dialog fit. A
+     * HUD flyout (wall view) keeps the layout of the panel it belongs to. */
+    cs_panel_over = cs_touch.modal && cs_touch.modal->panel;
     int fit = s2_cs_modal_fit && manager == s2_touch_cs_owner_manager() &&
         cs_owned_window(fit_window, manager) && MEM32(fit_window) != CS_PIE_VT;
+    int panel = fit && s2_cs_modal_panel && s2_cs_modal_panel(manager, cs_manager_root(manager), fit_window);
+    if (panel) fit = 0;
     if (fit) {
         void_log("[fit] Castaway modal open %08X vt=%08X", fit_window, MEM32(fit_window));
         s2_cs_modal_fit(1, fit_window);
     }
-    struct cs_modal_scope scope = {0};
+    cs_panel_over = 0;
+    struct cs_modal_scope scope = { .panel = panel };
     pthread_mutex_lock(&pick_lock);
     root = cs_touch.root;
     if (manager && manager == cs_touch.manager && cs_touch.thread == void_thread_id() &&
@@ -2434,7 +2495,9 @@ static int cs_touch_query_radius(int x, int y, int radius, uint64_t *point)
     }
     struct timespec until;
     if (clock_gettime(CLOCK_REALTIME, &until)) return 0;
-    until.tv_nsec += 500000000;
+    /* In Buy and Build mode the last tap's click and the lot's rebuild (a frame of about 0.5 s) can be ahead in the queue. */
+    if (atomic_load(&cs_packet_context) & (S2_TOUCH_BUY | S2_TOUCH_BUILD)) ++until.tv_sec;
+    else until.tv_nsec += 500000000;
     if (until.tv_nsec >= 1000000000) { ++until.tv_sec; until.tv_nsec -= 1000000000; }
     pthread_mutex_lock(&pick_lock);
     /* No guest reads by the producer. Keep one waiter through result delivery. */
@@ -3435,10 +3498,6 @@ static int cs_publish_on_owner(void)
 void cs_publish_tool(void) __attribute__((weak));
 #endif
 
-#ifdef VOID_ANDROID_APP
-void s2_world_label_install(void);
-#endif
-
 void s2_touch_pump(void)
 {
 #ifdef VOID_HAS_CASTAWAY
@@ -3453,11 +3512,13 @@ void s2_touch_pump(void)
         if (cs_publish_on_owner()) {
             if(s2_cs_scroll_tick)s2_cs_scroll_tick();
             unsigned lot = atomic_load(&cs_lot_context);
-            if ((lot == S2_TOUCH_LIVE || lot == S2_TOUCH_BUY || lot == S2_TOUCH_BUILD) && cs_publish_tool)
+            int tools = lot == S2_TOUCH_TOWN || lot == S2_TOUCH_LIVE || lot == S2_TOUCH_BUY || lot == S2_TOUCH_BUILD;
+            if (tools && cs_publish_tool)
                 cs_publish_tool();
-            else if (lot != S2_TOUCH_LIVE && lot != S2_TOUCH_BUY && lot != S2_TOUCH_BUILD)
+            else if (!tools)
                 s2_touch_publish_sample(0, 0, 0, 0, 0, -1, 0);
             const s2_control_binding *fill_binding=s2_controls_binding();
+            if (fill_binding) s2_decoration_pump(fill_binding);
             uint32_t fill_manager=cs_touch.manager,fill_root=cs_touch.root,fill_scene=0;
             if(fill_binding&&void_vm_readable(fill_binding->owner_global,4)){
                 uint32_t owner=MEM32(fill_binding->owner_global);
@@ -3466,8 +3527,7 @@ void s2_touch_pump(void)
             unsigned fill_context=atomic_load(&cs_lot_context);
             if(fill_context!=S2_TOUCH_BUILD)s2_fill_publish(0,0);
             s2_fill_pump(fill_binding,fill_manager,fill_root,fill_scene,fill_context,s2_touch_tool_token(),s2_touch_layout_epoch(),s2_touch_layout_epoch);
-
-
+            s2_ui_tip_pump(fill_manager,fill_root);
         }
         return;
     }
@@ -3490,6 +3550,7 @@ void s2_touch_pump(void)
         (last_world_context==S2_TOUCH_BUY||last_world_context==S2_TOUCH_BUILD))input|=last_world_context;
     else if(touch_town_navigation()) input |= S2_TOUCH_TOWN;
     s2_touch_input_context(input);
+    s2_ui_tip_pump(win_manager, void_vm_readable(win_manager, 0x48) ? MEM32(win_manager + 0x44) : 0);
 #ifdef __ANDROID__
     if (s2_touch_context() & (S2_TOUCH_TOWN | S2_TOUCH_LIVE | S2_TOUCH_BUY | S2_TOUCH_BUILD))
         s2_cheats_sample_testing();
@@ -3502,6 +3563,13 @@ void s2_touch_pump(void)
     }
     /* Observed identity, not a semantic transaction or an unseen ABA guarantee. */
     int kind = !strcmp(type, ".?AVcTSUserToolObject@@") ? touch_object_kind(tool) : touch_tool_kind(type);
+    if (!kind) {
+        void_regs regs;
+        void_regs_save(&regs);
+        kind = (int)s2_decoration_tool_kind(tool);
+        s2_decoration_hold(tool);
+        void_regs_load(&regs);
+    }
     uint32_t object=0;
     if (kind==2) { uint32_t selected=MEM32(tool+(MEM8(tool+0xFC)?0x68:0x64));if(selected&&void_vm_readable(selected,0x60))object=MEM32(selected+0x5C); }
     int object_changed = atomic_load(&shown_object)!=object;
@@ -3525,6 +3593,7 @@ void s2_touch_pump(void)
         if (height_target) void_log("[touch-height] pickup object=%08x height=%.4f", height_target, touch_height_read(height_target));
     }
     atomic_store(&shown_fill_kind, touch_fill_type(tool));
+    s2_build_tool_publish(touch_build_mode(type),tool,vtable);
     int cost = -1;
     if (kind == 2 && vtable == 0xA0DE83FCu) {
         void_regs saved;
@@ -3773,6 +3842,7 @@ uint32_t s2_touch_owner_manager(void)
 {
     return win_manager_thread == void_thread_id() ? win_manager : 0;
 }
+uint32_t s2_touch_tool_handler(void) { return tool_handler; }
 
 #ifdef VOID_HAS_CASTAWAY
 /* Caller holds pick_lock and the machine. Check again after the guest pick:
@@ -3819,7 +3889,7 @@ static int cs_caf_rotation_window(uint32_t window,uint32_t editor)
 
 uint32_t s2_touch_cs_owner_manager(void)
 {
-    return !cs_touch.modal && cs_pick_ready(cs_touch.manager, cs_touch.root) ? cs_touch.manager : 0;
+    return (!cs_touch.modal || cs_panel_over) && cs_pick_ready(cs_touch.manager, cs_touch.root) ? cs_touch.manager : 0;
 }
 
 /* Native catalog callbacks run while their own button is still captured.
@@ -3843,7 +3913,7 @@ void s2_touch_cs_ui_layout(int width, int height)
     /* Layout also runs before the first touch query publishes these dimensions. */
     if (cs_touch.thread == void_thread_id())
         void_input_screen_size(&cs_touch.width, &cs_touch.height);
-    if (cs_touch.waiting || cs_touch.running || cs_touch.modal || !cs_pick_ready(manager, root) ||
+    if (cs_touch.waiting || cs_touch.running || (cs_touch.modal && !cs_panel_over) || !cs_pick_ready(manager, root) ||
         ((int)MEM32(root + 0x2C) == width && (int)MEM32(root + 0x30) == height)) {
         pthread_mutex_unlock(&pick_lock);
         return;
@@ -3945,9 +4015,9 @@ static int cs_text_lineage(uint32_t hit, uint32_t manager, s2_cs_text_scope *sco
     return 0;
 }
 
-/* Right-panel tab strip (vt 011CB9E0 id 0000E000). Type 7 captures it
- * (manager+0x30) and sets +E8 0x1000. The matching type 9 is what releases
- * both; this records the strip so the up can be logged after the wndproc. */
+/* Right-panel tab strip (vt 011CB9E0 id 0000E000): a tap between its tab
+ * buttons. Log who holds the mouse capture (manager+0x30) after the up. The
+ * window flags are at +D8; +E8 is the address of the strip's second table. */
 static uint32_t cs_tab_window, cs_tab_manager;
 static int cs_tab_logical_y, cs_tab_armed, cs_tab_saw_down;
 enum { CS_TAB_LOG = 0xE0000001u };
@@ -3964,19 +4034,9 @@ static void cs_tab_arm(uint32_t window, uint32_t manager, int logical_y)
 static void cs_tab_log(void)
 {
     uint32_t capture = cs_tab_manager && void_vm_readable(cs_tab_manager, 0x34) ? MEM32(cs_tab_manager + 0x30) : 0;
-    uint32_t flags = cs_tab_window && void_vm_readable(cs_tab_window, 0xEC) ? MEM32(cs_tab_window + 0xE8) : 0;
+    uint32_t flags = cs_tab_window && void_vm_readable(cs_tab_window, 0xDC) ? MEM32(cs_tab_window + 0xD8) : 0;
     void_log("[cs-tab] y=%d capture=%08X flags=%08X", cs_tab_logical_y, capture, flags);
     cs_tab_armed = 0;
-}
-
-/* Missing up for a strip that is still captured. Posted, not stored. */
-static void cs_tab_release_up(int x, int y)
-{
-    uint32_t hwnd = void_window_main();
-    if (!hwnd || x < 0 || y < 0 || x > 65535 || y > 65535) return;
-    uint32_t point = ((uint32_t)y << 16) | (uint32_t)x;
-    void_cs_post_input(hwnd, 0x0200u, 0, point);
-    void_cs_post_input(hwnd, 0x0202u, 0, point);
 }
 
 /* Only an ordinary button dispatch can complete a text offer. The release
@@ -4004,8 +4064,7 @@ unsigned s2_touch_cs_text_click(uint32_t hwnd, uint32_t msg, uint32_t point)
     }
     pthread_mutex_unlock(&pick_lock);
     if (cs_tab_armed && msg == 0x0201u) cs_tab_saw_down = 1;
-    /* Log from the post-wndproc hook so capture reflects the up. A release
-     * posted before the new down has saw_down clear and stays quiet. */
+    /* Log from the post-wndproc hook so capture reflects the up. */
     if (!token && msg == 0x0202u && cs_tab_armed && cs_tab_saw_down) token = CS_TAB_LOG;
     return token;
 }
@@ -4050,7 +4109,7 @@ uint32_t s2_touch_cs_text_field(uint32_t manager, int x, int y, s2_cs_text_scope
 
 /* Original packet preflight. None of these checks grants action ownership:
  * raw listeners, modal/root routing and the native tools still see the packet. */
-static int cs_packet_identify_at(uint32_t scene, struct cs_packet_world *out, uint32_t capture, unsigned drag)
+static int cs_packet_identify_at(uint32_t scene, struct cs_packet_world *out, uint32_t capture, uint32_t hwnd)
 {
     uint32_t manager = cs_touch.manager, root = cs_touch.root;
     if (cs_touch.thread != void_thread_id() || !root || root != cs_manager_root(manager) ||
@@ -4081,7 +4140,6 @@ static int cs_packet_identify_at(uint32_t scene, struct cs_packet_world *out, ui
     uint32_t router = MEM32(owner + 0x70), service = MEM32(scene + 0xF4);
     if ((router && (!void_vm_readable(router, 0x20) || MEM32(router) != 0x011BF478u ||
         MEM32(router + 0x1C) != scene)) || !service || !void_vm_readable(service, 4)) return 0;
-    uint32_t hwnd = drag ? void_cs_drag_window(drag) : void_cs_input_window();
     if (!hwnd) return 0;
     *out = (struct cs_packet_world){.manager = manager, .root = root, .scene = scene,
         .owner = owner, .mode = mode, .mode_object = object, .router = router,
@@ -4091,7 +4149,7 @@ static int cs_packet_identify_at(uint32_t scene, struct cs_packet_world *out, ui
 
 static int cs_packet_identify(uint32_t scene, struct cs_packet_world *out)
 {
-    return cs_packet_identify_at(scene, out, 0, 0);
+    return cs_packet_identify_at(scene, out, 0, void_cs_input_window());
 }
 
 static int cs_packet_selection(struct cs_packet_world *w, uint32_t view)
@@ -4115,6 +4173,19 @@ static int cs_packet_same(const struct cs_packet_world *old)
     struct cs_packet_world current;
     return cs_packet_identify(old->scene, &current) && cs_packet_selection(&current, old->view) &&
         !memcmp(&current, old, sizeof current);
+}
+
+/* Between down and up of the port's own click the game holds the mouse. In Buy and Build mode that is no other
+ * scene: the next tap waits behind the up in the same queue, as in Legacy, and gets its answer there. A new
+ * tool, mode, view or dialog fails the comparison all the same. */
+static unsigned cs_point_started;
+uint32_t void_cs_point_window(unsigned serial);
+static int cs_packet_clicking(const struct cs_packet_world *old)
+{
+    struct cs_packet_world current;
+    return (old->context & (S2_TOUCH_BUY | S2_TOUCH_BUILD)) &&
+        cs_packet_identify_at(old->scene, &current, 0, void_cs_point_window(cs_point_started)) &&
+        cs_packet_selection(&current, old->view) && !memcmp(&current, old, sizeof current);
 }
 
 /* Owner and saved guest registers; no guest calls while holding pick_lock. */
@@ -4150,7 +4221,7 @@ int s2_cs_drag_same(const struct cs_packet_world *world, unsigned epoch, uint32_
 {
     struct cs_packet_world current;
     pthread_mutex_lock(&pick_lock);
-    int ok = epoch == s2_touch_layout_epoch() && cs_packet_identify_at(world->scene, &current, capture, id) &&
+    int ok = epoch == s2_touch_layout_epoch() && cs_packet_identify_at(world->scene, &current, capture, void_cs_drag_window(id)) &&
         void_vm_readable(world->scene + 0x129, 1) && !MEM8(world->scene + 0x129) &&
         cs_packet_selection(&current, world->view) && !memcmp(world, &current, sizeof current);
     pthread_mutex_unlock(&pick_lock);
@@ -4185,9 +4256,10 @@ static void cs_packet_observe_locked(void)
         cs_touch_transition();
         cs_touch.root = root;
     }
-    if (cs_packet_world.scene && !s2_cs_drag_busy() && !cs_packet_same(&cs_packet_world)) cs_touch_transition();
+    if (cs_packet_world.scene && !s2_cs_drag_busy() && !cs_packet_same(&cs_packet_world) &&
+        !cs_packet_clicking(&cs_packet_world)) cs_touch_transition();
     if (cs_packet.serial && (void_monotonic_ns() >= cs_packet.expires ||
-        void_input_cs_idle_generation() != cs_packet.physical)) cs_packet.serial = 0;
+        void_input_cs_point_generation(cs_packet.keys) != cs_packet.physical)) cs_packet.serial = 0;
 }
 
 /* The pie reads VK_SHIFT after the click. Holding it earlier makes
@@ -4254,10 +4326,11 @@ void s2_touch_cs_observe(void)
     s2_touch_text_pump(0); /* stale refs are released only by their original owner */
 }
 
+/* MK_SHIFT and MK_CONTROL for the messages of this click. */
 int s2_touch_cs_point_shift(unsigned serial)
 {
     /* Called on the game thread while the caller holds pick_lock. */
-    return serial && cs_packet.serial == serial && cs_packet.shift && !cs_packet.detents;
+    return !serial || cs_packet.serial != serial || cs_packet.detents ? 0 : cs_packet.shift ? 4 : (int)cs_packet.keys;
 }
 
 int s2_touch_cs_packet(int x, int y, int detents, unsigned epoch)
@@ -4271,7 +4344,9 @@ int s2_touch_cs_packet(int x, int y, int detents, unsigned epoch)
     pthread_mutex_lock(&pick_lock);
     int width, height;
     void_input_screen_size(&width, &height);
-    uint64_t now = void_monotonic_ns(), physical = void_input_cs_idle_generation();
+    /* The build buttons hold a real key: without it in the packet every tap with a latched button was refused. */
+    uint32_t keys = !detents && world == S2_TOUCH_BUILD ? void_input_cs_held_keys() : 0;
+    uint64_t now = void_monotonic_ns(), physical = void_input_cs_point_generation(keys);
     int ok = 0;
     if (!s2_cs_drag_busy() && (!cs_packet.serial || now >= cs_packet.expires) && physical && cs_packet_world.scene &&
         epoch == s2_touch_layout_epoch() && !s2_touch_context() && !(void_audio_pause_state() & 1u) &&
@@ -4286,7 +4361,7 @@ int s2_touch_cs_packet(int x, int y, int detents, unsigned epoch)
              * generation/epoch/owner checks still revoke intervening input. */
             cs_packet.expires = now + UINT64_C(1000000000);
             cs_packet.x = x; cs_packet.y = y; cs_packet.width = width; cs_packet.height = height;
-            cs_packet.detents = detents; cs_packet.queued = 0; cs_packet.shift = shift;
+            cs_packet.detents = detents; cs_packet.queued = 0; cs_packet.shift = shift; cs_packet.keys = keys;
         }
     }
     if (world & (S2_TOUCH_BUY | S2_TOUCH_BUILD))
@@ -4313,7 +4388,7 @@ void s2_touch_cs_cancel_packet(void)
 static int cs_packet_ready(unsigned serial)
 {
     return serial && cs_packet.serial == serial && cs_packet.epoch == s2_touch_layout_epoch() &&
-        void_monotonic_ns() < cs_packet.expires && void_input_cs_idle_generation() == cs_packet.physical &&
+        void_monotonic_ns() < cs_packet.expires && void_input_cs_point_generation(cs_packet.keys) == cs_packet.physical &&
         cs_packet_same(&cs_packet.world);
 }
 
@@ -4357,6 +4432,7 @@ int s2_touch_cs_packet_start(unsigned serial, int sx, int sy)
     int ok = cs_packet_ready(serial) && cs_packet.queued &&
         void_input_cs_position(cs_packet.physical, cs_packet.width, cs_packet.height, sx, sy);
     if (serial == cs_packet.serial) cs_packet.serial = 0;
+    if (ok) cs_point_started = serial;
     pthread_mutex_unlock(&pick_lock);
     if (ok && shift) cs_shift_arm();
     return ok;
@@ -5007,7 +5083,7 @@ static int cs_self_click(uint32_t hit, uint32_t manager, uint32_t root)
     if (!hit || hit == root || !cs_owned_window(hit, manager)) return 0;
     uint32_t vt = MEM32(hit);
     if (vt == CS_BUTTON_VT || vt == CS_MENU_BUTTON_VT || vt == CS_PIE_VT || vt == CS_SCENE_VT) return 0;
-    if ((MEM32(hit + 0xE8) & 0x200000u) || (MEM32(hit + 0xD8) & 0x200003u) != 3) return 0;
+    if ((MEM32(hit + 0xD8) & 0x200003u) != 3) return 0;
     return cs_click_method(hit);
 }
 
@@ -5042,7 +5118,7 @@ static int cs_plain_target(uint32_t hit, uint32_t manager, uint32_t root)
     if (!hit || hit == root || !cs_owned_window(hit, manager) || !void_vm_readable(hit, 0x14)) return 0;
     if (!MEM32(hit + 0x10) || MEM32(hit) == CS_SCENE_VT || cs_window_covers_root(hit, root)) return 0;
     uint32_t flags = MEM32(hit + 0xD8);
-    if (!(flags & 1u) || (flags & 0x200000u) || (MEM32(hit + 0xE8) & 0x200000u)) return 0;
+    if (!(flags & 1u) || (flags & 0x200000u)) return 0;
     return 1;
 }
 
@@ -5096,7 +5172,7 @@ static int cs_walk_button(uint32_t window)
     uint32_t vt = MEM32(window);
     if (vt != CS_BUTTON_VT && vt != CS_MENU_BUTTON_VT) return 0;
     uint32_t flags = MEM32(window + 0xD8);
-    return (flags & 1u) && !(flags & 0x200000u) && !(MEM32(window + 0xE8) & 0x200000u);
+    return (flags & 1u) && !(flags & 0x200000u);
 }
 
 /* One line per window whose global rect contains the logical point.
@@ -5139,7 +5215,7 @@ static uint32_t cs_log_tree(uint32_t root, uint32_t manager, int sx, int sy, int
                     (int)MEM32(window + 0xB8), (int)MEM32(window + 0xBC), (int)MEM32(window + 0xC0), (int)MEM32(window + 0xC4),
                     MEM32(window + 0x58),
                     (flags & 1u) != 0, (flags & 2u) != 0,
-                    ((flags | MEM32(window + 0xE8)) & 0x200000u) != 0, window, sub);
+                    (flags & 0x200000u) != 0, window, sub);
                 ++lines;
                 uint32_t head = MEM32(window + 0x98);
                 uint32_t node = head && void_vm_readable(head, 12) ? MEM32(head) : 0;
@@ -5248,14 +5324,22 @@ static uint32_t cs_touch_child(uint32_t from,uint32_t manager,uint32_t root,uint
 
 /* In a Castaway lot Escape leaves the drawer open; the button of the current mode closes it and keeps
  * the mode. The ids are those of the lot HUD (UI script A99D8A11/4905F85B). On the map the context has
- * no lot mode, and Escape closes the drawer there. */
+ * no lot mode, and Escape closes the drawer there. In Create-a-Sim the household's tab closes it, as in Legacy. */
 static int cs_drawer_exit(uint32_t manager, uint32_t root, uint32_t modal, int *x, int *y)
 {
     unsigned context = !modal && s2_cs_controls_context ? s2_cs_controls_context(manager, root) : 0;
-    uint32_t id = !(context & S2_TOUCH_OPTIONS) ? 0 : context & S2_TOUCH_BUY ? 0x67D97B2Au :
-        context & S2_TOUCH_BUILD ? 0x77D97B28u : context & S2_TOUCH_LIVE ? 0x37D97B25u : 0;
+    int family = !modal && atomic_load(&cs_caf_context) == S2_TOUCH_CAS;
     unsigned budget = 2048;
+    /* Create-a-Sim has the panel of the neighborhood, not the lot's, so the controls context does not report it. */
+    if (family && touch_visible_window(manager, root, 0xD8, 0xA200u, 0, &budget)) context |= S2_TOUCH_OPTIONS;
+    uint32_t id = !(context & S2_TOUCH_OPTIONS) ? 0 : family ? 0xCCB70000u : context & S2_TOUCH_BUY ? 0x67D97B2Au :
+        context & S2_TOUCH_BUILD ? 0x77D97B28u : context & S2_TOUCH_LIVE ? 0x37D97B25u : 0;
+    budget = 2048;
     uint32_t button = id ? touch_visible_window(manager, root, 0xD8, id, 0, &budget) : 0;
+    if (id && family && !button) {
+        budget = 2048;
+        button = touch_visible_window(manager, root, 0xD8, 0xCCB70003u, 0, &budget);
+    }
     if (!button || !cs_owned_window(button, manager) || !cs_walk_button(button) || !(MEM32(button + 0xD8) & 2)) return 0;
     int width, height, bx, by;
     double factor = s2_ui_factor();
@@ -5265,6 +5349,22 @@ static int cs_drawer_exit(uint32_t manager, uint32_t root, uint32_t modal, int *
         touch_guest_pick(root, (int)(bx / factor), (int)(by / factor), 0xC0, 1) != button) return 0;
     *x = bx; *y = by;
     return 1;
+}
+
+/* An open page of the neighborhood's options (graphics, sound, game, camera, credits): it is laid out for a 600
+ * high canvas and does not fit the compact one. The drawer with the icons alone does. */
+int s2_cs_town_page(uint32_t manager, uint32_t root)
+{
+    unsigned budget = 512;
+    uint32_t panel = manager && root ? touch_visible_window(manager, root, 0xD8, 0xA200u, 0, &budget) : 0;
+    budget = 512;
+    return panel && touch_visible_window(manager, MEM32(panel + 0x58), 0xD8, 0x00800600u, 8, &budget) != 0;
+}
+
+static int cs_floor_button(uint32_t hit)
+{
+    return hit && void_vm_readable(hit, 0x5C) && (MEM32(hit + 0x10) == 0x2000u || MEM32(hit + 0x10) == 0x2001u) &&
+        void_vm_readable(MEM32(hit + 0x58), 0x14) && MEM32(MEM32(hit + 0x58) + 0x10) == 0xF15C6B85u;
 }
 
 static void cs_touch_barrier(unsigned serial)
@@ -5390,15 +5490,22 @@ static void cs_touch_barrier(unsigned serial)
     int controls = !modal && s2_cs_menu_kind ? s2_cs_menu_kind(hit, manager, root) : 0;
     int speed = (controls & 1024) && s2_touch_time_index ? s2_touch_time_index() : -1;
     int child_x = pick_x, child_y = pick_y;
+    int family_name = s2_family_name_hit(manager, root, pick_x, pick_y);
     /* Pie rows stay on the guest hit. Everywhere else the smallest button
      * whose global rect contains the point wins, including one the plate hid. */
     /* A scene hit is the world. The walk used to replace it with the
      * smallest enabled panel (HUD vt=011CC628 over the Sim). */
-    uint32_t child = cs_in_pie(hit, root) || playable ||
+    uint32_t child = family_name || cs_in_pie(hit, root) || playable ||
         (hit && void_vm_readable(hit, 4) && MEM32(hit) == 0x011BAFD0u) ? 0 :
         cs_touch_child(root, manager, root, modal, (int)args[0], (int)args[1], &child_x, &child_y);
     /* Keep a text plate or editor. The 720,540 panel is an ancestor of the
      * name field; replacing the field dropped the IME offer. */
+    /* The finger is on a button, a list row or a scroll control: the enlarged target of a neighbour must not take the
+     * tap. The time buttons are no near candidates themselves, so in a small window the storybook button took theirs. */
+    extern int s2_cs_bar_hit(uint32_t, uint32_t, uint32_t, uint32_t) __attribute__((weak));
+    int direct = child || (hit && void_vm_readable(hit, 4) && MEM32(hit) == 0x0121E030u) ||
+        (hit && s2_cs_scroll_hit && s2_cs_scroll_hit(hit, manager, root, modal)) ||
+        (hit && s2_cs_bar_hit && s2_cs_bar_hit(hit, manager, root, modal));
     if (child && child != hit && !cs_text_plate(hit) && !s2_touch_cs_text_editable(hit)) {
         uint32_t cvt = void_vm_readable(child, 0x14) ? MEM32(child) : 0;
         void_log("[cs-menu] child %d,%d -> %d,%d hit=%08X vt=%08X id=%08X",
@@ -5408,7 +5515,7 @@ static void cs_touch_barrier(unsigned serial)
         descended = child;
         playable = 0;
     } else child = 0;
-    if(!child&&pick_radius<0&&!cs_in_pie(hit,root)&&!cs_text_plate(hit)&&!s2_touch_cs_text_editable(hit)){
+    if(!child&&!direct&&!family_name&&pick_radius<0&&!cs_in_pie(hit,root)&&!cs_text_plate(hit)&&!s2_touch_cs_text_editable(hit)){
         child_x=pick_x;child_y=pick_y;
         uint32_t near=cs_ui_target_shared(root,manager,root,modal,&child_x,&child_y,-pick_radius,0);
         if(near){child=hit=descended=near;playable=0;}
@@ -5448,6 +5555,7 @@ static void cs_touch_barrier(unsigned serial)
                 cs_cas_mode(),
                 void_vm_readable(0x014440ECu, 4) ? MEM32(0x014440ECu) : 0, s2_touch_context());
         }
+        if (pick_radius < 0) atomic_store(&cs_floor_touched, button && !modal && cs_floor_button(hit));
         if (plain) void_log("[cs-menu] hotspot %d,%d hit=%08X vt=%08X id=%08X",
             pick_x, pick_y, hit, void_vm_readable(hit, 0x14) ? MEM32(hit) : 0,
             void_vm_readable(hit, 0x14) ? MEM32(hit + 0x10) : 0);
@@ -5475,6 +5583,7 @@ static void cs_touch_barrier(unsigned serial)
         } else if (plate && !button) void_log("[cs-menu] focus field=%08X vt=%08X id=%08X ime=0",
             hit, void_vm_readable(hit, 4) ? MEM32(hit) : 0,
             void_vm_readable(hit, 0x14) ? MEM32(hit + 0x10) : 0);
+        if (family_name && ready) result = S2_FAMILY_NAME_KIND;
 #ifdef S2_CS_CAMERA_REVIEW
         if (world && cs_camera_snapshot_live(&candidate)) {
             cs_anchor = candidate;
@@ -5499,7 +5608,6 @@ static void cs_touch_barrier(unsigned serial)
                 scroll_hit = s2_cs_scroll_near(hit, manager, root, modal, (int)args[0], (int)args[1], NULL);
             if (scroll_hit) result |= 1 | 8;
             /* Sliders and scroll bars follow the finger with the button held, as in Legacy. */
-            extern int s2_cs_bar_hit(uint32_t, uint32_t, uint32_t, uint32_t) __attribute__((weak));
             if (s2_cs_bar_hit && s2_cs_bar_hit(hit, manager, root, modal)) result |= 1 | 4;
         }
         {
@@ -5514,13 +5622,10 @@ static void cs_touch_barrier(unsigned serial)
                     scroll_hit, result, scroll_hit ? (scroll_direct ? "hit" : "bar") : "miss");
             }
         }
-        int tab_release = 0, tab_sx = pick_x, tab_sy = pick_y;
         if (hit && void_vm_readable(hit, 0xEC) && MEM32(hit) == 0x011CB9E0u && MEM32(hit + 0x10) == 0x0000E000u) {
             /* Stay on the finger. The strip is not a button table, so the
-             * walk does not recenter; Java then posts move, down and up there. */
-            uint32_t flags = MEM32(hit + 0xE8);
-            uint32_t capture = void_vm_readable(manager, 0x34) ? MEM32(manager + 0x30) : 0;
-            if (capture == hit || (flags & 0x1000u)) tab_release = 1;
+             * walk does not recenter; Java then posts move, down and up there.
+             * No release goes first: a captured mouse never passes cs_pick_ready. */
             cs_tab_arm(hit, manager, (int)args[1]);
             result |= 1;
         }
@@ -5561,7 +5666,6 @@ static void cs_touch_barrier(unsigned serial)
             hit && void_vm_readable(hit, 0x14) ? MEM32(hit + 0x10) : 0, result, descended);
         cs_finish_pick(serial, result);
         pthread_mutex_unlock(&pick_lock);
-        if (tab_release) cs_tab_release_up(tab_sx, tab_sy);
         return;
     }
     pthread_mutex_unlock(&pick_lock);
@@ -5764,6 +5868,10 @@ void s2_touch_barrier(unsigned serial)
     if (!step && !pie && touch_drawer_query(radius)) {
         uint32_t button = touch_drawer_exit(context, manager, root, &target_x, &target_y);
         if (button) { hit = button; result = TOUCH_DRAWER_EXIT; }
+    }
+    /* The household name is plain text in the original; the port lets a tap edit it (family_name.c). */
+    if (!step && !pie && radius <= 0 && root && !(context & S2_TOUCH_LOADING) && s2_family_name_hit(manager, root, x, y)) {
+        target_x = x; target_y = y; result = S2_FAMILY_NAME_KIND;
     }
 #ifdef VOID_ANDROID_APP
     if (radius < 0 && (context & S2_TOUCH_MODAL)) {

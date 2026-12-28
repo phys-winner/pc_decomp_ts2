@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.sims2.port"
-    android:versionCode="24" android:versionName="0.6-dev">
+    android:versionCode="27" android:versionName="0.7-dev">
   <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="37" />
   <uses-feature android:glEsVersion="0x00030001" android:required="true" />
   <!-- launcher:manifest -->
@@ -10,7 +10,7 @@
     <!-- launcher:application -->
     <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
     <activity android:name=".GameActivity" android:exported="true" android:screenOrientation="sensorLandscape"
-        android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode"
+        android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode|smallestScreenSize"
         android:launchMode="singleTop">
     </activity>
     <activity android:name=".Sims2PackOpenActivity" android:exported="true" android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar" android:excludeFromRecents="true">
@@ -23,7 +23,7 @@
     <activity android:name=".CastawayActivity" android:exported="true" android:process=":castaway"
         android:taskAffinity="org.sims2.port.castaway"
         android:screenOrientation="sensorLandscape"
-        android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode"
+        android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode|smallestScreenSize"
         android:launchMode="singleTop" />
     <activity android:name=".PetStoriesActivity" android:exported="true" android:process=":petstories"
         android:taskAffinity="org.sims2.port.petstories.prepare" android:hardwareAccelerated="false" android:screenOrientation="sensorLandscape"

@@ -43,6 +43,7 @@ sampler_harness = r'''
 typedef unsigned GLuint, GLenum;
 typedef int GLint;
 #define LOGGL(...) ((void)0)
+#define DRAW_GL(label, call) do { call; } while (0)
 /* CONSTANTS */
 static struct {
     struct {uint64_t key; GLuint name;} samplers[256];

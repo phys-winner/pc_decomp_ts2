@@ -7,7 +7,6 @@
   <string name="scale_busy">El juego está ocupado. La escala no ha cambiado; selecciónala de nuevo.</string>
   <string name="interface_settings">Ajustes del port</string>
   <string name="close">Cerrar</string>
-  <string name="field_too_long">Este campo supera los 128 caracteres. Edítalo con los controles originales del juego.</string>
   <string name="edit_text">Texto del juego</string>
   <string name="done">Listo</string>
   <string name="invalid_text">Texto demasiado largo o carácter no válido</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Ropa</string>
   <string name="swipe_hair">Pelo</string>
   <string name="swipe_cosmetics">Cosméticos</string>
-  <string name="swipe_face_preset">Rostros predefinidos</string>
   <string name="swipe_brows">Cejas</string>
   <string name="swipe_eyes">Ojos</string>
   <string name="swipe_nose">Nariz</string>
   <string name="swipe_mouth">Boca</string>
   <string name="swipe_chin">Barbilla y mandíbula</string>
-  <string name="swipe_face_shape">Forma de la cara</string>
+  <string name="swipe_full_face">Facciones completas</string>
   <string name="swipe_glasses">Gafas</string>
   <string name="swipe_makeup">Maquillaje</string>
   <string name="swipe_costume">Maquillaje de fantasía</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Sensibilidad de la cámara táctil: %1$d%%</string>
     <string name="camera_inertia">Inercia de la cámara táctil: %1$d%%</string>
     <string name="camera_inertia_summary">La cámara sigue moviéndose brevemente al levantar los dedos. Con 0%% se detiene inmediatamente.</string>
+    <string name="build_remove">Borrar</string>
+    <string name="build_whole_room">Toda la habitación</string>
+    <string name="build_rectangle">Rectángulo</string>
+    <string name="build_upper_level">Piso superior</string>
+    <string name="build_opposite">Invertir</string>
+    <string name="settings_edition_limits">Los ajustes son comunes a todas las ediciones. Aún no disponibles en esta edición: diseños de interfaz normales para mods, FSR 1 para las texturas de interfaz, interpolación de audio cúbica.</string>
 </resources>

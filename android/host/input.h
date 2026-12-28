@@ -21,6 +21,10 @@ int void_input_active(void);
 #define VOID_TOUCH_QUERY_MESSAGE 0x7FFF0001u
 #define VOID_TOUCH_QUERY_COOKIE 0x53325451u
 int void_input_touch_barrier(uint32_t serial);
+/* A key code of the port's own touch layer: "Cancel" for the drag of a build or buy tool. It becomes a marker with this
+ * cookie, in order with the mouse button that follows (tool_cancel.c). */
+#define VOID_KEY_CANCEL_TOOL 0x21Bu
+#define VOID_TOOL_CANCEL_COOKIE 0x53324343u
 
 #ifdef VOID_HAS_CASTAWAY
 /* Castaway originals: point click or a signed number of wheel detents. */
@@ -38,6 +42,8 @@ int s2_touch_cs_packet_start(unsigned serial, int sx, int sy);
 int void_cs_queue_point(unsigned serial, int x, int y, int detents);
 uint32_t void_cs_input_window(void);
 uint64_t void_input_cs_idle_generation(void);
+uint64_t void_input_cs_point_generation(uint32_t keys);
+uint32_t void_input_cs_held_keys(void); /* MK_SHIFT | MK_CONTROL */
 int void_input_cs_position(uint64_t generation, int width, int height, int x, int y);
 void void_input_cs_recenter(uint32_t hwnd, int x, int y);
 void void_cs_post_recenter(uint32_t hwnd, uint32_t wp, uint32_t point);

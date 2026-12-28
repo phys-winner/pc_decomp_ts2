@@ -73,6 +73,10 @@ typedef struct gl_tex {
     GLuint ms_rb;                 /* a screen-sized depth surface's multisampled twin (scene MSAA) */
     uint32_t ms_samples;
     uint64_t write_serial;
+    GLuint stencil_rb;            /* the renderbuffer (rb or ms_rb) whose whole stencil holds stencil_value, 0: not known */
+    uint32_t stencil_value;
+    int stencil_late;             /* rb's whole stencil shall hold stencil_wanted; not written yet (clear_rects) */
+    uint32_t stencil_wanted;
 } gl_tex;
 
 enum { GL_BUF_STORES = 3 };
@@ -158,6 +162,7 @@ typedef struct gl_state {
     uint64_t store_creates, store_retired;
     /* Indexed draws with a base vertex move the attribute pointers on affected Mali drivers. */
     int base_vertex_attrib;
+    int split_aspect_clear; /* see clear_rects */
     int swap_applied;
     pid_t thread;
     /* caches */
@@ -466,20 +471,18 @@ static uint32_t ring_draw_finish(gl_ring *r)
 
 static void linkers_stop(void);
 
-static int mali_g51(const char *renderer)
+static int mali_model(const char *renderer, const char *name)
 {
-    const char *model = renderer ? strstr(renderer, "Mali-G51") : NULL;
+    const char *model = renderer ? strstr(renderer, name) : NULL;
     if (!model) return 0;
-    /* Mali-G510 shares the prefix. */
-    char next = model[sizeof("Mali-G51") - 1];
+    /* Mali-G510 shares the prefix of Mali-G51. */
+    char next = model[strlen(name)];
     return next < '0' || next > '9';
 }
 
-static int use_base_vertex_attrib(const char *renderer, const char *choice, const char *g51_setting)
+static int mali_g51(const char *renderer)
 {
-    int g51_enabled = !g51_setting || strcmp(g51_setting, "0");
-    int affected_mali = (renderer && strstr(renderer, "Mali-T")) || (g51_enabled && mali_g51(renderer));
-    return !strcmp(choice, "attrib") || (affected_mali && strcmp(choice, "draw"));
+    return mali_model(renderer, "Mali-G51");
 }
 
 static int mali_g51_r18(const char *renderer, const char *version)
@@ -611,20 +614,19 @@ static int gl_init(s2r_device *d)
         if (G.nooverwrite_subdata) LOGGL("NOOVERWRITE buffer writes through glBufferSubData (debug.s2.glnooverwrite)");
     }
     {
-        /* glDrawElementsBaseVertex hangs Midgard and drops neighbourhood draws on Mali-G51 r18p0.
-           Use equivalent attribute offsets on these GPUs regardless of the reported driver version. */
-        const char *renderer = (const char *)glGetString(GL_RENDERER);
+        /* Base vertices always go into the attribute offsets. glDrawElementsBaseVertex hangs Mali-T, drops
+           and displaces draws on Mali-G51 (one more Bifrost GPU was reported with the same picture), and
+           OpenGL ES 3.1 does not have it; the offsets draw the same on every GPU, so no GPU name decides.
+           Development A/B: debug.s2.basevertex=draw. */
         char choice[92] = "";
         __system_property_get("debug.s2.basevertex", choice);
-        G.base_vertex_attrib = use_base_vertex_attrib(renderer, choice, getenv("PORT_OPTION_MALI_G51_WORKAROUND"));
-        if (G.base_vertex_attrib)
-            LOGGL("base vertices by attribute offsets (%s)", !strcmp(choice, "attrib") ? "debug.s2.basevertex" : renderer);
-        else if (mali_g51(renderer)) LOGGL("base-vertex workaround disabled (%s)", renderer);
-        /* glDrawElementsBaseVertex is OpenGL ES 3.2: a 3.1 context always takes the attribute offsets. */
-        if (G.gles_minor < 2 && !G.base_vertex_attrib) {
-            G.base_vertex_attrib = 1;
-            LOGGL("base vertices by attribute offsets (OpenGL ES 3.1 context)");
-        }
+        G.base_vertex_attrib = strcmp(choice, "draw") || G.gles_minor < 2;
+        if (!G.base_vertex_attrib) LOGGL("base vertices by glDrawElementsBaseVertex (debug.s2.basevertex)");
+        /* Development A/B: debug.s2.aspectclear=plain issues every stencil clear, over a full target at once (clear_rects). */
+        choice[0] = 0;
+        __system_property_get("debug.s2.aspectclear", choice);
+        G.split_aspect_clear = strcmp(choice, "plain") != 0;
+        if (!G.split_aspect_clear) LOGGL("every stencil clear issued, over a full target at once (debug.s2.aspectclear)");
     }
     GLint align = 256;
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
@@ -1025,6 +1027,7 @@ static GLuint depth_ms(gl_tex *t, uint32_t samples)
     DRAW_GL("glBindRenderbuffer@995", glBindRenderbuffer(GL_RENDERBUFFER, t->ms_rb));
     G.msaa_storage(GL_RENDERBUFFER, (GLsizei)samples, t->internal, (GLsizei)t->width, (GLsizei)t->height);
     t->ms_samples = samples;
+    t->stencil_rb = 0;
     return t->ms_rb;
 }
 
@@ -1044,10 +1047,16 @@ static void tilesafe_target(const gl_fbo_key *key)
 }
 
 /* Same switch as Vulkan msaa_cs_fallback_on: debug.s2.options="msaa_cs_fallback=0". */
+/* Asked per draw, so the edition and the environment are looked up once a frame. */
 static int msaa_cs_fallback_on(void)
 {
+    static int on = -1;
+    static uint32_t asked;
+    uint32_t frame = s2r_dev ? s2r_dev->frame : 0;
+    if (on >= 0 && frame == asked) return on;
+    asked = frame;
     const char *v = getenv("PORT_OPTION_MSAA_CS_FALLBACK");
-    int on = !(v && v[0] == '0' && v[1] == 0);
+    on = s2_is_castaway() && !(v && v[0] == '0' && v[1] == 0);
     static int logged = -1;
     if (logged != on) {
         logged = on;
@@ -1072,6 +1081,13 @@ static uint32_t current_pass_samples(void)
 {
     for (int i = 0; i < G.fbo_count; ++i)
         if (G.fbos[i].fbo == G.cur_fbo) return G.fbos[i].key.samples;
+    return 0;
+}
+
+static GLuint current_depth_rb(void)
+{
+    for (int i = 0; i < G.fbo_count; ++i)
+        if (G.fbos[i].fbo == G.cur_fbo) return G.fbos[i].key.depth_rb;
     return 0;
 }
 
@@ -1131,7 +1147,7 @@ static void bind_targets(s2r_device *d)
     int scene = one_color && c[0].img->screen_sized && (!zt || (zimg && zimg->screen_sized));
     /* Same Castaway neighbourhood fallback as Vulkan target_of. The screen depth stays 1x so a
      * later pass cannot omit it as a live multisample depth. */
-    int cs_fallback = s2_is_castaway() && msaa_cs_fallback_on() &&
+    int cs_fallback = msaa_cs_fallback_on() &&
         ((one_color && c[0].img && c[0].img->screen_sized && !c[0].img->is_backbuffer) ||
         (zimg && zimg->screen_sized));
     if (cs_fallback) {
@@ -1750,6 +1766,34 @@ static int gl_vertex_format(uint8_t type, GLint *size, GLenum *gltype, GLboolean
 }
 
 /* Every input location of the vertex half from its declaration element; `up` the UP data's ring offset. */
+/* The base vertex that the per-vertex attribute offsets take over. A negative one that would point before a
+ * stream's store stays with the draw (0 here) and goes into the indices (rebased_indices). */
+static int32_t vertex_shift(s2r_device *d, const s2r_draw *draw)
+{
+    if (!G.base_vertex_attrib || !draw->indexed || draw->up_indices || draw->up_vertices) return 0;
+    if (draw->base_vertex >= 0) return draw->base_vertex;
+    for (int i = 0; i < 16; ++i) {
+        if (!d->dev->st.streams[i] || (draw->instances && (d->dev->st.stream_freq[i] & 0x80000000u))) continue;
+        if ((int64_t)d->dev->st.stream_offset[i] + (int64_t)draw->base_vertex * d->dev->st.stream_stride[i] < 0) return 0;
+    }
+    return draw->base_vertex;
+}
+
+/* A copy of the draw's indices with a negative base vertex added, in the stream ring; UINT32_MAX when the
+ * indices are not at hand or do not fit. */
+static uint32_t rebased_indices(const d3d_buffer *ib, int wide, const s2r_draw *draw, int32_t base)
+{
+    static uint32_t copy[1u << 16];
+    uint32_t bytes = draw->count * (wide ? 4u : 2u), at = draw->start * (wide ? 4u : 2u);
+    if (!ib->shadow || bytes > sizeof copy || at > ib->size || bytes > ib->size - at) return UINT32_MAX;
+    const uint8_t *from = (const uint8_t *)GPTR(ib->shadow) + at;
+    for (uint32_t i = 0; i < draw->count; ++i) {
+        if (wide) ((uint32_t *)copy)[i] = ((const uint32_t *)from)[i] + (uint32_t)base;
+        else ((uint16_t *)copy)[i] = (uint16_t)(((const uint16_t *)from)[i] + base);
+    }
+    return ring_put(&G.stream, copy, bytes);
+}
+
 static void setup_vertices(s2r_device *d, const s2r_draw *draw, int32_t base_shift, uint32_t up)
 {
     uint32_t wanted = 0;
@@ -2096,11 +2140,66 @@ static void apply_raster(s2r_device *d, int has_depth)
 }
 
 /* ------------------------------------------------------------- clear, draw */
+/* zt: the depth buffer attached to the bound framebuffer, or NULL.
+ * On a packed depth and stencil buffer a clear of the whole target that names only one of the two spoils the other
+ * on Mali-G76 (driver r26p0): the sea of the Castaway town, drawn after a copy of the game's cached depth and such a
+ * stencil clear, failed its depth test and went black; glFinish around every step did not help, clears by rectangles
+ * did. So such a clear is made in two halves, which writes the same pixels and is right on every GPU. It costs a pass
+ * of its own on the cached scene, whose stencil the games clear several times a frame, often without a draw that uses
+ * it: a clear of the stencil alone is left out when the whole buffer is known to hold that value, else it waits until
+ * something needs the stencil (a draw with the stencil test, a copy, a partial clear); a clear that follows replaces
+ * it. */
+static void stencil_late_write(gl_tex *t) /* the framebuffer of t->rb is bound for drawing */
+{
+    if (!t->stencil_late) return;
+    t->stencil_late = 0;
+    GLsizei w = (GLsizei)t->width, h = (GLsizei)t->height;
+    G.raster_valid = 0;
+    glStencilMask(0xFF); glClearStencil((GLint)t->stencil_wanted);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, w, h / 2);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glScissor(0, h / 2, w, h - h / 2);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    t->stencil_rb = t->rb; t->stencil_value = t->stencil_wanted;
+}
+/* The same inside a pass (cur_fbo). A colour target smaller than the depth buffer limits what a clear reaches, while
+ * the put-off clear is of the whole buffer: then it goes through the depth buffer's own framebuffer. */
+static void stencil_late_pass(gl_tex *t)
+{
+    if (!t->stencil_late) return;
+    if (G.target_w >= t->width && G.target_h >= t->height) { stencil_late_write(t); return; }
+    gl_fbo_key k;
+    memset(&k, 0, sizeof k);
+    k.depth_rb = t->rb;
+    GLuint back = G.cur_fbo, own = fbo_for(&k, NULL); /* back was looked up last: not the entry a full cache drops */
+    glBindFramebuffer(GL_FRAMEBUFFER, own);
+    stencil_late_write(t);
+    glBindFramebuffer(GL_FRAMEBUFFER, back);
+    G.cur_fbo = back;
+}
 static void clear_rects(uint32_t flags, const int32_t *rects, uint32_t count, uint32_t color, float z, uint32_t stencil,
-    int has_color, int has_depth)
+    int has_color, gl_tex *zt, int has_stencil)
 {
     if (!has_color) flags &= ~1u;
-    if (!has_depth) flags &= ~6u;
+    if (!zt) flags &= ~6u;
+    if ((flags & 4u) && has_stencil) {
+        GLuint rb = current_depth_rb();
+        int whole = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const int32_t *r = rects + 4 * i;
+            whole |= r[0] <= 0 && r[1] <= 0 && r[2] >= (int32_t)zt->width && r[3] >= (int32_t)zt->height &&
+                G.target_w >= zt->width && G.target_h >= zt->height;
+        }
+        if (rb == zt->rb) { if (whole) zt->stencil_late = 0; else stencil_late_pass(zt); }
+        int known = rb && zt->stencil_rb == rb && zt->stencil_value == (stencil & 0xFFu);
+        if (!(flags & 2u) && G.split_aspect_clear && (known || (whole && rb && rb == zt->rb))) {
+            flags &= ~4u;
+            if (!known) { zt->stencil_late = 1; zt->stencil_wanted = stencil & 0xFFu; }
+        } else if (!known) {
+            zt->stencil_rb = whole ? rb : 0; zt->stencil_value = stencil & 0xFFu;
+        }
+    }
     if (!flags) return;
     G.raster_valid = 0;
     GLbitfield bits = 0;
@@ -2114,6 +2213,7 @@ static void clear_rects(uint32_t flags, const int32_t *rects, uint32_t count, ui
     if (flags & 4) { glStencilMask(0xFF); glClearStencil((GLint)stencil); bits |= GL_STENCIL_BUFFER_BIT; }
     extern int s2r_trace_frame;
     if (s2r_trace_frame) LOGGL("trace clear frame=%u fbo=%u bits=%X rects=%u size=%ux%u color=%08X z=%.9g stencil=%u", (unsigned)G.frame, G.cur_fbo, bits, count, G.target_w, G.target_h, color, z, stencil);
+    int one_aspect = G.split_aspect_clear && has_stencil && (flags & 6u) && (flags & 6u) != 6u;
     for (uint32_t i = 0; i < count; ++i) {
         int32_t x0 = rects[4 * i], y0 = rects[4 * i + 1], x1 = rects[4 * i + 2], y1 = rects[4 * i + 3];
         if (x0 < 0) x0 = 0;
@@ -2121,7 +2221,17 @@ static void clear_rects(uint32_t flags, const int32_t *rects, uint32_t count, ui
         if (x1 > (int32_t)G.target_w) x1 = (int32_t)G.target_w;
         if (y1 > (int32_t)G.target_h) y1 = (int32_t)G.target_h;
         if (x1 <= x0 || y1 <= y0) continue;
-        if (x0 == 0 && y0 == 0 && x1 == (int32_t)G.target_w && y1 == (int32_t)G.target_h) glDisable(GL_SCISSOR_TEST);
+        int full = x0 == 0 && y0 == 0 && x1 == (int32_t)G.target_w && y1 == (int32_t)G.target_h;
+        if (full && one_aspect && y1 > 1) {
+            if (flags & 1) { glDisable(GL_SCISSOR_TEST); glClear(GL_COLOR_BUFFER_BIT); }
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(0, 0, x1, y1 / 2);
+            glClear(bits & ~(GLbitfield)GL_COLOR_BUFFER_BIT);
+            glScissor(0, y1 / 2, x1, y1 - y1 / 2);
+            glClear(bits & ~(GLbitfield)GL_COLOR_BUFFER_BIT);
+            continue;
+        }
+        if (full) glDisable(GL_SCISSOR_TEST);
         else { glEnable(GL_SCISSOR_TEST); glScissor(x0, y0, x1 - x0, y1 - y0); }
         glClear(bits);
     }
@@ -2157,7 +2267,8 @@ static void gl_clear(s2r_device *d, uint32_t count, const int32_t *rects, uint32
     s2r_target c[4], zt;
     s2r_targets(d, c, &zt);
     for (uint32_t i = 0; i < 4 * n; ++i) clipped[i] = s2r_scaled(clipped[i], G.target_scale);
-    clear_rects(flags, clipped, n, color, z, stencil, G.target_colors != 0, zt.img != NULL);
+    clear_rects(flags, clipped, n, color, z, stencil, G.target_colors != 0,
+        zt.img ? (gl_tex *)zt.img->backend : NULL, zt.img && zt.img->has_stencil);
     if (n && (flags & 1u) && c[0].img) {
         gl_tex *written = (gl_tex *)c[0].img->backend;
         if (written) ++written->write_serial;
@@ -2177,7 +2288,7 @@ static void gl_fill(s2r_device *d, const s2r_target *dst, const uint32_t *rect, 
     float k = s2r_scale_of(dst->img);
     int32_t r[4] = { s2r_scaled((int32_t)rect[0], k), s2r_scaled((int32_t)rect[1], k), s2r_scaled((int32_t)rect[2], k),
                      s2r_scaled((int32_t)rect[3], k) };
-    clear_rects(1, r, 1, color, 1.0f, 0, 1, 0);
+    clear_rects(1, r, 1, color, 1.0f, 0, 1, NULL, 0);
     gl_tex *written = dst->img ? (gl_tex *)dst->img->backend : NULL;
     if (written) ++written->write_serial;
     if (s2r_tilesafe) glFinish();
@@ -2316,7 +2427,7 @@ static void dump_vertex_fetch(s2r_device *d, const s2r_draw *draw)
             e && e->stream < 16 ? d->dev->st.stream_offset[e->stream] : 0);
         if (!vb || !gb || !vb->shadow || !draw->indexed) continue;
         int base = draw->base_vertex;
-        if (G.base_vertex_attrib && draw->base_vertex > 0) base = 0;
+        base -= vertex_shift(d, draw);
         int64_t lo_v = (int64_t)base + min_index, hi_v = (int64_t)base + max_index;
         uint32_t step = (uint32_t)stride;
         uintptr_t attr_off = (uintptr_t)ptr;
@@ -2376,13 +2487,15 @@ static void dump_vertex_fetch(s2r_device *d, const s2r_draw *draw)
 
 /* One traced draw only: raw storage readback for diagnosing composition. This
  * synchronizes GPU work; leave debug.s2.pixel empty during timing/race tests.
- * Syntax: zero-based-draw,x,y, in stored render-target pixels. */
+ * Syntax: zero-based-draw,x,y, in stored render-target pixels; "all,x,y": after
+ * every draw of the frame. */
 static void trace_pixel(s2r_device *d, const s2r_target *target, const char *phase, int source)
 {
     if (!s2r_trace_frame) return;
     char prop[92]; unsigned ordinal, x, y;
     __system_property_get("debug.s2.pixel", prop);
-    if (sscanf(prop, "%u,%u,%u", &ordinal, &x, &y) != 3 || ordinal != d->frame_draws) return;
+    int all = sscanf(prop, "all,%u,%u", &x, &y) == 2;
+    if (all ? source || phase[0] != 'a' : sscanf(prop, "%u,%u,%u", &ordinal, &x, &y) != 3 || ordinal != d->frame_draws) return;
     s2r_image *img = target->img;
     gl_tex *t = img ? (gl_tex *)img->backend : NULL;
     if (!t || !t->name || t->depth || t->compressed || img->gpu != S2R_GPU_RGBA8 || t->target != GL_TEXTURE_2D) return;
@@ -2500,8 +2613,7 @@ static void gl_draw(s2r_device *d, const s2r_draw *draw)
             if (up_index == UINT32_MAX) { s2r_draw_skip(d, "gles_index_ring_failed"); draw_diag_active = 0; return; }
         }
     }
-    /* Move per-vertex attributes before drawing on affected Mali drivers. */
-    int32_t shift = G.base_vertex_attrib && draw->indexed && !draw->up_indices && draw->base_vertex > 0 ? draw->base_vertex : 0;
+    int32_t shift = vertex_shift(d, draw);
     setup_vertices(d, draw, shift, up);
     static uint8_t constants[256 * 16 + 64 * 16];
     extern int s2r_trace_frame;
@@ -2535,7 +2647,9 @@ static void gl_draw(s2r_device *d, const s2r_draw *draw)
     if (!upload_block(3, &port, sizeof port)) { s2r_draw_skip(d, "gles_uniform_ring_failed"); draw_diag_active = 0; return; }
     bind_textures(d, draw, c);
     gl_tex *zt_gl = zt.img ? (gl_tex *)zt.img->backend : NULL;
+    if (zt_gl && d->dev->st.rs[52] && zt_gl->stencil_late && current_depth_rb() == zt_gl->rb) stencil_late_pass(zt_gl);
     apply_raster(d, zt_gl != NULL);
+    if (zt_gl && d->dev->st.rs[52]) zt_gl->stencil_rb = 0;
     if (s2r_trace_frame) {
         d3d_texture *tex = (d3d_texture *)d->dev->st.textures[0];
         s2r_target sampled = {0};
@@ -2574,6 +2688,11 @@ static void gl_draw(s2r_device *d, const s2r_draw *draw)
             ebo = g->name;
             type = ib->format == 102 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
             offset = (uintptr_t)draw->start * (ib->format == 102 ? 4u : 2u);
+            if (base < 0 && G.base_vertex_attrib) {
+                uint32_t at = rebased_indices((d3d_buffer *)d->dev->st.indices, ib->format == 102, draw, base);
+                if (at != UINT32_MAX) { ebo = G.stream.name; offset = at; base = 0; }
+                s2r_draw_note(d, at != UINT32_MAX ? "gles_base_vertex_rebased" : "gles_base_vertex_kept");
+            }
         }
         if (G.cur_ebo != ebo) { DRAW_GL("glBindBuffer@2531", glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo)); G.cur_ebo = ebo; }
         if (draw->instances && base)
@@ -2660,6 +2779,8 @@ static int gl_blit(s2r_device *d, const s2r_target *src, const uint32_t *sr, con
         int overlap = sr[0] < dr[2] && dr[0] < sr[2] && sr[1] < dr[3] && dr[1] < sr[3];
         if (stretch || overlap) return 0;
     }
+    /* still inside the pass that asked for the clear: after the framebuffer change below it would be a pass of its own */
+    if (s->depth && s->stencil_late && current_depth_rb() == s->rb) stencil_late_pass(s);
     uint32_t w, h;
     int bound_slot;
     gl_fbo_key restore;
@@ -2688,6 +2809,14 @@ static int gl_blit(s2r_device *d, const s2r_target *src, const uint32_t *sr, con
         G.raster_valid = 0;
         return 0;
     }
+    if (s->depth) {
+        if (s->stencil_late) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sf);
+            stencil_late_write(s);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, tf);
+        }
+        stencil_late_write(t);
+    }
     glDisable(GL_SCISSOR_TEST);
     /* StretchRect ignores write masks; keep that true on drivers applying them to blits. */
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -2714,6 +2843,12 @@ static int gl_blit(s2r_device *d, const s2r_target *src, const uint32_t *sr, con
     glBlitFramebuffer(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
         s->depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_COLOR_BUFFER_BIT,
         s->depth || same || !linear ? GL_NEAREST : GL_LINEAR);
+    if (t->depth) {
+        int known = s->stencil_rb && s->stencil_rb == s->rb;
+        if (known && b[0] <= 0 && b[1] <= 0 && b[2] >= (GLint)t->width && b[3] >= (GLint)t->height) {
+            t->stencil_rb = t->rb; t->stencil_value = s->stencil_value;
+        } else if (!known || t->stencil_rb != t->rb || t->stencil_value != s->stencil_value) t->stencil_rb = 0;
+    }
     if (bound && !t->depth) {
         GLenum draws[4] = { GL_NONE, GL_NONE, GL_NONE, GL_NONE };
         GLsizei count = 1;

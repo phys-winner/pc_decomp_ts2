@@ -190,6 +190,8 @@ if __name__ == "__main__":
         cs_probe = PROBE.replace("static void plant_constants(void) {", "static void plant_constants(void) {" + setup)
         cs_probe = cs_probe.replace("s2_normal_map_heights()", "normal_map_heights(1)").replace("s2_normal_map_row()", "normal_map_row(1)")
         cs_probe = cs_probe.replace("    row(1, 4);", "    row(1, 4);" + guards)
-        compile_probe("normalmap_cs", cs_probe, {"host.h": HOST, "sims2_normalmap.c": SOURCE}, compiler_override=CLANG)
+        compile_probe("normalmap_cs", cs_probe, {"host.h": HOST, "sims2_normalmap.c": SOURCE,
+                        "edition_va.h": (ROOT / "android/host/edition_va.h").read_text(encoding="utf-8")}, compiler_override=CLANG)
         sys.exit(0)
-    compile_probe("normalmap", PROBE, {"host.h": HOST, "sims2_normalmap.c": SOURCE}, compiler_override=CLANG)
+    compile_probe("normalmap", PROBE, {"host.h": HOST, "sims2_normalmap.c": SOURCE,
+                    "edition_va.h": (ROOT / "android/host/edition_va.h").read_text(encoding="utf-8")}, compiler_override=CLANG)

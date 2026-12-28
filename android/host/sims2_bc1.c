@@ -23,6 +23,7 @@
  * the memory forms; tools/sse_ext.py now handles it): its colour axis took
  * the red delta for the green one. This file follows the original. */
 #include "host.h"
+#include "edition_va.h"
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -522,7 +523,7 @@ void sub_A0084173(void)
     bc1_encode_block(0xA0084173u, sub_A0084173_lifted, LUM_VA, LUM_INV_VA);
 }
 
-#ifdef VOID_HAS_CASTAWAY
+#if defined(VOID_HAS_CASTAWAY) || defined(STORIES_KERNELS)
 static int cs_bc1_enabled = 1;
 void s2_cs_bc1_enable(int enabled)
 {
@@ -541,7 +542,7 @@ void sub_00DC36F2(void)
         sub_00DC36F2_lifted();
         return;
     }
-    bc1_encode_block(0x00DC36F2u, sub_00DC36F2_lifted, 0x01407AB0u, 0x01407AC0u);
+    bc1_encode_block(EDITION_VA(0x00DC36F2u), sub_00DC36F2_lifted, EDITION_VA(0x01407AB0u), EDITION_VA(0x01407AC0u));
 }
 #endif
 

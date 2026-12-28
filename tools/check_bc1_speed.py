@@ -175,7 +175,7 @@ def main():
         command = [zig, "cc"]
     exe = OUT / ("check.exe" if os.name == "nt" else "check")
     command += ["-O2", "-std=c11", "-ffp-contract=off", "-fno-fast-math",
-                "ref.c", "new.c", "runner.c", "-o", str(exe)]
+                "-I", str(ROOT / "android/host"), "ref.c", "new.c", "runner.c", "-o", str(exe)]
     if os.name != "nt":
         command += ["-lm"]
     print("Compiler:", command[0], "flags: -O2 -ffp-contract=off -fno-fast-math", flush=True)

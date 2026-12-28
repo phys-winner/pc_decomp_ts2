@@ -125,6 +125,18 @@ static int catalog_live(const s2_catalog_binding *b,const s2_catalog_scope *s,s2
     s2_catalog_scope now={0};return s2_catalog_target(b,s->button,s->manager,s->root,&now)&&
         !memcmp(s,&now,sizeof now)&&(!guard||guard(scope));
 }
+/* The highlight of a cancelled tile. The tile may be off the shown page: then there is nothing to clear. */
+int s2_catalog_clear_shared(const s2_catalog_binding *b,const s2_catalog_scope *s)
+{
+    s2_catalog_scope now={0};
+    if(!b||catalog_preparing||!s2_catalog_target(b,s->button,s->manager,s->root,&now)||now.catalog!=s->catalog||
+       !void_dispatch_find(b->clear))return 0;
+    if(!b->restore_selection){void_call_guest_this(b->clear,now.catalog,0,0);return 1;}
+    uint32_t page=MEM32(now.catalog+0x24),start=catalog_method(now.catalog,0x64),none[]={UINT32_MAX,0,0};
+    if(!start)return 0;
+    void_call_guest_this(b->clear,now.catalog,3,none);void_call_guest_this(start,now.catalog,1,&page);
+    return 1;
+}
 int s2_catalog_info_shared(const s2_catalog_binding *b,const s2_catalog_scope *s,s2_catalog_guard guard,void *scope)
 {
     if(!b||catalog_preparing||!catalog_live(b,s,guard,scope)||!void_dispatch_find(b->prepare)||!void_dispatch_find(b->show))return 0;

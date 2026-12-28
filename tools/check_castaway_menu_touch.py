@@ -130,7 +130,7 @@ def fixture(source, input_source, user_source, temp, cc, env, review=False, gran
         test = test.replace('/* INSERT INPUT FIFO HERE */', fifo)
     # Catalog-card offer validation is covered by check_catalog_cs_hold.py.
     # This fixture extracts the picker without the tooltip translation unit.
-    inserted = ('static void s2_cs_card_track(uint32_t b,uint32_t m,uint32_t r,unsigned e)'
+    inserted = ('#include "fixtures/family_name_none.h"\nstatic void s2_cs_card_track(uint32_t b,uint32_t m,uint32_t r,unsigned e)'
                 '{(void)b;(void)m;(void)r;(void)e;}\n' + inserted)
     src = temp / 'fixture.c'
     src.write_text(test.replace('/* INSERT PROPOSED CODE HERE */', inserted), encoding='utf-8')
@@ -161,7 +161,7 @@ def syntax(sources, temp, ndk, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--cc', default='cc', help='native compiler command')
+    parser.add_argument('--cc', default='zig cc', help='native compiler command')
     parser.add_argument('--ndk', type=Path)
     args = parser.parse_args()
     # The concrete main-menu root is an original derived window, with the
@@ -189,6 +189,11 @@ def main():
     for offset in (0x2C, 0xC0):
         assert pe.get_data(0x011B4A10 - 0x400000 + offset, 4) == pe.get_data(0x011CA0D0 - 0x400000 + offset, 4)
     print('PASS: pinned original pie constructor/base call and inherited parent/picker slots')
+    # The window flag getter of a lesson row, a plate, a label and both buttons reads +D8, never +E8.
+    for table in (0x0121E030, 0x011CC370, 0x011CC628, 0x011CA9E8, 0x011CB600):
+        assert pe.get_data(table - 0x400000 + 0x148, 4) == struct.pack('<I', 0x006C889D)
+    assert pe.get_data(0x006C889D - 0x400000, 6) == bytes.fromhex('8b81d8000000')
+    print('PASS: pinned original window flag getter (+D8)')
     sources = dict(production_sources())
     compile(sources['tools/build_android.py'], 'tools/build_android.py', 'exec')
     with TemporaryDirectory(prefix='menu-touch-check-', dir=ROOT / 'build/gen114/parityport/out', ignore_cleanup_errors=True) as scratch:

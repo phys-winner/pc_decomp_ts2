@@ -14,6 +14,7 @@ typedef struct {
     uint32_t thumbnail_iid;
     uint16_t thumbnail_index_slot;
     uint16_t owner;               /* catalogue member that holds its window: CS/PS +54, LS +E4 (LS +54 is a byte flag) */
+    uint32_t clear;               /* CS/PS: ClearSelection, as Legacy A07486C3; LS: the selection setter (index, 0, 0) */
 } s2_catalog_binding;
 typedef int (*s2_catalog_guard)(void *);
 typedef struct {
@@ -22,6 +23,7 @@ typedef struct {
 const s2_catalog_binding *s2_catalog_binding_current(void);
 int s2_catalog_target(const s2_catalog_binding *,uint32_t,uint32_t,uint32_t,s2_catalog_scope *);
 int s2_catalog_info_shared(const s2_catalog_binding *,const s2_catalog_scope *,s2_catalog_guard,void *);
+int s2_catalog_clear_shared(const s2_catalog_binding *,const s2_catalog_scope *);
 int s2_catalog_explicit(uint32_t);
 int s2_catalog_preparing(void);
 void s2_catalog_prepare_scope(int enter);

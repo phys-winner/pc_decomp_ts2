@@ -12,6 +12,7 @@ int s2_stories_recent_pixel(int32_t lx,int32_t ly,int32_t *x,int32_t *y);
 double s2_stories_compact(int w,int h,int pw,int ph,int scale,int *lw,int *lh);
 int s2_stories_fit_tick(uint32_t root,int play);
 int s2_stories_loading(void); /* the loading screen of a lot or the town is shown */
+int s2_stories_modal_panel(uint32_t manager,uint32_t root,uint32_t window); /* a HUD flyout that keeps the layout */
 int s2_stories_modal_fit(uint32_t manager,uint32_t root,uint32_t window);
 void s2_stories_adaptive_init(void);
 #endif

@@ -742,7 +742,11 @@ def generation_context(root, compiler_sha, images, overrides, headers):
     files += [root / "config/Castaway.json"]
     files += list(headers)
     files += [root / image for image in images.values()]
+    import register_sync
+    sync_codegen = list(register_sync.fingerprint(root))
+    if sync_codegen[0] in ("0", "1"): sync_codegen[0] = "normal-0-or-1"
     return _fingerprint({
+        "register_sync": sync_codegen,
         "compiler": compiler_sha,
         "overrides": sorted(overrides),
         "files": {relposix(path, root): sha_file(path) if Path(path).is_file() else None
@@ -794,7 +798,7 @@ def outline_staged(records, *, out_dir, generated_flags, runtime_headers, disabl
     coverage_error = None
     if profile is not None and load_coverage and covered is None:
         ndk = Path(os.environ.get(
-            "ANDROID_NDK", r"C:\Users\Xilonen\AppData\Local\Android\Sdk\ndk\27.2.12479018"))
+            "ANDROID_NDK", str(Path.home() / "AppData/Local/Android/Sdk/ndk/27.2.12479018")))
         exe = profdata_exe or (ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-profdata.exe")
         coverage_names, profile_sha, coverage_error = read_profile_names(profile, exe, out_dir=out_dir)
         if coverage_error:
@@ -892,6 +896,7 @@ def outline_staged(records, *, out_dir, generated_flags, runtime_headers, disabl
         "tool_sha256": tool_sha,
         "builder_sha256": sha_file(builder) if builder.is_file() else None,
         "generation_context": context,
+        "register_sync": __import__("register_sync").fingerprint(root),
         "inputs": inputs,
         "outputs": outputs,
         "input_fingerprint": _fingerprint(inputs),
@@ -928,9 +933,9 @@ def write_receipt(path, receipt):
 def host_only_decision(receipt, observed):
     """Pure compare. Returns (ok, reason, common_object or None)."""
     if receipt is None:
-        if observed.get("common_source_exists") or observed.get("common_object_exists"):
-            return False, "common files exist without a receipt", None
-        return True, "legacy", None
+        return False, "missing build receipt; rebuild generated objects", None
+    if not receipt.get("register_sync") or receipt.get("register_sync") != observed.get("register_sync"):
+        return False, "register_sync mismatch", None
     if receipt.get("version") != VERSION:
         return False, "receipt version mismatch", None
     keys = ("flags", "runtime_header_sha256", "tool_sha256", "input_fingerprint",
@@ -969,9 +974,7 @@ def require_host_only(out_dir, *, root, flags, runtime_headers, profile, generat
     common_source = out_dir / COMMON_SOURCE_REL
     common_object = out_dir / COMMON_OBJECT_REL
     if not receipt_path.is_file():
-        if common_source.exists() or common_object.exists():
-            raise SystemExit("common function objects exist without a receipt; refusing to link a stale mix")
-        return None
+        raise SystemExit("missing generated build receipt; rebuild before host-only linking")
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     current_inputs = []
     for row in receipt.get("inputs") or []:
@@ -995,7 +998,7 @@ def require_host_only(out_dir, *, root, flags, runtime_headers, profile, generat
         raise SystemExit("profile_sha256 mismatch")
     if profile is not None:
         ndk = Path(os.environ.get(
-            "ANDROID_NDK", r"C:\Users\Xilonen\AppData\Local\Android\Sdk\ndk\27.2.12479018"))
+            "ANDROID_NDK", str(Path.home() / "AppData/Local/Android/Sdk/ndk/27.2.12479018")))
         exe = profdata_exe or (ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-profdata.exe")
         names, _sha, error = read_profile_names(profile, exe, out_dir=out_dir)
         if error:
@@ -1004,6 +1007,7 @@ def require_host_only(out_dir, *, root, flags, runtime_headers, profile, generat
     else:
         coverage_sha = hash_names(())
     observed = {
+        "register_sync": __import__("register_sync").fingerprint(root),
         "flags": list(flags),
         "runtime_header_sha256": _hash_headers(runtime_headers, root),
         "tool_sha256": sha_file(Path(__file__).resolve()),

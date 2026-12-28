@@ -11,8 +11,9 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     binary = out / 'test-touch-camera'
     command = [str(B.CLANG), *B.HOST_FLAGS, '-Wl,--gc-sections', '-Wl,-z,max-page-size=16384',
-               'tools/test_touch_camera.c', '-lm', '-o', str(binary)]
-    sources = ['android/host/sims2_touch.c', 'android/host/sims2_settings.h', 'tools/test_touch_camera.c']
+               'tools/test_touch_camera.c', 'android/host/camera_motion.c', '-lm', '-o', str(binary)]
+    sources = ['android/host/sims2_touch.c', 'android/host/sims2_settings.h', 'android/host/camera_motion.c',
+               'tools/test_touch_camera.c']
     hashes = {name: hashlib.sha256((B.ROOT / name).read_bytes()).hexdigest() for name in sources}
     subprocess.run(command, cwd=B.ROOT, check=True)
     assert hashes == {name: hashlib.sha256((B.ROOT / name).read_bytes()).hexdigest() for name in sources}

@@ -1,6 +1,6 @@
 """Measure FPS while holding camera keys in a running APK; leaves settings alone.
 
-    python tools/bench_camera.py --serial abb24fae --seconds 60 --out build/perf/camera.log
+    python tools/bench_camera.py --serial SERIAL --seconds 60 --out build/perf/camera.log
     python tools/bench_camera.py --serial SERIAL --rotation --target-fps 90 --seconds 120
     python tools/bench_camera.py --self-test
 
@@ -206,7 +206,7 @@ def main():
         parser.error('--target-fps must be greater than 0 and at most 1000')
     keys, modifiers = camera_keys(args.rotation)
     poll_seconds = PID_POLL_SECONDS if args.rotation else 0.5
-    adb = os.environ.get('ADB', str(Path(os.environ.get('LOCALAPPDATA', r'C:\Users\Xilonen\AppData\Local')) /
+    adb = os.environ.get('ADB', str(Path(os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) /
                                    'Android/Sdk/platform-tools/adb.exe'))
     def shell(command):
         result = subprocess.run([adb, '-s', args.serial, 'shell', command], capture_output=True, timeout=15)

@@ -5,6 +5,7 @@
  * Unsupported transforms, aliases, rounding modes and yields use the unchanged
  * lifted bodies. No guest rendering runs on a different thread. */
 #include "host.h"
+#include "edition_va.h"
 #include <stdint.h>
 #include <string.h>
 #ifdef __ARM_NEON
@@ -38,18 +39,18 @@ static int expand_row(int alpha)
     if (address + n * 4u > UINT32_MAX || (uint64_t)out + n * 16u > UINT32_MAX) return 0;
     uint32_t in = (uint32_t)address;
     if ((in | out) & 3u) return 0;
-    uint32_t at[] = {self, sp - 12, in, out, 0xA0DB0994u};
+    uint32_t at[] = {self, sp - 12, in, out, EDITION_VA(0xA0DB0994u)};
     uint32_t bytes[] = {0x6C, 28, n * 4u, n * 16u, 4};
     for (unsigned i = 0; i < 5; ++i)
         for (unsigned j = 0; j < i; ++j)
             if (pixel_overlap(at[i], bytes[i], at[j], bytes[j])) return 0;
     if (!void_vm_readable(in, n * 4u) || !void_vm_writable(out, n * 16u) ||
-        MEM32(0xA0DB0994u) != 0x3B808081u) return 0;
+        MEM32(EDITION_VA(0xA0DB0994u)) != 0x3B808081u) return 0;
     uint32_t _flag_k, _flag_a, _flag_b, _cf;
-    RECOMP_ENTER(alpha ? 0xA003F972u : 0xA003FA24u);
+    RECOMP_ENTER(alpha ? EDITION_VA(0xA003F972u) : EDITION_VA(0xA003FA24u));
     (void)_flag_k; (void)_flag_a; (void)_flag_b; (void)_cf;
     float inv;
-    memcpy(&inv, GPTR(0xA0DB0994u), 4);
+    memcpy(&inv, GPTR(EDITION_VA(0xA0DB0994u)), 4);
 #ifdef __ARM_NEON
     /* A byte times this float constant has at most 32 significant bits.
      * With nearest rounding, float multiplication gives the same single

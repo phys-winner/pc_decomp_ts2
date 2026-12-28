@@ -73,7 +73,7 @@ final class TouchHud {
         radius.setContentDescription(activity.getString(R.string.target_area_diameter,2*saved));
     }
     private int px(int dp){return Math.round(dp*density);}
-    private Button button(int label,String icon){
+    Button button(int label,String icon){
         Button button=new Button(activity);button.setText(icon);button.setAllCaps(false);button.setTextSize(26);
         button.setContentDescription(activity.getString(R.string.selected_object,activity.getString(label)));
         button.setTextColor(Color.rgb(35,60,112));button.setMinWidth(0);button.setMinimumWidth(0);button.setMinHeight(0);button.setMinimumHeight(0);

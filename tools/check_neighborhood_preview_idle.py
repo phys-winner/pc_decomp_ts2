@@ -3,6 +3,7 @@ from pathlib import Path
 
 from audio_probe import compile_probe
 from check_thumbnail_queue import HOST
+from preview_budget_fixture import insert
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -51,7 +52,8 @@ if __name__ == "__main__":
     host = host.replace("last_key=*args;++draws;break;",
                         "last_key=*args;++draws;now_ns+=work_ns;break;")
     source = (ROOT / "android/host/sims2_previews.c").read_text(encoding="utf-8")
-    compile_probe("neighborhood-preview-idle", host + source.split('#include "host.h"', 1)[1] + CASES, {})
+    source = insert(source.split('#include "host.h"', 1)[1])  # the actual shared admission policy
+    compile_probe("neighborhood-preview-idle", host + source + CASES, {})
     user32 = (ROOT / "android/host/user32.c").read_text(encoding="utf-8")
     assert "if (input_pending || void_input_active()) s2_preview_input_pending();\n        s2_preview_tick();" in user32
     pump = user32.split("static void pump_host_input(void)", 1)[1].split("\n}\n", 1)[0]

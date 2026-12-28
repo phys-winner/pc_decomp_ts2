@@ -14,9 +14,9 @@ click() { $S2 send "cursor $1 $2"; sleep 0.8; $S2 send "bdown 0"; sleep 0.15; $S
 # under scripted clicks: off for this run only. The game reads userProps.xml
 # at startup; the user's value goes back once the neighborhood is up.
 export MSYS_NO_PATHCONV=1
-ADB="${ADB:-C:/Users/Xilonen/AppData/Local/Android/Sdk/platform-tools/adb.exe}"
+ADB="${ADB:-$HOME/AppData/Local/Android/Sdk/platform-tools/adb.exe}"
 PROPS="/sdcard/Sims2/userdata/Documents/EA Games/The Sims 2 Legacy/Config/userProps.xml"
-adb_shell() { "$ADB" -s "${S2_SERIAL:-192.168.1.103:5555}" shell "$@"; }
+adb_shell() { "$ADB" -s "${S2_SERIAL:?set S2_SERIAL to the serial of the test device}" shell "$@"; }
 drift=$(adb_shell "grep -o 'CameraDriftCamEnabled\" type=\"0xcba908e1\">[a-z]*' '$PROPS'" | sed 's/.*>//' | tr -d '\r')
 [ -n "$drift" ] && adb_shell "sed -i 's/\(CameraDriftCamEnabled\" type=\"0xcba908e1\">\)[a-z]*/\1false/' '$PROPS'"
 $S2 start >/dev/null

@@ -293,9 +293,11 @@ def canonical(va, body, base, end, addresses):
 def freeze(args):
     """Freeze reports, catalogs, headers, patches, images and every generated TU."""
     out = args.output / "snapshot"
+    import register_sync
+    frozen_hot = register_sync.frozen_hot(ROOT)
     if (out / "manifest.json").exists():
         existing=json.loads((out/"manifest.json").read_bytes())
-        unchanged=(set(existing["editions"])==set(args.editions) and not existing["live_changed_during_freeze"] and
+        unchanged=(existing.get("register_sync_hot")==frozen_hot and set(existing["editions"])==set(args.editions) and not existing["live_changed_during_freeze"] and
             all((ROOT/r["path"]).is_file() and sha((ROOT/r["path"]).read_bytes())==r["sha256"] and
                 sha((out/r["path"]).read_bytes())==r["sha256"] for r in existing["files"]))
         if unchanged:
@@ -304,7 +306,7 @@ def freeze(args):
         raise SystemExit("Frozen generation differs from live inputs; choose a fresh --output generation (existing measurements remain immutable)")
     paths = {Path(__file__).resolve(), ROOT/"tools/build_android.py", ROOT/"tools/build_petstories_module.py",
              ROOT/"tools/build_lifestories_module.py", ROOT/"tools/castaway_drag_sites.py", ROOT/"tools/ts2_extender_patches.py"}
-    paths.update(ROOT/'tools'/name for name in ('density.py','common_functions.py','liftlib.py','lift_sims2.py','petstories_flags.py','sse_ext.py','control_flow_targets.py') if (ROOT/'tools'/name).is_file())
+    paths.update(ROOT/'tools'/name for name in ('density.py','common_functions.py','liftlib.py','lift_sims2.py','petstories_flags.py','sse_ext.py','control_flow_targets.py','map_stories_kernels.py') if (ROOT/'tools'/name).is_file())
     if (ROOT/'port.json').is_file():paths.add(ROOT/'port.json')
     paths.update(ROOT/"config"/name for name in ("Castaway.json", "PetStories.json", "LifeStories.json"))
     paths.update((ROOT/"android/runtime").glob("*.h"))
@@ -319,6 +321,13 @@ def freeze(args):
         paths.add(ROOT/"build/pgo/hot-functions.txt")
     if (ROOT/"build/pgo/order.txt").is_file():
         paths.add(ROOT/"build/pgo/order.txt")
+    # gen153: Stories PGO hot lists join the frozen snapshot; plan() excludes their members from the shared
+    # library, so membership must be pinned by the freeze like the Legacy hot-functions.txt. The .profdata
+    # binaries stay outside this snapshot: the module builds read them from the build/pgo junction and pin
+    # them via their own -DVOID_PGO_* digests (tools/stories_pgo.py).
+    for pgo_name in ("petstories.hot.txt", "lifestories.hot.txt"):
+        if (ROOT/"build/pgo"/pgo_name).is_file():
+            paths.add(ROOT/"build/pgo"/pgo_name)
     for edition in args.editions:
         folder, catalog = MODULES[edition]
         report_path = ROOT/folder/"report.json"
@@ -338,6 +347,11 @@ def freeze(args):
             if spec.get('name')!=catalog:continue
             names=[spec.get('ida_catalog'),spec.get('ida_switches'),f'research/ida/{catalog}.switches.json']
             paths.update(ROOT/name for name in names if name and (ROOT/name).is_file())
+    for row in frozen_hot.values():
+        if row['sha256']:
+            path = Path(row['path']) if Path(row['path']).is_absolute() else ROOT/row['path']
+            if not path.is_relative_to(ROOT): raise ValueError('Sharing hot lists must be inside the frozen root')
+            paths.add(path)
     rows = []
     for path in sorted(paths):
         data = path.read_bytes()
@@ -347,7 +361,7 @@ def freeze(args):
     # A copy is valid even while another worker relifts; fail rather than mixing
     # generations if any live source/report changed during the freeze.
     changed = [r["path"] for r in rows if sha((ROOT/r["path"]).read_bytes()) != r["sha256"]]
-    dump(out/"manifest.json", dict(editions=args.editions, files=rows, live_changed_during_freeze=changed))
+    dump(out/"manifest.json", dict(editions=args.editions, files=rows, live_changed_during_freeze=changed, register_sync_hot=frozen_hot))
     if changed:
         raise SystemExit("Inputs changed during snapshot; use a new output directory")
     print(json.dumps(dict(stage="freeze", files=len(rows), bytes=sum(r["bytes"] for r in rows))), flush=True)
@@ -376,6 +390,18 @@ def audit(snapshot):
 _SCAN = None
 
 
+def kernel_section(snapshot, edition):
+    """The edition's part of the native kernel map (tools/map_stories_kernels.py)."""
+    text = (snapshot/"android/host/stories_kernels.h").read_bytes()
+    start = text.index(b"#ifdef " + {"PS": b"VOID_PETSTORIES", "LS": b"VOID_LIFESTORIES"}[edition])
+    return text[start:text.index(b"\n#endif", start)]
+
+
+def kernel_targets(text):
+    return {int(v, 16) for pattern in (rb"^#define sub_[0-9A-F]{8} sub_([0-9A-F]{8})\r?$", rb"X\(sub_[0-9A-F]{8}, sub_([0-9A-F]{8})\)")
+            for v in re.findall(pattern, text, re.M)}
+
+
 def scan_native(snapshot,edition,build):
     if edition in ("PS", "LS"):
         header = snapshot/"android/host"/("petstories_audio.h" if edition=="PS" else "lifestories_audio.h")
@@ -383,7 +409,9 @@ def scan_native(snapshot,edition,build):
         features = (snapshot/"android/host/stories_features.h").read_bytes()
         part = features.split(b"#elif")[0 if edition=="PS" else 1].split(b"#else")[0]
         native.update(re.findall(rb"sub_([0-9A-F]{8})", part))
-        return {int(n, 16) for n in native}
+        kernels = kernel_section(snapshot, edition)
+        native.update(re.findall(rb"D3DXComputeNormalMap: sub_([0-9A-F]{8})", kernels))  # hooked inside its body
+        return {int(n, 16) for n in native} | kernel_targets(kernels)
     return {int(n[4:], 16) for n in build.NATIVE_OVERRIDES}
 
 
@@ -391,7 +419,8 @@ def native_targets(snapshot,edition):
     audio=(snapshot/"android/host"/("petstories_audio.h" if edition=="PS" else "lifestories_audio.h")).read_bytes()
     features=(snapshot/"android/host/stories_features.h").read_bytes()
     part=features.split(b"#elif")[0 if edition=="PS" else 1].split(b"#else")[0]
-    return {int(v,16) for text in (audio,part) for v in re.findall(rb"^#define sub_[0-9A-F]{8} sub_([0-9A-F]{8})\r?$",text,re.M)}
+    return {int(v,16) for text in (audio,part) for v in re.findall(rb"^#define sub_[0-9A-F]{8} sub_([0-9A-F]{8})\r?$",text,re.M)} | \
+        kernel_targets(kernel_section(snapshot, edition))
 
 
 def scan_init(snapshot, edition, all_entries):
@@ -428,6 +457,10 @@ def scan_file(name):
         transformed = actual.read_bytes()
     else:
         transformed = build.direct_jump_tables(raw,build._shs_image)
+        # The Stories builders apply this rewrite too: such a body keeps its own copy, a shared one would lose the fix.
+        # A tree without the rewrite has nothing to compare.
+        transformed = getattr(build, "x87_control_word", lambda text: text)(transformed)
+        transformed = getattr(build, "cache_locks", lambda text, module: text)(transformed, "petstories" if edition == "PS" else "lifestories")
         def raw_iat(match):
             if int(match[1],16) in build._shs_iat:
                 return match[0].replace(b"RECOMP_ITAIL",b"PETSTORIES_ITAIL_RAW" if edition=="PS" else b"LIFESTORIES_ITAIL_RAW",1)
@@ -651,19 +684,24 @@ def plan(args):
         other=[dict(r) for r in inherited.execute('SELECT ed,va,file,start,finish,xbytes,xhash,chash,xcalls,excluded FROM f ORDER BY ed,va') if r['ed'] in args.editions and r['ed'] not in present]
         rows.extend(other);rows.sort(key=lambda r:(r['ed'],r['va']));inherited.close()
     import common_functions
-    # Read only frozen profiles; absence is reported rather than called proof of
-    # coldness. PS/LS do not currently have complete PGO coverage.
-    hot = common_functions.sampled_hot(args.output/"snapshot")
-    hot_path=args.output/"snapshot/build/pgo/hot-functions.txt"
-    if hot_path.is_file():
-        hot=hot|frozenset(hot_path.read_text(encoding="utf-8").splitlines())
+    # The same immutable edition sets feed both rewriting and sharing. No
+    # Legacy fallback for Castaway, and custom Stories lists stay profile-bound.
+    frozen = json.loads((args.output/"snapshot/manifest.json").read_bytes()).get('register_sync_hot')
+    if frozen is None: raise ValueError('Re-freeze sharing with register-sync hot identities')
+    _no_hot = frozenset()
+    edition_hot = {ed: frozenset(row['names'] or ()) for ed,row in frozen.items()}
+    if args.stories_hot == 'on' and any(not edition_hot.get(ed) for ed in args.editions if ed in ('PS','LS')):
+        raise ValueError('--stories-hot on requires both frozen Stories hot lists')
+    if args.stories_hot == 'off':
+        if __import__('register_sync').mode() != '0': raise ValueError('Register sync requires Stories hot exclusion')
+        edition_hot['PS'] = edition_hot['LS'] = _no_hot
     labels, rounds = refine(rows)
     groups = defaultdict(list)
     excluded = Counter()
     for row in rows:
         if row["excluded"]:
             excluded[row["excluded"]] += 1
-        elif not args.include_hot and row['ed'] in ('B','CS') and "sub_%08X" % row["va"] in hot:
+        elif not args.include_hot and "sub_%08X" % row["va"] in edition_hot.get(row['ed'], _no_hot):
             excluded["PGO_hot"] += 1
         else:
             groups[candidate_class_key(row,labels,args.call_policy)].append(row)
@@ -1300,7 +1338,8 @@ def package_xz(path,abi):
                 fcntl.flock(handle,fcntl.LOCK_EX)
                 try:yield
                 finally:fcntl.flock(handle,fcntl.LOCK_UN)
-    xz=Path("C:/Program Files/Git/mingw64/bin/xz.exe")
+    import xz_tool
+    xz=xz_tool.find()
     chunks=[]
     packed=path.with_suffix(path.suffix+'.xz');temporary=packed.with_suffix(packed.suffix+'.tmp')
     with path.open("rb") as handle, temporary.open("wb") as target:
@@ -1483,7 +1522,8 @@ def main():
     p.add_argument('--address-bases',action='store_true',help='prove equal address deltas, bake invariant literals and use copied-block bases for cases')
     p.add_argument("--shared-only",action="store_true",help="scale measurement: build/prove every shared body, omit baseline re-compiles")
     p.add_argument("--call-policy",choices=("slots","strict"),default="slots",help="keep proved caller templates with polymorphic callee slots; strict is a comparison filter")
-    p.add_argument("--include-hot",action="store_true",help="measured hot-inclusive variant; default filters only editions with an actual B/CS profile")
+    p.add_argument("--include-hot",action="store_true",help="measured hot-inclusive variant; default filters every edition with an actual profile (gen153: Stories lists too)")
+    p.add_argument("--stories-hot",choices=("auto","on","off"),default="auto",help="PGO-hot Stories (PS/LS) exclusion from the shared library: auto = on per edition whose frozen .hot.txt exists, on = require them, off = Legacy/Castaway only")
     args = p.parse_args()
     args.output = args.output.resolve()
     if not args.output.is_relative_to((ROOT/"build").resolve()):

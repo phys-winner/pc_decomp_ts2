@@ -8,7 +8,7 @@
 #   tools/deploy_apk.sh SERIAL [PACK...]    (default: every pack; e.g. SERIAL Base EP9)
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
-ADB="${ADB:-C:/Users/Xilonen/AppData/Local/Android/Sdk/platform-tools/adb.exe}"
+ADB="${ADB:-$HOME/AppData/Local/Android/Sdk/platform-tools/adb.exe}"
 S="${1:?serial}"
 shift
 [ "$#" -gt 0 ] || set -- Base EP9 EP1 EP2 EP3 SP1 SP2 EP4 EP5 SP4 SP5 EP6 SP6 EP7 SP7 EP8

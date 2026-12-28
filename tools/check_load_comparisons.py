@@ -43,6 +43,11 @@ uint32_t s2_arm32_image_delta;
 void (*recomp_yield_hook)(void);
 unsigned fallback;
 void void_log(const char *fmt, ...) {}
+int __system_property_get(const char *n, char *v) { *v = 0; return 0; }
+void __aeabi_memcpy(void *d, const void *s, size_t n) { volatile char *x = d; const char *y = s; while (n--) *x++ = *y++; }
+void *memcpy(void *d, const void *s, size_t n) { volatile char *x = d; const char *y = s; while (n--) *x++ = *y++; return d; }
+int strcmp(const char *a, const char *b) { while (*a && *a == *b) ++a, ++b; return *a - *b; }
+int memcmp(const void *a, const void *b, size_t n) { const uint8_t *x = a, *y = b; while (n && *x == *y) ++x, ++y, --n; return n ? *x - *y : 0; }
 int void_vm_readable(uint32_t a, uint32_t n) {
     return !n || ((a >= 0x02000000u && (uint64_t)a+n <= 0x02020000u) ||
                   (a >= 0x02800000u && (uint64_t)a+n <= 0x02810000u));

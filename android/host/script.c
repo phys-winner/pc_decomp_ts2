@@ -80,12 +80,30 @@ void s2_cs_bc1_enable(int enabled) __attribute__((weak));
 void s2_cas_input_quiet_enable(int enabled) __attribute__((weak));
 void s2_touch_camera_hover_enable(int enabled) __attribute__((weak));
 void s2_touch_camera_pointer_intent(void) __attribute__((weak));
+/* QA script commands whose helpers the Stories engines may not link; guarded below. */
+void s2_touch_request_pick(int x, int y) __attribute__((weak));
+void s2_cas_center_enable(int enabled) __attribute__((weak));
+void s2_touch_target_sampling(int enabled) __attribute__((weak));
+void s2_pie_inspect(void) __attribute__((weak));
+void s2_window_timer_plan(int enabled) __attribute__((weak));
+void s2_window_probe_cache(int enabled) __attribute__((weak));
+void s2_touch_camera_log(void) __attribute__((weak));
+int s2_touch_camera_pose(const float pose[6]) __attribute__((weak));
 /* Present in a build instrumented for PGO (tools/build_android.py --pgo-generate). */
 extern int __llvm_profile_write_file(void) __attribute__((weak));
+extern void __llvm_profile_set_filename(const char *) __attribute__((weak));
 
 static void write_profile(void)
 {
-    if (__llvm_profile_write_file) void_log("[script] profile written (%d)", __llvm_profile_write_file());
+    if (!__llvm_profile_write_file) return;
+    /* The Stories have no android_main.c, which names the file for Legacy. */
+    static char path[1200];
+    const char *chosen = getenv("LLVM_PROFILE_FILE");
+    if (__llvm_profile_set_filename && (!chosen || !*chosen)) {
+        snprintf(path, sizeof path, "%s/sims2.profraw", void_data_dir());
+        __llvm_profile_set_filename(path);
+    }
+    void_log("[script] profile written (%d)", __llvm_profile_write_file());
 }
 
 typedef struct { double at; char action[16]; int a, b, c; double seconds; char text[32]; float pose[6]; int poses; } script_event;
@@ -165,7 +183,7 @@ static void run_event(const script_event *e)
         if (s2_touch_camera_pointer_intent) s2_touch_camera_pointer_intent();
         void_input_mouse_warp(e->a, e->b);
     } else if (!strcmp(e->action, "touchpick")) {
-        s2_touch_request_pick(e->a, e->b);
+        if (s2_touch_request_pick) s2_touch_request_pick(e->a, e->b);
     } else if (!strcmp(e->action, "bdown")) {
         if (e->a >= 0 && e->a <= 7 && s2_touch_camera_pointer_intent) s2_touch_camera_pointer_intent();
         void_input_mouse_button(e->a, 1);
@@ -191,9 +209,11 @@ static void run_event(const script_event *e)
             void_machine_leave();
         }
     } else if (!strcmp(e->action, "cascenter")) {
-        void_machine_enter();
-        s2_cas_center_enable(e->a != 0);
-        void_machine_leave();
+        if (s2_cas_center_enable) {
+            void_machine_enter();
+            s2_cas_center_enable(e->a != 0);
+            void_machine_leave();
+        }
     } else if (!strcmp(e->action, "casquiet")) {
         if (s2_cas_input_quiet_enable) {
             void_machine_enter();
@@ -212,11 +232,12 @@ static void run_event(const script_event *e)
         int mode = !strcmp(e->text, "big") ? 0 : !strcmp(e->text, "next") ? 1 : !strcmp(e->text, "union") ? 2 : -1;
         if (mode < 0 || !void_guest_affinity(mode)) void_log("[script] affinity '%s' rejected", e->text);
     } else if (!strcmp(e->action, "targetscan")) {
-        extern void s2_touch_target_sampling(int enabled);
-        void_machine_enter();
-        s2_touch_target_sampling(e->a != 0);
-        void_log("[script] Live target sampling %s", e->a ? "coarse" : "dense");
-        void_machine_leave();
+        if (s2_touch_target_sampling) {
+            void_machine_enter();
+            s2_touch_target_sampling(e->a != 0);
+            void_log("[script] Live target sampling %s", e->a ? "coarse" : "dense");
+            void_machine_leave();
+        }
     } else if (!strcmp(e->action, "piehandoff")) {
 #ifdef VOID_HAS_CASTAWAY
         extern void s2_cs_pie_handoff_enable(int enabled);
@@ -239,10 +260,11 @@ static void run_event(const script_event *e)
             }
         }
     } else if (!strcmp(e->action, "pieinspect")) {
-        extern void s2_pie_inspect(void);
-        void_machine_enter();
-        s2_pie_inspect();
-        void_machine_leave();
+        if (s2_pie_inspect) {
+            void_machine_enter();
+            s2_pie_inspect();
+            void_machine_leave();
+        }
     } else if (!strcmp(e->action, "pieptd") || !strcmp(e->action, "piefold")) {
 #ifdef VOID_HAS_CASTAWAY
         extern void s2_pie_ptd_enable(int enabled);
@@ -261,17 +283,19 @@ static void run_event(const script_event *e)
         void_machine_leave();
 #endif
     } else if (!strcmp(e->action, "windowplan")) {
-        extern void s2_window_timer_plan(int enabled);
-        void_machine_enter();
-        s2_window_timer_plan(e->a != 0);
-        void_log("[script] timer plan builder %s", e->a ? "single walk" : "eight searches");
-        void_machine_leave();
+        if (s2_window_timer_plan) {
+            void_machine_enter();
+            s2_window_timer_plan(e->a != 0);
+            void_log("[script] timer plan builder %s", e->a ? "single walk" : "eight searches");
+            void_machine_leave();
+        }
     } else if (!strcmp(e->action, "windowprobe")) {
-        extern void s2_window_probe_cache(int enabled);
-        void_machine_enter();
-        s2_window_probe_cache(e->a != 0);
-        void_log("[script] window probe backing cache %s", e->a ? "on" : "off");
-        void_machine_leave();
+        if (s2_window_probe_cache) {
+            void_machine_enter();
+            s2_window_probe_cache(e->a != 0);
+            void_log("[script] window probe backing cache %s", e->a ? "on" : "off");
+            void_machine_leave();
+        }
     } else if (!strcmp(e->action, "windowcheck")) {
         int mode = !strcmp(e->text, "batch") ? 1 : !strcmp(e->text, "verify") ? 2 : !strcmp(e->text, "scalar") ? 3 :
                    !strcmp(e->text, "off") ? -1 : 0;
@@ -332,9 +356,9 @@ static void run_event(const script_event *e)
         }
         void_machine_leave();
     } else if (!strcmp(e->action, "camget")) {
-        s2_touch_camera_log();
+        if (s2_touch_camera_log) s2_touch_camera_log();
     } else if (!strcmp(e->action, "camset")) {
-        if (e->poses != 6 || !s2_touch_camera_pose(e->pose)) void_log("[script] camset rejected (%d values)", e->poses);
+        if (e->poses != 6 || !s2_touch_camera_pose || !s2_touch_camera_pose(e->pose)) void_log("[script] camset rejected (%d values)", e->poses);
     } else if (!strcmp(e->action, "hud")) {
         uint32_t frame = 0, tags = void_hud_state(&frame);
         void_log("[hud] frame %u shows %X%s%s%s%s%s%s%s%s%s%s", frame, tags, tags & HUD_CURSOR ? " cursor" : "",
@@ -487,6 +511,8 @@ void void_input_script_start(void)
     profile = profile ? profile + 1 : void_data_dir();
     int qa = !strncmp(profile, "userdata-qa-", 12) && profile[12];
     if (s2_is_castaway()) qa |= !strncmp(profile, "castaway-userdata-qa-", 21) && profile[21];
+    if (!qa) qa = !strncmp(profile, "lifestories-userdata-qa-", 24) && profile[24];
+    if (!qa) qa = !strncmp(profile, "petstories-userdata-qa-", 23) && profile[23];
     if (!qa) return;
     const char *live = getenv("VOID_INPUT_LIVE");
     char live_default[1024];

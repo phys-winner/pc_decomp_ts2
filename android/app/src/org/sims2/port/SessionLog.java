@@ -112,7 +112,8 @@ final class SessionLog {
         } catch (ReflectiveOperationException | IllegalArgumentException ignored) {}
         return "[session] " + product + " " + version + " started " + time(System.currentTimeMillis()) + " on "
             + Build.MANUFACTURER + " " + Build.MODEL + " (" + Build.DEVICE + "), Android " + Build.VERSION.RELEASE
-            + " (SDK " + Build.VERSION.SDK_INT + "), " + soc + ", " + Build.SUPPORTED_ABIS[0] + "\n";
+            + " (SDK " + Build.VERSION.SDK_INT + "), " + soc + ", "
+            + (android.os.Process.is64Bit() ? Build.SUPPORTED_64_BIT_ABIS : Build.SUPPORTED_32_BIT_ABIS)[0] + "\n";   /* of this process, not of the phone */
     }
 
     /** The newest end of this game process that no log has reported yet, or null. */

@@ -5,8 +5,8 @@
 #   tools/s2_threads.sh [SECONDS]
 set -e
 export MSYS_NO_PATHCONV=1
-ADB="${ADB:-C:/Users/Xilonen/AppData/Local/Android/Sdk/platform-tools/adb.exe}"
-SERIAL="${S2_SERIAL:-192.168.1.103:5555}"
+ADB="${ADB:-$HOME/AppData/Local/Android/Sdk/platform-tools/adb.exe}"
+SERIAL="${S2_SERIAL:?set S2_SERIAL to the serial of the test device}"
 BIN="${S2_BIN:-sims2-arm64}"
 cd "$(dirname "$0")/.."
 secs="${1:-10}"

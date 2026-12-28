@@ -7,7 +7,6 @@
   <string name="scale_busy">Spelet är upptaget. Skalan ändrades inte; välj den igen.</string>
   <string name="interface_settings">Portinställningar</string>
   <string name="close">Stäng</string>
-  <string name="field_too_long">Fältet innehåller fler än 128 tecken. Redigera det med spelets ursprungliga kontroller.</string>
   <string name="edit_text">Speltext</string>
   <string name="done">Klar</string>
   <string name="invalid_text">Texten är för lång eller innehåller ett ogiltigt tecken</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Kläder</string>
   <string name="swipe_hair">Hår</string>
   <string name="swipe_cosmetics">Kosmetika</string>
-  <string name="swipe_face_preset">Förinställda ansikten</string>
   <string name="swipe_brows">Ögonbryn</string>
   <string name="swipe_eyes">Ögon</string>
   <string name="swipe_nose">Näsa</string>
   <string name="swipe_mouth">Mun</string>
   <string name="swipe_chin">Haka och käke</string>
-  <string name="swipe_face_shape">Ansiktsform</string>
+  <string name="swipe_full_face">Helt ansikte</string>
   <string name="swipe_glasses">Glasögon</string>
   <string name="swipe_makeup">Smink</string>
   <string name="swipe_costume">Maskeradsmink</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Pekkamerans känslighet: %1$d%%</string>
     <string name="camera_inertia">Pekkamerans tröghet: %1$d%%</string>
     <string name="camera_inertia_summary">Kameran fortsätter rörelsen en kort stund när fingrarna lyfts. Vid 0%% stannar den direkt.</string>
+    <string name="build_remove">Ta bort</string>
+    <string name="build_whole_room">Hela rummet</string>
+    <string name="build_rectangle">Rektangel</string>
+    <string name="build_upper_level">Övre våning</string>
+    <string name="build_opposite">Omvänt</string>
+    <string name="settings_edition_limits">Inställningarna är gemensamma för alla utgåvor. Ännu inte tillgängligt i den här utgåvan: standardlayouter för gränssnittsmoddar, FSR 1 för gränssnittstexturer, kubisk ljudinterpolation.</string>
 </resources>

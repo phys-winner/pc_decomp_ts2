@@ -21,6 +21,8 @@ PRELUDE = r'''
 #include "camera_motion.h"
 #include "pie_hit.h"
 #include "ui_targets.h"
+#include "ui_tips.h"
+#include "../../tools/fixtures/family_name_none.h"
 #include <stdatomic.h>
 #include <time.h>
 #include <math.h>
@@ -112,6 +114,8 @@ int s2_catalog_info(uint32_t proc){(void)proc;return 0;}
 void s2_catalog_track(uint32_t proc){(void)proc;}
 uint32_t s2_catalog_clear_request(void){return 1;}
 int s2_catalog_clear_owner(uint32_t serial){return serial==1;}
+static uint32_t tool_cancels,tool_cancel_known=1,cancel_after;
+int s2_tool_cancel(void){++tool_cancels;cancel_after=guest_calls;return tool_cancel_known;}
 typedef struct {uint32_t hwnd,wndproc,thread;struct {uint32_t style;} *cls;uint32_t layout_size;int layout_size_valid;} window_t;
 static window_t window={1,0x12340000,1,NULL};
 static window_t *find_window(uint32_t hwnd){return hwnd==1?&window:NULL;}
@@ -219,6 +223,12 @@ uint32_t selftest(void){
     qmsg_t copy;REQUIRE(queue_take(queue_for(1),0,VOID_TOUCH_QUERY_MESSAGE,VOID_TOUCH_QUERY_MESSAGE,0,&copy));
     REQUIRE(!copy.lparam && queue_for(1)->count==2);store_msg(0x24000,&copy);dispatch_message(0x24000);
     REQUIRE(!picker_calls && !guest_calls);drive();REQUIRE(picker_calls==1 && guest_calls==1 && !bad);++cases;
+    /* "Cancel" for a drag: after the button event before it, before the one after it, and no key for the window. */
+    reset();pend(0x202,0,0);pend(VOID_TOUCH_QUERY_MESSAGE,VOID_TOOL_CANCEL_COOKIE,0);pend(0x202,0,0);drive();
+    REQUIRE(tool_cancels==1 && cancel_after==1 && guest_calls==2 && !picker_calls && !bad);++cases;
+    /* Without that command the window gets the Escape key, down and up. */
+    reset();tool_cancel_known=0;pend(VOID_TOUCH_QUERY_MESSAGE,VOID_TOOL_CANCEL_COOKIE,0);drive();tool_cancel_known=1;
+    REQUIRE(tool_cancels==2 && guest_calls==2 && !picker_calls && !bad);++cases;
     reset();thread=2;REQUIRE(!s2_touch_pick(700,500) && !picker_calls);
     thread=1;drive();REQUIRE(!picker_calls && !bad);++cases;
     reset();mode=3;nested=1;REQUIRE(send_message(1,0x202,0,0)==0xCAFEBABE);
@@ -245,6 +255,19 @@ uint32_t selftest(void){
 '''
 
 
+# Production helpers of other modules that sims2_touch.c now calls (pie hit, UI target scan) are outside this check's
+# scope (input FIFO, user32 dispatch, touch query): inert stand-ins, plus the x87 state the runtime header references.
+STUBS = ('void s2_ui_tip_pump(uint32_t m,uint32_t r){(void)m;(void)r;}\nvoid s2_build_mode_publish(unsigned m){(void)m;}\nvoid s2_build_tool_publish(unsigned m,uint32_t t,uint32_t v){(void)t;(void)v;s2_build_mode_publish(m);}\n'
+         'unsigned s2_decoration_tool_kind(uint32_t t){(void)t;return 0;}\nvoid s2_decoration_hold(uint32_t t){(void)t;}\n'
+         'uint16_t g_fpu_sw,g_fpu_tw=0xffff;unsigned g_fpu_top_bias;\n'
+         'void s2_pie_center(uint32_t w,double f,int *x,int *y){(void)w;(void)f;(void)x;(void)y;}\n'
+         'uint32_t s2_pie_label(uint32_t r,unsigned f){(void)r;(void)f;return 0;}\n'
+         'int s2_pie_pick(uint32_t p,uint32_t m,double f,int *x,int *y,int s){(void)p;(void)m;(void)f;(void)x;(void)y;(void)s;return 0;}\n'
+         'uint32_t s2_pie_open(uint32_t a,uint32_t b,uint32_t c,uint32_t d,uint32_t e,unsigned f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}\n'
+         'int s2_pie_outside(uint32_t a,uint32_t b,double f,int x,int y,int *ox,int *oy,int (*q)(uint32_t,uint32_t,int,int,void *),void *u){(void)a;(void)b;(void)f;(void)x;(void)y;(void)ox;(void)oy;(void)q;(void)u;return 0;}\n'
+         'uint32_t s2_ui_target_find(const s2_ui_target_access *a,int *x,int *y,int s,int e){(void)a;(void)x;(void)y;(void)s;(void)e;return 0;}\n')
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     paths = {n: (B.ROOT / ('android/host/' + n + '.c')).read_text(encoding='utf-8')
@@ -263,7 +286,7 @@ def main():
     actual += function(camera, 'int s2_camera_ground_delta(')
     actual += '\n'.join(line for line in touch.splitlines() if not line.startswith('#include'))
     actual += ''.join(function(u, s) for s in ('static queue_t *queue_for(', 'static void queue_post(', 'static void queue_push(',
-        'void void_post_message(', 'static int matches(', 'static int queue_take(', 'static void store_msg(',
+        'void void_post_message(', 'static int matches(', 'static int queue_first(', 'static int queue_take(', 'static void store_msg(',
         'unsigned void_begin_modal_messages(', 'void void_end_modal_messages(',
         'static void message_returned(', 'static uint32_t send_message_owned(', 'static uint32_t send_message(', 'static uint32_t dispatch_message('))
     actual += ''.join(function(i, s) for s in ('static void pend(', 'int void_input_touch_barrier(', 'void void_input_pump('))
@@ -271,16 +294,7 @@ def main():
     forward = 'static void queue_push(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);\n'
     forward += 'static void message_returned(void);\nstatic uint32_t send_message(uint32_t,uint32_t,uint32_t,uint32_t);\n'
     cfile, binary = OUT / 'check.c', OUT / 'check.elf'
-    # Production helpers of other modules that sims2_touch.c now calls (pie hit, UI target scan) are outside this check's
-    # scope (input FIFO, user32 dispatch, touch query): inert stand-ins, plus the x87 state the runtime header references.
-    stubs = ('uint16_t g_fpu_sw,g_fpu_tw=0xffff;unsigned g_fpu_top_bias;\n'
-             'void s2_pie_center(uint32_t w,double f,int *x,int *y){(void)w;(void)f;(void)x;(void)y;}\n'
-             'uint32_t s2_pie_label(uint32_t r,unsigned f){(void)r;(void)f;return 0;}\n'
-             'int s2_pie_pick(uint32_t p,uint32_t m,double f,int *x,int *y,int s){(void)p;(void)m;(void)f;(void)x;(void)y;(void)s;return 0;}\n'
-             'uint32_t s2_pie_open(uint32_t a,uint32_t b,uint32_t c,uint32_t d,uint32_t e,unsigned f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}\n'
-             'int s2_pie_outside(uint32_t a,uint32_t b,double f,int x,int y,int *ox,int *oy,int (*q)(uint32_t,uint32_t,int,int,void *),void *u){(void)a;(void)b;(void)f;(void)x;(void)y;(void)ox;(void)oy;(void)q;(void)u;return 0;}\n'
-             'uint32_t s2_ui_target_find(const s2_ui_target_access *a,int *x,int *y,int s,int e){(void)a;(void)x;(void)y;(void)s;(void)e;return 0;}\n')
-    cfile.write_text(PRELUDE + stubs + 'uint64_t void_monotonic_ns(void){return 1000000000ull;}\n' + state + forward + actual + CHECK)
+    cfile.write_text(PRELUDE + STUBS + 'uint64_t void_monotonic_ns(void){return 1000000000ull;}\n' + state + forward + actual + CHECK)
     subprocess.run([str(B.CLANG), *B.COMMON, '-O2', '-mno-outline-atomics', '-fno-builtin', '-fno-stack-protector', '-nostdlib',
         '-Iandroid/host', '-Iandroid/runtime', '-Wl,--gc-sections,-e,selftest', str(cfile), '-o', str(binary)], check=True)
     elf = ELFFile(io.BytesIO(binary.read_bytes()))

@@ -3,13 +3,14 @@
     python tools/symbolize_bt.py LOGFILE [--binary build/arm64/sims2-arm64]
 """
 import argparse
+import os
 import re
 import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SYMBOLIZER = Path(r"C:\Users\Xilonen\AppData\Local\Android\Sdk\ndk\27.2.12479018\toolchains\llvm\prebuilt"
-                  r"\windows-x86_64\bin\llvm-symbolizer.exe")
+NDK = Path(os.environ.get("ANDROID_NDK", str(Path.home() / "AppData/Local/Android/Sdk/ndk/27.2.12479018")))
+SYMBOLIZER = NDK / "toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-symbolizer.exe"
 
 
 def main():

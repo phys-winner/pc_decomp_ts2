@@ -81,6 +81,7 @@ public abstract class StoriesActivity extends NativeActivity {
                     + getApplicationInfo().nativeLibraryDir, super.getClassLoader());
             NativeLibrary.pinPrepared(this, edition.library, ready.engine);
             launch.starting();
+            setTheme(R.style.PortGame); // as in GameActivity
             super.onCreate(null);
             created = true;
             getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);

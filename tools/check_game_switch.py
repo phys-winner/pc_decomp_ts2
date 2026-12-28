@@ -65,7 +65,7 @@ def main():
             public int taskId=99,finishes,starts;public boolean destroyed;
             public int getTaskId(){return taskId;} public boolean isDestroyed(){return destroyed;}
             public boolean isFinishing(){return finishes>0;}public void finish(){finishes++;}
-            protected void onCreate(android.os.Bundle b){} }''',
+            public void setTheme(int id){} protected void onCreate(android.os.Bundle b){} }''',
         'android/app/ActivityManager.java': '''package android.app;import java.util.*;public class ActivityManager {
             public static final ActivityManager instance=new ActivityManager();public boolean throwTasks;
             public static class RecentTaskInfo {public int persistentId,numActivities=1;public android.content.ComponentName baseActivity,topActivity;}
@@ -165,6 +165,7 @@ def main():
             static GameActivity engineOwner;int engineStarts;String distributionId(){return "legacy";}
             ''' + method(game, '    private boolean returnToEngineOwner(') + '\n' + prefix + 'engineStarts++;\n}\n}',
         'org/sims2/port/GamePreferences.java': 'package org.sims2.port;class GamePreferences {static final String CASTAWAY="castaway";}',
+        'org/sims2/port/R.java': 'package org.sims2.port;class R {static class style {static final int PortGame=1;}}',
         'org/sims2/port/CastawayActivity.java': (APP / 'CastawayActivity.java').read_text(encoding='utf-8'),
         'org/sims2/port/DuplicateCheck.java': '''package org.sims2.port;import android.app.*;import android.content.*;import org.sims2.port.launcher.Launch;
             public class DuplicateCheck {public static void main(String[] args){

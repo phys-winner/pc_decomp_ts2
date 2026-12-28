@@ -26,8 +26,11 @@ final class StoriesControls implements GameInput.Backend {
     private CheatDialog cheats;
     private AlertDialog textEditor;
     private CheckBox testingCheats;
-    private Button ctrlButton;
-    private boolean ctrlLatched;
+    private BuildButtons buildButtons;
+    private final Button toolsButton;
+    private FrameLayout toolWheel;
+    private int toolContext;
+    private long toolSize,toolEpoch;
     private final android.hardware.input.InputManager inputManager;
     private org.sims2.port.launcher.FpsOverlay fps;
     private String fpsMode;
@@ -41,9 +44,15 @@ final class StoriesControls implements GameInput.Backend {
     private final Runnable tick=new Runnable(){public void run(){
         if(!running)return;
         int context=nativeTouchContext();touch.syncContext(context);touch.syncToolToken(nativeTouchToolToken());touch.pollCommands();
-        boolean build=!dialog&&touch.buildMode(context);
-        ctrlButton.setVisibility(build?View.VISIBLE:View.GONE);if(!build&&ctrlLatched)setCtrlLatched(false);
+        buildButtons.refresh(!dialog&&touch.buildMode(context));
         hud.refresh();
+        if(toolWheel!=null&&!toolScope())closeToolWheel();
+        boolean tools=!dialog&&GamePreferences.showGameTools()&&(context==TouchLayer.BUY||context==TouchLayer.BUILD);
+        if((toolsButton.getVisibility()==View.VISIBLE)!=tools)toolsButton.setVisibility(tools?View.VISIBLE:View.GONE);
+        if((context==TouchLayer.LIVE||context==TouchLayer.BUY||context==TouchLayer.BUILD)&&!dialog&&activity.hasWindowFocus()
+                &&!GamePreferences.floorHintShown()&&nativeTouchFloorButtonUsed()){
+            touchNotice(text(R.string.floor_swipe_hint));GamePreferences.markFloorHintShown();
+        }
         if(testingCheats!=null){
             boolean visible=!dialog&&context==TouchLayer.LIVE&&nativeTestingCheats();
             testingCheats.setVisibility(visible?View.VISIBLE:View.GONE);
@@ -65,12 +74,13 @@ final class StoriesControls implements GameInput.Backend {
             public boolean focused(){return StoriesControls.this.activity.hasWindowFocus();}
             public void settings(){touchSettingsRequested();}
         });
-        ctrlButton=new Button(activity);ctrlButton.setText("Ctrl");ctrlButton.setContentDescription("Ctrl");ctrlButton.setAllCaps(false);ctrlButton.setTextSize(16);
-        ctrlButton.setMinWidth(0);ctrlButton.setMinimumWidth(0);ctrlButton.setMinHeight(0);ctrlButton.setMinimumHeight(0);
-        ctrlButton.setPadding(Math.round(12*density),0,Math.round(12*density),0);ctrlButton.setVisibility(View.GONE);setCtrlLatched(false);
-        FrameLayout.LayoutParams ctrlAt=new FrameLayout.LayoutParams(-2,Math.round(48*density),Gravity.TOP|Gravity.LEFT);
-        ctrlAt.leftMargin=ctrlAt.topMargin=Math.round(8*density);root.addView(ctrlButton,ctrlAt);
-        ctrlButton.setOnClickListener(v->{if(running&&!dialog)setCtrlLatched(!ctrlLatched);});
+        buildButtons=new BuildButtons(activity,()->running&&!dialog);
+        FrameLayout.LayoutParams buildAt=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.LEFT);
+        buildAt.leftMargin=buildAt.topMargin=Math.round(8*density);root.addView(buildButtons,buildAt);
+        toolsButton=hud.button(R.string.tools_menu,"…");toolsButton.setContentDescription(text(R.string.tools_menu));toolsButton.setVisibility(View.GONE);
+        FrameLayout.LayoutParams toolsAt=new FrameLayout.LayoutParams(Math.round(52*density),Math.round(48*density),Gravity.RIGHT|Gravity.BOTTOM);
+        toolsAt.rightMargin=toolsAt.bottomMargin=Math.round(8*density);root.addView(toolsButton,toolsAt);
+        toolsButton.setOnClickListener(v->showToolWheel());
         testingCheats=new CheckBox(activity);testingCheats.setText("testingcheats");testingCheats.setTextColor(Color.WHITE);
         testingCheats.setVisibility(View.GONE);testingCheats.setOnCheckedChangeListener((view,checked)->touch.testingCheats(checked));
         FrameLayout.LayoutParams developerAt=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.RIGHT);
@@ -80,7 +90,8 @@ final class StoriesControls implements GameInput.Backend {
             if(!next.equals(safe)){
                 safe=next;cameraDrag.cancel();if(GameInput.attached(this))touch.releaseAll();
                 hud.place(safe);
-                ctrlAt.leftMargin=safe.left+Math.round(8*density);ctrlAt.topMargin=safe.top+Math.round(8*density);ctrlButton.setLayoutParams(ctrlAt);
+                toolsAt.rightMargin=safe.right+Math.round(8*density);toolsAt.bottomMargin=safe.bottom+Math.round(8*density);toolsButton.setLayoutParams(toolsAt);
+                buildAt.leftMargin=safe.left+Math.round(8*density);buildAt.topMargin=safe.top+Math.round(8*density);buildButtons.setLayoutParams(buildAt);
                 if(fps!=null)fps.setLayoutParams(fpsLayout());
             }
             return insets;
@@ -95,17 +106,31 @@ final class StoriesControls implements GameInput.Backend {
         touch.setBlocked(!activity.hasWindowFocus()||dialog);gamepad.setEnabledInput(!dialog);
         handler.removeCallbacks(tick);handler.post(tick);updateFps();
     }
-    void focus(boolean focused){if(!running)return;touch.setBlocked(!focused||dialog);gamepad.setEnabledInput(focused&&!dialog);if(!focused){desktop.release();cameraDrag.cancel();setCtrlLatched(false);}updateFps();}
-    void pause(){if(closed)return;if(cheats!=null)cheats.close();if(textEditor!=null)textEditor.dismiss();cameraDrag.cancel();running=false;handler.removeCallbacks(tick);if(GameInput.attached(this))touch.releaseAll();gamepad.release();desktop.release();setCtrlLatched(false);if(fps!=null)fps.stop();popup.dismiss();}
-    /** Same look and latch as GameActivity's Ctrl button. */
-    private void setCtrlLatched(boolean latched){
-        if(ctrlLatched!=latched){ctrlLatched=latched;GameInput.nativeKey(0x11,latched);}
-        float density=activity.getResources().getDisplayMetrics().density;
-        android.graphics.drawable.GradientDrawable background=new android.graphics.drawable.GradientDrawable();
-        background.setColor(latched?Color.rgb(35,60,112):Color.rgb(200,211,239));background.setCornerRadius(22*density);
-        background.setStroke(Math.max(1,Math.round(density)),Color.rgb(101,126,169));
-        ctrlButton.setBackground(background);ctrlButton.setTextColor(latched?Color.WHITE:Color.rgb(35,60,112));
+    void focus(boolean focused){if(!running)return;touch.setBlocked(!focused||dialog);gamepad.setEnabledInput(focused&&!dialog);if(!focused){desktop.release();cameraDrag.cancel();buildButtons.release();}updateFps();}
+    private boolean toolScope(){
+        return running&&nativeTouchContext()==toolContext&&nativeTouchGameSize()==toolSize&&nativeTouchLayoutEpoch()==toolEpoch;
     }
+    private void closeToolWheel(){
+        if(toolWheel==null)return;
+        root.removeView(toolWheel);toolWheel=null;dialog=false;focus(activity.hasWindowFocus());
+    }
+    private void showToolWheel(){
+        if(!running||dialog||!GamePreferences.showGameTools())return;
+        buildButtons.release();
+        toolContext=nativeTouchContext();toolSize=nativeTouchGameSize();toolEpoch=nativeTouchLayoutEpoch();
+        if(toolContext!=TouchLayer.BUY&&toolContext!=TouchLayer.BUILD)return;
+        dialog=true;touch.setBlocked(true);gamepad.setEnabledInput(false);
+        // These games have no 45 degree button, and Life Stories has no sledgehammer.
+        boolean life=GamePreferences.LIFESTORIES.equals(launch.distribution());
+        toolWheel=ToolWheel.create(activity,root.getHeight(),action->action!=ToolWheel.ANGLE_45&&!(life&&action==ToolWheel.SLEDGEHAMMER),
+            (label,icon)->{Button button=hud.button(R.string.tools_menu,icon);button.setContentDescription(label);return button;},
+            action->{
+                boolean valid=toolScope();closeToolWheel();
+                if(!valid||!StoriesInput.nativeTouchToolMenu(action,toolContext,toolSize,toolEpoch))touchNotice(text(R.string.choose_tool));
+            },this::closeToolWheel);
+        root.addView(toolWheel,new FrameLayout.LayoutParams(-1,-1));
+    }
+    void pause(){if(closed)return;closeToolWheel();if(cheats!=null)cheats.close();if(textEditor!=null)textEditor.dismiss();cameraDrag.cancel();running=false;handler.removeCallbacks(tick);if(GameInput.attached(this))touch.releaseAll();gamepad.release();desktop.release();buildButtons.release();if(fps!=null)fps.stop();popup.dismiss();}
     private FrameLayout.LayoutParams fpsLayout(){
         FrameLayout.LayoutParams at=new FrameLayout.LayoutParams(-1,-1);
         at.setMargins(safe.left,safe.top,safe.right,safe.bottom);return at;
@@ -132,7 +157,7 @@ final class StoriesControls implements GameInput.Backend {
     }
     boolean key(KeyEvent event){return running&&(gamepad.key(event)||desktop.key(event));}
     boolean motion(MotionEvent event){return running&&gamepad.motion(event);}
-    void back(){if(running)touch.back();}
+    void back(){if(toolWheel!=null)closeToolWheel();else if(running)touch.back();}
 
     @Override public void nativeKey(int vk,boolean down){StoriesInput.nativeKey(vk,down);}
     @Override public void nativeMouseButton(int button,boolean down){StoriesInput.nativeMouseButton(button,down);}
@@ -163,6 +188,8 @@ final class StoriesControls implements GameInput.Backend {
     @Override public boolean nativeTouchObjectHeightCapable(long token){return StoriesInput.nativeTouchObjectHeightCapable(token);}
     @Override public long nativeTouchHeightObject(float x,float y,long tool,int context,long gameSize,long layoutEpoch,int direction){return StoriesInput.nativeTouchHeightObject(x,y,tool,context,gameSize,layoutEpoch,direction);}
     @Override public int nativeTouchFillKind(){return StoriesInput.nativeTouchFillKind();}
+    @Override public int nativeBuildToolMode(){return StoriesInput.nativeBuildToolMode();}
+    @Override public boolean nativeTouchTooltip(float x,float y,boolean hold){return StoriesInput.nativeTouchTooltip(x,y,hold);}
     @Override public long nativeTouchFillRoom(float x,float y,long tool,int context,long gameSize,long layoutEpoch){return StoriesInput.nativeTouchFillRoom(x,y,tool,context,gameSize,layoutEpoch);}
     @Override public long nativeTouchFillRoomStatus(int serial){return StoriesInput.nativeTouchFillRoomStatus(serial);}
     @Override public int nativeTouchUiScale(){return StoriesInput.nativeTouchUiScale();}
@@ -276,21 +303,16 @@ final class StoriesControls implements GameInput.Backend {
         byte[] existing=StoriesInput.nativeReadText(x,y);
         if(existing==null)return; // Unbound editors keep the original guest input path.
         String draft=new String(existing,java.nio.charset.StandardCharsets.UTF_8);
-        if(draft.length()>128){StoriesInput.nativeCancelText();touchNotice(text(R.string.field_too_long));return;}
         dialog=true;touch.setBlocked(true);gamepad.setEnabledInput(false);
         AlertDialog.Builder builder=new AlertDialog.Builder(activity,R.style.PortDialog);
-        final EditText field=new EditText(builder.getContext());field.setTextColor(Color.BLACK);field.setSingleLine(true);
-        field.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE|android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        field.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(128)});
-        field.setText(draft);field.setSelection(field.length());
+        final EditText field=new EditText(builder.getContext());FieldEditor.prepare(field,StoriesInput.nativeTextLimit(),draft);
         final AlertDialog editor=builder.setTitle(text(R.string.edit_text)).setView(field)
             .setPositiveButton(text(R.string.done),null).setNegativeButton(text(R.string.cancel),null).create();
         textEditor=editor;
         editor.setOnShowListener(d->{
             editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
-                String value=field.getText().toString();byte[] bytes=value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                if(bytes.length>512||value.indexOf('\0')>=0){field.setError(text(R.string.invalid_text));return;}
+                byte[] bytes=FieldEditor.bytes(field.getText().toString());
+                if(bytes==null){field.setError(text(R.string.invalid_text));return;}
                 int status=(int)StoriesInput.nativeReplaceText(bytes)&255;
                 if(status==2||status==3){editor.dismiss();return;}
                 field.setError(text(status==4||status==7?R.string.field_changed:status==5?R.string.text_cancelled:status==6?R.string.text_busy:R.string.text_unknown));

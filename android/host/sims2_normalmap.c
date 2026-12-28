@@ -25,6 +25,7 @@
  * back-edge count.
  * Anything it does not recognise returns 0 and the lifted loop runs. */
 #include "host.h"
+#include "edition_va.h"
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif
@@ -278,13 +279,13 @@ static int nm_run(int may_yield, int cs)
 {
     static int checked, usable, logged;
     if (cs) {
-        uint32_t target = MEM32(0x013FEC34u);
-        if (target != 0x00DCCD30u && target != 0x00DCFFC7u) return 0;
-        uint32_t constants = target == 0x00DCCD30u ? 0x01246180u : 0x012461B0u;
+        uint32_t target = MEM32(EDITION_VA(0x013FEC18u) + 0x1Cu);
+        if (target != EDITION_VA(0x00DCCD30u) && target != EDITION_VA(0x00DCFFC7u)) return 0;
+        uint32_t constants = target == EDITION_VA(0x00DCCD30u) ? EDITION_VA(0x01246180u) : EDITION_VA(0x012461B0u);
         if (MEM32(constants) != 0x40400000u || MEM32(constants + 16) != 0x3F000000u ||
-            MEM32(constants + 32) != 0x28800000u || MEM32(0x01199500u) != 0xBF800000u ||
-            MEM32(0x01228A84u) != 0 || MEM32(0x011E2F5Cu) != 0x3E000000u ||
-            MEM32(0x011993CCu) != 0x3F800000u || MEM32(0x011989B8u) != 0x3F000000u) return 0;
+            MEM32(constants + 32) != 0x28800000u || MEM32(EDITION_VA(0x01199500u)) != 0xBF800000u ||
+            MEM32(EDITION_VA(0x01228A84u)) != 0 || MEM32(EDITION_VA(0x011E2F5Cu)) != 0x3E000000u ||
+            MEM32(EDITION_VA(0x011993CCu)) != 0x3F800000u || MEM32(EDITION_VA(0x011989B8u)) != 0x3F000000u) return 0;
     } else if (!checked) {
         checked = 1;
         /* The loop's x87 constants (-1, 0, 1/8, 1, 1/2) and the SSE2 body's
@@ -611,7 +612,7 @@ static int nm_heights(int cs, int may_yield, uint8_t *into)
     double *top = g_stp;
     if (top - g_stbuf < 4 || top >= g_stbuf + X87_WINDOW - 9) return 0;
     float kb, kg, kr;
-    memcpy(&kb, GPTR(cs ? 0x01234C14u : 0xA0E19BB4u), 4); memcpy(&kg, GPTR(cs ? 0x01234C10u : 0xA0E19BB0u), 4); memcpy(&kr, GPTR(cs ? 0x01234C0Cu : 0xA0E19BACu), 4);
+    memcpy(&kb, GPTR(cs ? EDITION_VA(0x01234C14u) : 0xA0E19BB4u), 4); memcpy(&kg, GPTR(cs ? EDITION_VA(0x01234C10u) : 0xA0E19BB0u), 4); memcpy(&kr, GPTR(cs ? EDITION_VA(0x01234C0Cu) : 0xA0E19BACu), 4);
     const float *s = (const float *)GPTR(row);
     float *d = (float *)(into ? into : (uint8_t *)GPTR(dst));
     const double b = kb, g = kg, r = kr;
@@ -704,7 +705,7 @@ void s2_normal_map_heights_check(void)
 int s2_normal_map_row(void) { return normal_map_row(0); }
 int s2_normal_map_heights(void) { return normal_map_heights(0); }
 
-#ifdef VOID_HAS_CASTAWAY
+#if defined(VOID_HAS_CASTAWAY) || defined(STORIES_KERNELS)
 #include "sims2_cs_native_trace.h"
 int s2_cs_normal_map_row(void)
 {

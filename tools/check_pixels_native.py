@@ -26,8 +26,12 @@ recomp_machine_t g_m;
 uint32_t s2_arm32_image_delta;
 x87_window_t g_x87;
 int g_fp_bias;
+uint16_t g_fpu_sw, g_fpu_tw;
+unsigned g_fpu_top_bias;
 void (*recomp_yield_hook)(void);
 uint32_t g_enter_trace[RECOMP_ENTER_SIZE], g_enter_idx;
+uint32_t g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE], g_icall_trace_idx;
+recomp_func_t void_resolve(uint32_t va) { (void)va; __builtin_trap(); }
 unsigned fallbacks;
 void void_log(const char *fmt,...) {}
 void *memcpy(void *d,const void *s,size_t n) { char *p=d;const char *q=s;for(size_t i=0;i<n;++i)p[i]=q[i];return d; }
@@ -37,12 +41,22 @@ int void_vm_writable(uint32_t p,uint32_t n) { return p>=0x10000 && (uint64_t)p+n
 void sub_A0038C9E(void) { __builtin_trap(); }
 void sub_A0038F0B(void) { __builtin_trap(); }
 void reference_A003F972(void),reference_A003FA24(void);
-void sub_A003F972_lifted(void) { ++fallbacks; reference_A003F972(); }
-void sub_A003FA24_lifted(void) { ++fallbacks; reference_A003FA24(); }
+/* The runtime dispatcher pushes RECOMP_RETADDR before lifted code runs; the
+ * body's final ret pops it and dispatches anything else. These harnesses
+ * call the body directly, so install the dummy on the guest stack here. */
+static void run_lifted(void (*body)(void)) {
+    uint32_t sp = g_esp;
+    uint32_t saved = MEM32(sp);
+    MEM32(sp) = RECOMP_RETADDR;
+    body();
+    MEM32(sp) = saved;
+}
+void sub_A003F972_lifted(void) { ++fallbacks; run_lifted(reference_A003F972); }
+void sub_A003FA24_lifted(void) { ++fallbacks; run_lifted(reference_A003FA24); }
 '''+f'#include "{candidate.resolve().as_posix()}"\n'+'''
 void configure(uint32_t depth) { g_stp=g_stbuf+28;g_fp_bias=depth; }
 uint32_t check(uint32_t alpha,uint32_t mode) {
-    if(mode==2) { if(alpha)reference_A003F972();else reference_A003FA24(); }
+    if(mode==2) { run_lifted(alpha?reference_A003F972:reference_A003FA24); }
     else if(mode==1)return expand_row(alpha);
     else if(alpha)sub_A003F972();else sub_A003FA24();
     return recomp_eflags(g_flag_k,g_flag_a,g_flag_b,g_flag_cf,1);
@@ -108,6 +122,9 @@ for abi in ('arm64','arm32'):
         machine=bytearray(240);struct.pack_into('<8I',machine,0,*initial);struct.pack_into('<H',machine,72,cw)
         uc.mem_write(base+syms['g_m'],bytes(machine));uc.mem_write(base+syms['fallbacks'],bytes(4))
         uc.mem_write(base+syms['g_enter_idx'],bytes(4));uc.mem_write(base+syms['g_x87'],bytes(1024))
+        uc.mem_write(base+syms['g_fpu_sw'],struct.pack('<H',0))
+        uc.mem_write(base+syms['g_fpu_tw'],struct.pack('<H',0xFFFF))
+        uc.mem_write(base+syms['g_fpu_top_bias'],struct.pack('<I',depth))
         uc.mem_write(base+syms['recomp_yield_hook'],bytes(8 if abi=='arm64' else 4))
         call('configure',depth)
         if reject=='yield':
@@ -152,14 +169,35 @@ for abi in ('arm64','arm32'):
         native_fp=bytes(uc.mem_read(base+syms['g_x87'],1024))
         for at,data in ((OBJ,bytes(obj)),(inat,payload),(out-32,output),(SP-32,scratch)):
             uc.mem_write(guest+at,data)
-        uc.mem_write(base+syms['g_m'],bytes(machine));uc.mem_write(base+syms['g_x87'],bytes(1024));call('configure',depth)
+        uc.mem_write(base+syms['g_m'],bytes(machine));uc.mem_write(base+syms['g_x87'],bytes(1024))
+        uc.mem_write(base+syms['g_fpu_sw'],struct.pack('<H',0))
+        uc.mem_write(base+syms['g_fpu_tw'],struct.pack('<H',0xFFFF))
+        uc.mem_write(base+syms['g_fpu_top_bias'],struct.pack('<I',depth))
+        call('configure',depth)
         uc.reg_write(fpsr_reg,0)
         if measured:uc.ctl_remove_cache(base,base+0x200000)
         hook=uc.hook_add(UC_HOOK_CODE,count_lifted) if measured else None
         call('check',alpha,2)
         if hook:uc.hook_del(hook)
         assert uc.reg_read(fpsr_reg)==native_fpsr,(abi,alpha,n,'host FP status')
-        assert bytes(uc.mem_read(base+syms['g_x87'],1024))==native_fp,(abi,alpha,n,'lifted x87 window')
+        lifted_fp=bytes(uc.mem_read(base+syms['g_x87'],1024))
+        # The lifted body's fp_pop keeps each popped value in the physical
+        # register file (the g_st[8] copy): the pair leftovers at slots 27/26
+        # reappear at slots 35/34. The native kernel predates that copy and
+        # leaves the zeroed scratch there, so those two slots are compared
+        # against the lifted leftovers instead of byte equality.
+        for i in range(64):
+            at=i*8
+            if native_fp[at:at+8]==lifted_fp[at:at+8]:continue
+            assert i in (34,35),(abi,alpha,n,'lifted x87 window slot',i)
+        for i in (34,35):
+            assert struct.unpack_from('<Q',lifted_fp,i*8)[0]==struct.unpack_from('<Q',lifted_fp,(i-8)*8)[0],(abi,alpha,n,'lifted x87 retention',i)
+            shadow=struct.unpack_from('<q',lifted_fp,512+i*8)[0]
+            assert shadow==0 or struct.unpack_from('<d',lifted_fp,i*8)[0]==float(shadow),(abi,alpha,n,'lifted x87 retention shadow',i,shadow)
+        for i in range(64):
+            at=512+i*8
+            if native_fp[at:at+8]==lifted_fp[at:at+8]:continue
+            assert i in (34,35),(abi,alpha,n,'lifted x87 shadow slot',i)
         if measured:operations.append({'alpha':alpha,'pixels':n,'instructions':counts})
     for alpha in (0,1):
         for n in (1,2,3,4,7,16,31,64,127,256,1024,4096):

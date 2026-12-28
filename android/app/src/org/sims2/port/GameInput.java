@@ -34,6 +34,8 @@ final class GameInput {
         boolean nativeTouchObjectHeightCapable(long token);
         long nativeTouchHeightObject(float x,float y,long tool,int context,long gameSize,long layoutEpoch,int direction);
         int nativeTouchFillKind();
+        int nativeBuildToolMode();
+        boolean nativeTouchTooltip(float x,float y,boolean hold);
         long nativeTouchFillRoom(float x,float y,long tool,int context,long gameSize,long layoutEpoch);
         long nativeTouchFillRoomStatus(int serial);
         int nativeTouchUiScale();
@@ -229,6 +231,17 @@ final class GameInput {
         Backend selectedBackend=backend;
         if(selectedBackend!=null){return selectedBackend.nativeTouchHeightObject(x,y,tool,context,gameSize,layoutEpoch,direction);}
         return GameActivity.nativeTouchHeightObject(x,y,tool,context,gameSize,layoutEpoch,direction);
+    }
+    static int nativeBuildToolMode() {
+        Backend selectedBackend=backend;
+        if(selectedBackend!=null){return selectedBackend.nativeBuildToolMode();}
+        return GameActivity.nativeBuildToolMode();
+    }
+    /** The game's own tooltip of the button at this point, if it has one: ui_tips.c. */
+    static boolean nativeTouchTooltip(float x,float y,boolean hold) {
+        Backend selectedBackend=backend;
+        if(selectedBackend!=null){return selectedBackend.nativeTouchTooltip(x,y,hold);}
+        return GameActivity.nativeTouchTooltip(x,y,hold);
     }
     static int nativeTouchFillKind() {
         Backend selectedBackend=backend;

@@ -7,7 +7,6 @@
   <string name="scale_busy">O jogo está ocupado. A escala não foi alterada; selecione-a novamente.</string>
   <string name="interface_settings">Configurações da versão Android</string>
   <string name="close">Fechar</string>
-  <string name="field_too_long">Este campo tem mais de 128 caracteres. Edite-o com os controles originais do jogo.</string>
   <string name="edit_text">Texto do jogo</string>
   <string name="done">Concluído</string>
   <string name="invalid_text">Texto longo demais ou caractere inválido</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Roupas</string>
   <string name="swipe_hair">Cabelo</string>
   <string name="swipe_cosmetics">Cosméticos</string>
-  <string name="swipe_face_preset">Rostos predefinidos</string>
   <string name="swipe_brows">Sobrancelhas</string>
   <string name="swipe_eyes">Olhos</string>
   <string name="swipe_nose">Nariz</string>
   <string name="swipe_mouth">Boca</string>
   <string name="swipe_chin">Queixo e maxilar</string>
-  <string name="swipe_face_shape">Formato do rosto</string>
+  <string name="swipe_full_face">Rosto completo</string>
   <string name="swipe_glasses">Óculos</string>
   <string name="swipe_makeup">Maquiagem</string>
   <string name="swipe_costume">Maquiagem de fantasia</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Sensibilidade da câmera de toque: %1$d%%</string>
     <string name="camera_inertia">Inércia da câmera de toque: %1$d%%</string>
     <string name="camera_inertia_summary">A câmera continua brevemente o movimento ao levantar os dedos. Com 0%%, para imediatamente.</string>
+    <string name="build_remove">Excluir</string>
+    <string name="build_whole_room">Cômodo inteiro</string>
+    <string name="build_rectangle">Retângulo</string>
+    <string name="build_upper_level">Andar superior</string>
+    <string name="build_opposite">Inverter</string>
+    <string name="settings_edition_limits">As configurações são comuns a todas as edições. Ainda não disponíveis nesta edição: layouts padrão para mods de interface, FSR 1 para texturas de interface, interpolação cúbica de áudio.</string>
 </resources>

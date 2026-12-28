@@ -7,7 +7,6 @@
   <string name="scale_busy">Spillet er optaget. Skaleringen blev ikke ændret; vælg den igen.</string>
   <string name="interface_settings">Indstillinger for Android-versionen</string>
   <string name="close">Luk</string>
-  <string name="field_too_long">Feltet indeholder mere end 128 tegn. Rediger det med spillets oprindelige kontroller.</string>
   <string name="edit_text">Spiltekst</string>
   <string name="done">Færdig</string>
   <string name="invalid_text">Teksten er for lang eller indeholder et ugyldigt tegn</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Tøj</string>
   <string name="swipe_hair">Hår</string>
   <string name="swipe_cosmetics">Kosmetik</string>
-  <string name="swipe_face_preset">Forudindstillede ansigter</string>
   <string name="swipe_brows">Øjenbryn</string>
   <string name="swipe_eyes">Øjne</string>
   <string name="swipe_nose">Næse</string>
   <string name="swipe_mouth">Mund</string>
   <string name="swipe_chin">Hage og kæbe</string>
-  <string name="swipe_face_shape">Ansigtsform</string>
+  <string name="swipe_full_face">Fuldt ansigt</string>
   <string name="swipe_glasses">Briller</string>
   <string name="swipe_makeup">Makeup</string>
   <string name="swipe_costume">Udklædningsmakeup</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Berøringskameraets følsomhed: %1$d%%</string>
     <string name="camera_inertia">Berøringskameraets inerti: %1$d%%</string>
     <string name="camera_inertia_summary">Kameraet fortsætter kort bevægelsen, når fingrene løftes. Ved 0%% stopper det straks.</string>
+    <string name="build_remove">Slet</string>
+    <string name="build_whole_room">Hele rummet</string>
+    <string name="build_rectangle">Rektangel</string>
+    <string name="build_upper_level">Etagen ovenover</string>
+    <string name="build_opposite">Omvendt</string>
+    <string name="settings_edition_limits">Indstillingerne er fælles for alle udgaver. Endnu ikke tilgængeligt i denne udgave: standardlayout til brugerflademods, FSR 1 til brugerfladens teksturer, kubisk lydinterpolation.</string>
 </resources>

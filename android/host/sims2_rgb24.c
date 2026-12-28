@@ -4,6 +4,7 @@
  * and the bytes the frame, the control word and the x87 window still hold
  * when the original returns. */
 #include "host.h"
+#include "edition_va.h"
 
 void sub_A00390A6_lifted(void);
 
@@ -33,8 +34,8 @@ static uint32_t rgb24_clamp(int32_t v)
  * FP flags as they were, so the caller runs the lifted body. */
 static int rgb24_row(int cs)
 {
-    const uint32_t scale = cs ? 0x011AB654u : 0xA0D9C79Cu;
-    const uint32_t first_table = cs ? 0x01405D98u : 0xA10518B0u;
+    const uint32_t scale = cs ? EDITION_VA(0x011AB654u) : 0xA0D9C79Cu;
+    const uint32_t first_table = cs ? EDITION_VA(0x01405D98u) : 0xA10518B0u;
     uint32_t self = g_ecx, sp = g_esp, in = MEM32(sp + 12);
     uint32_t n = MEM32(self + 0x68), x = MEM32(sp + 4), y = MEM32(sp + 8);
     const uint32_t frame = 0x60u;
@@ -112,7 +113,7 @@ static int rgb24_row(int cs)
     }
 
     uint32_t _flag_k, _flag_a, _flag_b, _cf;
-    RECOMP_ENTER(cs ? 0x00D89535u : 0xA00390A6u);
+    RECOMP_ENTER(cs ? EDITION_VA(0x00D89535u) : 0xA00390A6u);
     (void)_flag_k; (void)_flag_a; (void)_flag_b; (void)_cf;
     for (uint32_t i = 0; i < n * 3u; ++i) MEM8(out + i) = packed[i];
 
@@ -164,7 +165,7 @@ static void __attribute__((no_profile_instrument_function)) sims2_rgb24_row(void
 }
 void sub_A00390A6(void) __attribute__((alias("sims2_rgb24_row")));
 
-#ifdef VOID_HAS_CASTAWAY
+#if defined(VOID_HAS_CASTAWAY) || defined(STORIES_KERNELS)
 #include "sims2_cs_native_trace.h"
 
 void sub_00D89535_lifted(void);

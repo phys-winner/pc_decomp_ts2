@@ -7,7 +7,6 @@
   <string name="scale_busy">Spillet er opptatt. Skaleringen ble ikke endret; velg den på nytt.</string>
   <string name="interface_settings">Innstillinger for Android-versjonen</string>
   <string name="close">Lukk</string>
-  <string name="field_too_long">Feltet har mer enn 128 tegn. Rediger det med spillets opprinnelige kontroller.</string>
   <string name="edit_text">Spilltekst</string>
   <string name="done">Ferdig</string>
   <string name="invalid_text">Teksten er for lang eller inneholder et ugyldig tegn</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Klær</string>
   <string name="swipe_hair">Hår</string>
   <string name="swipe_cosmetics">Kosmetikk</string>
-  <string name="swipe_face_preset">Forhåndsinnstilte ansikter</string>
   <string name="swipe_brows">Øyenbryn</string>
   <string name="swipe_eyes">Øyne</string>
   <string name="swipe_nose">Nese</string>
   <string name="swipe_mouth">Munn</string>
   <string name="swipe_chin">Hake og kjeve</string>
-  <string name="swipe_face_shape">Ansiktsform</string>
+  <string name="swipe_full_face">Helt ansikt</string>
   <string name="swipe_glasses">Briller</string>
   <string name="swipe_makeup">Sminke</string>
   <string name="swipe_costume">Kostymesminke</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Berøringskameraets følsomhet: %1$d%%</string>
     <string name="camera_inertia">Berøringskameraets treghet: %1$d%%</string>
     <string name="camera_inertia_summary">Kameraet fortsetter bevegelsen kort når fingrene løftes. Ved 0%% stopper det straks.</string>
+    <string name="build_remove">Fjern</string>
+    <string name="build_whole_room">Hele rommet</string>
+    <string name="build_rectangle">Rektangel</string>
+    <string name="build_upper_level">Øvre etasje</string>
+    <string name="build_opposite">Omvendt</string>
+    <string name="settings_edition_limits">Innstillingene er felles for alle utgaver. Ikke tilgjengelig i denne utgaven ennå: standardoppsett for grensesnittmodifikasjoner, FSR 1 for grensesnitteksturer, kubisk lydinterpolasjon.</string>
 </resources>

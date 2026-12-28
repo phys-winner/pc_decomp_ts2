@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -20,6 +21,29 @@ import native_graph
 
 
 CS_MARKER = 'TSData/Res/Sound/Island.package'
+
+
+def forbidden_build_paths():
+    """Byte strings no packed library may contain: the build machine's user name and the
+    absolute NDK/SDK/home/project-root paths (both slash spellings), as -ffile-prefix-map
+    must have removed them (hooks and glslang asserts used to record the NDK path)."""
+    import build_game_apk as build
+    tokens = {os.environ.get('USERNAME') or Path.home().name or '',
+              str(Path.home())}
+    try:
+        tokens.update((str(build.NDK), str(build.SDK), str(build.ROOT)))
+    except AttributeError:
+        pass
+    result = set()
+    for token in tokens:
+        if len(token) >= 6:
+            result.update((token.encode('utf-8'), Path(token).as_posix().encode('utf-8')))
+    return sorted(result)
+
+
+def scan_library_bytes(name, data, forbidden):
+    for token in forbidden:
+        assert token not in data, f'{name}: build-machine path leak ({token[:24].decode("utf-8", "replace")}...)'
 
 
 def run(*args, binary=False):
@@ -96,6 +120,12 @@ def check(apk, legacy_only=False, min_version_code=None, version_name=None):
     with zipfile.ZipFile(apk) as archive:
         assert archive.testzip() is None, 'APK ZIP CRC'
         names = set(archive.namelist())
+        forbidden = forbidden_build_paths()
+        for name in sorted(n for n in names if n.startswith('lib/') and n.endswith('.so')):
+            with archive.open(name) as entry:
+                data = entry.read()
+            scan_library_bytes(name, data, forbidden)
+        print(f'PASS {sum(n.startswith("lib/") and n.endswith(".so") for n in names)} packed libraries carry no build-machine paths')
         spec = json.loads(archive.read('assets/launcher/port.json'))
         games = {d['id']: d for d in spec['distributions']}
         stories = set(games) - {'legacy', 'castaway'}
@@ -168,6 +198,17 @@ def check(apk, legacy_only=False, min_version_code=None, version_name=None):
                 assert first[:6] == (b'\x7fELF\x01\x01' if abi == 'armeabi-v7a' else b'\x7fELF\x02\x01'), (abi, first)
                 assert int.from_bytes(first[18:20], 'little') == (40 if abi == 'armeabi-v7a' else 183), (abi, first)
             assert size == int(row[1]) and digest.hexdigest() == row[2], (abi, size, digest.hexdigest(), row)
+            support = prefix + 'libsimssupport.so.xz'
+            if support in names:
+                with tempfile.TemporaryDirectory(prefix='sims2-release-support-') as support_tmp:
+                    support_packed = Path(support_tmp) / 'support.so.xz'
+                    with archive.open(support) as source, support_packed.open('wb') as out:
+                        while chunk := source.read(1 << 20):
+                            out.write(chunk)
+                    with subprocess.Popen([build.xz_tool(), '-dc', str(support_packed)], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as decoder:
+                        support_data, _ = decoder.communicate()
+                        assert decoder.wait() == 0, _
+                scan_library_bytes(support, support_data, forbidden_build_paths())
             print(f'PASS {abi} decoded engine {size} bytes sha256 {digest.hexdigest()}')
 
     if stories:

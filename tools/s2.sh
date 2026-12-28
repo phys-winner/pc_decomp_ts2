@@ -1,5 +1,5 @@
 #!/bin/bash
-# Drive the ARM64 build on the target device (realme RMX3851, 192.168.1.103:5555).
+# Drive the ARM64 build on the device named by S2_SERIAL.
 #   tools/s2.sh push                 stop the game, install build/arm64/sims2-arm64 (hash-checked)
 #   tools/s2.sh binaries             copy the original EP9/TSBin files from the installed distribution
 #   tools/s2.sh overlay              stage resources for the command-line host (APK resources are bundled)
@@ -19,8 +19,8 @@
 # Only /data/local/tmp/sims2 and /sdcard/Sims2 are ours on this shared device.
 set -e
 export MSYS_NO_PATHCONV=1
-ADB="${ADB:-C:/Users/Xilonen/AppData/Local/Android/Sdk/platform-tools/adb.exe}"
-SERIAL="${S2_SERIAL:-192.168.1.103:5555}"
+ADB="${ADB:-$HOME/AppData/Local/Android/Sdk/platform-tools/adb.exe}"
+SERIAL="${S2_SERIAL:?set S2_SERIAL to the serial of the test device}"
 DIR=/data/local/tmp/sims2
 LIVE=$DIR/live.txt
 DATA=/sdcard/Sims2/userdata

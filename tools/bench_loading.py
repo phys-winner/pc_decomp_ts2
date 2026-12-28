@@ -1,8 +1,8 @@
 """Capture loading observations and app-scoped CPU profiles, without changing settings.
 
-    python tools/bench_loading.py startup --serial abb24fae --outprefix build/perf/startup-b --startup-input late
-    python tools/bench_loading.py town --serial abb24fae --outprefix build/perf/town-b --click 625 534
-    python tools/bench_loading.py lot --serial abb24fae --outprefix build/perf/lot-b --click X Y --paused-save
+    python tools/bench_loading.py startup --serial SERIAL --outprefix build/perf/startup-b --startup-input late
+    python tools/bench_loading.py town --serial SERIAL --outprefix build/perf/town-b --click 625 534
+    python tools/bench_loading.py lot --serial SERIAL --outprefix build/perf/lot-b --click X Y --paused-save
     python tools/bench_loading.py --self-test
 
 Startup requires the app to be absent; town/lot require its selected Play panel.
@@ -29,9 +29,10 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = 'org.sims2.port'
 LIVE = '/sdcard/Sims2/userdata/live.txt'
 NATIVE_LOG = '/sdcard/Sims2/userdata/sims2.log'
+# Screenshots of the measured phone (local, not in Git): build/live/reference-*.png, build/perf/reference-*.png.
 REFERENCES = {
-    'startup': (ROOT/'build/live/abb24fae-final-load-state.png', (790,345,1690,400)),
-    'town': (ROOT/'build/live/abb24fae-final-town-ready.png', (1000,20,1230,90)),
+    'startup': (ROOT/'build/live/reference-final-load-state.png', (790,345,1690,400)),
+    'town': (ROOT/'build/live/reference-final-town-ready.png', (1000,20,1230,90)),
 }
 PAUSE_PIXELS = ((300,5),(5,300),(1000,5))
 # Exclude the pause border, action queue, portraits and bottom HUD. A pointer
@@ -124,11 +125,11 @@ def profiler_signal(pid,remote,signal):
 
 def self_test():
     fixtures = {
-        'startup': (('abb24fae-startup-baseline-ready.png',True),('abb24fae-final-town-load.png',False)),
-        'town': (('abb24fae-b-final-town-start.png',True),('abb24fae-b-final-town-end.png',True),
-                 ('abb24fae-final-town-load.png',False),('abb24fae-startup-baseline-ready.png',False)),
-        'lot': (('abb24fae-lot-baseline-now.png',True),('abb24fae-save-reload.png',True),
-                ('abb24fae-lot-baseline-loading.png',False),('abb24fae-b-final-town-end.png',False)),
+        'startup': (('reference-startup-baseline-ready.png',True),('reference-final-town-load.png',False)),
+        'town': (('reference-b-final-town-start.png',True),('reference-b-final-town-end.png',True),
+                 ('reference-final-town-load.png',False),('reference-startup-baseline-ready.png',False)),
+        'lot': (('reference-lot-baseline-now.png',True),('reference-save-reload.png',True),
+                ('reference-lot-baseline-loading.png',False),('reference-b-final-town-end.png',False)),
     }
     for phase, cases in fixtures.items():
         for filename, expected in cases:
@@ -138,10 +139,10 @@ def self_test():
     # These historical "ready" captures expose why a paused HUD alone is not
     # scene readiness. Preserve the original artifacts and timing records.
     for filename,expected in (
-        ('build/perf/abb24fae-load-b2-lot.ready.png',False),
-        ('build/perf/abb24fae-load-final-lot.ready.png',True),
-        ('build/perf/abb24fae-accept-lot.ready.png',False),
-        ('build/live/abb24fae-accept-family-wide-settled.png',True),
+        ('build/perf/reference-load-b2-lot.ready.png',False),
+        ('build/perf/reference-load-final-lot.ready.png',True),
+        ('build/perf/reference-accept-lot.ready.png',False),
+        ('build/live/reference-accept-family-wide-settled.png',True),
     ):
         with Image.open(ROOT/filename) as image:result=classify(image,'lot')
         assert result['ready']==expected,(filename,result)
@@ -179,7 +180,7 @@ def self_test():
 
 class Device:
     def __init__(self,serial):
-        adb=os.environ.get('ADB',str(Path(os.environ.get('LOCALAPPDATA',r'C:\Users\Xilonen\AppData\Local'))/'Android/Sdk/platform-tools/adb.exe'))
+        adb=os.environ.get('ADB',str(Path(os.environ.get('LOCALAPPDATA',str(Path.home()/'AppData/Local')))/'Android/Sdk/platform-tools/adb.exe'))
         self.command=[adb,'-s',serial]
     def shell(self,command,*,check=True,timeout=15,input=None):
         result=subprocess.run(self.command+['shell',command],input=input,capture_output=True,timeout=timeout)

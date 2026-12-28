@@ -26,7 +26,11 @@ def main():
             command = called.call_args.args[0]
             assert command[-1] == expected, command
             assert all(flag in command for flag in flags), command
+            assert command[:3] == ["zig", "cc", "-UNDEBUG"], command
             assert called.call_args.kwargs == {"check": True}
+        for named in ("-DNDEBUG", "-DNDEBUG=1", "-UNDEBUG"):
+            zig_build.run(["zig", "cc", "-O2", named], check=True)
+            assert called.call_args.args[0] == ["zig", "cc", "-O2", named, "-g0"]
         zig_build.run(["clang", "-O2"], check=True)
         assert called.call_args.args[0] == ["clang", "-O2"]
 
@@ -63,7 +67,7 @@ def main():
                 if process is not None and process.poll() is None:
                     process.terminate()
                     process.wait(timeout=5)
-    print("PASS: debug policy, unchanged compiler flags, process exclusion, crash release, two slots")
+    print("PASS: debug policy, live C asserts, unchanged compiler flags, process exclusion, crash release, two slots")
 
 
 if __name__ == "__main__":

@@ -40,7 +40,11 @@ def main():
     condition = re.search(r"boolean touchesGame\s*=([^;]+);", run_job)
     assert condition and re.search(r"job\s+instanceof\s+MountJob\b", condition[1]), "MountJob missing in touchesGame"
     print("PASS runJob touchesGame includes MountJob")
-    assert '"lastErrorTime"' in activity and '"Historical error ["' in activity, "historical error timestamp missing"
+    diagnostics = (source / "Diagnostics.java").read_text(encoding="utf-8")
+    assert '"lastErrorTime"' in activity and "Diagnostics.earlierError(lastError, lastErrorTime, failed)" in activity, \
+        "historical error timestamp missing"
+    assert '"Last error' not in diagnostics + activity and "at < failureStarted" in diagnostics, \
+        "an old launcher error must not stand next to a newer failure"
     print("PASS historical error timestamp is persisted and included in diagnostics")
     output = ROOT / "build/relay-gen16/A-mount"
     output.mkdir(parents=True, exist_ok=True)

@@ -7,7 +7,6 @@
   <string name="scale_busy">A játék foglalt. A méret nem változott; válaszd ki újra.</string>
   <string name="interface_settings">Az Android-verzió beállításai</string>
   <string name="close">Bezárás</string>
-  <string name="field_too_long">Ez a mező több mint 128 karaktert tartalmaz. A játék eredeti vezérlőivel szerkeszd.</string>
   <string name="edit_text">Játékszöveg</string>
   <string name="done">Kész</string>
   <string name="invalid_text">Túl hosszú szöveg vagy érvénytelen karakter</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Ruházat</string>
   <string name="swipe_hair">Haj</string>
   <string name="swipe_cosmetics">Kozmetikumok</string>
-  <string name="swipe_face_preset">Előre beállított arcok</string>
   <string name="swipe_brows">Szemöldök</string>
   <string name="swipe_eyes">Szem</string>
   <string name="swipe_nose">Orr</string>
   <string name="swipe_mouth">Száj</string>
   <string name="swipe_chin">Áll és állkapocs</string>
-  <string name="swipe_face_shape">Arcforma</string>
+  <string name="swipe_full_face">Teljes arc</string>
   <string name="swipe_glasses">Szemüveg</string>
   <string name="swipe_makeup">Smink</string>
   <string name="swipe_costume">Jelmezsmink</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Érintéses kamera érzékenysége: %1$d%%</string>
     <string name="camera_inertia">Érintéses kamera tehetetlensége: %1$d%%</string>
     <string name="camera_inertia_summary">A kamera az ujjak felemelése után röviden tovább mozog. 0%% esetén azonnal megáll.</string>
+    <string name="build_remove">Törlés</string>
+    <string name="build_whole_room">Teljes szoba</string>
+    <string name="build_rectangle">Téglalap</string>
+    <string name="build_upper_level">Felső szint</string>
+    <string name="build_opposite">Fordítva</string>
+    <string name="settings_edition_limits">A beállítások minden kiadásban közösek. Ebben a kiadásban még nem érhető el: normál kezelőfelület-elrendezések modokhoz, FSR 1 a felület textúráihoz, köbös hanginterpoláció.</string>
 </resources>

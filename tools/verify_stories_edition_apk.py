@@ -191,7 +191,7 @@ def check(path, output):
             assert set(games[edition]["gameFilesHint"]) == set(spec["app"]["languages"])
             assert all("TSData" in hint for hint in games[edition]["gameFilesHint"].values())
             shared_host = {"adaptive_ui", "screen_resolution", "frame_rate_limit", "render_aa", "render_msaa", "render_upscaler",
-                           "ui_fsr", "fps_counter", "adpf", "mali_g51_workaround", "adreno6_sysmem", "mesa_gralloc_linear"}
+                           "ui_fsr", "fps_counter", "adpf", "adreno6_sysmem", "mesa_gralloc_linear"}
             for option in spec["options"]:
                 if option["key"] in shared_host:
                     assert edition in option.get("only", []), option

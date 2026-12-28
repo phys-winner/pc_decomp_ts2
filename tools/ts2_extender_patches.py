@@ -22,6 +22,15 @@ def force_argument(line, option, value):
     return prefix + enabled(option) + b" ? " + value + b" : " + line[len(prefix):]
 
 
+def keep_count(line):
+    """With the raised limit the node counter must not be set back, or the limit is never reached. No branch: a new
+    one changes the control flow of the node interpreter, and Clang then drops its whole profile without a message."""
+    if line != b"MEM32(ebx + 0xC) = eax;":
+        raise ValueError(f"expected the restore of the node counter, got {line!r}")
+    mask = b"(0u - " + enabled("SIMANTICS") + b" / S2_EXTENDER_SIMANTICS)"
+    return b"MEM32(ebx + 0xC) = eax ^ ((eax ^ MEM32(ebx + 0xC)) & " + mask + b");"
+
+
 # Addresses match the original Sims2EP9.exe, including immediate operands
 # whose enclosing lifted instructions start one byte earlier.
 PATCHES = {
@@ -31,6 +40,7 @@ PATCHES = {
     "A030CB82": ("A0308000", lambda line: change_branch(line, "POOL", b"&&")),
     "A0576507": ("A0570000", lambda line: b"if (!" + enabled("SIMANTICS") + b") " + line),
     "A0576525": ("A0570000", lambda line: b"if (!" + enabled("SIMANTICS") + b") " + line),
+    "A0576532": ("A0570000", lambda line: keep_count(line)),
     "A05EEA4E": ("A05E8000", lambda line: change_branch(line, "ZODIAC", b"||")),
     "A06CF20A": ("A06C8000", lambda line: b"if (!" + enabled("OFB") + b") " + line),
     "A06D292C": ("A06D0000", lambda line: force_argument(line, "SEPARATES", b"1")),

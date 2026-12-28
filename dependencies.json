@@ -75,13 +75,13 @@
     "revision": "8fae8ce254dfc1344527e05301e43f37dea2df80",
     "linkernsbypass_revision": "aa3975893d83ef1bc84c321ec60c65fbf1287887",
     "license": "BSD-2-Clause",
-    "note": "Helper and hooks built from source by the ut3 port's tools/build_turnip.py (NDK 27.2, android-30, c++_shared, 16 KiB pages) and reused unchanged. The native Vulkan renderer (android/render/s2r_vkdriver.c) loads Turnip, PanVK or the player's own driver through them in a linker namespace of their own; the system Vulkan driver is not replaced. Staged in build/vulkan-runtime (or S2_VULKAN_RUNTIME) and checked by tools/build_game_apk.py.",
+    "note": "Helper and hooks built from source by the ut3 port's tools/build_turnip.py (NDK 27.2, android-30, c++_shared, 16 KiB pages) and reused unchanged. The native Vulkan renderer (android/render/s2r_vkdriver.c) loads Turnip, PanVK or the player's own driver through them in a linker namespace of their own; the system Vulkan driver is not replaced. Staged in build/vulkan-runtime (or S2_VULKAN_RUNTIME) and checked by tools/build_game_apk.py. Built with -ffile-prefix-map: the libraries carry no build-machine paths.",
     "runtime": {
       "libadrenotools.so": "48b5306c651eb9be7c2ff264fc0b5abd8fda5c10dbe415946f2a1d11230e8181",
-      "libhook_impl.so": "68d1ba47a9ee1477a916d7856b95116b3c55645afe590f33c61b7dfe608c8b46",
-      "libmain_hook.so": "c30c77db8bbe74ee110bb4b83ed2aba676ac11247e36d8e16a58d84f2d9dd97b",
-      "libfile_redirect_hook.so": "bf2f3ae26e991bb22f75956b53e96a603d6e1bfbdafe4868c9e16526ceccadbf",
-      "libgsl_alloc_hook.so": "451a5ffbb90b21738deb7216d677639f5e6c53e481c94aaa076ac8e5064f0d3d"
+      "libhook_impl.so": "7d2a073e77362a837dd77e107c124947747ddae8d1056c937c6fa9fa852b54a1",
+      "libmain_hook.so": "cda0a61813620c604249cbcbb2f2759191b733f4aa57628964bb6dc57b9ea10f",
+      "libfile_redirect_hook.so": "b85eb679579ec42325e5b9c628a715d9e38b56ce078654507213923de3c4e9b8",
+      "libgsl_alloc_hook.so": "e1efe14fa849ef9ef2b9238532fe573a59ef0b687046e45fa10f36e55eefb7d8"
     },
     "licenses": {
       "adrenotools.BSD-2-Clause.txt": "25adc710d81a37eb90a453aec3217eda016407ff4cf9616356ec1d9a10b36098",

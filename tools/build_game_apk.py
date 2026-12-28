@@ -34,7 +34,9 @@ import zipfile
 import stories_editions
 import native_graph
 import castaway_split
+import register_sync
 import shader_support
+from xz_tool import find as xz_tool
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,16 +70,12 @@ CHUNK = 128 << 20   # NativeLibrary.java / android/unpack/unpack.c take it from 
 NDK = Path(os.environ.get("ANDROID_NDK", str(SDK / "ndk/27.2.12479018")))
 
 
-def xz_tool():
-    """XZ Utils 5.4+ (the ARM64 branch filter; Python's lzma module lacks it):
-    $XZ, the PATH, else Git for Windows' copy."""
-    for candidate in (os.environ.get("XZ"), shutil.which("xz"), r"C:\Program Files\Git\mingw64\bin\xz.exe"):
-        if candidate and Path(candidate).is_file():
-            version = run(candidate, "--robot", "--version").stdout
-            number = int(next(line for line in version.splitlines() if line.startswith("XZ_VERSION=")).split("=")[1])
-            if number >= 50040002:
-                return candidate
-    raise SystemExit("xz 5.4 or newer is needed (XZ Utils; Git for Windows has one in mingw64/bin)")
+def refuse_diagnostic_engine(parser, paths):
+    """A register-sync check or poison engine is a test instrument (slow, or wrong on purpose): never in an APK."""
+    for path in sorted({Path(path) for path in paths}):
+        reason = register_sync.diagnostic_engine(path)
+        if reason:
+            parser.error(f"{path}: this is a diagnostic engine ({reason}); rebuild it without RECOMP_REG_SYNC=check/poison")
 
 
 def strip_library(library, output):
@@ -164,7 +162,7 @@ def compress_library(library, bcj="arm64", low_memory=False):
                                        "--check=crc32", "--threads=1"],
                                       input=data[at:at + CHUNK], capture_output=True, check=True).stdout
 
-            with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 4) - 2)) as pool:
+            with ThreadPoolExecutor(max_workers=max(1, int(os.environ.get("FULL_JOBS", str((os.cpu_count() or 4) - 2))))) as pool:
                 streams = list(pool.map(pack, range(0, len(data), CHUNK)))
             part.write_bytes(b"".join(streams))
             sizes = [len(stream) for stream in streams]
@@ -425,6 +423,7 @@ def main():
                     if any(data.find(marker) >= 0 for marker in (b"castaway_", b"Castaway resolver ")):
                         parser.error(f"{library}: Castaway module present; rebuild with --no-castaway")
     if args.java_only and args.push_lib:
+        refuse_diagnostic_engine(parser, libraries.values())
         for target, library in libraries.items():
             dependencies = set(native_graph.elf_info(library, target)["needed"]) - native_graph.SYSTEM
             if dependencies:
@@ -460,6 +459,7 @@ def main():
                         parser.error("N3a and --split-castaway select different Castaway roots")
                     roots["castaway"] = shared_cs
             graph = native_graph.discover(roots, target, extra, args.shared_support or args.split_castaway or sharing_enabled)
+            refuse_diagnostic_engine(parser, [*roots.values(), *([module["path"] for module in graph["modules"].values()] if graph else [])])
             from build_shadow_fix import native_overlay_ready
             guarded = {edition for edition, selected in stories.items() if target in selected['engines']}
             if not args.no_castaway and (ROOT / 'generated/castaway-x86/report.json').is_file():

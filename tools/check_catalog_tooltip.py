@@ -16,6 +16,16 @@ from build_android import CLANG, ROOT
 
 OUT = ROOT / 'build/20261028-touch'
 
+def rewards_stand_in():
+    """Structure of stories_rewards.h; its Castaway-only functions must never run in this Legacy fixture."""
+    header = (ROOT / 'android/host/stories_rewards.h').read_text(encoding='utf-8')
+    return ('typedef int (*s2_catalog_guard)(void *);\n' +
+            re.search(r'typedef struct \{[^}]*\} s2_reward_scope;', header)[0] + r'''
+static int s2_rewards_target(uint32_t w,uint32_t m,uint32_t r,s2_reward_scope *s){(void)w;(void)m;(void)r;(void)s;__builtin_trap();}
+static int s2_rewards_info(const s2_reward_scope *s,s2_catalog_guard g,void *c){(void)s;(void)g;(void)c;__builtin_trap();}
+''')
+
+
 
 def check_c():
     source = (ROOT / 'android/host/sims2_tooltip.c').read_text()
@@ -189,7 +199,7 @@ __declspec(dllexport) uint32_t check_all(void){
     with tempfile.TemporaryDirectory(prefix='sims2-catalog-tooltip-') as folder:
         path = Path(folder)
         c, obj, dll = path/'check.c', path/'check.obj', path/'check.dll'
-        c.write_text(prelude + source + check)
+        c.write_text(prelude + rewards_stand_in() + source + check)
         subprocess.run([str(CLANG), '--target=x86_64-pc-windows-msvc', '-O2', '-fno-builtin',
                         '-fno-stack-protector', '-c', str(c), '-o', str(obj)], check=True)
         subprocess.run([str(CLANG.with_name('ld.lld.exe')), '-flavor', 'link', '/dll', '/noentry',

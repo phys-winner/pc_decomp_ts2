@@ -35,6 +35,9 @@ final class StoriesInput {
     static boolean nativeTouchObjectHeightCapable(long token){return call(27,new long[]{token},null)!=0;}
     static long nativeTouchHeightObject(float x,float y,long tool,int context,long gameSize,long layoutEpoch,int direction){return (long)call(28,new long[]{Float.floatToRawIntBits(x),Float.floatToRawIntBits(y),tool,context,gameSize,layoutEpoch,direction},null);}
     static int nativeTouchFillKind(){return (int)call(29,new long[]{},null);}
+    static int nativeBuildToolMode(){return (int)call(68,new long[]{},null);}
+    static int nativeTextLimit(){return (int)call(69,new long[]{},null);}
+    static boolean nativeTouchTooltip(float x,float y,boolean hold){return call(70,new long[]{Float.floatToRawIntBits(x),Float.floatToRawIntBits(y),hold?1:0},null)!=0;}
     static long nativeTouchFillRoom(float x,float y,long tool,int context,long gameSize,long layoutEpoch){return (long)call(30,new long[]{Float.floatToRawIntBits(x),Float.floatToRawIntBits(y),tool,context,gameSize,layoutEpoch},null);}
     static long nativeTouchFillRoomStatus(int serial){return (long)call(31,new long[]{serial},null);}
     static int nativeTouchUiScale(){return (int)call(32,new long[]{},null);}

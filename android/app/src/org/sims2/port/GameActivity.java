@@ -88,6 +88,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     static native boolean nativeTouchObjectHeightCapable(long token);
     static native long nativeTouchHeightObject(float x,float y,long tool,int context,long gameSize,long layoutEpoch,int direction);
     static native int nativeTouchFillKind();
+    static native int nativeBuildToolMode();
+    static native boolean nativeTouchTooltip(float x,float y,boolean hold);
     static native long nativeTouchFillRoom(float x,float y,long tool,int context,long gameSize,long layoutEpoch);
     static native long nativeTouchFillRoomStatus(int serial);
     static native int nativeTouchUiScale();
@@ -104,6 +106,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     static native boolean nativeTouchClearCatalog();
     static native boolean nativeTouchToolMenu(int action,int context,long gameSize,long layoutEpoch);
     static native byte[] nativeTouchReadText(float x,float y);
+    static native int nativeTextLimit();
     static native long nativeTouchReplaceText(byte[] utf8);
     static native long nativeTouchReplaceTextStatus(int serial);
     static native void nativeTouchCancelText();
@@ -153,8 +156,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private Button raiseButton,lowerButton;
     private Runnable heightRepeat;
     private LinearLayout photoControls;
-    private Button rotateButton,placeButton,cancelButton,helpButton,toolsButton,ctrlButton;
-    private boolean ctrlLatched;
+    private Button rotateButton,placeButton,cancelButton,helpButton,toolsButton;
+    private BuildButtons buildButtons;
     private CheckBox testingCheats;
     private FpsOverlay fpsOverlay;
     private String fpsMode;
@@ -271,7 +274,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             if(gamepad!=null)gamepad.setEnabledInput(enabled);
         }
     }
-    private boolean inputOverlayOpen(){return settingsDialog!=null||textDialog!=null||cheatUi()||targetMenu!=null;}
+    private boolean inputOverlayOpen(){return settingsDialog!=null||textDialog!=null||cheatUi()||targetMenu!=null||toolMenu!=null;}
     boolean touchBlockJustified(){return !hasWindowFocus()||inputOverlayOpen()||cheatSerial!=0||toolMenu!=null
             ||targetMenu!=null||active!=this||!started;}
     static void logTouchDrop(String message){
@@ -501,11 +504,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         toolsLayout.rightMargin=toolsLayout.bottomMargin=Math.round(8*density);root.addView(toolsButton,toolsLayout);
         toolsButton.setOnClickListener(v->showToolMenu());
         toolsButton.setOnLongClickListener(v->{showToolMenu();return true;});
-        ctrlButton=objectButton("Ctrl","Ctrl");
-        ctrlButton.setTextSize(16);ctrlButton.setVisibility(View.GONE);
-        FrameLayout.LayoutParams ctrlLayout=new FrameLayout.LayoutParams(-2,Math.round(48*density),android.view.Gravity.TOP);
-        ctrlLayout.leftMargin=ctrlLayout.topMargin=Math.round(8*density);root.addView(ctrlButton,ctrlLayout);
-        ctrlButton.setOnClickListener(v->{if(active==this&&started)setCtrlLatched(!ctrlLatched);});
+        buildButtons=new BuildButtons(this,()->active==this&&started);
+        FrameLayout.LayoutParams buildLayout=new FrameLayout.LayoutParams(-2,-2,android.view.Gravity.TOP|android.view.Gravity.LEFT);
+        buildLayout.leftMargin=buildLayout.topMargin=Math.round(8*density);root.addView(buildButtons,buildLayout);
         photoControls=new LinearLayout(this);
         photoControls.setVisibility(View.GONE);
         Button shoot=objectButton(text(R.string.take_photo),text(R.string.take_photo));
@@ -603,33 +604,13 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if(active!=this||!started||inputOverlayOpen()||textSerial!=0||!GamePreferences.showGameTools())return;
         toolMenuContext=nativeTouchContext();toolMenuSize=nativeTouchGameSize();toolMenuEpoch=nativeTouchLayoutEpoch();
         if(!toolMenuValid())return;
+        releaseBuildButtons();
         touch.setBlocked(true);if(gamepad!=null)gamepad.setEnabledInput(false);
-        toolMenu=new FrameLayout(this);toolMenu.setBackgroundColor(0x9907172E);
-        toolMenu.setOnClickListener(v->closeToolMenu());
-        int[] titles={R.string.tool_hand,R.string.tool_eyedropper,R.string.tool_design,R.string.tool_sledgehammer,
-                R.string.tool_day_night,R.string.tool_45_degree,R.string.tool_top_down,R.string.tool_undo,R.string.tool_redo};
-        int[] icons={R.drawable.tool_hand,R.drawable.tool_eyedropper,R.drawable.tool_design,R.drawable.tool_sledgehammer,R.drawable.tool_day_night,R.drawable.tool_45_degree,R.drawable.tool_top_down,R.drawable.tool_undo,R.drawable.tool_redo};
-        float density=getResources().getDisplayMetrics().density;
-        float radius=Math.min(root.getHeight()*.36f,180*density);
-        for(int action=0;action<titles.length;action++){
-            final int selected=action;
-            Button button=objectButton(text(titles[action]),text(titles[action]));button.setTextSize(13);
-            button.setPadding(Math.round(4*density),0,Math.round(4*density),0);
-            button.setContentDescription(text(titles[action]));
-            button.setCompoundDrawablesWithIntrinsicBounds(0,icons[action],0,0);
-            FrameLayout.LayoutParams layout=new FrameLayout.LayoutParams(Math.round(Math.min(100*density,radius*.60f)),Math.round(72*density),android.view.Gravity.CENTER);
-            button.setTranslationX((float)Math.sin(action*2*Math.PI/titles.length)*radius);
-            button.setTranslationY(-(float)Math.cos(action*2*Math.PI/titles.length)*radius);
-            toolMenu.addView(button,layout);
-            button.setOnClickListener(v->{
-                boolean valid=toolMenuValid();int mode=toolMenuContext;long size=toolMenuSize,epoch=toolMenuEpoch;
-                closeToolMenu();
-                if(valid&&!nativeTouchToolMenu(selected,mode,size,epoch))touchNotice(text(R.string.choose_tool));
-            });
-        }
-        Button close=objectButton(text(R.string.close),"×");close.setContentDescription(text(R.string.close));
-        toolMenu.addView(close,new FrameLayout.LayoutParams(Math.round(56*density),Math.round(56*density),android.view.Gravity.CENTER));
-        close.setOnClickListener(v->closeToolMenu());
+        toolMenu=ToolWheel.create(this,root.getHeight(),action->true,this::objectButton,selected->{
+            boolean valid=toolMenuValid();int mode=toolMenuContext;long size=toolMenuSize,epoch=toolMenuEpoch;
+            closeToolMenu();
+            if(valid&&!nativeTouchToolMenu(selected,mode,size,epoch))touchNotice(text(R.string.choose_tool));
+        },this::closeToolMenu);
         root.addView(toolMenu,new FrameLayout.LayoutParams(-1,-1));refreshObjectControls();
     }
     private void stopHeightRepeat(){
@@ -668,17 +649,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             return true;
         });
     }
-    private void setCtrlLatched(boolean latched){
-        if(ctrlLatched==latched)return;
-        ctrlLatched=latched;
-        if(started)GameInput.nativeKey(0x11,latched);
-        if(ctrlButton!=null){
-            android.graphics.drawable.GradientDrawable background=objectControlBackground(getResources().getDisplayMetrics().density);
-            background.setColor(latched?Color.rgb(35,60,112):Color.rgb(200,211,239));
-            ctrlButton.setBackground(background);ctrlButton.setTextColor(latched?Color.WHITE:Color.rgb(35,60,112));
-            ctrlButton.setContentDescription("Ctrl");
-        }
-    }
+    private void releaseBuildButtons(){if(buildButtons!=null)buildButtons.release();}
     private void refreshObjectControls(){
         if(objectControls==null||touch==null)return;
         boolean controlsAllowed=active==this&&started&&!inputOverlayOpen();
@@ -690,9 +661,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         raiseButton.setEnabled(height);lowerButton.setEnabled(height);
         placeButton.setVisibility(View.VISIBLE);cancelButton.setVisibility(View.VISIBLE);
         int mode=nativeTouchContext();
-        boolean showCtrl=controlsAllowed&&firstFrame&&touch.buildMode(mode);
-        ctrlButton.setVisibility(showCtrl?View.VISIBLE:View.GONE);
-        if(!showCtrl)setCtrlLatched(false);
+        buildButtons.refresh(controlsAllowed&&firstFrame&&touch.buildMode(mode));
         boolean developerCheats=nativeTestingCheats();
         if(!developerCheats&&testingCheats.isChecked())testingCheats.setChecked(false);
         boolean cheatToggle=controlsAllowed&&firstFrame&&developerCheats&&mode==TouchLayer.LIVE;
@@ -747,9 +716,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         cheatsLayout.rightMargin=helpLayout.rightMargin;cheatsLayout.topMargin=helpLayout.topMargin;
         testingCheats.setLayoutParams(cheatsLayout);
         positionTargetRadiusControls(getResources().getDisplayMetrics().density);
-        FrameLayout.LayoutParams ctrlLayout=(FrameLayout.LayoutParams)ctrlButton.getLayoutParams();
-        ctrlLayout.leftMargin=left+Math.round(8*getResources().getDisplayMetrics().density);
-        ctrlLayout.topMargin=top+Math.round(8*getResources().getDisplayMetrics().density);ctrlButton.setLayoutParams(ctrlLayout);
+        FrameLayout.LayoutParams buildLayout=(FrameLayout.LayoutParams)buildButtons.getLayoutParams();
+        buildLayout.leftMargin=left+Math.round(8*getResources().getDisplayMetrics().density);
+        buildLayout.topMargin=top+Math.round(8*getResources().getDisplayMetrics().density);buildButtons.setLayoutParams(buildLayout);
         FrameLayout.LayoutParams toolsLayout=(FrameLayout.LayoutParams)toolsButton.getLayoutParams();
         toolsLayout.rightMargin=right+Math.round(8*getResources().getDisplayMetrics().density);
         toolsLayout.bottomMargin=bottom+Math.round(8*getResources().getDisplayMetrics().density);toolsButton.setLayoutParams(toolsLayout);
@@ -834,6 +803,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     @Override protected void onCreate(Bundle state) {
+        setTheme(R.style.PortGame); // before the window exists: MIUI asks the theme of the window
         super.onCreate(state);
         if(returnToEngineOwner())return;
         GamePreferences.initControls(this);
@@ -1361,21 +1331,16 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         // Read fences the completed UI click and captures this field's full value and identity.
         byte[] original=nativeTouchReadText(x,y);if(original==null)return;
         textDraft=new String(original,StandardCharsets.UTF_8);
-        if(textDraft.length()>128){nativeTouchCancelText();touchNotice(text(R.string.field_too_long));return;}
         touch.setBlocked(true);
         AlertDialog.Builder builder=new AlertDialog.Builder(this,R.style.PortDialog);
-        textEditor=new EditText(builder.getContext());textEditor.setTextColor(Color.BLACK);textEditor.setSingleLine(true);
-        textEditor.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        textEditor.setImeOptions(EditorInfo.IME_ACTION_DONE|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        textEditor.setFilters(new InputFilter[]{new InputFilter.LengthFilter(128)});
-        textEditor.setText(textDraft);textEditor.setSelection(textEditor.length());
+        textEditor=new EditText(builder.getContext());FieldEditor.prepare(textEditor,nativeTextLimit(),textDraft);
         textDialog=builder.setTitle(text(R.string.edit_text)).setView(textEditor)
                 .setPositiveButton(text(R.string.done),null).setNegativeButton(text(R.string.cancel),(d,w)->cancelTextSession()).create();
         textDialog.setOnShowListener(d->{
             textDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
                 if(textSerial!=0||active!=this)return;
-                textDraft=textEditor.getText().toString();byte[] bytes=textDraft.getBytes(StandardCharsets.UTF_8);
-                if(bytes.length>512||textDraft.indexOf('\0')>=0){textEditor.setError(text(R.string.invalid_text));return;}
+                textDraft=textEditor.getText().toString();byte[] bytes=FieldEditor.bytes(textDraft);
+                if(bytes==null){textEditor.setError(text(R.string.invalid_text));return;}
                 handleTextReceipt(nativeTouchReplaceText(bytes));
             });
             textEditor.setOnEditorActionListener((v,action,event)->{
@@ -1420,7 +1385,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     @Override public void onWindowFocusChanged(boolean hasFocus){
         super.onWindowFocusChanged(hasFocus);
         updateFpsOverlay();
-        if(!hasFocus){closeTargetMenu();setCtrlLatched(false);}
+        if(!hasFocus){closeTargetMenu();releaseBuildButtons();}
         if(gamepad!=null)gamepad.setEnabledInput(hasFocus&&active==this&&!inputOverlayOpen());
         if(active!=this&&active!=null){if(touch!=null)touch.releaseLocal();return;}
         if(touch!=null){if(started)touch.setBlocked(!hasFocus||inputOverlayOpen());else touch.releaseLocal();}
@@ -1446,7 +1411,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
     @Override protected void onPause(){
         if(started&&!isCastaway())nativePreviewContact(false);
-        setCtrlLatched(false);stopHeightRepeat();
+        releaseBuildButtons();stopHeightRepeat();
         controlHandler.removeCallbacks(updateControls);
         stopFpsOverlay();
         closeTargetMenu();
@@ -1488,7 +1453,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
     @Override protected void onDestroy(){
         if(damagedPackageNotice!=null)damagedPackageNotice.close();
-        setCtrlLatched(false);stopHeightRepeat();
+        releaseBuildButtons();stopHeightRepeat();
         controlHandler.removeCallbacks(updateControls);
         stopFpsOverlay();
         closeTargetMenu();

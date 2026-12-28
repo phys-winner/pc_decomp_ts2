@@ -448,7 +448,7 @@ def run(elf):
             actual_stack = arm.mem_read(GUEST + scratch_lo, len(expected_stack))
             if reference or fast_off or ret != STOP or expected_calls or actual_stack != initial_stack:
                 assert actual_stack == expected_stack, (case, reference, 'scratch')
-            assert arm.mem_read(symbols['slow_returns'], 4) == word(ret == CONT and not IS_BASE)
+            assert arm.mem_read(symbols['slow_returns'], 4) == word(ret == CONT)
             # Compare the complete writable guest mapping except x86 frame scratch
             # and the fixture's yield observer (compared separately below).
             for lo, hi in ((0x10000, 0x1f000), (0x1f008, 0x30000), (SP + 8, 0x10000 + guest_size)):

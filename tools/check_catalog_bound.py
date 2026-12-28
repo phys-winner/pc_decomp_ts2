@@ -8,6 +8,7 @@ import tempfile
 import pefile
 
 from build_android import CLANG, ROOT
+from check_catalog_tooltip import rewards_stand_in
 from check_virtual_query import function
 
 
@@ -162,7 +163,7 @@ API void change_guard(unsigned which){
     with tempfile.TemporaryDirectory(prefix='sims2-bound-catalog-') as folder:
         base = Path(folder)
         c, obj, dll = base/'check.c', base/'check.obj', base/'check.dll'
-        c.write_text(prelude + actual + check)
+        c.write_text(prelude + rewards_stand_in() + actual + check)
         subprocess.run([str(CLANG), '--target=x86_64-pc-windows-msvc', '-O2', '-fno-builtin',
                         '-fno-stack-protector', '-c', str(c), '-o', str(obj)], check=True)
         subprocess.run([str(CLANG.with_name('ld.lld.exe')), '-flavor', 'link', '/dll', '/noentry',

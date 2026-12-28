@@ -30,8 +30,22 @@ const char *s2_extender_download_path(const char *name) { (void)name; return NUL
 void s2_extender_note_package_open(const char *path) { (void)path; }
 #ifdef VOID_ANDROID_APP
 void lifestories_native_size(int *w,int *h);
-void s2_physical_size(int *w, int *h) { lifestories_native_size(w,h); }
+/* The screen of the start, in landscape, as in Legacy and Castaway (s2_settings_init). The game's canvas is made for it
+ * and stays: in split screen the renderers fit the picture into the window. With the size of the window the layout of
+ * dialogs and the sizes of the render targets no longer matched the canvas. */
+static int screen_w,screen_h;
+void s2_stories_screen_start(void)
+{
+    int w,h; lifestories_native_size(&w,&h);
+    screen_h=w<h?w:h; screen_w=w<h?h:w;
+}
+void s2_physical_size(int *w, int *h)
+{
+    if(!screen_w) { lifestories_native_size(w,h); return; }
+    *w=screen_w; *h=screen_h;
+}
 #else
+void s2_stories_screen_start(void) {}
 void s2_physical_size(int *w, int *h) { *w = 1280; *h = 720; }
 #endif
 void s2_stories_resolution(int *w, int *h);
@@ -48,13 +62,13 @@ int s2_render_msaa(void) { return s2_policy_msaa(); }
 int s2_ui_drawing(void) { return 1; }
 int s2_ui_scaled_draw(void) { return s2_stories_ui_scaled_draw(); }
 int s2_ui_fsr(void) { return 0; } /* Global intent retained; native scene/UI classification is unproved. */
-int s2_ui_scene_hold_allowed(void) { return 0; }
-uint32_t s2_ui_scene_startup_window(void) { return 0; }
+int s2_ui_scene_hold_allowed(void) { return s2_controls_scene_hold(); }
 int s2_touch_camera_projection(float projection[3]) { return s2_controls_camera_projection(projection); }
 void s2_load_present(uint64_t work_ns) { (void)work_ns; }
 void s2_fit_tick(void) {}
 void s2_touch_barrier(unsigned serial) { (void)serial; }
 void s2_touch_pump(void) { s2_controls_pump(); }
+uint32_t s2_touch_tool_handler(void) { return 0; } /* the game has its own way to the tool manager */
 void s2_preview_frame_submitted(void) {s2_preview_budget_frame();}
 int s2_preview_pending(void) { return 0; }
 void s2_preview_input_pending(void) {s2_preview_budget_input();}

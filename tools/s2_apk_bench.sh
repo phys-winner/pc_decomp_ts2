@@ -7,8 +7,8 @@
 #   tools/s2_apk_bench.sh [nhood|lot] [SECONDS...]
 set -e
 export MSYS_NO_PATHCONV=1
-ADB="${ADB:-C:/Users/Xilonen/AppData/Local/Android/Sdk/platform-tools/adb.exe}"
-SERIAL="${S2_SERIAL:-192.168.1.103:5555}"
+ADB="${ADB:-$HOME/AppData/Local/Android/Sdk/platform-tools/adb.exe}"
+SERIAL="${S2_SERIAL:?set S2_SERIAL to the serial of the test device}"
 cd "$(dirname "$0")/.."
 PROPS="/sdcard/Sims2/userdata/Documents/EA Games/The Sims 2 Legacy/Config/userProps.xml"
 shell() { "$ADB" -s "$SERIAL" shell "$@"; }

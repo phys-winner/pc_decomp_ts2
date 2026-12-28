@@ -1,7 +1,8 @@
 /* Included by threads.c after the TLS exports. These CS CRT fast paths cache
  * only import identities. Thread data, slot indexes and locale fields are
  * read afresh on every call; cold/unrecognized paths retain the original. */
-#ifdef VOID_HAS_CASTAWAY
+#include "edition_va.h"
+#if defined(VOID_HAS_CASTAWAY) || defined(STORIES_KERNELS)
 static int pie_ptd_enabled = 1, pie_fold_enabled = 1;
 static unsigned pie_ptd_hits, pie_ptd_fallbacks, pie_fold_hits, pie_fold_fallbacks;
 
@@ -55,8 +56,8 @@ void sub_00D069A6(void)
     uint32_t sp = g_esp;
     if (!pie_ptd_enabled || pie_crt_diagnostics() || sp < 16 ||
         !void_vm_writable(sp - 16, 20) || MEM32(sp) != RECOMP_RETADDR) goto original;
-    uint32_t get_error = MEM32(0x011951A8u), get_tls = MEM32(0x01458940u);
-    uint32_t set_error = MEM32(0x011952DCu);
+    uint32_t get_error = MEM32(EDITION_VA(0x011951A8u)), get_tls = MEM32(EDITION_VA(0x01458940u));
+    uint32_t set_error = MEM32(EDITION_VA(0x011952DCu));
     if (get_error != imports.get_error || get_tls != imports.get_tls ||
         set_error != imports.set_error || g_dispatch_gen != imports.generation) {
         imports.get_error = get_error; imports.get_tls = get_tls; imports.set_error = set_error;
@@ -66,7 +67,7 @@ void sub_00D069A6(void)
                         recomp_lookup_import(set_error) == SetLastError_entry;
     }
     if (!imports.valid) goto original;
-    uint32_t index = MEM32(0x013FE020u);
+    uint32_t index = MEM32(EDITION_VA(0x013FE020u));
     void_thread *thread = t_self;
     if (!thread || sp - 16 < thread->stack_lo || sp > thread->stack_hi - 4 ||
         index >= TLS_SLOTS || !thread->tls[index]) goto original;
@@ -74,7 +75,7 @@ void sub_00D069A6(void)
     /* Original hot path: push EBX/ESI, GetLastError, TlsGetValue, TEST ESI,
      * SetLastError, pop ESI/EBX, RET. HLE exports preserve ECX/EDX/flags.
      * Reproduce even the popped argument/return words and both trace rings. */
-    pie_crt_enter(0x00D069A6u);
+    pie_crt_enter(EDITION_VA(0x00D069A6u));
     pie_crt_icall(get_error); pie_crt_icall(get_tls); pie_crt_icall(set_error);
     MEM32(sp - 4) = g_ebx; MEM32(sp - 8) = g_esi;
     MEM32(sp - 12) = error; MEM32(sp - 16) = RECOMP_RETADDR;
@@ -100,7 +101,7 @@ void sub_00D00BFA(void)
     if (MEM32(locale + 0x14) && !(MEM32(locale + 0x24) && c <= 127)) goto original;
     /* The original ASCII branch uses signed CMP, including EOF/negative
      * inputs, and returns with that final CMP's flags and all scratch bytes. */
-    pie_crt_enter(0x00D00BFAu);
+    pie_crt_enter(EDITION_VA(0x00D00BFAu));
     MEM32(sp - 4) = g_ebp; MEM32(sp - 8) = g_ecx; MEM32(sp - 12) = g_ebx;
     MEM32(sp - 16) = g_esi; MEM32(sp - 20) = g_edi;
     uint32_t bound = (int32_t)c < 65 ? 65 : 90;

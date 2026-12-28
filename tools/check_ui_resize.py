@@ -23,8 +23,11 @@ uint32_t void_call_guest(uint32_t va,int n,const uint32_t *args,int pops){
  if(va!=0x12340000 || n!=4 || !pops || lock_depth)bad=62;
  if(args[1]==WM_SIZE && !args[2]){
   if(!s2_ui_only_resize())bad=64;
-  s2_ui_device_reset(0);if(s2_ui_take_material_resize())bad=65;
+  if(!s2_ui_reset_ahead()||s2_ui_dimensions_reset())bad=67;
   s2_ui_device_reset(1);if(!s2_ui_take_material_resize()||s2_ui_take_material_resize())bad=66;
+  if(s2_ui_reset_ahead()||!s2_ui_dimensions_reset())bad=68;
+  s2_ui_device_reset(0);if(s2_ui_take_material_resize()||s2_ui_dimensions_reset())bad=65;
+  s2_ui_device_reset(1);if(s2_ui_dimensions_reset())bad=69; /* one full Reset spoils the whole change */
   if(++callbacks>4){bad=63;return 0;}
   int old_w=target_w,old_h=target_h;
   target_w=800;target_h=360;s2_ui_scale_requested(300);
@@ -78,7 +81,7 @@ def main():
     prelude = T.PRELUDE.replace('int layout_size_valid;} window_t;',
                                 'int layout_size_valid;int w,h;} window_t;')
     actual = ''.join(function(source, name) for name in ('static queue_t *queue_for(',
-        'static void queue_post(', 'static void queue_push(', 'void void_post_message(', 'static int matches(', 'static int queue_take(',
+        'static void queue_post(', 'static void queue_push(', 'void void_post_message(', 'static int matches(', 'static int queue_first(', 'static int queue_take(',
         'int s2_ui_scale_resize(', 'void s2_ui_scale_requested(', 'static void message_returned(', 'static uint32_t send_message_owned(', 'static uint32_t send_message('))
     cfile, binary = OUT / 'check.c', OUT / 'check.elf'
     cfile.write_text(prelude + state + CHECK + actual + 'static void drive(void) {}\n' + TEST)

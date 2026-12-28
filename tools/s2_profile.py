@@ -31,8 +31,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = 'org.sims2.port'
 DATA = '/sdcard/Sims2/userdata'
 LIVE = DATA + '/live.txt'
-NDK = Path(os.environ.get('ANDROID_NDK', r'C:\Users\Xilonen\AppData\Local\Android\Sdk\ndk\27.2.12479018'))
-ADB = os.environ.get('ADB', str(Path(os.environ.get('LOCALAPPDATA', r'C:\Users\Xilonen\AppData\Local'))
+NDK = Path(os.environ.get('ANDROID_NDK', str(Path.home() / 'AppData/Local/Android/Sdk/ndk/27.2.12479018')))
+ADB = os.environ.get('ADB', str(Path(os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local')))
                                 / 'Android/Sdk/platform-tools/adb.exe'))
 
 

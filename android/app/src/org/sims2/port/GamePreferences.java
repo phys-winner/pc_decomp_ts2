@@ -424,12 +424,10 @@ public final class GamePreferences implements PortHooks {
     }
     @Override public String settingsSummary(Context context,String distribution){
         if(!PETSTORIES.equals(distribution)&&!LIFESTORIES.equals(distribution))return null;
-        StringBuilder text=new StringBuilder("Shared choices are retained. Current edition limits:\n");
-        String[][] limits={{"regular_ui_layouts","Regular interface layouts"},
-            {"ui_fsr","Interface upscaling"},{"audio_cubic","Cubic audio interpolation"}};
-        for(String[] row:limits)text.append(row[1]).append(": requested ").append(Launch.option(context,row[0]))
-            .append("; not available in this edition yet.\n");
-        return text.toString().trim();
+        // The launcher has a language of its own, so the system's choice of resources does not fit.
+        android.content.res.Configuration language=new android.content.res.Configuration(context.getResources().getConfiguration());
+        language.setLocale(Locale.forLanguageTag(Launch.language(context)));
+        return context.createConfigurationContext(language).getString(R.string.settings_edition_limits);
     }
     @Override public boolean optionResult(android.app.Activity activity, int request, int result, android.content.Intent data){
         return ExtenderSettings.importResult(activity, request, result, data);

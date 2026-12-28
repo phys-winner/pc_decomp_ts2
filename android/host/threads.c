@@ -1239,6 +1239,41 @@ static void cs_leave(uint32_t cs)
     }
 }
 
+/* The trim and the flush of cTSPersistSystem's resource caches take the manager's own lock, as all its other methods do
+ * (cache_locks in tools/build_android.py puts these calls into the four lifted games; lock is a cRZCriticalSection with
+ * Lock at +4 and Unlock at +8). The trim lets go of it while a resource is released: a destructor may want any lock,
+ * and with this one held that could be the wrong order. So the trim waits for nothing but the heap under it. A trim
+ * that somebody else runs under the lock (the manager's locked flush) stays as it is: t_cache_lock is not set there. */
+void s2_cache_lock(uint32_t lock);
+void s2_cache_unlock(uint32_t lock);
+uint32_t s2_cache_release(void);
+void s2_cache_released(uint32_t lock);
+static __thread uint32_t t_cache_lock;
+
+void s2_cache_lock(uint32_t lock)
+{
+    void_call_guest_this(MEM32(MEM32(lock) + 4), lock, 0, NULL);
+    t_cache_lock = lock;
+}
+
+void s2_cache_unlock(uint32_t lock)
+{
+    t_cache_lock = 0;
+    void_call_guest_this(MEM32(MEM32(lock) + 8), lock, 0, NULL);
+}
+
+uint32_t s2_cache_release(void)
+{
+    uint32_t lock = t_cache_lock;
+    if (lock) s2_cache_unlock(lock);
+    return lock;
+}
+
+void s2_cache_released(uint32_t lock)
+{
+    if (lock) s2_cache_lock(lock);
+}
+
 WINAPI_EXPORT(K32, EnterCriticalSection, 1) { cs_enter(ARG(0)); return 0; }
 WINAPI_EXPORT(K32, LeaveCriticalSection, 1) { cs_leave(ARG(0)); return 0; }
 WINAPI_EXPORT(K32, TryEnterCriticalSection, 1)

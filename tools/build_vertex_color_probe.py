@@ -1,9 +1,9 @@
 """Build the Android GPU vertex-color regression; no device actions.
 
     python tools/build_vertex_color_probe.py
-    adb -s abb24fae push build/test/vertex-color/vertex_color_probe /data/local/tmp/vertex_color_probe
-    adb -s abb24fae shell chmod 755 /data/local/tmp/vertex_color_probe
-    adb -s abb24fae shell /data/local/tmp/vertex_color_probe
+    adb -s SERIAL push build/test/vertex-color/vertex_color_probe /data/local/tmp/vertex_color_probe
+    adb -s SERIAL shell chmod 755 /data/local/tmp/vertex_color_probe
+    adb -s SERIAL shell /data/local/tmp/vertex_color_probe
 
 The test assembles the game's exact UI shader and requires 105 pixel readbacks
 to match logical RGBA across D3DCOLOR, UBYTE4N, FLOAT4 and shader models 1–3.

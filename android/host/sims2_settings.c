@@ -27,6 +27,9 @@
 #include "graphics_preset.h"
 #include "sims2_extender.h"
 #include "input.h"
+#ifdef VOID_HAS_CASTAWAY
+#include "ui_panels.h"
+#endif
 #include <sys/stat.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -397,6 +400,40 @@ static uint32_t cs_visible_lot_card(uint32_t manager, uint32_t root)
     return 0;
 }
 
+static const s2_panel_sites cs_panels = { 0x005A2CA4u, 0x84, 0x54, 0xA0 };
+static void_fn cs_panel_width;
+int s2_touch_cs_layout_begin(uint32_t manager, uint32_t root);
+void s2_touch_cs_layout_end(void);
+static void cs_panel_width_hook(void)
+{
+    s2_panel_note(&cs_panels, g_ecx);
+    cs_panel_width();
+}
+
+/* A catalogue laid out for a wider root is laid out again, under the same reservation as a root resize. */
+static void cs_fit_panels(uint32_t manager, uint32_t root)
+{
+    if (!cs_panel_width) {
+        cs_panel_width = void_dispatch_find(cs_panels.width);
+        if (cs_panel_width) void_dispatch_add(cs_panels.width, cs_panel_width_hook);
+    }
+    for (unsigned n = 0, i; n < 16 && (i = s2_panel_over(&cs_panels, manager, root)) != 0; ++n) {
+        if (!s2_touch_cs_layout_begin(manager, root)) return;
+        s2_panel_layout(&cs_panels, i, root, "Castaway");
+        s2_touch_cs_layout_end();
+    }
+}
+
+/* A HUD flyout stays inside the panel that the enlarged layout placed (rule: s2_ui_flyout). */
+int s2_cs_modal_panel(uint32_t manager, uint32_t root, uint32_t window)
+{
+    if (!s2_ui_flyout(manager, root, window)) return 0;
+    void_log("[fit] Castaway panel %X %ux%u at %d,%d stays in %ux%u", MEM32(window + 0x10),
+        MEM32(window + 0x2C) - MEM32(window + 0x24), MEM32(window + 0x30) - MEM32(window + 0x28),
+        (int32_t)MEM32(window + 0x24), (int32_t)MEM32(window + 0x28), MEM32(root + 0x2C), MEM32(root + 0x30));
+    return 1;
+}
+
 void s2_cs_modal_fit(int enter, uint32_t window)
 {
     void_regs saved;
@@ -419,6 +456,7 @@ static int apply_minimal_graphics(int on, int resume);
 static void changed(const char *,uint32_t);
 #ifdef VOID_HAS_CASTAWAY
 unsigned s2_cs_tracked_mode(uint32_t owner);
+int s2_cs_town_page(uint32_t manager, uint32_t root);
 #endif
 
 void s2_fit_tick(void)
@@ -430,11 +468,12 @@ void s2_fit_tick(void)
         /* Share Base's user UI scale and adaptive 360/600 height policy.
          * The story HUD also needs its own minimum width below. Mode commits
          * identify play; apply through root SetArea without a device reset. */
-        int menu = 1, floor_w = 800;
+        int menu = 1, floor_w = 800, town = 0;
         if (void_vm_readable(0x014440ECu, 4)) {
             unsigned mode = s2_cs_tracked_mode(MEM32(0x014440ECu));
             if (mode == 2 || mode == 3 || mode == 4 || mode == 8 || mode == 9 || mode == 11) menu = 0;
             if (mode == 2 || mode == 3 || mode == 4 || mode == 11) floor_w = 1024;
+            town = mode == 8 || mode == 9;
         }
         /* CS's story HUD adds Wants/Goals/Rewards to the Base-sized UCP.
          * Its native horizontal layout needs the original 1024-pixel floor;
@@ -444,7 +483,8 @@ void s2_fit_tick(void)
         uint32_t card = cs_visible_lot_card(card_manager, card_root);
         int old_w = card_root ? (int)MEM32(card_root + 0x2C) : 0;
         int old_h = card_root ? (int)MEM32(card_root + 0x30) : 0;
-        int floor_h = menu || !adaptive_ui || ui_fit_height_depth || card ? 600 : 360;
+        int floor_h = menu || !adaptive_ui || ui_fit_height_depth || card ||
+            (town && s2_cs_town_page(card_manager, card_root)) ? 600 : 360;
         double factor = ui_bounded_factor(width, height, floor_w, floor_h);
         int logical_w = (int)ceil(width / factor) & ~1;
         int logical_h = (int)ceil(height / factor) & ~1;
@@ -464,6 +504,7 @@ void s2_fit_tick(void)
         }
         if (card && manager == card_manager && root == card_root)
             cs_fit_window(manager, root, card, old_w, old_h);
+        cs_fit_panels(manager, root);
         return;
     }
 #endif
@@ -583,18 +624,6 @@ int s2_ui_scene_clear_rect(uint32_t rect[4])
 #endif
 }
 
-/* The original Castaway main-window paint increments +154 each paint.
- * Do not turn an ordinary black scene or a later fade into a startup hold. */
-uint32_t s2_ui_scene_startup_window(void)
-{
-#ifdef VOID_HAS_CASTAWAY
-    uint32_t window = cs_scene_window;
-    if (window && void_vm_readable(window, 0x158) && MEM32(window) == 0x011B6290u &&
-        MEM32(window + 0x154) <= 3) return window;
-#endif
-    return 0;
-}
-
 #ifdef VOID_HAS_CASTAWAY
 static int cs_cutscene_running(void);
 #endif
@@ -619,12 +648,14 @@ int s2_ui_live_mode(void)
 #endif
     return !!(s2_touch_context() & S2_TOUCH_LIVE);
 }
+/* May a black first frame of the 3D window stay off the screen (d3d9_device.c)? Not under a dialog. */
 int s2_ui_scene_hold_allowed(void)
 {
-#ifdef VOID_HAS_CASTAWAY
     unsigned context = s2_touch_context();
-    if (!s2_is_castaway() || (context & (S2_TOUCH_MODAL | S2_TOUCH_OPTIONS | S2_TOUCH_CAS |
-        S2_TOUCH_CHOOSER | S2_TOUCH_FOCUSED_TEXT))) return 0;
+    if (context & (S2_TOUCH_MODAL | S2_TOUCH_OPTIONS | S2_TOUCH_CAS |
+        S2_TOUCH_CHOOSER | S2_TOUCH_FOCUSED_TEXT)) return 0;
+    if (!s2_is_castaway()) return 1;
+#ifdef VOID_HAS_CASTAWAY
     uint32_t owner = cs_committed_owner();
     if (!owner || (MEM32(owner + 0x3C) != 2 && MEM32(owner + 0x3C) != 8 &&
         MEM32(owner + 0x3C) != 9)) return 0;

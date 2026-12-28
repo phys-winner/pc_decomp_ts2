@@ -17,13 +17,14 @@
  * debug.s2.shadercache: "off" always assembles; "check" assembles every
  * repeat too and compares the token stream with the remembered one. */
 #include "host.h"
+#include "edition_va.h"
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif
 
 void sub_A001E89E_lifted(void);
 
-#define ASM_CREATE_BUFFER 0xA002EAB9u     /* D3DXCreateBuffer(NumBytes, ppBuffer), __stdcall */
+#define ASM_CREATE_BUFFER EDITION_VA(0xA002EAB9u)     /* D3DXCreateBuffer(NumBytes, ppBuffer), __stdcall */
 #define ASM_SLOTS 1024u
 #define ASM_TEXT_LIMIT (64u << 10)
 #define ASM_TOTAL_LIMIT (16u << 20)
@@ -145,7 +146,7 @@ void sub_A001E89E(void)
             if ((int32_t)result >= 0) {
                 if (!asm_buffer(MEM32(shader), &pointer, &size) || size != e->size) {
                     void_log("[shaderasm] D3DXCreateBuffer(%u) gave an unexpected buffer", e->size);
-                    void_lift_trap(0xA001E89Eu, "shader cache buffer");
+                    void_lift_trap(EDITION_VA(0xA001E89Eu), "shader cache buffer");
                 }
                 if (size) memcpy(GPTR(pointer), e->tokens, size);
                 result = 0;

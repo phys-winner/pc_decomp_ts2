@@ -41,8 +41,17 @@ lifted = OUT / 'lifted.c'
 lifted.write_text('#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n'
                   '#undef RECOMP_RET_JUMP\n#define RECOMP_RET_JUMP(x) __builtin_trap()\n'
                   'void (*recomp_yield_hook)(void);\n' + generated[begin:end].replace(name, 'check_lifted_body') +
-                  '\nuint32_t check_lifted(void) { check_lifted_body(); '
-                  'return recomp_eflags(g_flag_k, g_flag_a, g_flag_b, g_flag_cf, 1); }\n')
+                  '\nuint32_t check_lifted(void) {\n'
+                  '    /* The body pops the return address of its caller; the runtime dispatcher\n'
+                  '     * pushes RECOMP_RETADDR there, so do the same or the new ret at the\n'
+                  '     * end of the body dispatches to the harness stop address and traps. */\n'
+                  '    volatile uint32_t *ret_slot = &MEM32(g_esp);\n'
+                  '    uint32_t saved = *ret_slot;\n'
+                  '    *ret_slot = RECOMP_RETADDR;\n'
+                  '    check_lifted_body();\n'
+                  '    *ret_slot = saved;\n'
+                  '    return recomp_eflags(g_flag_k, g_flag_a, g_flag_b, g_flag_cf, 1);\n'
+                  '}\n')
 binary = OUT / 'check.elf'
 subprocess.run([str(B.CLANG), '--target=aarch64-linux-android30', '-mno-outline-atomics', '-O2', '-ffunction-sections',
                 '-fdata-sections', '-fno-stack-protector', '-nostdlib', '-Iandroid/runtime', '-Iandroid/host',
@@ -238,7 +247,7 @@ for body, size, output in alias_cases:
             output_address=output, verify_payload=False)
 
 if not CS:
-    package = Package(Path(os.environ.get('S2_QFS_TEST_PACKAGE', r'C:\Games\The Sims 2 Legacy\Base\TSData\Res\UserData\Neighborhoods\N001\Lots\N001_Lot36.package')))
+    package = Package(Path(os.environ.get('S2_QFS_TEST_PACKAGE', r'C:/Games/The Sims 2/BasicGame/TSData/Res/UserData/Neighborhoods/N001/Lots/N001_Lot36.package')))
 else:
     package = Package(Path(r'C:/Games/The Sims 2/Castaway Stories/TSData/Res/UserData/Neighborhoods/N001/Lots/N001_Lot1.package'))
 real = 0

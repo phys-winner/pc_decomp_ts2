@@ -15,7 +15,6 @@ int s2_ui_drawing(void);
 int s2_ui_scaled_draw(void);   /* a screen UI draw that the renderer magnifies by s2_ui_factor */
 /* Physical main-scene background clear; caller must target the backbuffer. */
 int s2_ui_scene_clear_rect(uint32_t rect[4]);
-uint32_t s2_ui_scene_startup_window(void);
 int s2_ui_scene_hold_allowed(void);
 int s2_ui_live_mode(void); /* validated committed Live mode, both games */
 void s2_camera_hud_reset(uint32_t camera); /* Live constructor starts a new lifetime */
@@ -62,13 +61,15 @@ int s2_cas_view_center(int cs, float *fraction, int *width, int *height);
 uint32_t s2_cas_view_editor(int cs);
 void s2_cas_center_enable(int enabled);
 int s2_touch_text_editable(uint32_t window);
-int s2_touch_text_read(int x, int y, uint8_t value[513], unsigned *length);
+int s2_touch_text_read(int x, int y, uint8_t *value, unsigned *length); /* S2_TEXT_BYTES + 1 */
+unsigned s2_touch_text_limit(void); /* s2_text_limit of the field read last */
 uint64_t s2_touch_text_replace(const uint8_t *value, unsigned length);
 uint64_t s2_touch_text_status(unsigned serial);
 void s2_touch_cancel_text(void);
 void s2_touch_text_pump(uint32_t manager);
 void s2_touch_text_owner(unsigned kind, unsigned serial, uint32_t manager);
 uint32_t s2_touch_owner_manager(void); /* Legacy offsets only */
+uint32_t s2_touch_tool_handler(void); /* Legacy: the tool manager that runs (A0DF97A8), 0 without one */
 uint32_t s2_touch_cs_owner_manager(void); /* CS owner, no capture or modal */
 int s2_touch_time_index(void); /* owner only; edition-specific original simulator */
 #ifdef VOID_HAS_CASTAWAY
@@ -146,6 +147,7 @@ unsigned s2_touch_layout_epoch(void);
 uint64_t s2_touch_swipe_feedback(void);
 void s2_touch_swipe_publish(uint32_t id, unsigned family, unsigned position, unsigned count, unsigned epoch);
 void s2_touch_note_floor_button(void);
+void s2_touch_floor_click(int button, int down);
 int s2_touch_floor_button_used(void);
 uint64_t s2_touch_rotate_object(int x, int y, uint64_t tool, unsigned context, uint64_t size, unsigned epoch, int direction);
 /* Advisory exact native type: 1 FloorPattern, 2 Wallpaper; mutations recheck it. */
@@ -160,6 +162,8 @@ void s2_touch_pump(void);
 int s2_ui_only_resize(void);
 void s2_ui_device_reset(int dimensions_only);
 int s2_ui_take_material_resize(void);
+int s2_ui_reset_ahead(void);
+int s2_ui_dimensions_reset(void);
 void s2_touch_barrier(unsigned serial);
 
 int s2_ui_layout_set(void);  /* 0 not yet, 1 the 800x600 layouts, 2 the regular ones */

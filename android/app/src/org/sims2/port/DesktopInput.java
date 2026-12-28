@@ -55,7 +55,10 @@ final class DesktopInput {
         return (e.isFromSource(InputDevice.SOURCE_MOUSE)||e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE))
                 &&!e.isFromSource(InputDevice.SOURCE_STYLUS);
     }
+    /** Buttons that release() let go while the hand still holds them: they press again only after they have been up. */
+    private int spent;
     private void updateButtons(int state){
+        spent&=state;state&=~spent;
         for(int i=0;i<3;i++){
             int bit=1<<i;
             if(((state^buttons)&bit)!=0)GameInput.nativeMouseButton(i,(state&bit)!=0);
@@ -126,7 +129,7 @@ final class DesktopInput {
     }
     void release(){
         for(int vk:new java.util.HashSet<>(keys.values()))GameInput.nativeKey(vk,false);
-        keys.clear();worldTap=implicitLeft=false;wheelRest=0;updateButtons(0);
+        keys.clear();worldTap=implicitLeft=false;wheelRest=0;int down=buttons|spent;updateButtons(0);spent=down;
     }
     boolean key(KeyEvent event){
         if(!touch.acceptsStylus()||!event.isFromSource(InputDevice.SOURCE_KEYBOARD)

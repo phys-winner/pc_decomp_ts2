@@ -134,8 +134,7 @@ def main():
     assert by_key['screen_resolution']['default'] == '100'
     assert by_key['regular_ui_layouts']['default'] == '0'
     assert by_key['adpf']['default'] == '1'
-    workaround = by_key['mali_g51_workaround']
-    assert workaround['type'] == 'bool' and workaround['default'] == '1' and workaround['rendererSetting'] is True
+    assert 'mali_g51_workaround' not in by_key   # the GLES renderer never uses the call that GPU got wrong
     assert {choice['value'] for choice in by_key['render_msaa']['choices']} == {'0', '2', '4'}
     assert by_key['frame_rate_limit']['default'] == 'game'
     assert 'loading_animations' not in by_key   # no player option: loading screens keep the game's own pacing (sims2_loading.c)

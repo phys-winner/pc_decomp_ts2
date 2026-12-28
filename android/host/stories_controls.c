@@ -8,6 +8,7 @@
 #include "stories_controls_ops.h"
 #include "controls_binding.h"
 #include "stories_rewards.h"
+#include "stories_swipe.h"
 #include "stories_fill.h"
 #include "frame_stats.h"
 #include "settings_policy.h"
@@ -18,10 +19,17 @@
 #include "stories_scale.h"
 #include "preview_budget.h"
 #include "../render/s2r.h"
+#include "stories_input.h"
+#include "view_map.h"
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#endif
 #include "pie_hit.h"
 #include "cheat_registry.h"
 #include "graphics_preset.h"
 #include "ui_targets.h"
+#include "ui_tips.h"
+#include "family_name.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -36,12 +44,13 @@ static struct {
     uint32_t capture,modal,depth;
     float projection[3];
 } observed;
+static s2_catalog_scope chosen_tile; /* catalogue tile of the last press, for the cancel */
 static struct request {
     unsigned id,operation,epoch,state;
     uint64_t expiry,generation;
     int64_t args[8],result;
     float point[3];
-    char text[513];unsigned text_length;
+    char text[S2_TEXT_BYTES+1];unsigned text_length;
     char **rows;unsigned row_count;
     s2_world_targets *targets;
 } request;
@@ -70,8 +79,9 @@ static struct {
     uint64_t size,expires;
     int x,y;
     uint32_t path[32][7];
-    uint8_t value[513];unsigned length;
+    uint8_t value[S2_TEXT_BYTES+1];unsigned length;
 } text_offer,text_session;
+static _Atomic unsigned text_limit; /* of the field read last */
 static void text_scope_drop(int session)
 {
     uint32_t window=session?text_session.window:text_offer.window;
@@ -179,15 +189,19 @@ static void shutdown_hook(void)
     if(g_ecx==observed.manager+4){invalidate_locked();observed.manager=observed.root=observed.scene=observed.thread=observed.caf=0;}
     pthread_mutex_unlock(&control_lock);original_shutdown();
 }
+static unsigned modal_panels; /* open flyouts that kept the layout: a dialog over them still gets the full one */
 static void modal_hook(void)
 {
     uint32_t window=void_vm_readable(g_esp,8)?MEM32(g_esp+4):0;
-    /* A pie keeps its world anchor; any other dialog gets the full layout first. */
-    if(!observed.modal_scope&&observed.thread==void_thread_id()&&g_ecx==observed.manager&&
-        manager_root(observed.manager)==observed.root&&table(window)!=binding->pie_vt)
-        s2_stories_modal_fit(observed.manager,observed.root,window);
+    unsigned panels=modal_panels;
+    /* A pie keeps its world anchor and a HUD flyout its panel; any other dialog gets the full layout first. */
+    if(observed.modal_scope==panels&&observed.thread==void_thread_id()&&g_ecx==observed.manager&&
+        manager_root(observed.manager)==observed.root&&table(window)!=binding->pie_vt){
+        if(s2_stories_modal_panel(observed.manager,observed.root,window))++modal_panels;
+        else s2_stories_modal_fit(observed.manager,observed.root,window);
+    }
     pthread_mutex_lock(&control_lock);++observed.modal_scope;invalidate_locked();pthread_mutex_unlock(&control_lock);
-    original_modal();
+    original_modal();modal_panels=panels;
     pthread_mutex_lock(&control_lock);if(observed.modal_scope)--observed.modal_scope;invalidate_locked();pthread_mutex_unlock(&control_lock);
 }
 static void root_hook(void) { observe(g_ecx,0);original_root(); }
@@ -313,13 +327,20 @@ void s2_controls_init(void)
         destroy_va[destroy_count++]=va;
     }
     void_log("[controls] %s runtime binding enabled=%02X hooks=%u/5 lifetime-hooks=%u",s2_edition()->distribution,admitted,hooks,destroy_count);
-    s2_stories_adaptive_init();
-    void_log("[controls] disabled: build/buy height and full cinematic/constructor admission; area primary-follow and unproved editing-tool adapters");
+    s2_stories_adaptive_init();s2_world_label_install();
+    void_log("[controls] disabled: full cinematic/constructor admission; area primary-follow and unproved editing-tool adapters");
 }
 static void unavailable(unsigned operation)
 {
     if(operation<128 && !__atomic_exchange_n(&disabled_logs[operation],1,__ATOMIC_RELAXED))
         void_log("[controls] operation=%u disabled: binding/capability not proven for %s",operation,s2_edition()->distribution);
+}
+/* May a black first frame of the 3D window stay off the screen (d3d9_device.c)? Not under a dialog. */
+int s2_controls_scene_hold(void)
+{
+    pthread_mutex_lock(&control_lock);
+    int allowed=!observed.modal_scope&&!(observed.context&(S2_TOUCH_MODAL|S2_TOUCH_OPTIONS|S2_TOUCH_CAS|S2_TOUCH_CHOOSER|S2_TOUCH_FOCUSED_TEXT));
+    pthread_mutex_unlock(&control_lock);return allowed;
 }
 int s2_controls_context(void)
 { pthread_mutex_lock(&control_lock);int c=observed.context;pthread_mutex_unlock(&control_lock);return c; }
@@ -386,11 +407,27 @@ static unsigned hit_kind(uint32_t hit)
     return result|more;
 }
 /* Only visible subtrees are walked: a cached hidden panel does not qualify. */
-static int options_panel(uint32_t id){return id==0xA240u||id==0x37D986AAu;} /* PS/LS drawer, CS resource root */
+/* The drawer's icons, its panel, the root of the lot's drawer. An open page hides the icons A240, not the panel A200 (UI scripts
+ * A99D8A11/49001028, the town and Create-a-Sim, and 49060001, the lot). */
+static int options_panel(uint32_t id){return id==0xA240u||id==0xA200u||id==0x37D986AAu;}
 static int live_button(uint32_t id){return id==0x37D97B25u;}
 static int buy_button(uint32_t id){return id==0x67D97B2Au;}
 static int build_button(uint32_t id){return id==0x77D97B28u;}
-static uint32_t visible_window(uint32_t parent,unsigned depth,unsigned *budget,int (*wanted)(uint32_t id))
+/* Create-a-Sim: its "..." is a tab, and only another tab closes the drawer (see touch_drawer_exit in sims2_touch.c). */
+static int household_tab(uint32_t id){return id==0xCCB70000u||id==0xCCB70003u;}
+static int any_id(uint32_t id){(void)id;return 1;}
+/* "Go Up a Floor" and "Go Down a Floor" of the main panel (UI script A99D8A11/4905F85B, the same ids in PS and LS). */
+static _Atomic int floor_button_used;
+static _Atomic int floor_button_touched; /* the last touch began on one; its click counts as the use */
+static __attribute__((unused)) void floor_click(int button,int down){if(!button&&down&&floor_button_touched)floor_button_used=1;}
+static int floor_button(uint32_t hit)
+{
+    return (MEM32(hit+0x10)==0x2000u||MEM32(hit+0x10)==0x2001u)&&void_vm_readable(MEM32(hit+0x58),0x14)&&
+        MEM32(MEM32(hit+0x58)+0x10)==0xF15C6B85u;
+}
+/* usable: may refuse a window with a wanted id; the search then goes on, as several of them can be visible. */
+static uint32_t visible_window(uint32_t parent,unsigned depth,unsigned *budget,int (*wanted)(uint32_t id),
+    int (*usable)(uint32_t window,void *scope),void *scope)
 {
     uint32_t list=MEM32(parent+0x54);if(!list||!void_vm_readable(list,4))return 0;
     uint32_t head=MEM32(list),node=head&&void_vm_readable(head,12)?MEM32(head):0;
@@ -398,27 +435,41 @@ static uint32_t visible_window(uint32_t parent,unsigned depth,unsigned *budget,i
         --*budget;uint32_t child=MEM32(node+8);node=MEM32(node);
         if(!void_vm_readable(child,0xDC)||MEM32(child+4)!=observed.manager||MEM32(child+0x58)!=parent||
            !(MEM32(child+binding->window_flags)&1))continue;
-        if(wanted(MEM32(child+0x10)))return child;
-        uint32_t found=depth<8?visible_window(child,depth+1,budget,wanted):0;if(found)return found;
+        if(wanted(MEM32(child+0x10))&&(!usable||usable(child,scope)))return child;
+        uint32_t found=depth<8?visible_window(child,depth+1,budget,wanted,usable,scope):0;if(found)return found;
+    }
+    return 0;
+}
+/* A200 is also a button of the build catalogue (Foundations, Surfaces, Stone): only the panel has the icons as a child. */
+static int options_shown(uint32_t window,void *scope)
+{
+    (void)scope;if(MEM32(window+0x10)!=0xA200u)return 1;
+    uint32_t list=MEM32(window+0x54);if(!list||!void_vm_readable(list,4))return 0;
+    uint32_t head=MEM32(list),node=head&&void_vm_readable(head,12)?MEM32(head):0;
+    for(unsigned n=0;node&&node!=head&&n<64&&void_vm_readable(node,12);++n){
+        uint32_t child=MEM32(node+8);node=MEM32(node);
+        if(void_vm_readable(child,0xDC)&&MEM32(child+0x58)==window&&MEM32(child+0x10)==0xA240u)return 1;
     }
     return 0;
 }
 /* Opening Options can disable the scene, so the last world mode is kept for the settings that depend on
- * it. It grants no world input: those operations compare the whole context. */
-static unsigned options_context(unsigned world)
+ * it. It grants no world input: those operations compare the whole context.
+ * Options is a mode of the owner itself (6). Over the rewards panel (11) the kept mode is Live: that is where the
+ * panel belongs (its Live button is lit), and Back must not end in Buy. */
+static unsigned options_context(unsigned world,int rewards)
 {
     static uint32_t panel;static unsigned last_world,tick;
     world&=S2_TOUCH_TOWN|S2_TOUCH_LIVE|S2_TOUCH_BUY|S2_TOUCH_BUILD;
     uint32_t root=observed.root;
     if(!root||manager_root(observed.manager)!=root){panel=0;return 0;}
-    int open=panel&&ancestry(panel,root,observed.manager)&&options_panel(MEM32(panel+0x10));
+    int open=panel&&ancestry(panel,root,observed.manager)&&options_panel(MEM32(panel+0x10))&&options_shown(panel,NULL);
     if(!open&&!(++tick&7)){
-        unsigned budget=2048;uint32_t found=visible_window(root,0,&budget,options_panel);
+        unsigned budget=2048;uint32_t found=visible_window(root,0,&budget,options_panel,options_shown,NULL);
         if(found&&found!=panel)void_log("[controls] Options panel=%08X world=%X",found,world?world:last_world);
         panel=found;open=found!=0;
     }
     if(open)return S2_TOUCH_OPTIONS|(world?world:last_world);
-    if(world)last_world=world;
+    if(world)last_world=rewards?S2_TOUCH_LIVE:world;
     return 0;
 }
 static int camera_window_ready(uint32_t scene)
@@ -604,12 +655,25 @@ static int text_begin_shared(struct request *r,int x,int y)
     text_scope_drop(0); /* QI owns the separate reference now held by the session. */
     if(!text_scope_current(1)||!s2_text_get_shared(binding->text,iface,text_session.primary,text_session.value,&text_session.length)||
        !text_scope_current(1)||!widget_request_current(r)){text_scope_drop(1);return 0;}
+    text_limit=s2_text_limit_shared(binding->text,iface,text_session.primary);
     memcpy(r->text,text_session.value,text_session.length+1);r->text_length=text_session.length;return 1;
+}
+/* The household name on a family card (family_name.c): not an editor of the game, so it has a session of its own. */
+static unsigned name_cancel_epoch;
+static int name_begin_shared(struct request *r,int x,int y)
+{
+    if(!widget_request_current(r)||!s2_family_name_read(observed.manager,observed.root,x,y,(uint8_t *)r->text,&r->text_length))return 0;
+    text_scope_drop(0);text_scope_drop(1);
+    name_cancel_epoch=text_cancel_epoch;text_limit=S2_FAMILY_NAME_LIMIT;return 1;
 }
 static int text_replace_shared(struct request *r)
 {
+    if(s2_family_name_active()){
+        int current=(admitted&S2_CONTROL_TEXT)&&widget_request_current(r)&&name_cancel_epoch==text_cancel_epoch;
+        return s2_family_name_write(observed.manager,current?observed.root:0,(const uint8_t *)r->text,(unsigned)strlen(r->text));
+    }
     if(!(admitted&S2_CONTROL_TEXT)||!widget_request_current(r)||!text_scope_current(1))return S2_SLIDER_REJECTED;
-    unsigned length=(unsigned)strlen(r->text);uint8_t old[513];unsigned old_length;
+    unsigned length=(unsigned)strlen(r->text);uint8_t old[S2_TEXT_BYTES+1];unsigned old_length;
     if(!s2_text_valid_utf8((const uint8_t *)r->text,length)||
        !s2_text_get_shared(binding->text,text_session.window+0xE8,text_session.primary,old,&old_length)||
        !text_scope_current(1)||!widget_request_current(r)||old_length!=text_session.length||memcmp(old,text_session.value,old_length))return S2_SLIDER_REJECTED;
@@ -636,6 +700,51 @@ static int near_button(uint32_t window,void *scope)
 }
 static uint32_t near_pick(int x,int y,void *scope)
 {return pick(((struct request*)scope)->epoch,x,y);}
+/* The page of the Wants panel overlaps the tabs beside it. The pick then returns the page, but the original passes the
+ * click on to the tab; without this the mood meter took every tap on a tab. */
+static int near_tab(uint32_t window,uint32_t picked,int x,int y,void *scope)
+{
+    double factor=s2_ui_factor();(void)scope;
+    return picked&&s2_swipe_tab(picked,observed.manager,observed.root,(int)(x/factor),(int)(y/factor))==window;
+}
+/* The tools menu clicks the buttons of the original Buy (UI script 49060004) and Build (49060003) panels. The ids are
+ * Legacy's (touch_catalog_apply); none of these games has a 45 degree button, and Life Stories has no sledgehammer. */
+struct tool_menu_scope {struct request *request;uint32_t panel,id;};
+static int tool_menu_wanted(uint32_t window,void *scope)
+{
+    struct tool_menu_scope *s=scope;
+    return MEM32(window+0x10)==s->id&&(!s->panel||(MEM32(window+0x58)==s->panel&&near_button(window,s->request)));
+}
+static int tool_menu(struct request *r)
+{
+    static const uint32_t ids[2][9]={
+        {0xCC607031u,0xCC607032u,0xCC607030u,0xAEu,0xCC607035u,0,0xCC607036u,0xCC607033u,0xCC607034u},
+        {0xA5u,0xA4u,0xABu,0xAEu,0xAAu,0,0xA3u,0xA1u,0xA2u}
+    };
+    unsigned context=(unsigned)r->args[1],build=context==S2_TOUCH_BUILD;
+    if((context!=S2_TOUCH_BUY&&!build)||r->args[0]<0||r->args[0]>8||!ids[build][r->args[0]]||
+       !(admitted&S2_CONTROL_UI)||observed.context!=context||(uint64_t)r->args[2]!=observed.size||
+       (unsigned)r->args[3]!=r->epoch||!ready(r->epoch,1)||!widget_request_current(r))return 0;
+    struct tool_menu_scope s={r,0,build?0x17D986A3u:0x37D986A2u};unsigned budget=2048;
+    s.panel=visible_window(observed.root,0,&budget,any_id,tool_menu_wanted,&s);if(!s.panel)return 0;
+    s.id=ids[build][r->args[0]];
+    uint32_t button=visible_window(s.panel,0,&budget,any_id,tool_menu_wanted,&s);if(!button)return 0;
+    int x,y;s2_pie_center(button,s2_ui_factor(),&x,&y);
+    if(near_pick(x,y,r)!=button)return 0;
+    pthread_mutex_lock(&control_lock);
+    int sent=ready(r->epoch,1)&&widget_request_current(r)&&void_input_point_if_generation(x,y,0,r->generation);
+    pthread_mutex_unlock(&control_lock);
+    void_log("[controls] tools menu action=%d id=%08X at %d,%d sent=%d",(int)r->args[0],s.id,x,y,sent);
+    return sent;
+}
+/* The drawer's button for Back: enabled, on the screen and not covered. */
+static int back_button(uint32_t window,void *scope)
+{
+    int w,h,x,y;void_input_screen_size(&w,&h);
+    if(!near_button(window,scope))return 0;
+    s2_pie_center(window,s2_ui_factor(),&x,&y);
+    return x>=0&&y>=0&&x<w&&y<h&&near_pick(x,y,scope)==window;
+}
 static int pie_release_scene(uint32_t pie,uint32_t root,int x,int y,void *scope)
 {
     struct request *r=scope;
@@ -755,6 +864,12 @@ static void process(struct request *r)
         if(r->operation==S2_OP_nativeCheatRows&&!widget_request_current(r))r->result=S2_SLIDER_CANCELLED;
         return;
     }
+    if(r->operation==S2_OP_nativeTouchClearCatalog){
+        r->result=(admitted&S2_CONTROL_CATALOG)&&ready(r->epoch,0)&&widget_request_current(r)&&
+            s2_catalog_clear_shared(binding->catalog,&chosen_tile);
+        void_log("[controls] catalogue choice cleared=%lld",(long long)r->result);
+        return;
+    }
     if(r->operation==S2_OP_nativeTouchObjectPreview){
         r->result=(admitted&S2_CONTROL_PREVIEW)&&ready(r->epoch,1)&&
             (observed.context==S2_TOUCH_BUY||observed.context==S2_TOUCH_BUILD)&&shown_scope.kind==2&&
@@ -764,19 +879,25 @@ static void process(struct request *r)
             shown_scope.selection,shown_scope.object,shown_scope.mode,(unsigned long long)shown_tool_token);
         return;
     }
+    if(r->operation==S2_OP_nativeTouchToolMenu){r->result=tool_menu(r);return;}
     int x=0,y=0;
     if(r->operation==S2_OP_nativeTouchConfirmTarget){
         x=(int)r->args[0];y=(int)r->args[1];
         if(x>=0&&y>=0&&x<w&&y<h)target_process(r,x,y,w,h,1);
         return;
     }
+    int pan_in_bar=0;
     if(r->operation!=S2_OP_nativeTouchCamera){
         float nx=real(r->args[0]),ny=real(r->args[1]);
-        if(!isfinite(nx)||!isfinite(ny)||nx<0||nx>1||ny<0||ny>1)return;
+        if(!isfinite(nx)||!isfinite(ny))return;
+        if(nx<0||nx>1||ny<0||ny>1){
+            if(r->operation!=S2_OP_nativeTouchPan)return;
+            pan_in_bar=1; /* view_args lets only a finger beside the picture come here: its pan goes on */
+        }
         x=(int)lroundf(nx*(w-1));y=(int)lroundf(ny*(h-1));
     }
     if(r->operation==S2_OP_nativeTouchReadText||r->operation==S2_OP_nativeReadText){
-        r->result=(admitted&S2_CONTROL_TEXT)&&text_begin_shared(r,x,y)?S2_SLIDER_CHANGED:S2_SLIDER_REJECTED;return;
+        r->result=(admitted&S2_CONTROL_TEXT)&&(name_begin_shared(r,x,y)||text_begin_shared(r,x,y))?S2_SLIDER_CHANGED:S2_SLIDER_REJECTED;return;
     }
     if((admitted&S2_CONTROL_PIE)&&(r->operation==S2_OP_nativeTouchUiPick||r->operation==S2_OP_nativeTouchHitKind)){
         uint32_t pie=s2_pie_open(observed.manager,observed.root,MEM32(observed.manager+binding->manager_modal),
@@ -788,17 +909,19 @@ static void process(struct request *r)
     }
     /* Back with the "..." drawer open (TouchLayer.back sends a one-pixel pick). In a lot no key closes the
      * drawer, only the button of the current mode does; in the LS town Escape opens the hotkey help over it,
-     * and "..." closes it. A window above the button fails the pick: Java then sends its key. */
-    if(r->operation==S2_OP_nativeTouchUiPick&&(observed.context&S2_TOUCH_OPTIONS)&&real(r->args[2])*w<2){
-        unsigned budget=2048,world=observed.context&(S2_TOUCH_TOWN|S2_TOUCH_LIVE|S2_TOUCH_BUY|S2_TOUCH_BUILD);
+     * and "..." closes it. A window above the button fails the pick: Java then sends its key.
+     * The rewards panel (owner mode 11, context Buy) has no key either: Escape opens the drawer over it. */
+    int rewards=(observed.context&~(unsigned)S2_TOUCH_OPTIONS)==S2_TOUCH_BUY&&shown_scope.owner&&shown_scope.mode==11;
+    if(r->operation==S2_OP_nativeTouchUiPick&&((observed.context&S2_TOUCH_OPTIONS)||rewards||(observed.context&~(unsigned)S2_TOUCH_FOCUSED_TEXT)==S2_TOUCH_CAS)&&real(r->args[2])*w<2){
+        unsigned budget=2048,world=observed.context&(S2_TOUCH_TOWN|S2_TOUCH_LIVE|S2_TOUCH_BUY|S2_TOUCH_BUILD|S2_TOUCH_CAS);
+        if(world==S2_TOUCH_CAS&&!visible_window(observed.root,0,&budget,options_panel,options_shown,NULL))world=0; /* its context does not report the drawer */
+        budget=2048;
         uint32_t button=world&&(admitted&S2_CONTROL_UI)?visible_window(observed.root,0,&budget,
-            world==S2_TOUCH_TOWN?more_id:world==S2_TOUCH_BUY?buy_button:world==S2_TOUCH_BUILD?build_button:live_button):0;
-        if(button&&near_button(button,r)){
+            world==S2_TOUCH_CAS?household_tab:world==S2_TOUCH_TOWN?more_id:rewards?live_button:world==S2_TOUCH_BUY?buy_button:world==S2_TOUCH_BUILD?build_button:live_button,back_button,r):0;
+        if(button&&widget_request_current(r)){
             int bx,by;s2_pie_center(button,s2_ui_factor(),&bx,&by);
-            if(bx>=0&&by>=0&&bx<w&&by<h&&pick(r->epoch,bx,by)==button&&widget_request_current(r)){
-                r->result=1|131072;r->point[0]=(float)r->result;
-                r->point[1]=(float)bx/(w-1);r->point[2]=(float)by/(h-1);return;
-            }
+            r->result=1|131072;r->point[0]=(float)r->result;
+            r->point[1]=(float)bx/(w-1);r->point[2]=(float)by/(h-1);return;
         }
     }
     if(r->operation==S2_OP_nativeTouchCatalogInfo){
@@ -819,6 +942,8 @@ static void process(struct request *r)
         if(x<0||y<0||x>=w||y>=h)return;
         uint32_t hit=pick(r->epoch,x,y);unsigned kind=hit_kind(hit);
         int widget_kind=0;uint32_t widget=0;
+        int name_x=x,name_y=y,family_name=(r->operation==S2_OP_nativeTouchUiPick||r->operation==S2_OP_nativeTouchHitKind)&&
+            s2_family_name_hit(observed.manager,observed.root,x,y);
         if((admitted&S2_CONTROL_WIDGETS)&&kind!=2)
             widget=s2_widgets_target(binding->widgets,hit,observed.manager,observed.root,
                 MEM32(observed.manager+binding->manager_modal),x,y,&widget_kind);
@@ -846,21 +971,28 @@ static void process(struct request *r)
                MEM32(observed.manager+binding->manager_modal),0,binding->pie_vt,binding->window_flags)){
             float radius=real(r->args[2])*w;uint32_t modal=MEM32(observed.manager+binding->manager_modal);
             const s2_ui_target_access access={observed.manager,observed.root,modal?modal:observed.root,binding->window_flags,
-                s2_ui_factor(),w,h,r,widget_request_current,near_button,near_pick,0};
+                s2_ui_factor(),w,h,r,widget_request_current,near_button,near_pick,near_tab};
             if(isfinite(radius)&&radius>=1&&radius<=512){
                 uint32_t snapped=s2_ui_target_find(&access,&x,&y,(int)lroundf(radius),0);
                 if(snapped&&widget_request_current(r)){hit=snapped;kind=hit_kind(hit);}
             }
         }
+        if(r->operation==S2_OP_nativeTouchUiPick)floor_button_touched=(kind&65536)&&near_button(hit,r)&&floor_button(hit);
         if((admitted&S2_CONTROL_CATALOG)&&widget_request_current(r)&&
            (observed.context==S2_TOUCH_BUY||observed.context==S2_TOUCH_BUILD)){
             s2_catalog_scope target={0};
-            if(s2_catalog_target(binding->catalog,hit,observed.manager,observed.root,&target)&&widget_request_current(r))kind|=1|32|64;
+            if(s2_catalog_target(binding->catalog,hit,observed.manager,observed.root,&target)&&widget_request_current(r)){
+                kind|=1|32|64;chosen_tile=target;
+            }
             s2_reward_scope reward={0};if(s2_rewards_target(hit,observed.manager,observed.root,&reward)&&widget_request_current(r))kind|=1|32|64;
         }
         if((admitted&S2_CONTROL_TEXT)&&widget_request_current(r)&&s2_text_editable(binding->text,hit)){
             text_offer_at(hit,x,y);if(text_offer.window==hit&&widget_request_current(r))kind=1|16;
         }
+        if((admitted&S2_CONTROL_TEXT)&&family_name&&widget_request_current(r)){kind=S2_FAMILY_NAME_KIND;x=name_x;y=name_y;}
+        if((admitted&S2_CONTROL_UI)&&!widget&&hit&&kind!=2&&!(kind&16)&&ready(r->epoch,1)&&widget_request_current(r))
+            /* The finger's own point, not the enlarged target: the scroll request of the same gesture sends that point. */
+            kind|=s2_swipe_kind(hit,observed.manager,observed.root,(int)(name_x/s2_ui_factor()),(int)(name_y/s2_ui_factor()));
         for(uint32_t parent=hit,depth=0;parent&&depth<32;++depth){
             if(table(parent)==binding->pie_vt){
                 kind=(admitted&S2_CONTROL_PIE)?pie_query(r,parent,w,h,&x,&y):0;
@@ -887,6 +1019,16 @@ static void process(struct request *r)
                 if(widget_kind==2){r->result=s2_widgets_editor(binding->widgets,widget,amount,widget_request_current,r);return;}
                 if(widget_kind==3){r->result=s2_widgets_catalog(binding->widgets,widget,amount,widget_request_current,r);return;}
             }
+            if(kind&(256|512)){
+                double factor=s2_ui_factor();int tx,ty,step=s2_swipe_step(hit,observed.manager,observed.root,
+                    (int)(x/factor),(int)(y/factor),amount,observed.context,&tx,&ty);
+                pthread_mutex_lock(&control_lock);
+                if(step==1&&ready(r->epoch,1)&&widget_request_current(r))
+                    r->result=void_input_point_if_generation((int)(tx*factor),(int)(ty*factor),0,r->generation);
+                else r->result=step==2;
+                pthread_mutex_unlock(&control_lock);
+                return;
+            }
             pthread_mutex_lock(&control_lock);
             if(ready(r->epoch,0)&&void_monotonic_ns()<r->expiry)r->result=void_input_point_if_generation(x,y,amount,r->generation);
             pthread_mutex_unlock(&control_lock);
@@ -898,7 +1040,7 @@ static void process(struct request *r)
         if(!camera_resolve(&scope,r->epoch))return;scope.expiry=r->expiry;scope.generation=r->generation;scope.check_input=1;
         s2_camera_motion motion={.size=((uint64_t)(uint32_t)h<<32)|(uint32_t)w};
         if(r->operation==S2_OP_nativeTouchPan){
-            if(hit_kind(pick(r->epoch,x,y))!=2)return;
+            if(!pan_in_bar&&hit_kind(pick(r->epoch,x,y))!=2)return;
             motion.dx=real(r->args[2])-real(r->args[0]);motion.dy=real(r->args[3])-real(r->args[1]);
         }else {motion.dx=real(r->args[0]);motion.dy=real(r->args[1]);motion.yaw=real(r->args[2]);motion.zoom=real(r->args[3]);motion.pitch=real(r->args[4]);}
         if(!isfinite(motion.dx)||!isfinite(motion.dy)||!isfinite(motion.yaw)||!isfinite(motion.zoom)||!isfinite(motion.pitch)||
@@ -959,7 +1101,7 @@ void s2_controls_pump(void)
         observed.projection[0]=scalar(camera.camera+binding->camera_layout->fov);
         observed.projection[1]=(float)w/h;observed.projection[2]=scalar(camera.camera+binding->camera_layout->distance);}
     unsigned kind=tools_ok?tools.kind:camera_ok?1:0;
-    if(!caf)observed.context|=options_context(observed.context);
+    if(!caf)observed.context|=options_context(observed.context,(tools_ok?tools.mode:camera_ok?camera.mode:0)==11);
     /* A valid original tool still needs an identity nonce when its operation
      * kind is unsupported. Zero kind grants no extra operation, while Java
      * can reject a chooser after the original router replaces that tool. */
@@ -970,7 +1112,9 @@ void s2_controls_pump(void)
     s2_preview_publish(shown_scope.tool,shown_scope.selection,shown_scope.object);
     if(observed.modal_scope || (observed.manager && manager_root(observed.manager) && (MEM32(observed.manager+binding->manager_depth)||MEM32(observed.manager+binding->manager_modal))))observed.context|=S2_TOUCH_MODAL;
     if(caf&&s2_text_editable(binding->text,MEM32(observed.manager+0x34)))observed.context|=S2_TOUCH_FOCUSED_TEXT;
-    s2_catalog_context(observed.context);
+    /* While the manager holds the mouse (the port's own press) neither tool nor camera resolves and the context is
+     * empty, but the mode has not changed: LS shows the catalogue card from that very click (5C2EDF). */
+    if(observed.context||!foreign_capture())s2_catalog_context(observed.context);
 
     /* Same fence as CS: idle manager, no finger, no open text field. */
     int lot=camera_ok&&(camera.mode==2||camera.mode==3||camera.mode==4)&&!caf;epoch=observed.epoch;
@@ -981,6 +1125,9 @@ void s2_controls_pump(void)
     struct request local=request;int work=request.state==1&&!text_read_waits(&request);
     if(work)request.state=2;pthread_mutex_unlock(&control_lock);
     s2_fill_publish(observed.context==S2_TOUCH_BUILD?shown_scope.tool:0,shown_tool_token);
+    if(shown_scope.tool)s2_build_tool_publish(s2_build_tool_mode(shown_scope.tool),shown_scope.tool,table(shown_scope.tool));
+    s2_ui_tip_pump(manager,manager?observed.root:0);
+    s2_swipe_pump(observed.context);
     s2_fill_pump(binding,observed.manager,observed.root,observed.scene,observed.context,shown_tool_token,observed.epoch,s2_controls_epoch);
     if(work){process(&local);pthread_mutex_lock(&control_lock);
         if(request.id==local.id&&request.state==2){local.state=3;request=local;local.rows=0;local.targets=0;pthread_cond_broadcast(&control_ready);}
@@ -988,7 +1135,7 @@ void s2_controls_pump(void)
         pthread_mutex_unlock(&control_lock);}
     void_regs_load(&saved);
 }
-static int64_t exchange_payload(unsigned operation,const int64_t *args,unsigned count,float point[3],const char *text,char ***rows,unsigned *row_count,char output[513],unsigned *output_length,s2_world_targets **targets)
+static int64_t exchange_payload(unsigned operation,const int64_t *args,unsigned count,float point[3],const char *text,char ***rows,unsigned *row_count,char output[S2_TEXT_BYTES+1],unsigned *output_length,s2_world_targets **targets)
 {
     if(count>8)return 0;
     /* A loading screen takes no taps, and its guest may not pump for seconds: never hold the UI thread for one. */
@@ -1001,7 +1148,7 @@ static int64_t exchange_payload(unsigned operation,const int64_t *args,unsigned 
     if(!++next_request)++next_request;
     request=(struct request){.id=next_request,.operation=operation,.epoch=observed.epoch,.state=1,
         .expiry=void_monotonic_ns()+budget,.generation=void_input_generation()};
-    if(text){size_t bytes=strlen(text);if(bytes>512){request.state=0;pthread_mutex_unlock(&control_lock);return 0;}memcpy(request.text,text,bytes+1);}
+    if(text){size_t bytes=strlen(text);if(bytes>S2_TEXT_BYTES){request.state=0;pthread_mutex_unlock(&control_lock);return 0;}memcpy(request.text,text,bytes+1);}
     memcpy(request.args,args,count*sizeof *args);void_wait_broadcast();
     while(request.state==1||request.state==2)if(pthread_cond_timedwait(&control_ready,&control_lock,&until))break;
     int64_t result=request.state==3?request.result:0;
@@ -1018,6 +1165,55 @@ static int64_t exchange_payload(unsigned operation,const int64_t *args,unsigned 
 static int64_t exchange(unsigned op,const int64_t *args,unsigned count,float point[3])
 { return exchange_payload(op,args,count,point,0,0,0,0,0,0); }
 
+#ifdef __ANDROID__
+extern void *void_android_window_acquire(uint32_t *serial);
+static void view_open(struct view_map *v)
+{
+    int w,h;uint32_t serial;memset(v,0,sizeof *v);
+    ANativeWindow *window=void_android_window_acquire(&serial);if(!window)return;
+    int width=ANativeWindow_getWidth(window),height=ANativeWindow_getHeight(window);ANativeWindow_release(window);
+    if(!s2_stories_input_extent(&w,&h))void_input_screen_size(&w,&h);
+    view_fit(v,w,h,width,height);
+}
+static int64_t wire(float f){uint32_t b;memcpy(&b,&f,4);return b;}
+/* The positions, distances and sizes of one operation, from the window to the picture. The mouse has pointer_input. */
+static int view_args(struct view_map *v,int op,int64_t *args)
+{
+    float x=real(args[0]),y=real(args[1]);memset(v,0,sizeof *v);
+    switch(op){
+    case S2_OP_nativeTouchHitKind:case S2_OP_nativeCsPoint:case S2_OP_nativeTouchUiPick:case S2_OP_nativeTouchTargets:
+    case S2_OP_nativeTouchFillRoom:case S2_OP_nativeTouchPan:case S2_OP_nativeTouchScroll:case S2_OP_nativeTouchFling:
+    case S2_OP_nativeTouchCatalogInfo:case S2_OP_nativeTouchReadText:case S2_OP_nativeReadText:case S2_OP_nativeTouchTooltip:
+        break;
+    case S2_OP_nativeTouchCamera:
+        view_open(v);
+        if(v->bars){args[0]=wire(x*v->width/v->w);args[1]=wire(y*v->height/v->h);}
+        return 1;
+    default:return 1;
+    }
+    /* A pan may go on beside the picture (process), but not outside the window. */
+    if(op==S2_OP_nativeTouchPan&&!(x>=0&&x<=1&&y>=0&&y<=1))return 0;
+    view_open(v);
+    int inside=view_in(v,&x,&y);
+    if(op==S2_OP_nativeTouchPan){
+        float to_x=real(args[2]),to_y=real(args[3]);view_in(v,&to_x,&to_y);
+        args[2]=wire(to_x);args[3]=wire(to_y);
+    }
+    if(op==S2_OP_nativeTouchUiPick){
+        float diameter=real(args[2]);
+        /* Back asks with one pixel in the corner of the window (TouchLayer.back). The corner can lie in a bar, and one
+         * pixel of a small window can be several of the game: keep the question, at the nearest corner of the picture. */
+        int back=isfinite(diameter)&&diameter>0&&diameter*v->width<2;
+        if(v->bars)diameter=diameter*v->width/v->w;
+        if(back&&v->width){
+            int w,h;void_input_screen_size(&w,&h);
+            if(!inside){x=fmaxf(0,fminf(1,x));y=fmaxf(0,fminf(1,y));}
+            if(w>0&&diameter*w>=2)diameter=1.5f/w;
+        }
+        args[2]=wire(diameter);
+    }
+    args[0]=wire(x);args[1]=wire(y);return 1;
+}
 /* nativeMouseMove / nativeMouseWarp (normalized x,y; args[2] != 0: relative). An absolute point is clamped to the game
  * rect, so the DirectInput delta equals the cursor delta and the guest never sees a position outside the window
  * (-0.1,1.2 -> 0,h-1). A relative move is limited to one screen; the host clamps the cursor itself. */
@@ -1025,6 +1221,8 @@ static void pointer_input(int op,const int64_t *args)
 {
     int w,h;void_input_screen_size(&w,&h);
     float x=real(args[0]),y=real(args[1]);if(!isfinite(x)||!isfinite(y)||w<=0||h<=0)return;
+    if(op==S2_OP_nativeMouseMove&&args[2])pointer_in_bar=0;
+    else {struct view_map view;view_open(&view);pointer_in_bar=!view_in(&view,&x,&y);}
     if(op==S2_OP_nativeMouseMove&&args[2])void_input_mouse_move((int)lroundf(fmaxf(-1,fminf(1,x))*w),(int)lroundf(fmaxf(-1,fminf(1,y))*h));
     else {
         int px=(int)lroundf(fmaxf(0,fminf(1,x))*(w-1)),py=(int)lroundf(fmaxf(0,fminf(1,y))*(h-1));
@@ -1033,7 +1231,6 @@ static void pointer_input(int op,const int64_t *args)
     }
 }
 
-#ifdef __ANDROID__
 JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodActive(JNIEnv *,jclass,jboolean);
 JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodBackground(JNIEnv *,jclass);
 static jlong JNICALL input_call(JNIEnv *env,jclass cls,jint op,jlongArray values,jbyteArray text)
@@ -1044,7 +1241,7 @@ static jlong JNICALL input_call(JNIEnv *env,jclass cls,jint op,jlongArray values
     switch(op){
     case S2_OP_nativeKey:case S2_OP_nativeMouseButton:case S2_OP_nativeMouseMove:case S2_OP_nativeMouseWarp:case S2_OP_nativeMouseWheel:
     case S2_OP_nativeCsPoint:case S2_OP_nativeTouchPan:case S2_OP_nativeTouchCamera:
-    case S2_OP_nativeTouchObjectPreview:case S2_OP_nativeTouchScroll:case S2_OP_nativeTouchFling:
+    case S2_OP_nativeTouchObjectPreview:case S2_OP_nativeTouchScroll:case S2_OP_nativeTouchFling:case S2_OP_nativeTouchToolMenu:
     case S2_OP_nativeTouchReplaceText:case S2_OP_nativeReplaceText:case S2_OP_nativeCheatExecute:
         s2_preview_budget_input();
         if(!void_files_neighborhood_active(1))return op==S2_OP_nativeCheatExecute||op==S2_OP_nativeTouchReplaceText||op==S2_OP_nativeReplaceText?S2_SLIDER_REJECTED:0;
@@ -1052,12 +1249,13 @@ static jlong JNICALL input_call(JNIEnv *env,jclass cls,jint op,jlongArray values
     default:break;
     }
     int w,h;void_input_screen_size(&w,&h);
+    struct view_map view;if(!view_args(&view,op,args))return 0;
     switch(op){
     case S2_OP_nativeTouchCancelText:case S2_OP_nativeCancelText:++text_cancel_epoch;return 0;
     case S2_OP_nativeTouchReplaceText:case S2_OP_nativeReplaceText:
     case S2_OP_nativeCheatExecute:{
-        jsize size=text?(*env)->GetArrayLength(env,text):0;if(!text||size>512||(op==S2_OP_nativeCheatExecute&&size<1))return S2_SLIDER_REJECTED;
-        char command[513];(*env)->GetByteArrayRegion(env,text,0,size,(jbyte *)command);command[size]=0;
+        jsize size=text?(*env)->GetArrayLength(env,text):0;if(!text||size>(op==S2_OP_nativeCheatExecute?512:S2_TEXT_BYTES)||(op==S2_OP_nativeCheatExecute&&size<1))return S2_SLIDER_REJECTED;
+        char command[S2_TEXT_BYTES+1];(*env)->GetByteArrayRegion(env,text,0,size,(jbyte *)command);command[size]=0;
         if(memchr(command,0,size))return S2_SLIDER_REJECTED;
         return exchange_payload((unsigned)op,args,(unsigned)n,0,command,0,0,0,0,0);
     }
@@ -1068,8 +1266,11 @@ static jlong JNICALL input_call(JNIEnv *env,jclass cls,jint op,jlongArray values
     case S2_OP_nativeNeighborhoodBackground:return Java_org_sims2_port_GameActivity_nativeNeighborhoodBackground(env,cls);
     case S2_OP_nativeKey:
         if(args[0]==0x11B)__atomic_store_n(&back_escape,void_monotonic_ns()+UINT64_C(3000000000),__ATOMIC_RELEASE); /* GameInput.backEscape */
-        if(args[0]>=0&&args[0]<256)void_input_key((uint32_t)args[0],args[1]!=0);return 0;
-    case S2_OP_nativeMouseButton: if(args[0]>=0&&args[0]<8)void_input_mouse_button((int)args[0],args[1]!=0);return 0;
+        if((args[0]>=0&&args[0]<256)||args[0]==VOID_KEY_CANCEL_TOOL)void_input_key((uint32_t)args[0],args[1]!=0);return 0;
+    case S2_OP_nativeMouseButton:
+        if(!pointer_button((int)args[0],args[1]!=0))return 0;
+        floor_click((int)args[0],args[1]!=0);
+        void_input_mouse_button((int)args[0],args[1]!=0);return 0;
     case S2_OP_nativeMouseMove: case S2_OP_nativeMouseWarp:pointer_input(op,args);return 0;
     case S2_OP_nativeMouseWheel:void_input_mouse_wheel((int)args[0]);return 0;
     case S2_OP_nativeLowMemory:s2_controls_low_memory();return 0;
@@ -1084,13 +1285,31 @@ static jlong JNICALL input_call(JNIEnv *env,jclass cls,jint op,jlongArray values
     case S2_OP_nativeTouchScrollOwner:return (int64_t)scroll_token;
     case S2_OP_nativeTouchStopFling:scroll_token=0;return 0;
     case S2_OP_nativeCsCancelPoint:case S2_OP_nativeTouchCameraContact:return 0;
+    case S2_OP_nativeTouchSwipeFeedback:return s2_swipe_feedback();
     case S2_OP_nativeTouchObjectCost:return shown_tool_cost;
     case S2_OP_nativeTouchFillKind:return s2_fill_visible();
+    case S2_OP_nativeBuildToolMode:return s2_build_mode_shown();
+    case S2_OP_nativeTextLimit:return text_limit;
+    case S2_OP_nativeTouchTooltip:{float x=real(args[0]),y=real(args[1]);if(!isfinite(x)||!isfinite(y)||x<0||x>1||y<0||y>1)return 0;
+        int asked=s2_ui_tip_request((int)lroundf(x*(w-1)),(int)lroundf(y*(h-1)),args[2]!=0);if(asked)void_wait_broadcast();return asked;}
     case S2_OP_nativeTouchFillRoom:{float x=real(args[0]),y=real(args[1]);if(!isfinite(x)||!isfinite(y)||x<0||x>1||y<0||y>1)return S2_SLIDER_REJECTED;
         return s2_fill_request((int)lroundf(x*(w-1)),(int)lroundf(y*(h-1)),(uint64_t)args[2],(unsigned)args[3],(uint64_t)args[4],(unsigned)args[5]);}
     case S2_OP_nativeTouchFillRoomStatus:return s2_fill_status((unsigned)args[0]);
-    case S2_OP_nativeTouchRotateObject:case S2_OP_nativeTouchHeightObject:
+    case S2_OP_nativeTouchRotateObject:
         unavailable((unsigned)op);return S2_SLIDER_REJECTED;
+    /* These games cannot raise an object: their object tool handles the commands 2FE3C0CE, 7075D7EB, 8CA297E2, ACB3A629
+     * and ECB3FB43 (PS 4C2869, LS 4B5E6A), without Legacy's 751087E9/751087F5 (A067C3AA), and nothing in them reads the
+     * movable-height flag (object field 52, bit 9). */
+    case S2_OP_nativeTouchObjectHeightCapable:return 0;
+    case S2_OP_nativeTouchHeightObject:return S2_SLIDER_REJECTED;
+    /* Legacy moves the 800x600 family editor on a canvas lower than 600. This canvas never is (s2_stories_scale_resolution)
+     * and only a lot uses the smaller layout (s2_stories_fit_tick), so the whole editor is always on the screen. */
+    case S2_OP_nativeTouchPanCas:return 0;
+    case S2_OP_nativeTouchFloorButtonUsed:return floor_button_used;
+    /* The rewards panel is the mode 11 of the original owner; its context is Buy. */
+    case S2_OP_nativeTouchRewards:{pthread_mutex_lock(&control_lock);int shown=shown_scope.owner&&shown_scope.mode==11;pthread_mutex_unlock(&control_lock);return shown;}
+    /* Text is replaced within the request itself: there is no later receipt. */
+    case S2_OP_nativeTouchReplaceTextStatus:case S2_OP_nativeReplaceTextStatus:return S2_SLIDER_REJECTED;
     case S2_OP_nativeTouchRotateObjectStatus:return S2_SLIDER_REJECTED;
     case S2_OP_nativeTouchUiScale:case S2_OP_nativeUiScale:return s2_stories_scale_value();
     case S2_OP_nativeTouchSetUiScale:case S2_OP_nativeSetUiScale:return exchange((unsigned)op,args,(unsigned)n,NULL);
@@ -1099,7 +1318,7 @@ static jlong JNICALL input_call(JNIEnv *env,jclass cls,jint op,jlongArray values
         return exchange((unsigned)op,args,(unsigned)n,NULL);
     case S2_OP_nativeCsPoint:case S2_OP_nativeTouchPan:case S2_OP_nativeTouchCamera:
     case S2_OP_nativeTouchConfirmTarget:case S2_OP_nativeTouchObjectPreview:case S2_OP_nativeTouchCatalogInfo:
-    case S2_OP_nativeTouchScroll:case S2_OP_nativeTouchFling:return exchange((unsigned)op,args,(unsigned)n,NULL);
+    case S2_OP_nativeTouchClearCatalog:case S2_OP_nativeTouchToolMenu:case S2_OP_nativeTouchScroll:case S2_OP_nativeTouchFling:return exchange((unsigned)op,args,(unsigned)n,NULL);
     default:unavailable((unsigned)op);return 0;
     }
 }
@@ -1107,8 +1326,9 @@ static jobject JNICALL input_query(JNIEnv *env,jclass cls,jint op,jlongArray val
 {
     (void)cls;int64_t args[8]={0};jsize n=values?(*env)->GetArrayLength(env,values):0;
     if(n>8||!s2_controls_args_valid((unsigned)op,(unsigned)n))return NULL;if(n)(*env)->GetLongArrayRegion(env,values,0,n,(jlong *)args);
+    struct view_map view;if(!view_args(&view,op,args))return NULL;
     if(op==S2_OP_nativeTouchReadText||op==S2_OP_nativeReadText){
-        char value[513]={0};unsigned count=0;
+        char value[S2_TEXT_BYTES+1]={0};unsigned count=0;
         int64_t result=exchange_payload((unsigned)op,args,(unsigned)n,0,0,0,0,value,&count,0);
         if(result!=S2_SLIDER_CHANGED)return 0;
         jbyteArray out=(*env)->NewByteArray(env,count);if(out&&count)(*env)->SetByteArrayRegion(env,out,0,count,(const jbyte *)value);return out;
@@ -1156,7 +1376,7 @@ static jobject JNICALL input_query(JNIEnv *env,jclass cls,jint op,jlongArray val
         float point[3]={0,real(args[0]),real(args[1])};int64_t accepted=0;
         if(op==S2_OP_nativeTouchUiPick && raw_ui_allowed())point[0]=(float)raw_ui_hit(point[1],point[2]);
         else accepted=exchange((unsigned)op,args,(unsigned)n,point);
-
+        view_out(&view,&point[1],&point[2]);
         jfloatArray out=(*env)->NewFloatArray(env,3);if(out)(*env)->SetFloatArrayRegion(env,out,0,3,point);return out;}
     unavailable((unsigned)op);return NULL;
 }

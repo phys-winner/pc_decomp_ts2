@@ -55,7 +55,7 @@ uint32_t run_original(void){sub_A068C624();return recomp_eflags(g_flag_k,g_flag_
 uint32_t run_patched(void){sub_A068C624_native();return recomp_eflags(g_flag_k,g_flag_a,g_flag_b,g_flag_cf,1);}
 '''
 (OUT/'model.c').write_text(model)
-profile=ROOT/'build/pgo/abb24fae-20261022.profdata'
+profile=B.default_profile() or ROOT/'build/pgo/legacy.profdata'
 commands=[]
 for name in ('original','patched','seh'):
     commands.append([str(B.CLANG),*B.GENERATED_FLAGS,'-DRECOMP_LOCAL_REGS','-DRECOMP_PLAIN_MEMORY',
@@ -100,8 +100,9 @@ for event in (3,10,0,1,2,5,6,7,8,9,11,12):
                 gpr=[rng.getrandbits(32) for _ in range(8)];gpr[1]=self;gpr[3]=sp
                 struct.pack_into('<8I',state,0,*gpr)
                 struct.pack_into('<I',state,60,0x11000)
+                # 0xDEAD0000 is RECOMP_RETADDR: a lifted RET to any other address asks the dispatcher.
                 def put(at,value):struct.pack_into('<I',memory,at-0x10000,value&0xFFFFFFFF)
-                for i,v in enumerate((stop,flags,event,point,rng.getrandbits(32))):put(sp+i*4,v)
+                for i,v in enumerate((0xDEAD0000,flags,event,point,rng.getrandbits(32))):put(sp+i*4,v)
                 put(point,rng.getrandbits(24));put(point+4,rng.getrandbits(24))
                 reference_flags=flags
                 held_reference=bool(enabled and event in (3,10) and not(flags&0xFFFF))

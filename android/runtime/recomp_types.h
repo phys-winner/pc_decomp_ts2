@@ -182,6 +182,24 @@ void void_fpu_remainder(uint32_t address, int nearest);
 #define RECOMP_X87_OUT() ((void)0)
 #define RECOMP_X87_IN() ((void)0)
 
+/* Optional per-body register-sync verification (off by default). Machine state
+ * is never changed by this cold failure path. The machine lock serializes it. */
+#if defined(RECOMP_REG_SYNC) && RECOMP_REG_SYNC == 2
+__attribute__((weak, visibility("hidden"))) unsigned long long recomp_reg_sync_failures;
+__attribute__((weak, noinline, cold, visibility("hidden")))
+void recomp_reg_sync_mismatch(const char *function, unsigned line, unsigned reg) {
+    typedef struct sync_seen { const char *function; unsigned line, reg; struct sync_seen *next; } sync_seen;
+    static sync_seen *seen;
+    ++recomp_reg_sync_failures;
+    for (sync_seen *p = seen; p; p = p->next)
+        if (p->line == line && p->reg == reg && !strcmp(p->function, function)) return;
+    sync_seen *p = (sync_seen *)malloc(sizeof(*p));
+    if (p) { p->function = function; p->line = line; p->reg = reg; p->next = seen; seen = p; }
+    fprintf(stderr, "register-sync mismatch: %s:%u register %u (total %llu)\n",
+            function, line, reg, recomp_reg_sync_failures);
+}
+#endif
+
 /* Segment registers (flat mode Win32 - effectively unused) */
 extern VOID_HIDDEN uint16_t g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
 

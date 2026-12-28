@@ -6,4 +6,8 @@
     <item name="android:textColorSecondary">#FF333333</item>
     <item name="android:colorBackground">#FFF7F7F7</item>
   </style>
+  <!-- MIUI repaints the texts of the port's own buttons in dark mode unless the theme itself forbids it. -->
+  <style name="PortGame" parent="android:style/Theme.Black.NoTitleBar.Fullscreen">
+    <item name="android:forceDarkAllowed">false</item>
+  </style>
 </resources>

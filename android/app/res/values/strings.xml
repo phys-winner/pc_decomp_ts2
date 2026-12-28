@@ -7,7 +7,6 @@
   <string name="scale_busy">The game is busy. The scale was not changed; select it again.</string>
   <string name="interface_settings">Port settings</string>
   <string name="close">Close</string>
-  <string name="field_too_long">This field has more than 128 characters. Edit it using the original game controls.</string>
   <string name="edit_text">Game text</string>
   <string name="done">Done</string>
   <string name="invalid_text">Text is too long or contains an invalid character</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Clothing</string>
   <string name="swipe_hair">Hair</string>
   <string name="swipe_cosmetics">Cosmetics</string>
-  <string name="swipe_face_preset">Face presets</string>
   <string name="swipe_brows">Eyebrows</string>
   <string name="swipe_eyes">Eyes</string>
   <string name="swipe_nose">Nose</string>
   <string name="swipe_mouth">Mouth</string>
   <string name="swipe_chin">Chin and jaw</string>
-  <string name="swipe_face_shape">Face shape</string>
+  <string name="swipe_full_face">Full face</string>
   <string name="swipe_glasses">Glasses</string>
   <string name="swipe_makeup">Makeup</string>
   <string name="swipe_costume">Costume makeup</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Touch camera sensitivity: %1$d%%</string>
     <string name="camera_inertia">Touch camera inertia: %1$d%%</string>
     <string name="camera_inertia_summary">Continues camera motion briefly after lifting your fingers. 0%% stops immediately.</string>
+    <string name="build_remove">Remove</string>
+    <string name="build_whole_room">Whole room</string>
+    <string name="build_rectangle">Rectangle</string>
+    <string name="build_upper_level">Upper level</string>
+    <string name="build_opposite">Reverse</string>
+    <string name="settings_edition_limits">Settings are shared by all editions. Not available in this edition yet: regular layouts for interface mods, FSR 1 for interface textures, cubic audio interpolation.</string>
 </resources>

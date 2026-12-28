@@ -9,6 +9,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+/* settings_policy.c takes its mutex types from host.h, which this probe voids. */
+#include <pthread.h>
 #define VOID_HOST_H
 static uint32_t guest[128], g_eax, g_ecx, g_esp;
 #define GPTR(a) ((uint8_t *)guest + ((a) & 511u))
@@ -40,12 +42,69 @@ static void void_end_modal_messages(unsigned previous) {
     modal_message_depth = previous;
 }
 static int s2_is_castaway(void) { return 0; }
-static const char *s2_profile_game_name(void) { return "The Sims 2"; }
-#include "../android/host/sims2_settings.c"
+/* The engine's Legacy profile directory (sims2_edition.h:16 -> edition_binding.h:19). */
+static const char *s2_profile_game_name(void) { return "The Sims 2 Legacy"; }
+#include "android/host/sims2_settings.c"
+/* The real shared pieces the settings module delegates to; they compile alone
+ * with this probe's voided host.h (settings_xml.c includes no host header,
+ * settings_policy.c only adds pthread.h, included above). */
+#include "android/host/settings_xml.c"
+#include "android/host/settings_policy.c"
+
 void s2_card_preview_cancel(uint32_t owner) { (void)owner; }
 void s2_touch_reset_camera(void) {}
 int s2_loading_animations(void) { return 1; }
 void s2_touch_reset_cas_pan(void) {}
+
+/* Stand-ins for settings_commit.c, graphics_preset.c and stories_preview.c:
+ * the real files need the guest icall ring, edition tables and dispatch that
+ * this probe does not model. These pin the published contract instead, and a
+ * preset entry point no step reaches fails loudly instead of passing quietly. */
+static void (*settings_observer)(const char *, uint32_t);
+void s2_setting_observe(void (*callback)(const char *, uint32_t)) { settings_observer = callback; }
+/* With no shared store bound, the real profile migration mirrors nothing into the XML. */
+void s2_setting_migrate_profile(const char *path) { (void)path; }
+/* cGZPropertySetString::SetProperty pinned at this test's step (the contract of
+ * the pre-split wrapper): parse the port key off the guest stack, run the
+ * original write, then publish the guest-supplied value to the observer. */
+void s2_setting_property(void (*original)(void), int sso, uint32_t uint32_type)
+{
+    (void)uint32_type;                 /* the fixture sends an untagged Any */
+    uint32_t name = MEM32(g_esp + 4), any = MEM32(g_esp + 8), chars, length;
+    char key[40] = "";
+    if (sso) {
+        length = MEM32(name + 16);
+        chars = MEM32(name + 20) <= 15 ? name : MEM32(name);
+    } else {
+        chars = MEM32(name);
+        length = MEM32(name + 4) >= chars ? MEM32(name + 4) - chars : 0;
+    }
+    if (length >= 3 && length < sizeof key && MEM8(chars) == 's' && MEM8(chars + 1) == '2') {
+        memcpy(key, GPTR(chars), length);
+        key[length] = 0;
+    }
+    original();
+    if (key[0] && settings_observer) settings_observer(key, MEM32(any + 4));
+}
+/* stories_preview.c installs movement guards for the Stories editions only. */
+void s2_preview_hooks_init(void) {}
+void s2_graphics_preset_init(const char *user_props) { (void)user_props; }
+int s2_graphics_preset_pending(void) { return 0; }
+/* Unreached while pending() is 0 and the fixture requests no Minimal Graphics. */
+int s2_graphics_preset_desired(void) { assert(0); return 0; }
+int s2_graphics_preset_active(void) { assert(0); return 0; }
+int s2_graphics_preset_apply(int on, int resume, s2_graphics_guard guard, void *scope)
+{
+    (void)on; (void)resume; (void)guard; (void)scope;
+    assert(0);
+    return 0;
+}
+int s2_graphics_preset_user_apply(int on, s2_graphics_guard guard, void *scope)
+{
+    (void)on; (void)guard; (void)scope;
+    assert(0);
+    return 0;
+}
 
 static int resize_count, resized_scale;
 static int input_width, input_height;
@@ -233,6 +292,23 @@ static void check(int screen_w, int screen_h, int scale, int expected_w, int exp
     assert(ui_scale == scale && phys_w == screen_w && phys_h == screen_h);
 }
 
+/* read_text is the validating s2_xml_read now (sims2_settings.c delegates to
+ * settings_xml.c), so the malformed-file read-back below reads the raw bytes. */
+static char *read_raw(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return NULL;
+    fseek(file, 0, SEEK_END);
+    long bytes = ftell(file);
+    if (bytes < 0 || fseek(file, 0, SEEK_SET)) { fclose(file); return NULL; }
+    char *text = malloc((size_t)bytes + 1);
+    if (!text) { fclose(file); return NULL; }
+    size_t got = fread(text, 1, (size_t)bytes, file);
+    fclose(file);
+    text[got] = 0;
+    return text;
+}
+
 static void check_saved_scale_migration(void)
 {
     char directory[] = "/data/local/tmp/s2-ui-scale-XXXXXX", path[1400];
@@ -257,6 +333,7 @@ static void check_saved_scale_migration(void)
     unsetenv("S2_FPS_LIMIT");
     unsetenv("S2_RENDER_SCALE");
     unsetenv("PORT_OPTION_SCREEN_RESOLUTION");
+    unsetenv("PORT_OPTION_MINIMAL_GRAPHICS");
     s2_settings_init(directory, 2400, 1080);
     assert(ui_scale == 300 && ui_scale_choice == 300 && input_width == 2400 && input_height == 1080);
     int previous_resizes = resize_count;
@@ -276,7 +353,17 @@ static void check_saved_scale_migration(void)
     char temporary[1600];
     snprintf(temporary, sizeof temporary, "%s.native-ui.tmp", path);
     assert(access(temporary, F_OK) && !mkdir(temporary, 0700));
+    /* The old writer used a fixed "%s.native-ui.tmp" temporary; settings_xml.c
+     * now writes through a same-directory mkstemp sibling
+     * (android/host/settings_xml.c:270), so only an unwritable Config
+     * directory fails the persist without truncating the original. */
+    char *config_dir_end = strrchr(path, '/');
+    assert(config_dir_end && config_dir_end > path);
+    *config_dir_end = 0;
+    assert(!chmod(path, 0500));
     assert(!persist_ui_scale(225)); /* An unwritable temporary target must not truncate the original. */
+    assert(!chmod(path, 0700));
+    *config_dir_end = '/';
     char *unchanged = read_text(path, NULL);
     assert(unchanged && !strcmp(text, unchanged));
     free(unchanged); free(text);
@@ -319,7 +406,7 @@ static void check_saved_scale_migration(void)
     file = fopen(path, "wb");
     assert(file && fputs("malformed config; preserve unchanged", file) >= 0 && !fclose(file));
     assert(!persist_ui_scale(225));
-    text = read_text(path, NULL);
+    text = read_raw(path); /* read_text validates XML and must refuse this file */
     assert(text && !strcmp(text, "malformed config; preserve unchanged"));
     free(text);
     assert(!remove(path));

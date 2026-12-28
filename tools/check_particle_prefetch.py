@@ -12,6 +12,7 @@ import struct
 import subprocess
 
 import build_android as B
+from pgo_warnings import mismatches, used
 from elftools.elf.elffile import ELFFile
 import pefile
 from unicorn import Uc, UC_ARCH_ARM64, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_ARM, UC_MODE_32
@@ -160,7 +161,7 @@ print('PASS: sentinel, lower/upper/wrapping bounds and unmapped hinted payload; 
 
 # Compile both complete units before/after with production options. Keep PGO
 # diagnostics visible here even though normal generated builds use -w.
-profile = ROOT / 'build/pgo/abb24fae-20261022.profdata'
+profile = B.default_profile() or ROOT / 'build/pgo/legacy.profdata'
 for filename, function, *_ in SITES:
     sizes = []
     for version in ('before', 'after'):
@@ -175,16 +176,16 @@ for filename, function, *_ in SITES:
         result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
         (OUT / f'{filename}.{version}.warnings.txt').write_text(result.stderr)
         assert result.returncode == 0, result.stderr
-        if profile.is_file():
-            assert '[-Wprofile-instr-out-of-date]' not in result.stderr, result.stderr
-            assert '[-Wprofile-instr-unprofiled]' not in result.stderr, result.stderr
+        found = mismatches(result.stderr)
+        assert not found[1] and (version == 'before' or found[0] <= baseline[0]), (found, result.stderr)  # the prefetch loses no profile record
+        baseline = found
         disassembly = subprocess.check_output([str(objdump), '--disassemble-symbols=sub_' + function, str(obj)], text=True)
         (OUT / f'{function}.{version}.s').write_text(disassembly)
         assert disassembly.count('\tprfm\t') == int(version == 'after')
         assert '<prefetch_particle' not in disassembly
         object_elf = ELFFile(io.BytesIO(obj.read_bytes()))
         sizes.append(object_elf.get_section_by_name('.symtab').get_symbol_by_name('sub_' + function)[0]['st_size'])
-        print(f'PASS: complete {filename} {version} compile' + (' with production PGO' if profile.is_file() else ''))
+        print(f'PASS: complete {filename} {version} compile ' + used(profile, found))
         if result.stderr.strip(): print(result.stderr.strip())
     print(f'{function}: {sizes[0]} -> {sizes[1]} native bytes; one added PRFM')
 print(OUT)

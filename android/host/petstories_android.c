@@ -189,6 +189,8 @@ static int32_t on_input(struct android_app *app,AInputEvent *event)
     if(!void_files_neighborhood_active(1))return 1;
     (void)app;
     if(AInputEvent_getType(event)==AINPUT_EVENT_TYPE_KEY) {
+        /* A NativeActivity offers each key here first. The game's own Java layer (Back, gamepad, keyboard) gets it. */
+        if(main_session) return 0;
         int key=AKeyEvent_getKeyCode(event), vk=0;
         int action=AKeyEvent_getAction(event);
         if(action!=AKEY_EVENT_ACTION_DOWN && action!=AKEY_EVENT_ACTION_UP) return 0;

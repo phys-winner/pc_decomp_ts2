@@ -9,6 +9,27 @@ from build_android import CLANG, ROOT, NATIVE_OVERRIDES
 from check_virtual_query import function
 
 
+def module_code():
+    # sims2_touch.c is taken without its includes: the real declarations of the modules it calls, and their real code
+    # where a query of this check goes through it (ground projection, pie menu, UI targets).
+    def host(name):
+        text = (ROOT / 'android/host' / name).read_text(encoding='utf-8')
+        return '\n'.join(line for line in text.splitlines() if not line.startswith('#include')) + '\n'
+    camera = (ROOT / 'android/host/camera_motion.c').read_text(encoding='utf-8')
+    stubs = ''.join(host(name) for name in ('stories_tools.h', 'pie_hit.h', 'ui_targets.h', 'ui_tips.h', 'stories_preview.h', 'stories_fill.h', 'family_name.h'))
+    preview = (ROOT / 'android/host/stories_preview.c').read_text(encoding='utf-8')
+    at = preview.index('int s2_preview_frozen_state(')
+    stubs += preview[at:preview.index('}', at) + 1] + '\n'
+    # Effects outside this check: tooltips, the build buttons' labels, the preview's approval, the family card (none here).
+    stubs += ('void s2_ui_tip_pump(uint32_t m,uint32_t r){(void)m;(void)r;}void s2_preview_approve(uint32_t o){(void)o;}\n'
+              'void s2_build_tool_publish(unsigned m,uint32_t t,uint32_t v){(void)m;(void)t;(void)v;}\n'
+              'unsigned s2_decoration_tool_kind(uint32_t t){(void)t;return 0;}void s2_decoration_hold(uint32_t t){(void)t;}\n'
+              'int s2_family_name_hit(uint32_t m,uint32_t r,int x,int y){(void)m;(void)r;(void)x;(void)y;return 0;}\n')
+    stubs += 'static int s2_is_castaway(void) { return 0; }\n'  # this check is the Legacy edition
+    stubs += function(camera, 'int s2_camera_ground_delta(') + '\n' + host('pie_hit.c') + host('ui_targets.c')
+    return stubs
+
+
 def main():
     settings = (ROOT / 'android/host/sims2_settings.c').read_text()
     touch = (ROOT / 'android/host/sims2_touch.c').read_text()
@@ -46,6 +67,8 @@ static float cosf(float x) { (void)x;return 1; }
 static float sqrtf(float x) { (void)x;return 1; }
 static double fmax(double x,double y) { return x>y?x:y; }
 static double fabs(double x) { return x<0?-x:x; }
+static double ceil(double x) { long long n=(long long)x;return (double)n<x?(double)(n+1):(double)n; }
+static int memcmp(const void *a,const void *b,size_t n) { const uint8_t *p=a,*q=b;while(n--){if(*p!=*q)return *p-*q;++p;++q;}return 0; }
 static long lround(double x) { return (long)(x<0?x-.5:x+.5); }
 #define atomic_load(p) __c11_atomic_load(p,5)
 #define atomic_store(p,v) __c11_atomic_store(p,v,5)
@@ -208,6 +231,7 @@ static uint32_t *checked_word(uint32_t address) {
                               '(p>=0xA0E53EE8u && p<0xA0E53EE8u+sizeof button_vtable_words && n<=0xA0E53EE8u+sizeof button_vtable_words-p));')
     stubs = ''.join(f'void sub_{address}_lifted(void) {{ g_eax=g_ecx;g_esp+=4; }}\n' for address in modes)
     stubs += 'void sub_A06815D7_lifted(void){}void sub_A067D8A4_lifted(void){}void sub_A067D1BD_lifted(void){}\n'
+    stubs += module_code()
     actual = (function(settings, 'static void touch_publish(') + function(settings, 'void s2_touch_input_context(') + function(settings, 'static void touch_mode(') +
               'unsigned s2_touch_context(void) { return atomic_load(&touch_context); }\n' + next(line for line in settings.splitlines() if line.startswith('int s2_touch_rewards(')) + '\n' +
               next(line for line in settings.splitlines() if line.startswith('uint32_t s2_touch_modal_window(')) + '\n' +
@@ -522,7 +546,7 @@ __declspec(dllexport) int camera(void) {
         cfile, obj, dllpath = base / 'check.c', base / 'check.obj', base / 'check.dll'
         cfile.write_text(prelude + stubs + actual + checks.replace('s2_touch_pump();', 'tick();'))
         subprocess.run([str(CLANG), '--target=x86_64-pc-windows-msvc', '-O2', '-std=c11',
-                        '-fno-builtin', '-fno-stack-protector', '-mno-stack-arg-probe',
+                        '-ferror-limit=0', '-fno-builtin', '-fno-stack-protector', '-mno-stack-arg-probe',
                         '-I' + str(ROOT / 'android/host'), '-c', str(cfile), '-o', str(obj)], check=True)
         subprocess.run([str(CLANG.with_name('ld.lld.exe')), '-flavor', 'link', '/dll', '/noentry',
                         '/out:' + str(dllpath), str(obj)], check=True)

@@ -7,6 +7,7 @@ global property/TLS-service endpoints are explicit boundaries, not game-model QA
 import hashlib
 import io
 import json
+import re
 import struct
 import subprocess
 import sys
@@ -46,6 +47,7 @@ static int delta,expected_turn=-2;
 static const char *touch_type(uint32_t object);
 uint32_t g_icall_trace[ICALL_TRACE_SIZE],g_icall_from[ICALL_TRACE_SIZE];
 uint32_t g_icall_trace_idx,g_icall_count;
+uint16_t g_fpu_sw,g_fpu_tw=0xFFFF;unsigned g_fpu_top_bias;
 void (*recomp_yield_hook)(void);
 uint32_t s2_touch_owner_manager(void){return thread==1?win_manager:0;}
 uint64_t s2_touch_tool_token(void){return token;}
@@ -272,7 +274,8 @@ def build_source():
     dispatch+='default:return impossible;}}\nrecomp_func_t void_resolve(uint32_t va){return recomp_lookup(va);}\n'
     layout = __import__('re').search(r'unsigned s2_touch_layout_epoch\(void\) \{[^}]+\}',touch).group()
     layout += function(touch,'static int touch_layout_matches(')
-    helper = function(touch,'static int touch_object_kind(')
+    helper = re.search(r'int s2_preview_frozen_state\([^)]*\)\s*\{[^}]*\}', (ROOT/'android/host/stories_preview.c').read_text(encoding='utf-8')).group()+'\n'
+    helper += function(touch,'static int touch_object_kind(')
     helper += function(touch,'static int touch_object_preview_frozen(')
     helper += 'static uint32_t height_sample_flags;\n'
     helper += function(touch,'static uint32_t touch_height_target(')

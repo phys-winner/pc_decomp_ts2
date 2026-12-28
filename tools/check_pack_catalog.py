@@ -95,6 +95,7 @@ int main(void){
     compile_probe('pack-catalog', harness, {
         'sims2_packs.h': (ROOT / 'android/host/sims2_packs.h').read_text(encoding='utf-8'),
         'sims2_edition.h': (ROOT / 'android/host/sims2_edition.h').read_text(encoding='utf-8'),
+        'edition_binding.h': (ROOT / 'android/host/edition_binding.h').read_text(encoding='utf-8'),
         'dircache.h': '',
         'strings.h': '#define strcasecmp _stricmp\n'}, extra_flags=('/I.',))
 

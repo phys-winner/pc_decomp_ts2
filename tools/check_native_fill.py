@@ -97,7 +97,7 @@ static void fill_reset(unsigned kind,unsigned m){
  MEM32(0x17400)=0x17600;MEM32(0x17604)=0x705;MEM32(0x17628)=0x706;
  g_eax=0xAA;g_ecx=0xBB;g_edx=0xCC;g_ebx=0xDD;g_esp=0x28000;g_ebp=0x29000;g_esi=0xEE;g_edi=0xFF;
  g_fs_base=0x25000;MEM32(0x25000)=0xCAFEBABE;g_cur_func=0xABCD;g_flag_k=FK_CMP;g_flag_a=123;g_flag_b=45;g_flag_cf=1;
- g_mxcsr=0x1F80;g_fpu_cw=0x27F;void_fpu_cmp=1;g_fp_bias=3;g_eh_frames=(void *)(uintptr_t)0x1111;g_eh_obj=222;g_eh_info=333;
+ g_mxcsr=0x1F80;g_fpu_cw=0x27F;void_fpu_cmp=1;g_fp_bias=3;g_fpu_sw=0;g_fpu_tw=0xffff;g_fpu_top_bias=(unsigned)X87_DEPTH(g_stp);g_eh_frames=(void *)(uintptr_t)0x1111;g_eh_obj=222;g_eh_info=333;
 }
 static int fill_checked(uint64_t expected){
  void_regs a={0},b={0};void_regs_save(&a);

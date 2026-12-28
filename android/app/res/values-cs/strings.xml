@@ -7,7 +7,6 @@
   <string name="scale_busy">Hra je zaneprázdněna. Měřítko se nezměnilo; vyberte ho znovu.</string>
   <string name="interface_settings">Nastavení verze pro Android</string>
   <string name="close">Zavřít</string>
-  <string name="field_too_long">Pole obsahuje více než 128 znaků. Upravte ho původními ovládacími prvky hry.</string>
   <string name="edit_text">Text hry</string>
   <string name="done">Hotovo</string>
   <string name="invalid_text">Text je příliš dlouhý nebo obsahuje neplatný znak</string>
@@ -91,13 +90,12 @@
   <string name="swipe_clothing">Oblečení</string>
   <string name="swipe_hair">Vlasy</string>
   <string name="swipe_cosmetics">Kosmetika</string>
-  <string name="swipe_face_preset">Přednastavené obličeje</string>
   <string name="swipe_brows">Obočí</string>
   <string name="swipe_eyes">Oči</string>
   <string name="swipe_nose">Nos</string>
   <string name="swipe_mouth">Ústa</string>
   <string name="swipe_chin">Brada a čelist</string>
-  <string name="swipe_face_shape">Tvar obličeje</string>
+  <string name="swipe_full_face">Celá tvář</string>
   <string name="swipe_glasses">Brýle</string>
   <string name="swipe_makeup">Líčení</string>
   <string name="swipe_costume">Kostýmové líčení</string>
@@ -152,4 +150,10 @@
     <string name="camera_sensitivity">Citlivost dotykové kamery: %1$d%%</string>
     <string name="camera_inertia">Setrvačnost dotykové kamery: %1$d%%</string>
     <string name="camera_inertia_summary">Kamera se po zvednutí prstů krátce pohybuje dál. Při 0%% se zastaví ihned.</string>
+    <string name="build_remove">Odstranit</string>
+    <string name="build_whole_room">Celá místnost</string>
+    <string name="build_rectangle">Obdélník</string>
+    <string name="build_upper_level">Horní patro</string>
+    <string name="build_opposite">Opačně</string>
+    <string name="settings_edition_limits">Nastavení jsou společná pro všechny edice. V této edici zatím nejsou k dispozici: běžná rozložení pro mody rozhraní, FSR 1 pro textury rozhraní, kubická interpolace zvuku.</string>
 </resources>

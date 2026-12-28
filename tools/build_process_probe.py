@@ -4,12 +4,12 @@ Build and replay (run chmod after EVERY executable push, including rebuilds):
 
     python tools/check_process_vertices.py
     python tools/build_process_probe.py
-    adb -s abb24fae shell mkdir -p /data/local/tmp/sims2
-    adb -s abb24fae push build/test/processvertices/regression /data/local/tmp/sims2/
-    adb -s abb24fae push build/test/processvertices/gpu/process_vertices_probe /data/local/tmp/sims2/process_vertices_probe
-    adb -s abb24fae shell chmod 755 /data/local/tmp/sims2/process_vertices_probe
-    adb -s abb24fae shell /data/local/tmp/sims2/process_vertices_probe /data/local/tmp/sims2/regression /data/local/tmp/sims2/pv-results
-    adb -s abb24fae pull /data/local/tmp/sims2/pv-results build/test/
+    adb -s SERIAL shell mkdir -p /data/local/tmp/sims2
+    adb -s SERIAL push build/test/processvertices/regression /data/local/tmp/sims2/
+    adb -s SERIAL push build/test/processvertices/gpu/process_vertices_probe /data/local/tmp/sims2/process_vertices_probe
+    adb -s SERIAL shell chmod 755 /data/local/tmp/sims2/process_vertices_probe
+    adb -s SERIAL shell /data/local/tmp/sims2/process_vertices_probe /data/local/tmp/sims2/regression /data/local/tmp/sims2/pv-results
+    adb -s SERIAL pull /data/local/tmp/sims2/pv-results build/test/
     python tools/check_process_vertices.py --actual-dir build/test/pv-results
 
 The probe compares all four fixtures itself and saves complete CPU/GPU

@@ -23,6 +23,12 @@ dx_type_end = dx.index('} ctable_t;', dx_type_start) + len('} ctable_t;')
 dx_writers_start = dx.index('static void write_f(')
 dx_writers_end = dx.index('/* Set a constant', dx.index('static void write_b('))
 source = r'''
+#include <stdint.h>
+#if !defined(__STDC_HOSTED__) || !__STDC_HOSTED__
+/* -ffreestanding keeps clang's stdint.h from including the system one, and the
+   NDK's fenv.h (via recomp_sse_ext.h) needs its __uint32_t. */
+typedef unsigned int __uint32_t;
+#endif
 #include "d3d9_internal.h"
 uint32_t d3d_constant_generation;
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -122,7 +128,7 @@ uint32_t selftest(void) {
 }
 '''
 (out / 'selfcheck.c').write_text(source)
-ndk = Path(os.environ.get('ANDROID_NDK', r'C:\Users\Xilonen\AppData\Local\Android\Sdk\ndk\27.2.12479018'))
+ndk = Path(os.environ.get('ANDROID_NDK', str(Path.home() / 'AppData/Local/Android/Sdk/ndk/27.2.12479018')))
 clang = ndk / 'toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe'
 subprocess.run([str(clang), '--target=aarch64-linux-android30', '-O2', '-std=gnu11', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fno-pic', '-fno-pie', '-nostdlib', '-no-pie', '-Wl,-e,selftest', '-Wl,--build-id=none', '-Iandroid/runtime', '-Iandroid/host', str(out / 'selfcheck.c'), '-o', str(out / 'selfcheck.elf')], cwd=root, check=True)
 mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)

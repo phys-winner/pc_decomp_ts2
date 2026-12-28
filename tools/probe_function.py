@@ -25,7 +25,7 @@ import build_android  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CLANG = build_android.CLANG
-ADB = Path(r"C:\Users\Xilonen\AppData\Local\Android\Sdk\platform-tools\adb.exe")
+ADB = Path(os.environ.get("ADB", str(Path.home() / "AppData/Local/Android/Sdk/platform-tools/adb.exe")))
 DEVICE_DIR = "/data/local/tmp/sims2"
 
 RUNTIME = r'''
@@ -48,10 +48,12 @@ VOID_HIDDEN void (*recomp_yield_hook)(void);
 VOID_HIDDEN uint32_t g_enter_trace[1024];
 VOID_HIDDEN uint32_t g_enter_idx;
 VOID_HIDDEN void *g_eh_frames;
+uint16_t g_fpu_sw, g_fpu_tw = 0xFFFF; unsigned g_fpu_top_bias;
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
 void void_lift_trap(uint32_t address, const char *instruction) { printf("TRAP %08X %s\n", address, instruction); exit(3); }
 recomp_func_t void_resolve(uint32_t va) { printf("RESOLVE %08X (not in probe)\n", va); exit(4); }
 void void_cpuid(uint32_t leaf, uint32_t subleaf) { (void)leaf; (void)subleaf; g_eax = g_ebx = g_ecx = g_edx = 0; }
-void void_fpu_remainder(uint32_t a, int n) { (void)a; (void)n; }
+void (void_fpu_remainder)(uint32_t a, int n) { (void)a; (void)n; }
 void recomp_eh_push(recomp_ehframe_t *f) { (void)f; }
 void recomp_eh_pop(recomp_ehframe_t *f) { (void)f; }
 
@@ -100,6 +102,7 @@ def extract(name):
     body = m.group(0).replace(b"\r\n", b"\n") + b"\n"
     module = chunk.parent.name[:-len("-x86")]
     body = build_android.direct_jump_tables(body, build_android.module_image(module))
+    body = build_android.x87_control_word(body)
     body = build_android.localize_registers(body)
     return body.decode(errors="replace"), ROOT / build_android.MODULE_IMAGES[module]
 
@@ -109,7 +112,7 @@ def main():
     parser.add_argument("va")
     parser.add_argument("--args", default="")
     parser.add_argument("--trace-labels", action="store_true")
-    parser.add_argument("--serial", default="192.168.1.103:5555")
+    parser.add_argument("--serial", default=os.environ.get("S2_SERIAL"), required="S2_SERIAL" not in os.environ)
     parser.add_argument("--prelude", default="", help="C text placed right after recomp_types.h (macro overrides)")
     parser.add_argument("--cflags", default="", help="extra compiler options")
     parser.add_argument("--deep", type=int, default=0, help="also compile callees this many calls deep")

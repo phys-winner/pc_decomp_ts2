@@ -44,6 +44,7 @@ def copied_data_flag_sites(text):
 
 
 def compile_module(build, args):
+    preparation_started = time.monotonic()
     import share_lifted_build
     share_lifted_build.module_ready(build,args,'LS')
     root = build.ROOT
@@ -98,12 +99,19 @@ def compile_module(build, args):
     if os.environ.get("RECOMP_DENSITY") == "1" and "-DRECOMP_DENSITY=1" not in flags:
         flags.append("-DRECOMP_DENSITY=1")
     flags += share_lifted_build.compile_flags(args.abi)
+    import register_sync
+    sync_identity = register_sync.fingerprint()
+    flags += build.register_sync_flags()
+    import stories_pgo
+    flags += stories_pgo.compile_flags(build, 'LS')
+    hot_functions = stories_pgo.hot_functions(build, 'LS')
     runtime_headers = sorted((root / "android/runtime").glob("*.h")) + [root / "android/host/lifestories_runtime.h"]
     headers = runtime_headers + sorted(directory.glob("*.h")) + sorted((generated / "ijl15-x86").glob("*.h"))
     digest = build.header_digest(runtime_headers)
     dispatch_digest = build.header_digest(headers)
     compiler = build.sha_file(build.CLANG)
     jobs = []
+    full, prune = {}, register_sync.mode() != "0" and hot_functions is not None and os.environ.get("STORIES_PGO") != "generate"
     transformed = 0
     instrumented_calls = sorted({int(value, 16) for value in os.environ.get("LS_INSTRUMENT_CALLS", "").split(",") if value.strip()})
     transform_path = out / "transforms.json"
@@ -113,14 +121,23 @@ def compile_module(build, args):
     feature_header = root / "android/host/stories_features.h"
     feature_text = feature_header.read_text(encoding="utf-8").split("#elif")[1].split("#else")[0]
     audio_overrides += re.findall(r"^#define sub_[0-9A-F]{8} sub_([0-9A-F]{8})$", feature_text, re.M)
+    import map_stories_kernels
+    audio_overrides += map_stories_kernels.overrides('LS')
+    normal_map_sites = map_stories_kernels.normal_map_sites('LS')
     native_names = {"sub_" + pc for pc in audio_overrides}
     from density import transform, fingerprint as density_fingerprint
     transform_digest = hashlib.sha256(json.dumps([build.sha_file(audio_header),build.sha_file(Path(build.__file__)),
-        build.sha_file(Path(__file__)),build.sha_file(feature_header),spec["sha256"],instrumented_calls,flags,density_fingerprint()]).encode()).hexdigest()
+        build.sha_file(Path(__file__)),build.sha_file(map_stories_kernels.HEADER),build.sha_file(Path(map_stories_kernels.__file__)),build.sha_file(feature_header),spec["sha256"],instrumented_calls,flags,density_fingerprint()]).encode()).hexdigest()
     transforms_reused = 0
     images = {"lifestories-x86": image, "ijl15-x86": build.Image(generated / "input/ijl15.dll")}
     slots = {name: {item.address for dll in pefile.PE(str(generated / "input" / filename)).DIRECTORY_ENTRY_IMPORT for item in dll.imports}
              for name,filename in (("lifestories-x86","SimsLS.exe"),("ijl15-x86","ijl15.dll"))}
+
+    def fingerprint(path, options, is_dispatch=False):
+        return hashlib.sha256(json.dumps([
+            build.sha_file(path), dispatch_digest if is_dispatch else digest, compiler, options, sync_identity,
+        ]).encode()).hexdigest()
+
     for source in sources:
         if source != dispatch:
             image = images[source.parent.name]
@@ -130,14 +147,19 @@ def compile_module(build, args):
         previous = transform_cache.get(key, {})
         original_digest = hashlib.sha256(original).hexdigest()
         candidate = out / "patched" / source.parent.name / source.name
+        whole = out / "full" / source.parent.name / source.name
         reuse_transform = (source != dispatch and previous.get("source_sha256") == original_digest and
+            (not prune or whole.is_file() and build.sha_file(whole) == previous.get("full_sha256")) and
             previous.get("transformer_sha256") == transform_digest and candidate.is_file() and
             build.sha_file(candidate) == previous.get("actual_sha256"))
         if source != dispatch and not reuse_transform:
             text = build.direct_jump_tables(text, image)
+            text = build.x87_control_word(text)
             text = build.localize_registers(text)
+            text = build.native_normal_map_rows(text, sites=normal_map_sites)
             for pc in audio_overrides:
                 text = text.replace(f"void sub_{pc}(void) {{".encode(), f"void sub_{pc}_lifted(void) {{".encode())
+            text = build.cache_locks(text, "lifestories")
             # The lifter's known-IAT block resumes its own saved return PC.
             # Other LS tail transfers use the general host continuation bridge.
             def raw_iat(match):
@@ -153,8 +175,14 @@ def compile_module(build, args):
             if source.name == "lifestories_00DA8000.c" and hooked != 1:
                 raise ValueError("LS copied-data setter hook site missing or duplicated")
         if not reuse_transform:
+            if source != dispatch and hot_functions is not None:
+                text = build.cold_minsize(text, hot_functions)
             text = transform(text)
             if source != dispatch:
+                if prune:
+                    whole.parent.mkdir(parents=True, exist_ok=True)
+                    if not whole.is_file() or whole.read_bytes() != text:
+                        whole.write_bytes(text)
                 text = share_lifted_build.filter_source(args.abi, 'LS', text)
         actual = source
         extra = []
@@ -168,15 +196,22 @@ def compile_module(build, args):
             transforms_reused += reuse_transform
             transform_cache[key] = {"source_sha256":original_digest,"transformer_sha256":transform_digest,
                 "actual_sha256":build.sha_file(actual)}
+            if prune and source != dispatch:
+                transform_cache[key]["full_sha256"] = build.sha_file(whole)
+                full[actual] = whole
         obj = out / "obj" / source.parent.name / (source.stem + ".o")
         options = flags + extra
         if source.name in debug_line_sources:
             options += ["-gline-tables-only"]
-        fingerprint = hashlib.sha256(json.dumps([
-            build.sha_file(actual), dispatch_digest if source == dispatch else digest, compiler, options,
-        ]).encode()).hexdigest()
-        jobs.append((actual, obj, options, fingerprint))
+        jobs.append((actual, obj, options, fingerprint(actual, options, source == dispatch)))
     transform_path.write_text(json.dumps(transform_cache,indent=1)+"\n")
+    if prune and register_sync.mode() != "0":
+        jobs = register_sync.prune_jobs(jobs, full, hot_functions, out / "register-sync",
+                                       lambda text: share_lifted_build.filter_source(args.abi, 'LS', text), fingerprint)
+    # Diagnostic register-sync modes deliberately add PGO control counters.
+    if register_sync.mode() not in ("check", "poison"):
+        print('[pgo timing] LS full-job preparation', round(time.monotonic()-preparation_started,2), 'seconds', flush=True)
+        stories_pgo.verify(build, 'LS', [(job[0], job[2]) for job in jobs if job[0].name != dispatch.name], out, args.jobs)
     jobs.sort(key=lambda job: -job[0].stat().st_size)
     failures = []
     compiled = reused = 0
@@ -253,6 +288,7 @@ def compile_module(build, args):
                 if summary["undefined_lifted_symbols"]:
                     print("LS undefined lifted symbols: " + ", ".join(summary["undefined_lifted_symbols"]), flush=True)
     if not failures and 'partial_link' in summary and not summary.get('undefined_lifted_symbols'):
+        register_sync.module_written(partial, args.abi, 'LS', sync_identity)
         share_lifted_build.module_written(args.abi, 'LS', partial)
     summary["seconds"] = round(time.time() - start, 1)
     (out / "lifestories-build.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -290,12 +326,29 @@ def lift(jobs):
         ijl_source_reuse="Hash-pinned shared IJL generated C copied unchanged; compiled anew for LS",
         overlay_sha256={p.relative_to(OVERLAY).as_posix():sha(p) for p in (OVERLAY/"tools").glob("*.py")}))
 
+def load_build(abi="arm64"):
+    """The current build machinery, as in build_lifestories_engine.py: the lift overlay's frozen copy of
+    build_android.py must not decide how the module is compiled."""
+    import importlib.util, sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from petstories_build import configure_abi
+    spec = importlib.util.spec_from_file_location("lifestories_module_build", Path(__file__).with_name("build_android.py"))
+    build = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = build
+    spec.loader.exec_module(build)
+    configure_abi(build, abi)
+    build.LS_ABI = abi
+    build.LS_ANDROID_ABI = "armeabi-v7a" if abi == "arm32" else "arm64-v8a"
+    return build
+
+
 def main():
     import argparse,sys
     from pathlib import Path
     root=Path(__file__).resolve().parents[1]
     sys.path.insert(0,str(root/"build/gen101/ls3"))
-    from ls_common import load_build,locked
+    from ls_common import locked
     p=argparse.ArgumentParser(description="Isolated LS lift/module build; no shared source writes")
     p.add_argument("--lift-only",action="store_true"); p.add_argument("--jobs",type=int,default=12)
     p.add_argument("--abi",choices=("arm64","arm32"),default="arm64"); p.add_argument("--lock-held",action="store_true")

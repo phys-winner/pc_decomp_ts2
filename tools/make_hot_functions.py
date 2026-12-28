@@ -19,10 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 _TOOLS = Path(__file__).resolve().parent
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
-from build_android import TOOLCHAIN  # noqa: E402
+from build_android import TOOLCHAIN, default_profile  # noqa: E402
 
 PROFDATA = TOOLCHAIN / "bin/llvm-profdata.exe"
-DEFAULT_PROFILE = ROOT / "build/pgo/abb24fae-20261022.profdata"
+DEFAULT_PROFILE = default_profile() or ROOT / "build/pgo/legacy.profdata"
 DEFAULT_ORDER = ROOT / "build/pgo/order.txt"
 DEFAULT_OUT = ROOT / "build/pgo/hot-functions.txt"
 

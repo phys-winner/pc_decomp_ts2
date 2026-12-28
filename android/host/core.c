@@ -360,8 +360,10 @@ void void_unresolved_target(uint32_t va)
     void_lift_trap(va, "control-flow target outside every lifted image and thunk");
 }
 
-/* The generation the call sites' inline caches check (RECOMP_RESOLVE_CACHED). */
-recomp_func_t void_resolve(uint32_t va)
+/* The generation the call sites' inline caches check (RECOMP_RESOLVE_CACHED).
+ * Observers (thunk counting, call tracing) have to see every resolve, so while
+ * one is active nothing enters the cache and void_resolve always comes here. */
+static __attribute__((noinline)) recomp_func_t resolve_uncached(uint32_t va)
 {
     if (__builtin_expect(count_thunks != 0, 0)) {
         if (count_thunks < 0) {
@@ -375,7 +377,6 @@ recomp_func_t void_resolve(uint32_t va)
     }
     if (__builtin_expect(trace_n > 0, 0)) ++g_dispatch_gen;   /* traced targets: see every call */
     uint32_t slot = resolve_slot(va);
-    if (__builtin_expect(resolve_cache[slot].va == va && va, 1)) return (recomp_func_t)resolve_cache[slot].fn;
     void_fn fn;
 #ifdef VOID_HAS_CASTAWAY
     if (s2_is_castaway() && void_castaway_protected(va)) {
@@ -392,12 +393,23 @@ recomp_func_t void_resolve(uint32_t va)
     }
     if (__builtin_expect(fn != NULL, 1)) {
         if (__builtin_expect(trace_n != 0, 0)) fn = trace_wrap(va, fn);
-        resolve_cache[slot].fn = fn;
-        resolve_cache[slot].va = va;
+        if (!count_thunks && trace_n <= 0) {
+            resolve_cache[slot].fn = fn;
+            resolve_cache[slot].va = va;
+        }
         return (recomp_func_t)fn;
     }
     void_unresolved_target(va);
     return NULL;
+}
+
+/* Every computed return and jump of the protected Stories code comes here: a
+ * leaf without a frame on a hit. An empty slot holds VA 0, which is no target. */
+recomp_func_t void_resolve(uint32_t va)
+{
+    uint32_t slot = resolve_slot(va);
+    if (__builtin_expect(resolve_cache[slot].va == va && va, 1)) return (recomp_func_t)resolve_cache[slot].fn;
+    return resolve_uncached(va);
 }
 
 /* ---------------------------------------------------------------- traps */

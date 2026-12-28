@@ -179,6 +179,9 @@ int void_game_main(const char *game, const char *data, const char *images, int s
     char binaries[1100];
     snprintf(binaries, sizeof binaries, "%s/%s", game, s2_is_castaway() ? "TSBin" : "EP9/TSBin");
     if (!void_modules_init(binaries)) return 67;
+    extern void s2_material_flush_init(void); s2_material_flush_init();
+    extern void s2_scene_start_init(void); s2_scene_start_init();
+    extern void s2_tool_release_init(void); s2_tool_release_init();
     void_machine_enter();
     if (!s2_is_castaway()) s2_extender_guest_init();
     int code;

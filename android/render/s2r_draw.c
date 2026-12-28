@@ -421,8 +421,9 @@ static void trace_draw(s2r_device *d, const s2r_draw *dr)
     S2R_LOG("  factors tfactor=%08X constants=%08X/%08X/%08X/%08X srgb-write=%u srgb-read=%u/%u/%u/%u separate-alpha=%u/%u/%u/%u",
         s->rs[60], s->tss[0][32], s->tss[1][32], s->tss[2][32], s->tss[3][32], s->rs[194],
         s->ss[0][11], s->ss[1][11], s->ss[2][11], s->ss[3][11], s->rs[206], s->rs[207], s->rs[208], s->rs[209]);
-    S2R_LOG("  masks color=%X/%X/%X/%X stencil=%X/%X alpha-ref=%u alpha-func=%u blend-factor=%08X",
-        s->rs[168], s->rs[190], s->rs[191], s->rs[192], s->rs[58], s->rs[59], s->rs[24], s->rs[25], s->rs[193]);
+    S2R_LOG("  masks color=%X/%X/%X/%X stencil=%X/%X alpha-ref=%u alpha-func=%u blend-factor=%08X | stencil on=%u func=%u ref=%u ops=%u/%u/%u",
+        s->rs[168], s->rs[190], s->rs[191], s->rs[192], s->rs[58], s->rs[59], s->rs[24], s->rs[25], s->rs[193],
+        s->rs[52], s->rs[56], s->rs[57], s->rs[53], s->rs[54], s->rs[55]);
     S2R_LOG("  targets c0=%p:%ux%u c1=%p:%ux%u c2=%p:%ux%u c3=%p:%ux%u depth=%p:%ux%u",
         (void *)c[0].img, c[0].img ? c[0].img->width : 0, c[0].img ? c[0].img->height : 0,
         (void *)c[1].img, c[1].img ? c[1].img->width : 0, c[1].img ? c[1].img->height : 0,
@@ -453,6 +454,14 @@ static void trace_draw(s2r_device *d, const s2r_draw *dr)
         S2R_LOG("  ff%s | vs %s ps %s | lighting %u spec %u amb %08X matd %.3f %.3f %.3f %.3f worldt %.2f %.2f %.2f",
             stg, dr->vs ? dr->vs->name : "ff", dr->ps ? dr->ps->name : "ff", s->rs[137], s->rs[29], s->rs[139],
             s->material[0], s->material[1], s->material[2], s->material[3], world[12], world[13], world[14]);
+        /* Texture coordinate source (D3DTSS_TEXCOORDINDEX), transform flags and matrix of the stages in use. */
+        for (int i = 0; i < 8 && !dr->vs && d3d_ff_stage_enabled(s->tss[i], s->textures[i] != NULL); ++i) {
+            const float *m4 = s->transforms[16 + i];
+            if (s->tss[i][24] || s->tss[i][11] != (uint32_t)i)
+                S2R_LOG("  texgen %d tci %X ttf %X m %.6g %.6g %.6g %.6g | %.6g %.6g %.6g %.6g | %.6g %.6g %.6g %.6g | %.6g %.6g %.6g %.6g", i,
+                    s->tss[i][11], s->tss[i][24], m4[0], m4[1], m4[2], m4[3], m4[4], m4[5], m4[6], m4[7],
+                    m4[8], m4[9], m4[10], m4[11], m4[12], m4[13], m4[14], m4[15]);
+        }
         for (int i = 0; i < 8; ++i) {
             if (!s->light_enable[i]) continue;
             const float *lt = s->lights[i];

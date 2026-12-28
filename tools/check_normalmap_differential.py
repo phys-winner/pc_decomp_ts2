@@ -382,6 +382,7 @@ def compile_native():
     source = (ROOT / "android" / "host" / "sims2_normalmap.c").read_text(encoding="utf-8")
     (out / "host.h").write_text(HOST, encoding="utf-8")
     (out / "sims2_normalmap.c").write_text(source, encoding="utf-8")
+    (out / "edition_va.h").write_text((ROOT / "android" / "host" / "edition_va.h").read_text(encoding="utf-8"), encoding="utf-8")
     (out / "probe.c").write_text(PROBE.replace("s2_normal_map_heights()", "normal_map_heights(1)").replace("s2_normal_map_row()", "normal_map_row(1)") if CS else PROBE, encoding="utf-8")
     vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
     installation = Path(subprocess.check_output(

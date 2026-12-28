@@ -460,7 +460,7 @@ probe.
 
 Existing workspaces can retain their selected PGO profile and symbol order:
 `tools/build_android.py --shared --jobs 12` uses
-`build/pgo/abb24fae-20261022.profdata` and `build/pgo/order.txt` when present.
+`build/pgo/legacy.profdata` and `build/pgo/order.txt` when present.
 These local optimization inputs are excluded from Git. A fresh checkout can
 build with the explicit `--no-pgo` command above.
 
@@ -496,21 +496,34 @@ adb -s DEVICE_SERIAL shell am start -n org.sims2.port/.GameActivity --es userdat
 
 ## Local release artifacts
 
-Version `0.3.1-dev` and version code `8` are stored in
+Version `0.7-dev` and version code `27` are stored in
 `android/app/AndroidManifest.xml`. Increase the code for subsequent published updates.
 
-Package a published release from its reviewed commit so that the launcher's
-`assets/launcher/build.json` records that source commit. Name the artifact
-**`pub/sims2-0.3.1-dev-COMMIT.apk`**, where `COMMIT`
-is the first eight characters of the Git commit, with a matching `.apk.sha256`.
-For a local build with uncommitted changes, append `-dirty` to the commit suffix.
+A published release is built by the full chain in `build/gen145/full` (outside
+Git, like everything under `build/`): `pwsh -File build/gen145/full/start.ps1`
+runs `full.sh` (stages: precheck, host checks, source freeze, dry run, snapshot
+release, gates, APK check, publish). It captures the tree into a snapshot root
+without `.git`, so the APK's `assets/launcher/build.json` commit comes from
+`build/capture-commit.json`, which the capture stage writes from the captured
+HEAD, marked `-dirty` when tracked files differ; a plain build in a Git checkout
+still reads the commit with `git rev-parse`. The final stage copies the APK to
+**`pub/sims2-0.6.1-dev-COMMIT.apk`** (`COMMIT` = first eight characters of HEAD,
+`-dirty` appended for a tree with uncommitted changes) with a matching
+`.apk.sha256`, and never overwrites.
+
+Publishing to GitHub is a separate manual step, `build/gen145/rel/publish.py`
+(outside Git as well): `plan`, `draft` and `finish` walk a draft release
+(`pub/sims2-0.6.1-dev-COMMIT.apk`, the `.sha256` and the changes note), attach a
+checked `update.json`, and nothing is public before that.
+
+For a quick local artifact, package directly and name it the same way:
 
 ```powershell
 $env:PORT_LAUNCHER = (Resolve-Path android/launcher).Path
-python -X utf8 -B tools/build_game_apk.py --skip-native
+python -X utf8 -B tools/build_game_apk.py --abi both --skip-native
 $sims2Commit = git rev-parse --short=8 HEAD
 if (git status --porcelain) { $sims2Commit += "-dirty" }
-$sims2ApkName = "sims2-0.3.1-dev-$sims2Commit.apk"
+$sims2ApkName = "sims2-0.7-dev-$sims2Commit.apk"
 New-Item -ItemType Directory -Force pub | Out-Null
 Copy-Item build/android-game/sims2.apk (Join-Path pub $sims2ApkName)
 $sims2Hash = (Get-FileHash (Join-Path pub $sims2ApkName) -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -523,7 +536,8 @@ textures to ETC2. The bundled Vulkan drivers are for ARM64. Pass `--abi arm32`
 or `--abi arm64` to `tools/build_game_apk.py` for a single-ABI development build.
 
 `pub`, build outputs, originals, signing keys and machine-specific `port.json`
-remain outside Git. This procedure creates local artifacts only.
+remain outside Git. These procedures create local artifacts only; publishing
+happens only through the reviewed `publish.py` steps.
 
 ## Focused host checks
 

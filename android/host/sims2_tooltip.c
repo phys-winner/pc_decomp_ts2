@@ -7,57 +7,6 @@
 #include <stdatomic.h>
 #include <pthread.h>
 
-#ifdef VOID_ANDROID_APP
-/* World transient labels project to display pixels; their windows use UI
- * units. Other labels and explicit product/goal cards supply logical points. */
-static void_fn world_label_original;
-static uint32_t world_label_updater;
-
-static void world_label_point(void)
-{
-    double factor = s2_ui_factor();
-    uint32_t point = void_vm_readable(g_esp, 8) ? MEM32(g_esp + 4) : 0;
-    if (g_cur_func != world_label_updater || factor <= 1.0 || factor > 16.0 || !void_vm_readable(point, 8)) {
-        world_label_original();
-        return;
-    }
-    int32_t x = (int32_t)MEM32(point), y = (int32_t)MEM32(point + 4);
-    MEM32(point) = (uint32_t)(int32_t)(x / factor);
-    MEM32(point + 4) = (uint32_t)(int32_t)(y / factor);
-    static int diagnostics = -1;
-    static unsigned notes;
-    static int32_t trace_x, trace_y;
-    static uint32_t trace_label;
-    if (diagnostics < 0) diagnostics = getenv("PORT_OPTION_TOUCH_DIAGNOSTICS") != NULL;
-    if (diagnostics && (trace_label != g_ecx || trace_x != x || trace_y != y)) {
-        trace_label = g_ecx; trace_x = x; trace_y = y;
-        if (notes++ < 64) void_log("[world-hint] pixels=%d,%d ui=%d,%d factor=%.4f label=%08X",
-            x, y, (int32_t)MEM32(point), (int32_t)MEM32(point + 4), factor, g_ecx);
-    }
-    /* Original offset, measured size, clamp and invalidation still apply.
-     * SetPosition copies the point; restore the caller's stack afterwards. */
-    world_label_original();
-    MEM32(point) = (uint32_t)x;
-    MEM32(point + 4) = (uint32_t)y;
-}
-
-/* Called on the input owner thread after the module's dispatch is ready.
- * Both updaters call SetPosition virtually. Re-registering that entry also
- * invalidates inline dispatch caches; no generated source or vtable changes. */
-void s2_world_label_install(void)
-{
-    if (world_label_original) return;
-    uint32_t target = s2_is_castaway() ? 0x00C90C30u : 0xA09360ABu;
-    void_fn original = void_dispatch_find(target);
-    if (!original || original == world_label_point) return;
-    world_label_updater = s2_is_castaway() ? 0x00592B88u : 0xA05BD3D2u;
-    world_label_original = original;
-    void_dispatch_add(target, world_label_point);
-    if (getenv("PORT_OPTION_TOUCH_DIAGNOSTICS"))
-        void_log("[world-hint] route=%08X updater=%08X", target, world_label_updater);
-}
-#endif
-
 static uint32_t explicit_catalog_popup;
 static int preparing_catalog_popup;
 static _Thread_local int preparing_reward_popup;
@@ -378,17 +327,6 @@ void s2_cs_card_track(uint32_t button, uint32_t manager, uint32_t root, unsigned
     if (!next.serial) ++next.serial;
     cs_card_target = next;
     pthread_mutex_unlock(&cs_card_lock);
-}
-
-/* A rejected preparation must not leave a timer which can fire after mode exit.
- * This is the same native clock pause that Show/Hide call at popup+30. */
-static void cs_card_cancel_timer(uint32_t catalog)
-{
-    if (!void_vm_readable(catalog, 0x190) || MEM32(catalog) != 0x011BEB68u) return;
-    uint32_t adapter = MEM32(catalog + 0x18C), object = adapter >= 0x90 ? adapter - 0x90 : 0;
-    if (object && void_vm_readable(object, 0x298) && MEM32(object) == CS_CARD_VT &&
-        MEM32(object + 8) == CS_CARD_POPUP_VT && MEM32(adapter) == 0x011B9524u)
-        void_call_guest_this(0x00E427A6u, object + 0x38, 0, NULL);
 }
 
 static int cs_shared_card_guard(void *scope)

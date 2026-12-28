@@ -186,6 +186,49 @@ API void write32(unsigned a,unsigned v){MEM32(a)=v;}
 API void change(unsigned c,unsigned e,unsigned r,unsigned o){context=c;epoch=e;reentry=r;owner=o;}
 '''
 
+STORIES = r'''
+int _fltused=0;
+typedef unsigned int uint32_t;typedef unsigned long long uint64_t;
+#define UINT64_C(n) n##ull
+static uint32_t memory[0x100];
+#define MEM32(a) memory[(a)/4]
+enum { SWIPE_MAX=7 };
+static uint64_t void_monotonic_ns(void){return 0;}
+/* SOURCE */
+static struct swipe_set fixture;
+static int swipe_find(uint32_t hit,uint32_t manager,uint32_t root,int x,int y,struct swipe_set *s){*s=fixture;return 1;}
+/* STEP */
+__declspec(dllexport) unsigned family(unsigned row,const uint32_t *ids,unsigned count)
+{
+    int x,y;fixture.family=row;fixture.count=count;fixture.current=0;
+    for(unsigned n=0;n<SWIPE_MAX;++n){fixture.button[n]=n<count?0x40*(n+1):0;if(n<count)MEM32(0x40*(n+1)+0x10)=ids[n];}
+    return s2_swipe_step(1,1,1,0,0,1,4,&x,&y)==1?swipe_pending.family:99;
+}
+'''
+# The step strips of Create-a-Sim in the UI scripts, from top to bottom: family creation and the mirror.
+HUMAN_STEPS=[(0,1,2,3,4,5),(1,2,3,4)]
+PET_STEPS=[(0,1,4,5,3,6),(1,4,5,6,3),(2,4,3)]
+
+def link(folder,name,text):
+    c=folder/(name+'.c');obj=folder/(name+'.obj');dll=folder/(name+'.dll');c.write_text(text)
+    subprocess.run([str(CLANG),'--target=x86_64-pc-windows-msvc','-O2','-fno-builtin','-fno-stack-protector','-c',str(c),'-o',str(obj)],check=True)
+    subprocess.run([str(CLANG.with_name('ld.lld.exe')),'-flavor','link','/dll','/noentry','/out:'+str(dll),str(obj)],check=True)
+    return ctypes.CDLL(str(dll))
+
+def unload(lib):
+    ctypes.windll.kernel32.FreeLibrary.argtypes=[ctypes.c_void_p];ctypes.windll.kernel32.FreeLibrary(lib._handle)
+
+def stories_steps(folder):
+    source=(ROOT/'android/host/stories_swipe.c').read_text()
+    lines='\n'.join(next(l for l in source.splitlines() if l.startswith(s)) for s in ('struct swipe_set {','static struct { uint32_t button,id;'))
+    lib=link(folder,'stories',STORIES.replace('/* SOURCE */',lines).replace('/* STEP */',function(source,'int s2_swipe_step(')))
+    try:
+        for steps,family in [(s,4) for s in HUMAN_STEPS]+[(s,7) for s in PET_STEPS]:
+            ids=(ctypes.c_uint*7)(*(0x8C6B0000+n for n in steps))
+            assert lib.family(4,ids,len(steps))==family, ('Stories',steps)
+            assert lib.family(5,ids,len(steps))==5, 'only the step strip has a pet variant'
+    finally:unload(lib)
+
 def original_button_notifications(image):
     u=Uc(UC_ARCH_X86,UC_MODE_32);u.mem_map(0xA0000000,(len(image)+4095)&~4095);u.mem_write(0xA0000000,image)
     u.mem_map(0x10000,0x40000);u.mem_map(0x90000,0x1000)
@@ -228,6 +271,7 @@ def main():
     original_button_notifications(image)
     size=600<<32|1300
     with tempfile.TemporaryDirectory(prefix='s2-widget-') as folder:
+        stories_steps(Path(folder))
         base=Path(folder);c=base/'test.c';obj=base/'test.obj';dll=base/'test.dll'
         c.write_text(PRELUDE+actual+CHECK)
         subprocess.run([str(CLANG),'--target=x86_64-pc-windows-msvc','-O2','-fno-builtin','-fno-stack-protector','-c',str(c),'-o',str(obj)],check=True)
@@ -272,6 +316,29 @@ def main():
                     assert not lib.vertical_band(420,349)
                     assert lib.apply(selected,1,context,size,3)==1
                     assert lib.toggle_count()<=1
+            for steps,family in [(s,4) for s in HUMAN_STEPS]+[(s,7) for s in PET_STEPS]:
+                lib.vertical_setup(2,0)
+                for n in range(9):
+                    lib.write32(0x14004+n*0x400+0x10,0x8C6B0000+steps[n] if n<len(steps) else 0)
+                    lib.write32(0x14004+n*0x400+0xE8,3 if n<len(steps) else 0)
+                assert lib.apply(0,1,4,size,3)==1 and lib.last()==0x8C6B0000+steps[1], steps
+                assert (lib.feedback()>>40)&15==family, ('Legacy',steps)
+            # The rewards tab reports Buy: a swipe to it or from it changes the mode and up to two epochs by itself.
+            for selected,amount,start,end,tab in [(3,1,128,256,0x8B85BA4E),(4,-1,256,128,0x47DEFBF2)]:
+                for epoch in [3,4,5,6]:
+                    lib.reset(1,selected)
+                    if start==256:lib.rewards()
+                    assert lib.apply(selected,amount,start,size,3)==1
+                    receipt=lib.feedback();assert receipt & 0xffffffff == tab
+                    if end==256:
+                        lib.change(256,epoch,0,1);assert not lib.feedback(), 'ordinary Buy is a real change'
+                        lib.rewards()
+                    lib.change(end,epoch,0,1);assert lib.feedback()==(receipt if epoch<6 else 0), (hex(tab),epoch)
+                    for other in [0,1,64,512,end|1,end|2]:
+                        lib.change(other,epoch,0,1);assert not lib.feedback(), (hex(tab),other)
+                    if epoch>3:lib.change(start,epoch,0,1);assert not lib.feedback(), 'back on the first page'
+            lib.reset(1,1);assert lib.apply(1,1,128,size,3)==1 and lib.feedback()
+            lib.change(256,4,0,1);assert not lib.feedback(), 'other tabs do not lead to Buy'
             lib.vertical_setup(4,0);lib.hidden_vertical()
             assert lib.vertical_band(420,10), "a hidden genetics component cannot cover the active cosmetics strip"
             for mutate in [(0x130E8,0),(0x180E8,0),(0x13004,0),(0x13058,0)]:
