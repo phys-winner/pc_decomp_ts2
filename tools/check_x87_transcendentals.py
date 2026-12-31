@@ -29,6 +29,7 @@ def main():
     assert set(sites) == {'fsincos', 'fptan', 'fpatan'}, sites
     source = ['#define RECOMP_GENERATED_CODE', '#include "recomp_types.h"',
               'recomp_machine_t g_m; x87_window_t g_x87; int g_fp_bias;',
+              'uint16_t g_fpu_sw, g_fpu_tw; unsigned g_fpu_top_bias;',
               'double input[8], output[8]; int depth, condition;',
               'void *memcpy(void *d,const void *s,size_t n){unsigned char *a=d;const unsigned char *b=s;while(n--)*a++=*b++;return d;}',
               'double sin(double), cos(double), tan(double), atan2(double,double);']
@@ -40,7 +41,9 @@ def main():
         originals[mnemonic] = original
         lifted = '\n'.join(CheckedLifter().lift_instruction(instruction))
         assert lifted == '\n'.join(Lifter().lift_instruction(instruction)), 'project bypasses fixed vendor instruction'
-        source.append('void check_' + mnemonic + '(void){g_stp=g_stbuf+X87_CENTRE;g_fp_bias=1;'
+        source.append('void check_' + mnemonic + '(void){g_stp=g_stbuf+X87_CENTRE;g_fp_bias=4;'
+                      # FNINIT and four FLDs leave physical slots 4..7 occupied.
+                      'g_fpu_top_bias=0;g_fpu_sw=0;g_fpu_tw=0x00ff;'
                       'memcpy(g_stp,input,sizeof input);_fpu_cmp=0;\n' + lifted + '\n'
                       'memcpy(output,g_stp,sizeof output);depth=_fp_top;condition=_fpu_cmp;}')
     code = out / 'check.c'
@@ -109,7 +112,9 @@ def main():
             actual = struct.unpack('<' + 'd'*count, arm.mem_read(base + symbols['output'], count*8))
             assert all(math.isclose(a, b, rel_tol=2e-12, abs_tol=2e-12)
                        for a, b in zip(actual, expected)), (mnemonic, angle, actual, expected)
-            assert struct.unpack('<i', arm.mem_read(base + symbols['depth'], 4))[0] == (0 if mnemonic == 'fpatan' else 2)
+            assert struct.unpack('<i', arm.mem_read(base + symbols['depth'], 4))[0] == count
+            tags = struct.unpack('<H', arm.mem_read(base + symbols['g_fpu_tw'], 2))[0]
+            assert tags == (1 << (2 * (8 - count))) - 1, (mnemonic, angle, tags)
             if mnemonic != 'fpatan':
                 assert struct.unpack('<i', arm.mem_read(base + symbols['condition'], 4))[0] == 1
             cases += 1

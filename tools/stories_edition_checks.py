@@ -38,7 +38,7 @@ def packaging():
             if selected:
                 assert fps["only"] == ["legacy", "castaway"] + list(selected)
                 shared_host = {"adaptive_ui", "screen_resolution", "frame_rate_limit", "render_aa", "render_msaa",
-                               "render_upscaler", "ui_fsr", "fps_counter", "adpf",
+                               "render_upscaler", "ui_fsr", "fps_counter", "audio_cubic", "adpf",
                                "adreno6_sysmem", "mesa_gralloc_linear"}
                 assert all(edition not in option.get("only", []) for edition in selected for option in packed["options"]
                            if option["key"] != edition + "_language" and option["key"] not in shared_host)
@@ -199,7 +199,7 @@ def activity():
                   + method(preferences, '    static final class Edition {') + method(preferences, '    static Edition edition(')
                   + method(preferences, '    public static String editionName(') + method(preferences, '    static String loadingText(')
                   + method(preferences, '    static File launcherFlag(') + method(preferences, '    static boolean armMinimalGraphics(')
-                  + 'static String systemLanguage(java.util.Locale l){return "french";}}')
+                  + 'static void verifyStartup(Context c,org.sims2.port.launcher.Launch l){}static void prepareControls(Context c){}static String systemLanguage(java.util.Locale l){return "french";}}')
     sources = {
         'org/sims2/port/GamePreferences.java': descriptor,
         'org/sims2/port/System.java': '''package org.sims2.port;class System {
@@ -232,7 +232,7 @@ def activity():
  public android.content.res.Resources getResources(){return new android.content.res.Resources();}}''',
         'android/content/DialogInterface.java': 'package android.content;public interface DialogInterface {interface OnClickListener {void onClick(DialogInterface d,int w);}interface OnCancelListener {void onCancel(DialogInterface d);}}',
         'android/R.java': 'package android;public class R {public static class id {public static final int content=1;}public static class attr {public static final int progressBarStyleHorizontal=1;}public static class string {public static final int ok=1;}}',
-        'org/sims2/port/R.java': 'package org.sims2.port;public class R {public static class style {public static final int PortGame=1;}public static class string {public static final int loading=1,unpacking_engine=2,neighborhood_backup_progress=99,engine_start_failed=3;}}',
+        'org/sims2/port/R.java': 'package org.sims2.port;public class R {public static class style {public static final int PortGame=1;}public static class string {public static final int loading=1,unpacking_engine=2,neighborhood_backup_progress=99,engine_start_failed=3,stories_engine_exit_code=4;}}',
         'android/view/View.java': 'package android.view;public class View {}',
         'android/widget/FrameLayout.java': 'package android.widget;public class FrameLayout extends android.view.View {public FrameLayout(Object c){}}',
         'android/widget/LinearLayout.java': 'package android.widget;public class LinearLayout extends android.view.View {public static final int VERTICAL=1;public LinearLayout(Object c){}public void setOrientation(int i){}public void setGravity(int g){}public void setBackgroundColor(int c){}public void setPadding(int a,int b,int c,int d){}public void addView(android.view.View v){}}',
@@ -270,7 +270,7 @@ public class NeighborhoodBackup {
  public void recoverRestore()throws java.io.IOException{assert held;}
  public boolean hasLoadFailure(java.io.File files){return false;}public String holdReason(boolean failed){return null;}
  public Status mirror(long millis,Progress progress,Runnable checkpoint)throws java.io.IOException{assert held;checkpoint.run();return Status.COMPLETE;}
- public void beginSession()throws java.io.IOException{assert held;}public void finishSession()throws java.io.IOException{assert held;}
+ public String beginSession()throws java.io.IOException{assert held;return null;}public void abandonSession(String previous)throws java.io.IOException{assert held;}public void finishSession()throws java.io.IOException{assert held;}
  public static class Guard implements AutoCloseable { public void close()throws java.io.IOException{held=false;} }
  public static synchronized Guard tryLock(java.io.File files){attempts++;if(held)return null;held=true;return new Guard();}
 }''',
@@ -284,6 +284,7 @@ public class SaveImport {public static int recoveries;
  public static int releases,descriptors;public static boolean owner,archiveBad;
  public boolean released;
  public static Launch attachStories(android.app.Activity a){assert Thread.currentThread().getName().startsWith("stories-prepare-");attaches++;descriptors++;return new Launch();}
+ public static void backupNotice(android.content.Context c,NeighborhoodBackup b){}
  public static boolean rejectRenderer;public static String rendererProblem(android.content.Context c,String edition,String renderer){return rejectRenderer?"Renderer not connected to this edition":null;}
  public static String storiesRequestEpoch(android.content.Context c){return epoch;}public void bindStoriesRequest(String e){}public String storiesHandoffProblem(){return problem;}public void transferStories(android.app.Activity a){}public void claimStoriesOwner()throws java.io.IOException{if(problem!=null)throw new java.io.IOException(problem);owner=true;}
  public static boolean storiesOwnerAlive(android.content.Context c,String id){return owner;}
@@ -342,6 +343,7 @@ public class SaveImport {public static int recoveries;
     sources['org/sims2/port/GamePreferences.java'] = sources['org/sims2/port/GamePreferences.java'].replace('static String systemLanguage(', 'static final String NEIGHBORHOOD_BACKUPS="neighborhood_backups";static boolean backUpNeighborhoods(String value){return false;}static void initControls(android.content.Context c){}static int uiScaleChoice(){return 0;}static String systemLanguage(')
     sources['org/sims2/port/StoriesInput.java'] = 'package org.sims2.port;class StoriesInput {static boolean nativeNeighborhoodActive(boolean input){return true;}static void nativeNeighborhoodBackground(){}static boolean unavailable;static String nativeCapabilities(){if(unavailable)throw new UnsatisfiedLinkError("older engine");return "fixture";}}'
     sources['android/util/Log.java'] = 'package android.util;public class Log {public static int w(String t,String s,Throwable e){return 0;}}'
+    sources['org/sims2/port/GameAlert.java'] = 'package org.sims2.port;class GameAlert {void receive(android.app.Activity a,org.sims2.port.launcher.Launch l,String edition,byte[] text,boolean fatal){}void onExit(org.sims2.port.launcher.Launch l){}}'
     sources['org/sims2/port/StoriesControls.java'] = 'package org.sims2.port;class StoriesControls {static int created;StoriesControls(android.app.Activity a,org.sims2.port.launcher.Launch l){++created;}void show(){}void focus(boolean f){}void pause(){}void close(){}void back(){}void lowMemory(){}boolean key(android.view.KeyEvent e){return false;}boolean motion(android.view.MotionEvent e){return false;}}'
     sources['android/content/ComponentCallbacks2.java'] = 'package android.content;public interface ComponentCallbacks2 {int TRIM_MEMORY_RUNNING_LOW=10;}'
     sources['android/app/Activity.java'] = sources['android/app/Activity.java'].replace('public ClassLoader getClassLoader()', 'public void onLowMemory(){}public void onTrimMemory(int level){}public ClassLoader getClassLoader()')
@@ -350,7 +352,7 @@ public class SaveImport {public static int recoveries;
     sources['android/app/Activity.java'] = sources['android/app/Activity.java'].replace('public ClassLoader getClassLoader()', 'public boolean dispatchKeyEvent(android.view.KeyEvent e){return false;}public boolean dispatchGenericMotionEvent(android.view.MotionEvent e){return false;}public ClassLoader getClassLoader()')
     sources['android/content/Context.java'] = sources['android/content/Context.java'].replace('public String getPackageName()', 'public java.io.File getCacheDir(){return getFilesDir();}public String getPackageName()')
     sources['android/app/Activity.java'] = sources['android/app/Activity.java'].replace(
-        'public ClassLoader getClassLoader()', 'private final android.view.Window window=new android.view.Window();public android.view.Window getWindow(){return window;}public boolean hasWindowFocus(){return true;}public void onWindowFocusChanged(boolean f){}public String getString(int id){return "Loading";}public final String getString(int id,Object...args){return getString(id);}public ClassLoader getClassLoader()')
+        'public ClassLoader getClassLoader()', 'private final android.view.Window window=new android.view.Window();public android.view.Window getWindow(){return window;}public boolean hasWindowFocus(){return true;}public void onWindowFocusChanged(boolean f){}public String getString(int id){return "Loading";}public final String getString(int id,Object...args){return args.length==0?getString(id):java.util.Arrays.toString(args);}public ClassLoader getClassLoader()')
     sources['org/sims2/port/launcher/Launch.java'] = sources['org/sims2/port/launcher/Launch.java'].replace(
         'public String renderer(){return "gles";}', 'public static String selectedRenderer="gles";public String renderer(){return selectedRenderer;}')
     sources['android/app/NativeActivity.java'] = sources['android/app/NativeActivity.java'].replace(

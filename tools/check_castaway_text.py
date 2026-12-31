@@ -23,7 +23,8 @@ static uint32_t current_thread, current_hwnd, context, awake, miss_dispatch, mwi
 static _Atomic unsigned marker, nset, refs, frees, bad, block, blocked, unblock, cs_lot_context;
 static unsigned callback_mode, value_len, arena;
 static uint8_t value[513];
-/* Reward commands are outside this text fixture: reject any accidental route. */
+/* Tool and reward commands are outside this text fixture: reject any accidental route. */
+static int cs_tool_menu_apply(uint32_t manager,uint32_t root){(void)manager;(void)root;atomic_store(&bad,87);return 0;}
 static uint32_t touch_guest_pick(uint32_t root,int x,int y,unsigned slot,int logical){(void)root;(void)x;(void)y;(void)slot;(void)logical;atomic_store(&bad,84);return 0;}
 static uint32_t s2_reward_thumbnail(uint32_t hit,uint32_t manager){(void)hit;(void)manager;atomic_store(&bad,85);return 0;}
 static void s2_reward_info(uint32_t thumb,uint32_t manager){(void)thumb;(void)manager;atomic_store(&bad,86);}

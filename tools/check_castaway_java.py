@@ -54,15 +54,17 @@ import java.io.File;
 import java.io.IOException;
 import org.sims2.port.launcher.NeighborhoodBackup;
 class GameActivity extends android.app.Activity {
-    static class R {static class string {static final int engine_start_failed=1,image_mismatch=2,neighborhood_load_failed=3;}}
+    static class R {static class string {static final int engine_start_failed=1,image_mismatch=2,neighborhood_load_failed=3,castaway_engine_missing=4;}}
     static class Launch {
         String reason,edition; int exit,opened;
         void failed(String message){reason=message;}
+        void engineStopped(){}
         void exiting(int code,String ignored){exit=code;}
         String distribution(){return edition;}
         static void openLauncher(GameActivity a,String edition){assert edition.equals(a.distributionId());a.launch.opened++;}
     }
     final Launch launch=new Launch(); File base=new File("Sims2");
+    static class GameAlert { void onExit(Launch launch) {} } final GameAlert gameAlert=new GameAlert();
     NeighborhoodBackup neighborhoodSession;
     static class Intent {String getStringExtra(String extra){return "userdata-qa-test";}}
     Intent getIntent(){return new Intent();}
@@ -94,7 +96,7 @@ public class CastawayCheck {
             a.launch.reason=null;
             a.nativeExited(77);
             assert a.launch.exit==77 && a.launch.opened==(castaway?5:4);
-            assert castaway?a.launch.reason.contains("Castaway Stories engine"):a.launch.reason==null;
+            assert castaway?a.launch.reason.equals("4"):a.launch.reason==null;
         }
         assert NeighborhoodRecovery.records==2;
         for(GameActivity a:new GameActivity[]{new GameActivity(),new CastawayActivity()}){

@@ -16,11 +16,14 @@ def main():
     assert '[modal-fit]' not in source and 'ui_modal_trace' not in source and 'ui_modal_probe' not in source
     pe = pefile.PE(str(ROOT / 'original/Sims2EP9.exe'), fast_load=True)
     image, image_base = pe.get_memory_mapped_image(), pe.OPTIONAL_HEADER.ImageBase
-    contracts = {0xA0E5B298: 0xA09737BF, 0xA0E544C4: 0xA01DFF70,
+    contracts = {0xA0DE491C: 0xA062DE90, 0xA0E5B2E8: 0xA0972F48,
+                 0xA0E5B298: 0xA09737BF, 0xA0E544C4: 0xA01DFF70,
                  0xA0E544C8: 0xA0932FF7, 0xA0E544E4: 0xA093061A,
                  0xA0E54578: 0xA0931190, 0xA0E54634: 0xA0930463}
     for address, target in contracts.items():
         assert struct.unpack_from('<I', image, address - image_base)[0] == target, hex(address)
+    # cTSWinProcSimlessLotValueUI calls RunModal through the manager's slot +A8.
+    assert image[0xA062DEE1 - image_base:0xA062DEE7 - image_base] == bytes.fromhex('ff 92 a8 00 00 00')
     prelude = r'''
 typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
@@ -52,10 +55,12 @@ static int ui_fit_linger;
 static unsigned long long ui_fit_linger_ns,ui_fit_linger_until,fake_ns;
 static unsigned long long void_monotonic_ns(void){return fake_ns;}
 static void void_log(const char *fmt,...){(void)fmt;}
-/* Layout execution is covered by check_adaptive_ui; modal fixtures retain factor 1. */
+/* Use the real fit policy with the guest window-tree resize stubbed out. */
 static unsigned ui_layout_pending,ui_pie_depth;
 static double ui_applied_factor=1;
-static double ui_desired_factor(void){return 1;}
+static int ui_fit_lot_until_scene;
+static double modal_factor;
+int _fltused;
 static void ui_sync_chooser(void){}
 static void ui_chooser_background_layout(void){}
 static void s2_touch_reset_cas_pan(void){}
@@ -66,7 +71,7 @@ static unsigned void_begin_modal_messages(void){return modal_messages++;}
 static void void_end_modal_messages(unsigned previous){if(modal_messages!=previous+1)__builtin_trap();modal_messages=previous;}
 static uint32_t ui_fit_option,ui_fit_cas,ui_fit_chooser,ui_fit_loading,ui_fit_town_loading,ui_fit_lot_loading,ui_fit_lot_info;
 static _Atomic unsigned touch_context;
-static uint32_t g_ecx,g_esp,g_eax,owner;
+static uint32_t g_ecx,g_esp,g_eax,owner,g_cur_func;
 static unsigned requests,calls,nest,want_depth,failed,registry_bits,registry_calls,change_scale;
 static unsigned nested_scale,expect_width,expect_height,nested_width,nested_height;
 static uint32_t *during_owner;
@@ -77,19 +82,28 @@ static void clear(void){for(unsigned i=0;i<sizeof memory;++i)memory[i]=0;for(uns
 static int void_vm_readable(uint32_t a,size_t n){return (a>=0x1000&&(unsigned long long)a+n<=sizeof memory)||(a>=0xA0E54498u&&(unsigned long long)a+n<=0xA0E54638u)||(a>=0xA0E5B240u&&(unsigned long long)a+n<=0xA0E5B2A4u);}
 static uint32_t s2_touch_owner_manager(void){return owner;}
 static uint32_t void_call_guest_this(uint32_t va,uint32_t self,int nargs,const uint32_t *args){
+ if(va==0xA0971A55u&&self==owner&&!nargs&&!args)return 0;
  ++registry_calls;if(va!=0xA09737BFu||self!=0x1000||nargs!=1||(*args!=0x2000&&*args!=0x3000))failed=4;
  unsigned bit=*args==0x3000?1:2;g_eax=0xDEAD;g_ecx=0xDEAD;g_esp=0xDEAD;
  return (registry_bits&bit)?0xA5A50001u:0xA5A50000u;
 }
+static int void_is_main_guest_thread(void){return 1;}
+#define UINT64_C(x) x##ULL
+static uint64_t minimal_retry;
+static int s2_graphics_preset_pending(void){return 0;}
+static int s2_graphics_preset_desired(void){return 0;}
+static void s2_graphics_choices_tick(void){}
 static int minimal_requested=-1,minimal_resume,minimal_startup,minimal_applying;
 static int apply_minimal_graphics(int on,int resume){(void)on;(void)resume;return 1;}
 static void void_input_screen_size(int *w,int *h){*w=input_w;*h=input_h;}
 static void s2_ui_scale_requested(int);
+static void install_pie_paint(void) {}
 static void sub_A0972F48_lifted(void);
 '''
     actual = '\n'.join(function(source, signature) for signature in [
         'static void touch_publish(', 'void s2_game_resolution(', 'static void ui_fit(',
-        'void s2_fit_tick(', 'static const char *fit_owner_name(', 'static void ui_owner_fit(uint32_t *owner, uint32_t self, int open)\n{', 'static int ui_modal_gen(', 'static int ui_story_window(', 'static int ui_modal_fits(',
+        'static double ui_bounded_factor(', 'static double ui_desired_factor(',
+        'static void graphics_tick(', 'void s2_fit_tick(', 'static const char *fit_owner_name(', 'static void ui_owner_fit(uint32_t *owner, uint32_t self, int open)\n{', 'static int ui_modal_gen(', 'static int ui_story_window(', 'static int ui_modal_fits(',
         'static int ui_measure_modal(', 'void sub_A0972F48(void)'])
     actual += (ROOT / 'tools/fixtures/modal-fit-v26.c').read_text()
     checks = r'''
@@ -100,6 +114,8 @@ static void s2_ui_scale_requested(int scale){
  s2_game_resolution(&input_w,&input_h);rect(0x2000,0,0,input_w,input_h);
 }
 static void sub_A0972F48_lifted(void){
+ if(touch_mode_flags==S2_TOUCH_BUILD)s2_fit_tick();
+ modal_factor=ui_applied_factor;
  ++calls;if(!(touch_context&S2_TOUCH_MODAL)||ui_fit_depth!=want_depth)failed=2;
  /* Original RunModal attaches this registered parentless Gen before its pump. */
  uint32_t window=MEM32(g_esp+4);if(window==0x3000&&!MEM32(window+0x58))MEM32(window+0x58)=0x2000;
@@ -125,7 +141,7 @@ static void sub_A0972F48_lifted(void){
  g_eax=0x12345678u;g_esp+=8;
 }
 static void setup(int scale){
- clear();ui_scale=scale;phys_w=2340;phys_h=1080;
+ clear();ui_scale=scale;phys_w=2340;phys_h=1080;g_cur_func=0;ui_applied_factor=1;
  ui_modal_floor_right=ui_modal_floor_bottom=0;
  ui_fit_linger=0;ui_fit_linger_ns=0;ui_fit_linger_until=0;fake_ns=1000;
  ui_fit_depth=ui_fit_height_depth=touch_modal_depth=touch_mode_flags=touch_input_flags=0;
@@ -144,6 +160,19 @@ static void setup(int scale){
  rect(0x3000,222,125,595,357);rect(0x4000,0,0,3200,1600);
 }
 __declspec(dllexport) unsigned check(void){
+ /* EP9 ABBA7500: Close bottom = 40 - 10 + 310. The Build panel covers the
+    last ~150 logical rows, even though the entire dialog fits in 1024x460. */
+ setup(300);phys_w=input_w=2400;rect(0x2000,0,0,1024,460);
+ rect(0x3000,0,40,416,403);MEM32(0x3058)=0x2000;touch_mode_flags=S2_TOUCH_BUILD;
+ ui_applied_factor=ui_desired_factor();
+ REQUIRE(ui_applied_factor==2.34375&&340*ui_applied_factor>1080-150*ui_applied_factor);
+ sub_A0972F48();REQUIRE(!failed&&modal_factor==ui_applied_factor);
+ g_esp=0xF000;g_cur_func=0xA062DE90;want_depth=1;
+ sub_A0972F48();
+ REQUIRE(340*modal_factor<=1080-150*modal_factor);
+ REQUIRE(!failed&&!requests&&modal_factor==1.8);
+ s2_fit_tick();REQUIRE(ui_applied_factor==2.34375);
+ REQUIRE(!ui_fit_depth&&!ui_fit_height_depth&&touch_context==S2_TOUCH_BUILD);
  /* The story remains attached after its modal closes. Never retain a fit owner. */
  for(unsigned kind=0;kind<2;++kind){
   setup(300);MEM32(0x30A0)=0x6000;MEM32(0x6000)=0x6100;MEM32(0x6100)=0x6000;
@@ -276,7 +305,7 @@ __declspec(dllexport) unsigned check(void){
         finally:
             ctypes.windll.kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
             ctypes.windll.kernel32.FreeLibrary(loaded._handle)
-    print('PASS actual modal C: fixed canvas at render33..100; zero opening/closing/linger resizes; 40 guarded negatives, parentless registration ABI, nested contexts, 7 owners and explicit user scale changes retained.')
+    print('PASS actual modal C: Lot Information Close above Build HUD at 300%, fixed canvas at render33..100; zero opening/closing/linger resizes; 40 guarded negatives, parentless registration ABI, nested contexts, 7 owners and explicit user scale changes retained.')
 
 
 if __name__ == '__main__':

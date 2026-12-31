@@ -121,6 +121,8 @@ static int cs_crt_may_yield(uint32_t edges)
                                  g_backedges >= RECOMP_YIELD_EVERY - edges);
 }
 
+#include "stories_material.h"
+
 void sub_00CFF130_lifted(void);
 void sub_00D006B0_lifted(void);
 
@@ -198,6 +200,85 @@ void sub_00CFF0A0(void)
     g_ecx = start;
     g_flag_k = FK_CMP; g_flag_a = end; g_flag_b = start; g_flag_cf = end < start;
     cs_native_active(&hits, "strlen");
+}
+
+#ifdef STORIES_KERNELS
+/* The Type 1 reader repeatedly searches the whole font for "dup " when
+ * a glyph is missing from Encoding. High-density UI clones multiply this
+ * cost. Keep parsing in the guest. The search returns the address AFTER
+ * the match and leaves the offset, prefix length and last flags live. */
+void sub_00E2DB74_lifted(void);
+void sub_00E2DB74(void)
+{
+    static unsigned hits;
+    if (MEM32(g_esp) != RECOMP_RETADDR || !cs_crt_span(g_esi, 5, 32) ||
+        !void_vm_readable(g_esi, 5) ||
+        memcmp(GPTR(g_esi), "dup ", 5) || !void_vm_readable(g_eax, 12))
+        goto original;
+    uint32_t base = MEM32(g_eax + 8), pos = ARG(0), end = ARG(1);
+    if (pos >= end || end > (4u << 20) || !cs_crt_span(base, end, 32) ||
+        !void_vm_readable(base + pos, end - pos))
+        goto original;
+
+    const unsigned char *data = GPTR(base);
+    uint32_t prefix = g_esi;  /* pop ecx after strlen */
+    for (;;) {
+        const unsigned char *p = memchr(data + pos, 'd', end - pos);
+        if (!p) {
+            g_eax = 0; g_edx = end; g_ecx = prefix;
+            g_flag_k = FK_CMP; g_flag_a = end; g_flag_b = end; g_flag_cf = 0;
+            break;
+        }
+        pos = (uint32_t)(p - data);
+        /* The guest can compare beyond the last allowed starting byte. */
+        if (end - pos < 4 && (!cs_crt_span(base, pos + 4, 32) ||
+                              !void_vm_readable(base + pos, 4))) goto original;
+        for (prefix = 1; prefix < 4 && p[prefix] == "dup "[prefix]; ++prefix) {}
+        if (prefix == 4) {
+            g_eax = base + pos + 4; g_edx = pos; g_ecx = prefix;
+            g_flag_k = FK_ADD; g_flag_a = pos + 4; g_flag_b = base; g_flag_cf = 0;
+            break;
+        }
+        ++pos;
+    }
+    g_esp += 4;
+    cs_native_active(&hits, "font encoding search");
+    return;
+original:
+    sub_00E2DB74_lifted();
+}
+#endif
+
+/* _ftol2: st0 truncated to a 64-bit integer in EDX:EAX, st0 popped. The movie
+ * colour conversion calls it for every component of every pixel. As in the
+ * original, the value is first rounded by the control word and then corrected by
+ * the sign of the rest, so EAX, EDX, ECX and the overflow/NaN result are the same;
+ * only the arithmetic flags, which no caller reads after a conversion, are not. */
+void sub_00CFFD48_lifted(void);
+void sub_00CFFD48(void)
+{
+    static unsigned hits;
+    if (MEM32(g_esp) != RECOMP_RETADDR) { sub_00CFFD48_lifted(); return; }
+    int64_t shadow = g_st_i64[0];
+    double value = fp_pop();
+    int64_t rounded = fp_st0_to_i64(value, shadow, g_fpu_cw);
+    if ((uint32_t)rounded || ((uint64_t)rounded >> 32 & 0x7fffffffu)) {
+        float single = (float)value, rest = (float)(value - (double)rounded);
+        uint32_t sign, bits;
+        memcpy(&sign, &single, 4);
+        memcpy(&bits, &rest, 4);
+        if (sign >> 31) {
+            bits ^= 0x80000000u;
+            rounded = (int64_t)((uint64_t)rounded + (bits > 0x80000000u));
+        } else {
+            rounded = (int64_t)((uint64_t)rounded - (bits > 0x80000000u));
+        }
+        g_ecx = bits + 0x7fffffffu;
+    }
+    g_eax = (uint32_t)rounded;
+    g_edx = (uint32_t)((uint64_t)rounded >> 32);
+    g_esp += 4;
+    cs_native_active(&hits, "ftol2");
 }
 
 /* Admit only complete aligned word hits. Replay the terminal word with the

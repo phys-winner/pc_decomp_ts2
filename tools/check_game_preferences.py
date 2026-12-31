@@ -29,7 +29,7 @@ STUBS = {
     'org/sims2/port/launcher/PortHooks.java': (LAUNCHER / 'PortHooks.java').read_text(encoding='utf-8').replace('package port.launcher;', 'package org.sims2.port.launcher;', 1),
     'org/sims2/port/ExtenderSettings.java': 'package org.sims2.port; final class ExtenderSettings {static android.view.View button(android.content.Context c){return new android.view.View();}static boolean importResult(android.app.Activity a,int q,int r,android.content.Intent i){return false;}}',
     'org/sims2/port/launcher/Launch.java': '''package org.sims2.port.launcher;
-public class Launch {public static java.util.Map<String,String> choices=new java.util.HashMap<>();
+public class Launch {public String distribution(){return "legacy";}public java.io.File folder(String p){return null;}public java.util.Map<String,Long> mountedGameFiles(String p){return null;}public static java.util.Map<String,String> choices=new java.util.HashMap<>();
 public static String languageCode="en";
 public static void forwardQaProfile(android.content.Context c,android.content.Intent i){}
 public static String language(android.content.Context c){return languageCode;}
@@ -57,7 +57,7 @@ public class PreferencesCheck {public static void main(String[] args){
  GamePreferences prefs=new GamePreferences();android.content.Context c=new android.content.Context();
  for(String tag:new String[]{"de","zh-Hant"}){Launch.languageCode=tag;for(String edition:new String[]{"petstories","lifestories"})assert prefs.settingsSummary(c,edition).equals("limits "+tag):tag;}
  Launch.languageCode="en";assert prefs.settingsSummary(c,"legacy")==null&&prefs.settingsSummary(c,"castaway")==null;
- assert GamePreferences.uiSwipeControls();GamePreferences.initControls(c);assert GamePreferences.uiSwipeControls();
+ assert GamePreferences.uiSwipeControls();GamePreferences.prepareControls(c);GamePreferences.initControls(c);assert GamePreferences.uiSwipeControls();
  GamePreferences.uiSwipeControls(false);assert !GamePreferences.uiSwipeControls();GamePreferences.initControls(c);assert !GamePreferences.uiSwipeControls();GamePreferences.uiSwipeControls(true);assert GamePreferences.uiSwipeControls();
  assert GamePreferences.cameraSensitivity()==100&&GamePreferences.cameraInertia()==0;
  assert GamePreferences.cameraSensitivity(175)&&GamePreferences.cameraInertia(75);
@@ -176,10 +176,12 @@ def global_control_stubs():
     values['org/sims2/port/launcher/ControlChoices.java']=(ROOT/'android/app/src/org/sims2/port/launcher/ControlChoices.java').read_text(encoding='utf-8')
     values['org/sims2/port/launcher/NativeChoices.java']=(ROOT/'android/app/src/org/sims2/port/launcher/NativeChoices.java').read_text(encoding='utf-8')
     values['org/sims2/port/NativeSettings.java']=(ROOT/'android/app/src/org/sims2/port/NativeSettings.java').read_text(encoding='utf-8')
-    values['org/sims2/port/launcher/OriginalTasteCompat.java']='package org.sims2.port.launcher;public class OriginalTasteCompat{public static boolean migrate(android.content.Context c){return true;}}'
+    values['org/sims2/port/launcher/OriginalTasteCompat.java']='package org.sims2.port.launcher;public class OriginalTasteCompat{public static void recoverPending(android.content.Context c){}static boolean importLoose(java.io.File d,java.util.Properties v)throws java.io.IOException{return false;}}'
     values['org/sims2/port/launcher/Work.java']='package org.sims2.port.launcher;final class Work{static void warn(String text,Throwable error){throw new AssertionError(text,error);}}'
-    values['android/widget/Toast.java']='package android.widget;public class Toast{public static final int LENGTH_LONG=1;public static Toast makeText(android.content.Context c,String s,int n){throw new AssertionError(s);}public void show(){}}'
-    values['org/sims2/port/R.java']='package org.sims2.port;public final class R{public static class string{public static final int settings_save_failed=1,settings_edition_limits=2;}}'
+    values['android/os/Handler.java']='package android.os;public class Handler{public Handler(Looper l){}public boolean post(Runnable r){r.run();return true;}}'
+    values['android/os/Looper.java']='package android.os;public class Looper{public static Looper getMainLooper(){return new Looper();}}'
+    values['android/widget/Toast.java']='package android.widget;public class Toast{public static final int LENGTH_LONG=1;public static Toast makeText(android.content.Context c,String s,int n){throw new AssertionError(s);}public static Toast makeText(android.content.Context c,int s,int n){throw new AssertionError(s);}public void show(){}}'
+    values['org/sims2/port/R.java']='package org.sims2.port;public final class R{public static class string{public static final int settings_save_failed=1,settings_edition_limits=2,game_data_incomplete=3;}}'
     return values
 
 def main():
@@ -238,6 +240,21 @@ def main():
             assert rows['gestures_help']!=english['gestures_help'] and rows['gamepad_help']!=english['gamepad_help'], folder
             assert rows.get('settings_edition_limits') not in (None,english['settings_edition_limits']), folder
     preferences=(ROOT/'android/app/src/org/sims2/port/GamePreferences.java').read_text(encoding='utf-8')
+    from check_touch import method
+    app=ROOT/'android/app/src/org/sims2/port'
+    prefs=preferences
+    ui=method(prefs,'    static void initControls(')
+    assert 'migrate(' not in ui and 'recover' not in ui,ui
+    prep=method(prefs,'    static void prepareControls(')
+    assert prep.count('ControlChoices.migrate(')==1
+    control=method((app/'launcher/ControlChoices.java').read_text(encoding='utf-8'),'    public static void migrate(')
+    assert control.count('State.locked(')==control.count('OriginalTasteCompat.importLoose(')==1
+    for f in ('GameActivity','StoriesEngine'):
+     t=(app/(f+'.java')).read_text(encoding='utf-8')
+     assert t.count('GamePreferences.prepareControls(')==1 and t.index('GamePreferences.prepareControls(')<t.index('NativeLibrary.prepare(')
+     if f=='GameActivity':assert t.rindex('new Thread(',0,t.index('GamePreferences.prepareControls('))>t.index('GamePreferences.initControls(')
+    assert 'GamePreferences.initControls(' not in (app/'StoriesControls.java').read_text(encoding='utf-8')
+    print('PASS one import per preparation worker, before native prepare, UI initializers only bind references')
     summary=preferences[preferences.index('String settingsSummary('):];summary=summary[:summary.index('@Override')]
     assert 'R.string.settings_edition_limits' in summary and 'Launch.language(context)' in summary, 'the launcher shows this text in its own language'
     assert not re.search(r'"[^"]* [^"]*"',summary), 'no hard-coded sentence in the settings summary'

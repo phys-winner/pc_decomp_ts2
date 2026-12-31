@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+import object_reuse
 
 VERSION = 1
 ROOT = Path(__file__).resolve().parents[1]
@@ -757,7 +758,8 @@ def generation_context(root, compiler_sha, images, overrides, headers):
 def commit_objects(receipt, jobs, cache, root):
     """Bind a receipt to the successful compilation, never just the planned source."""
     rows = []
-    for source, obj, _flags, expected in jobs:
+    for source, obj, flags, expected in jobs:
+        expected = object_reuse.compile_key(expected, source, flags, root)
         key = relposix(source, root)
         actual = sha_file(obj)
         entry = cache.get(key, {})

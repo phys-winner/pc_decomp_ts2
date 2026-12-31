@@ -82,6 +82,31 @@ for name,(release,stairs,mark,ground,place,slot,wall,good) in ends.items():
     resets=b'\xC6\x86'+struct.pack('<I',byte)+b'\0' in body
     assert (wall,good)==((0,0) if resets else (its,byte)),name+' the wall\'s "Cancel" '+('resets' if resets else 'does not reset')+' "good drag"'
 print('the shared release in',', '.join(ends),'PASS')
+# SetActive(false) dispatches deactivation but omits capture release in every original.
+for ed,(active,ungrab,slot) in enumerate(((0xA078DC46,0xA078DB5C,0xB0),(0x5DC40F,0x5DC7F0,0xA8),
+                                        (0x5C9F2C,0x5CA35E,0xA8),(0x5A3DDC,0x5A421E,0xA8))):
+    key=('BASE','CS','PS','LS')[ed]
+    image=Image(('Sims2EP9.exe','SimsCS.exe','SimsPS.exe','SimsLS.exe')[ed])
+    assert image.at(active,5)==bytes.fromhex('807c240400')
+    body=image.at(active,28)
+    assert bytes.fromhex('ff90')+struct.pack('<I',0xC4 if ed==0 else 0xBC) in body
+    assert image.at(ungrab+3,4) in (bytes.fromhex('807d1000'),bytes.fromhex('807f1000'))
+    assert image.word(WALLS[key][0]+slot)==ends[key][0]
+    deactivate=image.word(WALLS[key][0]+(0xC4 if ed==0 else 0xBC))
+    assert image.at(deactivate,4)==bytes.fromhex('568bf1e8')
+    common=target(image,deactivate+3)
+    assert bytes((0xC6,0x46,ends[key][3],0)) in image.at(common,24),key+' deactivation clears over-ground before any stale Up'
+print('original deactivation/capture/release-slot witnesses: PASS')
+for ed,(mouse,commands) in enumerate(((0xA076C179,0xA076C117),(0x60A6FF,0x60A74C),(0x5F628C,0x5F62D0),(0x5CA2CE,0x5CA312))):
+    key=('BASE','CS','PS','LS')[ed];image=Image(('Sims2EP9.exe','SimsCS.exe','SimsPS.exe','SimsLS.exe')[ed])
+    update=image.word(bind[key][0]+0x28);body=image.at(update,64)
+    calls=[]
+    for i in range(len(body)-4):
+        if body[i]==0xE8:
+            dst=(update+i+5+struct.unpack_from('<i',body,i+1)[0])&0xffffffff
+            if dst in (mouse,commands):calls.append(dst)
+    assert calls==[mouse,commands],key+' input drains before per-frame tool tick'
+print('original owner-only mouse/command queue order in all four: PASS')
 
 # 2. The drag of a model tool with the production code, for every edition.
 source=(root/'tools/fixtures/tool_cancel.c').read_text(encoding='utf-8').replace('/* PRODUCTION */',production)
@@ -96,18 +121,28 @@ define=lambda name:re.search(r'#define '+name+r' \S+',header)[0]
 keys='''#include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
-'''+'\n'.join(map(define,('VOID_KEY_CANCEL_TOOL','VOID_TOOL_CANCEL_COOKIE','VOID_TOUCH_QUERY_MESSAGE')))+'''
+'''+'\n'.join(map(define,('VOID_KEY_DRAW_PAIR','VOID_KEY_CANCEL_TOOL','VOID_TOOL_CANCEL_COOKIE','VOID_TOUCH_QUERY_MESSAGE')))+'''
 typedef int pthread_mutex_t; static pthread_mutex_t input_lock;
 static void pthread_mutex_lock(pthread_mutex_t *p) { assert(!*p); *p = 1; }
 static void pthread_mutex_unlock(pthread_mutex_t *p) { assert(*p); *p = 0; }
 static uint8_t vk_down[256], vk_toggle[256], dik_down[256], dik_latched[256];
 static int key_ring; static void ring_push(int *ring, uint32_t dik, uint32_t data) { (void)ring; (void)dik; (void)data; }
 static uint32_t void_vk_to_dik(uint32_t vk) { return vk == 0x1B ? 1 : 0; }
+static int drawing_start=-1, pending_count, pending_cancel;
+typedef struct {uint32_t msg,wparam,lparam,warp_hwnd;} pending_t;
+static pending_t pending[8];
 static struct { uint32_t msg, wparam; } sent[8]; static int count;
 static void pend(uint32_t msg, uint32_t wparam, uint32_t lparam) { (void)lparam; assert(input_lock && count < 8); sent[count].msg = msg; sent[count++].wparam = wparam; }
 '''+function(source,'void void_input_key(')+'''
 int main(void)
 {
+    for(int i=0;i<4;i++){
+        pending_count=0;void_input_key(VOID_KEY_DRAW_PAIR,1);
+        pending[0].msg=0x201;pending[1].msg=i==1?0x204:0x202;pending_count=i==2?3:2;
+        if(i==3)drawing_start=-1; /* drained and replaced */
+        void_input_key(VOID_KEY_DRAW_PAIR,0);
+        assert(!count && pending_count==(i==0?0:i==2?3:2));
+    }
     void_input_key(VOID_KEY_CANCEL_TOOL, 1);
     assert(count == 1 && sent[0].msg == VOID_TOUCH_QUERY_MESSAGE && sent[0].wparam == VOID_TOOL_CANCEL_COOKIE && !vk_down[0x1B]);
     void_input_key(VOID_KEY_CANCEL_TOOL, 0);

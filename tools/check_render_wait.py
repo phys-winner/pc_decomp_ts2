@@ -47,6 +47,7 @@ static void void_fatal(const char *fmt,...) { (void)fmt;abort(); }
 static _Atomic unsigned loans;
 static int void_machine_lend_urgent(void) { atomic_fetch_add(&loans,1);return 0; }
 void d3d_rt_commit(void);
+void d3d_rt_finish(void);
 void d3d_rt_frame_done(void);
 static int counted_broadcast(pthread_cond_t *p);
 static void fixture_before_game_arm(void), fixture_before_render_arm(void);

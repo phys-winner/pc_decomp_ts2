@@ -21,9 +21,13 @@ final class LegacyIntro {
         Properties previous = State.read(context, State.CHOICES);
         if (previous.containsKey(EditionChoices.INTRO) || !enabled(previous)) return true;
         File profile = spec.resolve(context, "{storage}/userdata");
-        if (!profile.isDirectory()) return true; // No old profile/choice to import.
-        try {
-            String selected = oldChoice(profile);
+        File ini = new File(profile, "TS2Extender.ini");
+        if (!ini.isFile()) return true;
+        try (InputStream input = new FileInputStream(ini)) {
+            String text = read(input);
+            if (editorReceipt(text).equals(previous.getProperty("mod.ts2extender.editor"))) return true;
+            String selected = booleanChoice(text, "General", "SkipIntro", null);
+            if (selected == null) return true;
             return State.update(context, State.CHOICES, values -> {
                 if (!values.containsKey(EditionChoices.INTRO) && enabled(values))
                     values.setProperty(EditionChoices.INTRO, selected);
@@ -39,9 +43,13 @@ final class LegacyIntro {
         return "1".equals(value) || "true".equals(value);
     }
 
-    private static String oldChoice(File profile) throws IOException {
-        String text=contents(profile);return text==null?"1":choice(text);
+    /** Avoid reimporting unchanged template fields after an explicit editor save. */
+    static String editorReceipt(String text) {
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(text.getBytes(StandardCharsets.UTF_8));
+        return text.length() + "-" + crc.getValue();
     }
+
     static String contents(File profile) throws IOException {
         File ini = new File(profile, "TS2Extender.ini");
         if (ini.exists()) {

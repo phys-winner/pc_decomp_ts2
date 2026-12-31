@@ -111,6 +111,9 @@ def run():
 def input_preflight():
     with tempfile.TemporaryDirectory(prefix='stories-preflight-') as temporary:
         root = Path(temporary)
+        manifest = root / 'android/app/AndroidManifest.xml'
+        manifest.parent.mkdir(parents=True)
+        manifest.write_bytes((build.ROOT / 'android/app/AndroidManifest.xml').read_bytes())
         key = root / 'build/android/debug.keystore'; key.parent.mkdir(parents=True); key.write_bytes(b'preserve key')
         for abi, klass, machine in (('arm64', 2, 183), ('arm32', 1, 40)):
             path = root / ('build/'+abi+'/libsims2.so'); path.parent.mkdir(parents=True)

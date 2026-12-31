@@ -40,14 +40,16 @@ static struct {
 #include <android/native_window.h>
 extern void *void_android_window_current(uint32_t *serial, int wait);
 #endif
-extern int s2r_renderer_has_presented(void);
+#if defined(VOID_LIFESTORIES) || defined(VOID_PETSTORIES)
+#include "stories_scale.h"
+#endif
 typedef struct { uint64_t pause; uint32_t window; int available; } scene_surface;
 static pthread_mutex_t scene_present_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     uint64_t generation;
     d3d_device *device;
     scene_surface surface;
-    int ready;
+    int ready, saved;
 } scene_present;
 static scene_surface scene_surface_current(void)
 {
@@ -65,13 +67,22 @@ static int scene_surface_same(scene_surface a, scene_surface b)
 {
     return a.available && b.available && a.pause == b.pause && a.window == b.window;
 }
+static void release_loading(void *unused)
+{
+    (void)unused;
+    if (s2r_on()) {
+        s2r_keep_loading(0);
+        s2r_ui_release(s2r_dev);
+    }
+}
 static void scene_present_reset(void)
 {
     pthread_mutex_lock(&scene_present_lock);
     ++scene_present.generation;
-    scene_present.ready = 0;
+    scene_present.ready = scene_present.saved = 0;
     scene_present.device = NULL;
     pthread_mutex_unlock(&scene_present_lock);
+    d3d_rt_call(release_loading, NULL, 0);
 }
 static int scene_has_retained_frame(d3d_device *d)
 {
@@ -80,8 +91,32 @@ static int scene_has_retained_frame(d3d_device *d)
     int ready = scene_present.ready && scene_present.device == d &&
         scene_surface_same(current, scene_present.surface);
     if (!ready) scene_present.ready = 0;
+    /* Pause invalidates the displayed buffer, never the independent copy. */
+    int saved = scene_present.saved && scene_present.device == d;
     pthread_mutex_unlock(&scene_present_lock);
-    return ready;
+    return ready || saved;
+}
+
+/* Render thread. Recheck both the device generation and the surface lease
+ * after the swap. A failed or crossed swap must remain eligible for retry. */
+void d3d_replay_loading(void)
+{
+    scene_surface before = scene_surface_current();
+    if (!before.available) return;
+    pthread_mutex_lock(&scene_present_lock);
+    uint64_t generation = scene_present.generation;
+    int replay = scene_present.saved && !(scene_present.ready && scene_surface_same(before, scene_present.surface));
+    pthread_mutex_unlock(&scene_present_lock);
+    if (!replay) return;
+    int displayed = s2r_replay_loading();
+    scene_surface after = scene_surface_current();
+    pthread_mutex_lock(&scene_present_lock);
+    if (generation == scene_present.generation) {
+        scene_present.surface = after;
+        scene_present.ready = displayed && scene_surface_same(before, after);
+    }
+    pthread_mutex_unlock(&scene_present_lock);
+    void_log("[loading] replay window %u epoch %llu displayed=%d", before.window, (unsigned long long)before.pause, displayed);
 }
 
 /* A black clear of the whole back buffer from inside the 3D window's paint. Pet Stories, Life
@@ -635,15 +670,18 @@ typedef struct {
     uint64_t generation;
     d3d_device *owner;
     scene_surface surface;
+    int loading;
 } present_args;
 static void run_present(void *args)
 {
     present_args *a = (present_args *)args;
     d3d_device *m = d3d_rt_device();
     S2_PIE_TIMING("render_present_in", m->frame);
+    int displayed = 0, saved = 0;
     if (s2r_on()) {
+        saved = s2r_keep_loading(a->loading);
         s2r_dev->present_ms = 0;
-        s2r_present(m, a->game_cpu_ns, a->game_wait_ns, a->syncs, a->rt_wait_ns);
+        displayed = s2r_present(m, a->game_cpu_ns, a->game_wait_ns, a->syncs, a->rt_wait_ns);
     }
     else d3d_gl_present(m, a->game_cpu_ns, a->game_wait_ns, a->syncs, a->rt_wait_ns);
     scene_surface surface = scene_surface_current();
@@ -651,8 +689,8 @@ static void run_present(void *args)
     if (a->generation == scene_present.generation) {
         scene_present.device = a->owner;
         scene_present.surface = surface;
-        scene_present.ready = scene_surface_same(a->surface, surface) &&
-            s2r_on() && s2r_dev->present_ms > 0 && s2r_renderer_has_presented();
+        scene_present.saved = saved;
+        scene_present.ready = displayed && scene_surface_same(a->surface, surface);
     }
     pthread_mutex_unlock(&scene_present_lock);
     S2_PIE_TIMING("render_present_out", m->frame);
@@ -689,15 +727,23 @@ static int defer_ui_resize_present(d3d_device *d)
     return 0;
 }
 
+static void run_loading_replay(void *unused)
+{
+    (void)unused;
+    d3d_replay_loading();
+}
+
 static int defer_scene_start_present(d3d_device *d)
 {
     int hold = scene_start.device == d && scene_start.candidate && scene_has_retained_frame(d) &&
         !scene_start.content && scene_start.skipped < 12 && void_monotonic_ns() < scene_start.deadline &&
-        !(void_audio_pause_state() & 1) && s2_ui_scene_hold_allowed();
+        s2_ui_scene_hold_allowed();
     scene_start.candidate = scene_start.content = 0;
     if (!hold) return 0;
     ++scene_start.skipped;
     d3d_rt_sync_state(d);
+    /* Also covers inline rendering and an acquire failure on reattachment. */
+    d3d_rt_call(run_loading_replay, NULL, 0);
     d3d_rt_flush();
     return 1;
 }
@@ -725,6 +771,13 @@ void d3d_present(d3d_device *d)
     pthread_mutex_lock(&scene_present_lock);
     a.generation = scene_present.generation;
     pthread_mutex_unlock(&scene_present_lock);
+#ifdef VOID_ANDROID_APP
+#if defined(VOID_LIFESTORIES) || defined(VOID_PETSTORIES)
+    a.loading = s2_stories_loading();
+#else
+    a.loading = s2_is_castaway() ? s2_cs_loading() : !!(s2_touch_context() & S2_TOUCH_LOADING);
+#endif
+#endif
     d3d_rt_wait_stats(&a.syncs, &a.rt_wait_ns);
     {
         /* Buffer upload volume, every 300 frames. */
@@ -1026,12 +1079,13 @@ COM_METHOD(dev, GetDepthStencilSurface, 2)
 COM_METHOD(dev, BeginScene, 1) { DEV->in_scene = 1; return D3D_OK; }
 COM_METHOD(dev, EndScene, 1) { DEV->in_scene = 0; return D3D_OK; }
 
-typedef struct { uint32_t count, flags, color, stencil; float z, ui_scale; } clear_args;   /* then count rects */
+typedef struct { uint32_t count, flags, color, stencil, ui; float z, ui_scale; } clear_args;   /* then count rects */
 static void run_clear(void *args)
 {
     clear_args *a = (clear_args *)args;
     const uint32_t *rects = a->count ? (const uint32_t *)(a + 1) : NULL;
     d3d_device *d = d3d_rt_device();
+    d->ui_draw = (int)a->ui;
     uint32_t viewport[4], scissor[4];
     if (a->ui_scale > 1.0f) {
         memcpy(viewport, d->st.viewport, sizeof viewport);
@@ -1065,6 +1119,7 @@ COM_METHOD(dev, Clear, 7)
     clear_args *a = (clear_args *)d3d_rt_begin(run_clear, (uint32_t)sizeof *a + 16u * count);
     a->count = count; a->flags = ARG(3); a->color = ARG(4); a->z = z; a->stencil = ARG(6);
     a->ui_scale = s2_ui_scaled_draw() && d->rt[0] == d->backbuffer ? (float)s2_ui_factor() : 1.0f;
+    a->ui = (uint32_t)s2_ui_drawing();
     if (count) {
         uint32_t *rects = (uint32_t *)(a + 1);
         memcpy(rects, GPTR(ARG(2)), 16u * count);
@@ -1379,11 +1434,11 @@ static uint32_t vertex_count_for(uint32_t primitive, uint32_t count)
 {
     switch (primitive) {
     case 1: return count;              /* POINTLIST */
-    case 2: return count * 2;          /* LINELIST */
-    case 3: return count + 1;          /* LINESTRIP */
-    case 4: return count * 3;          /* TRIANGLELIST */
-    case 5: return count + 2;          /* TRIANGLESTRIP */
-    case 6: return count + 2;          /* TRIANGLEFAN */
+    case 2: return count <= UINT32_MAX / 2 ? count * 2 : 0;          /* LINELIST */
+    case 3: return count < UINT32_MAX ? count + 1 : 0;          /* LINESTRIP */
+    case 4: return count <= UINT32_MAX / 3 ? count * 3 : 0;          /* TRIANGLELIST */
+    case 5: return count <= UINT32_MAX - 2 ? count + 2 : 0;          /* TRIANGLESTRIP */
+    case 6: return count <= UINT32_MAX - 2 ? count + 2 : 0;          /* TRIANGLEFAN */
     default: return 0;
     }
 }
@@ -1392,84 +1447,250 @@ static uint32_t vertex_count_for(uint32_t primitive, uint32_t count)
  * upload goes first, then the state, then the call with a copy of the
  * vertices and indices a UP draw passes. */
 typedef struct {
-    uint32_t primitive, start_vertex, vertex_count, prim_count, indexed, base_vertex, start_index, min_index;
+    uint32_t primitive, start_vertex, vertex_count, prim_count, indexed, base_vertex, start_index, min_index, num_vertices;
     uint32_t up_stride, up_index32, up_vertex_bytes, up_index_bytes;
     uint32_t ui;
     float ui_scale;
     float projection[3];
+    uint32_t font;
+    float ui_factor;
+    float ui_rect[4];
 } draw_args;
 #define ALIGN16(n) (((n) + 15u) & ~15u)
 
 static void run_draw(void *args)
 {
     draw_args *a = (draw_args *)args;
-    d3d_device *ui_device=d3d_rt_device();
-    uint32_t ui_filters[16][2],ui_stages=0;
-    const char *quality=getenv("PORT_OPTION_FONT_QUALITY");
-    /* Native bitmap/text caches choose point sampling at logical scale 1.
-     * Castaway's physical UI scale is applied later by the host renderer. */
-    if(a->ui&&a->ui_scale>1.0f&&ui_device->rt[0]==ui_device->backbuffer&&(!quality||*quality!='0')){
-        for(unsigned n=0;n<16;++n){
-            if(!ui_device->st.textures[n])continue;
-            ui_stages|=1u<<n;
-            ui_filters[n][0]=ui_device->st.ss[n][5];
-            ui_filters[n][1]=ui_device->st.ss[n][6];
-            if(ui_device->st.ss[n][5]<2)ui_device->st.ss[n][5]=2;
-            if(ui_device->st.ss[n][6]<2)ui_device->st.ss[n][6]=2;
-            static int logged;
-            if(!logged&&(ui_filters[n][0]<2||ui_filters[n][1]<2)){
-                logged=1;void_log("[ui-font] scaled UI bitmap sampling %.4f stage=%u mag/min %u/%u -> %u/%u",
-                    a->ui_scale,n,ui_filters[n][0],ui_filters[n][1],ui_device->st.ss[n][5],ui_device->st.ss[n][6]);
-            }
-        }
-    }
     d3d_rt_device()->ui_draw=a->ui;
     d3d_rt_device()->ui_scale=a->ui_scale;
+    d3d_rt_device()->ui_font=(int)a->font;
+    d3d_rt_device()->ui_factor=a->ui_factor;
+    memcpy(d3d_rt_device()->ui_rect,a->ui_rect,sizeof a->ui_rect);
     memcpy(d3d_rt_device()->projection,a->projection,sizeof a->projection);
     const uint8_t *data = (const uint8_t *)args + ALIGN16((uint32_t)sizeof *a);
     if (s2r_on())
         s2r_draw_call(d3d_rt_device(), a->primitive, a->start_vertex, a->vertex_count, a->prim_count, (int)a->indexed, a->base_vertex,
-            a->start_index, a->min_index, a->up_vertex_bytes ? data : NULL, a->up_stride,
+            a->start_index, a->min_index, a->num_vertices, a->up_vertex_bytes ? data : NULL, a->up_stride,
             a->up_index_bytes ? data + ALIGN16(a->up_vertex_bytes) : NULL, (int)a->up_index32);
     else
         d3d_gl_draw(d3d_rt_device(), a->primitive, a->start_vertex, a->vertex_count, a->prim_count, a->indexed, a->base_vertex,
-            a->start_index, a->min_index, a->up_vertex_bytes ? data : NULL, a->up_stride,
+            a->start_index, a->min_index, a->num_vertices, a->up_vertex_bytes ? data : NULL, a->up_stride,
             a->up_index_bytes ? data + ALIGN16(a->up_vertex_bytes) : NULL, (int)a->up_index32);
-    for(unsigned n=0;n<16;++n)if(ui_stages&(1u<<n)){
-        ui_device->st.ss[n][5]=ui_filters[n][0];
-        ui_device->st.ss[n][6]=ui_filters[n][1];
-    }
 }
 
 void d3d_buffer_flush(d3d_buffer *b);
 
+/* The interface draws its pictures as quads that show a cut of a texture. The cut's rim is not the
+ * texture's: the game leaves a texel around it (or the rest of the texture) undefined, which its point
+ * sampling never reads. The renderer, which enlarges the picture smoothly, gets the cut. */
+static int ui_quad_rect(d3d_device *d, const uint8_t *v, uint32_t stride, float rect[4])
+{
+    const d3d_decl *decl = (const d3d_decl *)d->st.decl;
+    if (!decl || (!d->st.vs && (d->st.tss[0][24] & 0xFF))) return 0;
+    int pos = -1, uv = -1;
+    for (int i = 0; i < decl->count; ++i) {
+        const d3d_vertex_element *e = decl->elements + i;
+        if (e->stream || e->usage_index) continue;
+        if ((e->usage == 0 && (e->type == 1 || e->type == 2)) || e->usage == 9) pos = e->offset;
+        if (e->usage == 5 && e->type == 1) uv = e->offset;
+    }
+    if (pos < 0 || uv < 0 || (uint32_t)pos + 8 > stride || (uint32_t)uv + 8 > stride) return 0;
+    float p[4][2], t[4][2], lo[2], hi[2];
+    for (uint32_t i = 0; i < 4; ++i) { memcpy(p[i], v + i * stride + pos, 8); memcpy(t[i], v + i * stride + uv, 8); }
+    for (int k = 0; k < 2; ++k) {
+        lo[k] = fminf(fminf(t[0][k], t[1][k]), fminf(t[2][k], t[3][k]));
+        hi[k] = fmaxf(fmaxf(t[0][k], t[1][k]), fmaxf(t[2][k], t[3][k]));
+        /* four corners of an upright rectangle: every coordinate is one of two values */
+        float a = fminf(fminf(p[0][k], p[1][k]), fminf(p[2][k], p[3][k])), b = fmaxf(fmaxf(p[0][k], p[1][k]), fmaxf(p[2][k], p[3][k]));
+        for (int i = 0; i < 4; ++i)
+            if ((p[i][k] != a && p[i][k] != b) || (t[i][k] != lo[k] && t[i][k] != hi[k])) return 0;
+        if (!(a < b) || !(lo[k] >= -16.0f && hi[k] <= 16.0f)) return 0;
+    }
+    rect[0] = lo[0]; rect[1] = lo[1]; rect[2] = hi[0]; rect[3] = hi[1];
+    return 1;
+}
+
+/* The six indices from `start` name four neighbouring vertices: the cut of that quad, *low its first vertex. */
+static int ui_indexed_rect(d3d_device *d, uint32_t base, uint32_t start, uint32_t *low, float rect[4])
+{
+    const d3d_buffer *ib = (const d3d_buffer *)d->st.indices, *vb = (const d3d_buffer *)d->st.streams[0];
+    if (!ib || !ib->shadow || !vb || !vb->shadow) return 0;
+    uint32_t bytes = ib->format == 102 ? 4u : 2u, stride = d->st.stream_stride[0], lo = 0xFFFFFFFFu, hi = 0;
+    if (((uint64_t)start + 6) * bytes > ib->size) return 0;
+    const uint8_t *from = (const uint8_t *)GPTR(ib->shadow) + (size_t)start * bytes;
+    for (uint32_t i = 0; i < 6; ++i) {
+        uint32_t v = 0;
+        memcpy(&v, from + i * bytes, bytes);
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    uint64_t first = (uint64_t)d->st.stream_offset[0] + ((uint64_t)base + lo) * stride;
+    if (hi - lo != 3 || first + (uint64_t)stride * 4 > vb->size) return 0;
+    *low = lo;
+    return ui_quad_rect(d, (const uint8_t *)GPTR(vb->shadow) + first, stride, rect);
+}
+
+/* Only the game thread owns the shadow. The optional scan describes every
+ * suspect declaration element, including those a shader may never read. */
+static int draw_scan_enabled(void)
+{
+#ifdef __ANDROID__
+    static int enabled = -1;
+    if (enabled < 0) {
+        char value[PROP_VALUE_MAX];
+        enabled = __system_property_get("debug.s2.draw_scan", value) == 1 && value[0] == '1';
+    }
+    return enabled;
+#else
+    return 0;
+#endif
+}
+
+static void draw_scan(const d3d_state *st, uint32_t start, uint32_t count, int indexed, int32_t base,
+    uint32_t first_index, uint32_t up_bytes, uint32_t stride, const void *indices, int wide)
+{
+    int64_t first = start, last = first + count - 1;
+    if (indexed) {
+        const d3d_buffer *ib = (const d3d_buffer *)st->indices;
+        if (!indices && (!ib || !ib->shadow)) return;
+        uint32_t step = (indices ? wide : ib->format == 102) ? 4u : 2u;
+        const uint8_t *src = indices ? indices : (const uint8_t *)GPTR(ib->shadow) + first_index * step;
+        uint32_t lo = UINT32_MAX, hi = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t v = 0;
+            memcpy(&v, src + i * step, step);
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        first = (int64_t)base + lo;
+        last = (int64_t)base + hi;
+    }
+    const d3d_decl *decl = (const d3d_decl *)st->decl;
+    static const uint8_t sizes[] = {4,8,12,16,4,4,4,8,4,4,8,4,8,4,4,4,8};
+    for (int i = 0; decl && i < decl->count; ++i) {
+        const d3d_vertex_element *e = &decl->elements[i];
+        unsigned s = e->stream;
+        if (s >= 16 || e->type >= sizeof sizes || (up_bytes && s)) continue;
+        const d3d_buffer *vb = (const d3d_buffer *)st->streams[s];
+        if (!up_bytes && !vb) continue;
+        uint32_t size = up_bytes ? up_bytes : vb->size, offset = up_bytes ? 0 : st->stream_offset[s];
+        uint32_t step = up_bytes ? stride : st->stream_stride[s];
+        uint32_t instances = (st->stream_freq[0] & 0x40000000u) ? st->stream_freq[0] & 0x3FFFFFFFu : 0;
+        uint32_t divisor = !up_bytes && instances ? d3d_instance_divisor(st->stream_freq[s]) : 0;
+        int64_t end = divisor ? (int64_t)((instances - 1) / divisor) : last;
+        uint64_t tail = (uint64_t)offset + e->offset + sizes[e->type];
+        if ((!divisor && first < 0) || tail > size || (step && end > (int64_t)((size - tail) / step)))
+            void_log("[d3d9] draw outside buffer bounds stream=%u stride=%u offset=%u size=%u decl=%p elem=%d+%u type=%u "
+                "usage=%u/%u vs=%p ps=%p vertices=%lld..%lld base=%d count=%u indexed=%d divisor=%u up=%u",
+                s, step, offset, size, (void *)decl, i, e->offset, e->type, e->usage, e->usage_index, st->vs, st->ps,
+                (long long)first, (long long)last, base, count, indexed, divisor, up_bytes);
+    }
+}
+
+/* An index buffer bounds the index fetch, never the number of vertices
+ * named by those indices. UP supplies its own vertex span (Min + Num). */
+static int draw_bounds(const d3d_state *st, draw_args *a, const void *up, const void *indices)
+{
+    if (!a->vertex_count) return 0;
+    if (up) {
+        uint64_t vertices = a->indexed ? (uint64_t)a->min_index + a->num_vertices : a->vertex_count;
+        if (!a->up_stride || !vertices || vertices > UINT32_MAX / a->up_stride) return 0;
+        a->up_vertex_bytes = (uint32_t)vertices * a->up_stride;
+        if (!void_vm_readable(GVA(up), a->up_vertex_bytes)) return 0;
+        if (a->indexed) {
+            uint64_t bytes = (uint64_t)a->vertex_count * (a->up_index32 ? 4 : 2);
+            if (!indices || bytes > UINT32_MAX || !void_vm_readable(GVA(indices), (uint32_t)bytes)) return 0;
+            a->up_index_bytes = (uint32_t)bytes;
+        }
+        if ((uint64_t)ALIGN16((uint32_t)sizeof *a) + a->up_vertex_bytes + 15 + a->up_index_bytes > UINT32_MAX) return 0;
+    } else if (a->indexed) {
+        const d3d_buffer *ib = (const d3d_buffer *)st->indices;
+        if (!ib) return 0;
+        uint32_t limit = ib->size / (ib->format == 102 ? 4u : 2u);
+        if (a->start_index >= limit) return 0;
+        limit -= a->start_index;
+        if (a->vertex_count > limit) {
+            a->prim_count = d3d_fit_primitives(a->primitive, limit);
+            if (!a->prim_count) return 0;
+            a->vertex_count = vertex_count_for(a->primitive, a->prim_count);
+        }
+    }
+    if (draw_scan_enabled())
+        draw_scan(st, a->start_vertex, a->vertex_count, a->indexed, (int32_t)a->base_vertex,
+            a->start_index, a->up_vertex_bytes, a->up_stride, indices, a->up_index32);
+    return 1;
+}
+
+/* Reject ineligible pictures before decoding vertices or expanding tiles.
+ * Actual target scale and upload history are known only on the render thread. */
+static int ui_filter_candidate(const d3d_device *d)
+{
+    if (d->rt[0] != d->backbuffer || d->st.rs[7] || d->st.rs[52] || d->st.ss[0][5] > 2 || !s2_ui_filter()) return 0;
+    /* Leave the recorded cut unknown for the film, even on its very first upload. */
+#if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+    extern int s2_stories_movie_visible(void);
+    if (s2_stories_movie_visible()) return 0;
+#elif defined(VOID_HAS_CASTAWAY)
+    extern int s2_cs_movie_visible(void);
+    if (s2_is_castaway() && s2_cs_movie_visible()) return 0;
+#endif
+    /* The renderer samples a magnified point picture linearly (all of the Pet and Life Stories interface):
+     * it needs its rectangle too. At 1:1 a point sampler stays and the filter never applies. */
+    return d->st.ss[0][5] == 2 ||
+        (s2_ui_scaled_draw() ? (float)s2_ui_factor() : 1.0f) * d3d_screen_scale_at(d->backbuffer->width, 100) > 1.001f;
+}
+
+/* Legacy also submits canvas tiles and solid fills outside the sprite
+ * sampler (A08B8600). Treating one as scene work collapses the entire
+ * following text pass to the scene resolution. Match the canvas stream
+ * (packed colour, UV, 2D position) only outside the 3D window. */
+static int legacy_canvas_batch(const d3d_device *d)
+{
+    static const d3d_vertex_element canvas[] = {
+        {0, 0, 4, 0, 10, 0}, {0, 4, 1, 0, 5, 0}, {0, 12, 1, 0, 0, 0}
+    };
+    const d3d_state *s = &d->st;
+    const d3d_decl *decl = (const d3d_decl *)s->decl;
+    const d3d_shader *vs = (const d3d_shader *)s->vs;
+    return d->rt[0] == d->backbuffer && !s->rs[7] && !s->rs[52] && vs && !s->ps &&
+        (!s->rs[27] || ((s->rs[19] == 5 || s->rs[19] == 2) && s->rs[20] == 6)) &&
+        decl && decl->count == 3 &&
+        !memcmp(decl->elements, canvas, sizeof canvas) && !s2_is_stories() &&
+        s2_scene_paint_known() && !s2_scene_painting() && s2r_fnv64(vs->bytecode, vs->size) == UINT64_C(0xfc97a04157907979);
+}
+
 static void record_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32_t vertex_count, uint32_t prim_count,
-    int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index, const void *up_vertices, uint32_t up_stride,
+    int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index, uint32_t num_vertices, const void *up_vertices, uint32_t up_stride,
     const void *up_indices, int up_index32)
 {
+    draw_args a = { primitive, start_vertex, vertex_count, prim_count, (uint32_t)indexed, base_vertex, start_index, min_index,
+                    num_vertices, up_stride, (uint32_t)up_index32, 0, 0, (uint32_t)s2_ui_drawing(), 1.0f, {0,0,0},
+                    (uint32_t)s2_font_batch(), 1.0f, {1.0f, 1.0f, 0.0f, 0.0f} };
+    if (!draw_bounds(&d->st, &a, up_vertices, up_indices)) {
+        static unsigned rejected;
+        if (rejected++ < 8) void_log("[d3d9] invalid draw range count=%u indexed=%d base=%d start=%u up=%d",
+            vertex_count, indexed, (int32_t)base_vertex, indexed ? start_index : start_vertex, !!up_vertices);
+        return;
+    }
+    vertex_count = a.vertex_count;
+    prim_count = a.prim_count;
+    uint32_t vertex_bytes = a.up_vertex_bytes, index_bytes = a.up_index_bytes, head = ALIGN16((uint32_t)sizeof a);
     for (int i = 0; i < 16; ++i) if (d->st.streams[i]) d3d_buffer_flush((d3d_buffer *)d->st.streams[i]);
     if (d->st.indices) d3d_buffer_flush((d3d_buffer *)d->st.indices);
     d3d_rt_sync_state(d);
-    uint32_t vertex_bytes = 0, index_bytes = 0;
-    if (up_vertices) {
-        uint32_t vertices = vertex_count;
-        if (indexed && up_indices) {
-            uint32_t max = 0;
-            for (uint32_t i = 0; i < vertex_count; ++i) {
-                uint32_t v = up_index32 ? ((const uint32_t *)up_indices)[i] : ((const uint16_t *)up_indices)[i];
-                if (v > max) max = v;
-            }
-            vertices = max + 1;
-        }
-        vertex_bytes = vertices * up_stride;
-        if (indexed && up_indices) index_bytes = vertex_count * (up_index32 ? 4u : 2u);
-    }
-    uint32_t head = ALIGN16((uint32_t)sizeof(draw_args));
     uint8_t *p = (uint8_t *)d3d_rt_begin(run_draw, head + ALIGN16(vertex_bytes) + index_bytes);
-    draw_args a = { primitive, start_vertex, vertex_count, prim_count, (uint32_t)indexed, base_vertex, start_index, min_index,
-                    up_stride, (uint32_t)up_index32, vertex_bytes, index_bytes, (uint32_t)s2_ui_drawing(), 1.0f, {0,0,0} };
+    if (!a.ui && indexed && !up_vertices && primitive == 4 && !(prim_count & 1) && legacy_canvas_batch(d))
+        a.ui = 1;
     if (prim_count && scene_start_picture(d, d->rt[0])) scene_start.content = 1;
     if (s2_ui_scaled_draw() && d->rt[0] == d->backbuffer) a.ui_scale = (float)s2_ui_factor();
+    if (a.ui) {
+        a.ui_factor = (float)s2_ui_factor();
+        uint32_t low;
+        if (!a.font && ui_filter_candidate(d)) {
+            if (indexed && !up_vertices && primitive == 4 && vertex_count == 6) ui_indexed_rect(d, base_vertex, start_index, &low, a.ui_rect);
+            else if (!indexed && up_vertices && vertex_count == 4) ui_quad_rect(d, (const uint8_t *)up_vertices, up_stride, a.ui_rect);
+        }
+    }
     s2_touch_camera_projection(a.projection);
     memcpy(p, &a, sizeof a);
     if (vertex_bytes) memcpy(p + head, up_vertices, vertex_bytes);
@@ -1482,7 +1703,7 @@ COM_METHOD(dev, DrawPrimitive, 4)
     d3d_device *d = DEV;
     uint32_t primitive = ARG(1), start = ARG(2), count = ARG(3);
     if (!count) return D3D_OK;
-    record_draw(d, primitive, start, vertex_count_for(primitive, count), count, 0, 0, 0, 0, NULL, 0, NULL, 0);
+    record_draw(d, primitive, start, vertex_count_for(primitive, count), count, 0, 0, 0, 0, 0, NULL, 0, NULL, 0);
     return D3D_OK;
 }
 
@@ -1492,7 +1713,18 @@ COM_METHOD(dev, DrawIndexedPrimitive, 7)
     uint32_t primitive = ARG(1), base = ARG(2), min_index = ARG(3), vertices = ARG(4), start_index = ARG(5), count = ARG(6);
     if (!count) return D3D_OK;
     (void)vertices;
-    record_draw(d, primitive, 0, vertex_count_for(primitive, count), count, 1, base, start_index, min_index, NULL, 0, NULL, 0);
+    /* An interface picture of several tiles in one draw: each tile has a cut of its own (ui_quad_rect). */
+    if (primitive == 4 && count > 2 && count <= 64 && !(count & 1) &&
+        (s2_ui_drawing() || legacy_canvas_batch(d)) && !s2_font_batch() && ui_filter_candidate(d)) {
+        uint32_t low[32], quads = count / 2, known = 0;
+        float rect[4];
+        while (known < quads && ui_indexed_rect(d, base, start_index + known * 6, &low[known], rect)) ++known;
+        if (known == quads) {
+            for (uint32_t i = 0; i < quads; ++i) record_draw(d, 4, 0, 6, 2, 1, base, start_index + i * 6, low[i], 4, NULL, 0, NULL, 0);
+            return D3D_OK;
+        }
+    }
+    record_draw(d, primitive, 0, vertex_count_for(primitive, count), count, 1, base, start_index, min_index, vertices, NULL, 0, NULL, 0);
     return D3D_OK;
 }
 
@@ -1501,7 +1733,8 @@ COM_METHOD(dev, DrawPrimitiveUP, 5)
     d3d_device *d = DEV;
     uint32_t primitive = ARG(1), count = ARG(2), data = ARG(3), stride = ARG(4);
     if (!count) return D3D_OK;
-    record_draw(d, primitive, 0, vertex_count_for(primitive, count), count, 0, 0, 0, 0, GPTR(data), stride, NULL, 0);
+    if (!data) return D3DERR_INVALIDCALL;
+    record_draw(d, primitive, 0, vertex_count_for(primitive, count), count, 0, 0, 0, 0, 0, GPTR(data), stride, NULL, 0);
     /* D3D unbinds stream 0 and the index buffer after a UP draw. */
     bind_ref(&d->st.streams[0], NULL);
     d->st.stream_offset[0] = d->st.stream_stride[0] = 0;
@@ -1517,8 +1750,8 @@ COM_METHOD(dev, DrawIndexedPrimitiveUP, 9)
     uint32_t primitive = ARG(1), min_index = ARG(2), vertices = ARG(3), count = ARG(4), indices = ARG(5);
     uint32_t index_format = ARG(6), data = ARG(7), stride = ARG(8);
     if (!count) return D3D_OK;
-    (void)vertices;
-    record_draw(d, primitive, 0, vertex_count_for(primitive, count), count, 1, 0, 0, min_index, GPTR(data), stride,
+    if (!data || !indices) return D3DERR_INVALIDCALL;
+    record_draw(d, primitive, 0, vertex_count_for(primitive, count), count, 1, 0, 0, min_index, vertices, GPTR(data), stride,
         GPTR(indices), index_format == 102);
     bind_ref(&d->st.streams[0], NULL);
     bind_ref(&d->st.indices, NULL);

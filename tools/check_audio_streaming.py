@@ -487,6 +487,7 @@ static uint32_t void_call_guest(uint32_t va, int nargs, const uint32_t *args, in
 def snd_harness(body, castaway=False):
     source = (ROOT / "android/host/sims2_audio.c").read_text(encoding="utf8")
     source = "\n".join(line for line in source.split("\n") if line.strip() != '#include "host.h"')
+    source = source.replace('#include "snd_cubic.h"', (ROOT / 'android/host/snd_cubic.h').read_text(encoding='utf-8'))
     # This harness exercises the B/CS driver; LS retains its original kernel.
     source = 'static int s2_is_lifestories(void) { return 0; }\n' + source
     if not castaway:
@@ -959,7 +960,8 @@ typedef void *jobject;
 typedef unsigned char jboolean;
 static void s2_touch_reset_cas_pan(void) {}
 static void void_clock_pause(int paused) { (void)paused; }
-static unsigned flushes, registry_flushes, wakes;
+static unsigned flushes, registry_flushes, wakes, render_wakes;
+static void d3d_rt_window_changed(void) { ++render_wakes; }
 static void request_pause_flush(void) { ++flushes; }
 static void void_registry_flush(void) { ++registry_flushes; }
 static void void_audio_wake(void) { ++wakes; }
@@ -979,12 +981,71 @@ int main(void) {
         Java_org_sims2_port_GameActivity_nativePause(0,0,0);
         assert(void_audio_pause_state() == before + 4);
         assert(flushes == 2 * (i + 1) && registry_flushes == flushes && wakes == 4 * (i + 1));
+        assert(render_wakes == 2 * (i + 1));
     }
     return 0;
 }
 ''', {}, compiler_override=CLANG, extra_flags=FLAGS)
 
     # ------------------------------------------------------- sims2_audio.c
+    def test_snd_movie_prediction_only_for_the_decoder(self):
+        header = (ROOT / 'android/host/movie_clock.h').read_text(encoding='utf-8')
+        before = r'''
+#include <stdint.h>
+#include <assert.h>
+typedef void (*void_fn)(void);
+static uint32_t g_cur_func, g_ecx, g_eax, answer, elapsed, success;
+static uint64_t now;
+static void_fn installed;
+static uint64_t void_monotonic_ns(void) { return now; }
+#define ARG(i) (0u)
+#define MEM32(p) (*(&answer + (p)))
+static void original(void) { answer = elapsed; g_eax = success; g_cur_func = 0; }
+static void_fn void_dispatch_find(uint32_t va);
+static void void_dispatch_add(uint32_t va, void_fn fn);
+'''
+        after = r'''
+static void_fn void_dispatch_find(uint32_t va) {
+    return va == MOVIE_CLOCK ? installed : va == MOVIE_TICK ? original : 0;
+}
+static void void_dispatch_add(uint32_t va, void_fn fn) {
+    assert(va == MOVIE_CLOCK);
+    installed = fn;
+}
+static uint32_t read_time(uint32_t caller, uint32_t ms, uint32_t ok) {
+    g_cur_func = caller;
+    elapsed = ms;
+    success = ok;
+    now += 33000000;
+    installed();
+    assert(g_eax == ok);
+    return answer;
+}
+int main(void) {
+    installed = original;
+    movie_clock_install();
+    movie_clock_install();
+    assert(installed == movie_clock);
+    g_ecx = 1;
+    assert(read_time(MOVIE_TICK, 0, 1) == 0);
+    assert(read_time(MOVIE_TICK, 100, 0) == 100);
+    assert(read_time(MOVIE_TICK + 1, 200, 1) == 200);
+    for (unsigned i = 1; i < 64; ++i) {
+        uint32_t t = read_time(MOVIE_TICK, i * 33, 1);
+        assert(t >= i * 33 + 33 && t <= i * 33 + 73);
+    }
+    assert(read_time(MOVIE_TICK, 2200, 1) == 2266);
+    now += 800000000;
+    assert(read_time(MOVIE_TICK, 3000, 1) == 3050);
+    g_ecx = 2;
+    assert(read_time(MOVIE_TICK, 25, 1) == 75);
+    return 0;
+}
+'''
+        compile_probe('snd-movie-clock', before + header + after, {},
+                      compiler_override=CLANG, extra_flags=FLAGS)
+
+
     def test_snd_driver_probe_open_close_and_latency(self):
         compile_probe("snd-driver", snd_harness(r'''
 static void enter(uint32_t a0, uint32_t a1)

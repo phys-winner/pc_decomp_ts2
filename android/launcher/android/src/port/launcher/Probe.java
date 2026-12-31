@@ -83,6 +83,11 @@ public final class Probe extends Service {
         new File(dir, STAGE).delete();
         new File(dir, PARTIAL).delete();
         android.util.Log.i("Launcher", "Vulkan check:\n" + stock + turnip + panvk);
+        /* The probe always ends by killing its own process (drivers unload only then). Any watcher
+           therefore sees the ":probe" process exit SIGNALED/status 9 (SIGKILL) after a finished
+           check: that is this designed cleanup, never a crash of the probe or the game (TD163). */
+        android.util.Log.i("Launcher", "Vulkan check finished; the :probe process ends itself now "
+            + "(its SIGKILL/status 9 exit is the designed cleanup, not a crash)");
         stopSelf();
         android.os.Process.killProcess(android.os.Process.myPid());
     }

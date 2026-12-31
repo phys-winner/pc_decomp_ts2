@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 
 int s2_zip_init(const char *root);
+int s2_zip_mounted(void);   /* a launcher-mounted game archive provides the root (files.c root check) */
 int s2_zip_path(const char *host);
 const zm_entry *s2_zip_find(const char *host);
 int s2_zip_stat(const char *host, struct stat *st);

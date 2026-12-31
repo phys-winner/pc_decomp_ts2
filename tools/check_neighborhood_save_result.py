@@ -117,7 +117,7 @@ int main(void)
 {
     const uint32_t modes[] = {0x0BEA28C2u, 0xCC181346u};
     const uint32_t results[] = {0, 1, 2, 255, 0xffffffffu};
-    file_t file = {"/qa/profile/Documents/EA Games/The Sims 2 Legacy/Neighborhoods/N001/Lots/Lot.package", 7, 0, 2, 0, 0, NULL};
+    file_t file = {"/qa/profile/Documents/EA Games/The Sims 2 Legacy/Neighborhoods/N001/Lots/Lot.package", 7, 0, 2, 0, 0, 0, NULL};
     live_files = &file;
     for (unsigned m = 0; m < 2; ++m) {
         for (unsigned h = 0; h < 5; ++h) for (unsigned l = 0; l < 5; ++l) for (unsigned b = 0; b < 5; ++b) {

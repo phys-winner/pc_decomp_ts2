@@ -16,6 +16,7 @@ prelude=r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#define unusable(what) abort()
 #include <string.h>
 typedef struct {int unused;} vk_mem;
 '''

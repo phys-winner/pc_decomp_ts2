@@ -1,6 +1,7 @@
 /* Register file, dispatch, CPUID, x87 helpers and fatal diagnostics. */
 #define _GNU_SOURCE
 #include "host.h"
+#include "game_alert.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -484,14 +485,28 @@ void void_dump_state(const char *why)
 _Noreturn void void_fatal(const char *fmt, ...)
 {
     va_list ap;
-    char message[1024];
+    char local[1024], *message = local;
     va_start(ap, fmt);
-    vsnprintf(message, sizeof message, fmt, ap);
+    int length = vsnprintf(local, sizeof local, fmt, ap);
     va_end(ap);
-    void_log("[void] FATAL: %s", message);
-    if (!atomic_exchange(&dumping, 1)) void_dump_state(message);
+    if (!log_in_signal && length >= (int)sizeof local) {
+        char *full = malloc((size_t)length + 1);
+        if (full) {
+            va_start(ap, fmt);
+            vsnprintf(full, (size_t)length + 1, fmt, ap);
+            va_end(ap);
+            message = full;
+        }
+    }
+    if (log_in_signal) void_log("[void] FATAL: %s", message);
+    else s2_log_alert("FATAL:", message);
     void_log_flush();
     /* JNI is never entered from an asynchronous signal handler. */
+#ifdef VOID_ANDROID_APP
+    if (!log_in_signal) s2_android_game_alert("", message, 1);
+#endif
+    if (!atomic_exchange(&dumping, 1)) void_dump_state(message);
+    void_log_flush();
     if (!log_in_signal && s2_is_isolated_stories()) {
         extern void void_android_game_exited(int code) __attribute__((weak));
         if (void_android_game_exited) void_android_game_exited(70);

@@ -15,6 +15,13 @@ int16_t void_input_key_state(uint32_t vk);
 uint32_t void_input_vk_char(uint32_t vk);
 /* Called from message APIs: moves queued host events into guest queues. */
 void void_input_pump(void);
+/* One stationary WM_MOUSEMOVE / button / release. A nonzero serial
+ * reserves placeholders for an owner-validated Stories drawing ticket. */
+int void_post_input_click(uint32_t hwnd, uint32_t point, uint32_t keys, unsigned serial);
+int void_input_drawing_barrier(unsigned serial, uint64_t *generation);
+int void_input_drawing_edge(int x, int y, int press, uint64_t *generation, uint32_t *keys);
+int s2_controls_drawing_take(unsigned serial, int press, uint32_t *point, uint32_t *keys);
+void s2_controls_drawing_drop(unsigned serial);
 /* Read-only: pending events or a held key/button; never consumes DI state. */
 int void_input_active(void);
 /* Private read-only query marker, consumed by host DispatchMessage only. */
@@ -24,6 +31,7 @@ int void_input_touch_barrier(uint32_t serial);
 /* A key code of the port's own touch layer: "Cancel" for the drag of a build or buy tool. It becomes a marker with this
  * cookie, in order with the mouse button that follows (tool_cancel.c). */
 #define VOID_KEY_CANCEL_TOOL 0x21Bu
+#define VOID_KEY_DRAW_PAIR 0x21Cu
 #define VOID_TOOL_CANCEL_COOKIE 0x53324343u
 
 #ifdef VOID_HAS_CASTAWAY
@@ -31,12 +39,13 @@ int void_input_touch_barrier(uint32_t serial);
 #define VOID_CS_POINT_COOKIE 0x43535054u
 int void_input_cs_point_barrier(unsigned serial);
 void s2_touch_cs_point_barrier(unsigned serial);
+void s2_touch_cs_drop_point(unsigned serial);
 unsigned s2_touch_cs_world_context(void);
 unsigned s2_touch_cs_ui_context(void); /* Java options affordance only */
 unsigned s2_touch_cs_lot_context(void); /* Live/Buy/Build/Town from the lot owner */
 void s2_touch_cs_observe(void);
 void s2_touch_cs_ui_layout(int width, int height);
-int s2_touch_cs_packet(int x, int y, int detents, unsigned epoch);
+int s2_touch_cs_packet(int x, int y, int detents, unsigned epoch, uint64_t expected);
 void s2_touch_cs_cancel_packet(void);
 int s2_touch_cs_packet_start(unsigned serial, int sx, int sy);
 int void_cs_queue_point(unsigned serial, int x, int y, int detents);
@@ -47,7 +56,7 @@ uint32_t void_input_cs_held_keys(void); /* MK_SHIFT | MK_CONTROL */
 int void_input_cs_position(uint64_t generation, int width, int height, int x, int y);
 void void_input_cs_recenter(uint32_t hwnd, int x, int y);
 void void_cs_post_recenter(uint32_t hwnd, uint32_t wp, uint32_t point);
-void void_cs_post_input(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+int void_cs_post_input(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 #endif
 
 /* Host side (any thread): record events from Android. */

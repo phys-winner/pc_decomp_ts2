@@ -289,6 +289,7 @@ static void writeback(uint64_t key)
     }
     if (e->path) dircache_changed(e->path);
     close(e->fd);
+    void_fs_fd_closed();
     free(e->path);
     memset(e, 0, sizeof *e);
     if (!dirty_bytes) {                          /* (a file made longer only waits too) */
@@ -337,6 +338,7 @@ static rc_file *ensure_entry(uint64_t key, int fd, const char *path)
         if (copy >= 0) close(copy);
         return NULL;
     }
+    void_fs_fd_opened();                     /* the cache keeps this duplicate (files.c) */
     e->key = key;
     e->fd = copy;
     e->size = e->disk = st.st_size;

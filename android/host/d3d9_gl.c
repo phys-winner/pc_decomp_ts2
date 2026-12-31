@@ -192,18 +192,23 @@ static int scaled_is_texture[MAX_SCALED], scaled_count;
 
 /* GL pixels per D3D pixel for the screen-sized targets: the screen's pixels
  * times the render scale, over the game's (which the UI scale shrinks). */
-float d3d_screen_scale(uint32_t backbuffer_width)
+float d3d_screen_scale_at(uint32_t backbuffer_width, int percent)
 {
     int sw, sh, gw, gh;
     s2_physical_size(&sw, &sh);
     s2_game_resolution(&gw, &gh);
     if (backbuffer_width) gw = (int)backbuffer_width;
-    float k = (float)sw / (float)(gw > 0 ? gw : sw) * (float)s2_render_scale() / 100.0f;
+    float k = (float)sw / (float)(gw > 0 ? gw : sw) * (float)percent / 100.0f;
     /* The largest storage stays within the GL limit (and 8K). */
     uint32_t limit = d3d_gl_limits.max_texture ? d3d_gl_limits.max_texture : 8192;
     if (limit > 8192) limit = 8192;
     if ((float)gw * k > (float)limit) k = (float)limit / (float)gw;
     return k;
+}
+
+float d3d_screen_scale(uint32_t backbuffer_width)
+{
+    return d3d_screen_scale_at(backbuffer_width, s2_render_scale());
 }
 
 float d3d_scale_of(const d3d_surface *s)
@@ -1123,7 +1128,7 @@ static int trace_buffer_word(GLuint buffer, uintptr_t offset, uint32_t *word)
 }
 
 int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32_t vertex_count,
-    uint32_t prim_count, int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index,
+    uint32_t prim_count, int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index, uint32_t num_vertices,
     const void *up_vertices, uint32_t up_stride, const void *up_indices, int up_index32)
 {
     (void)prim_count; (void)min_index;
@@ -1168,7 +1173,7 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
             ui_filters[slot].program=current_gl_program;ui_filters[slot].location=glGetUniformLocation(current_gl_program,"vpUiFilter");ui_filters[slot].value=-99;
         }
         /* Nested portrait render-to-texture draws retain ordinary sampling. */
-        int value=d->ui_draw && d->rt[0] == d->backbuffer ? 3 : -1;
+        int value=d->ui_draw && !d->ui_font && d->rt[0] == d->backbuffer ? 3 : -1;
         if(ui_filters[slot].location>=0&&ui_filters[slot].value!=value){glUniform1i(ui_filters[slot].location,value);ui_filters[slot].value=value;}
     }
     uint32_t hud = 0;
@@ -1188,15 +1193,7 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
     uint32_t up_bytes = 0, up_ring_at = 0;
     GLuint up_buffer = 0;
     if (up_vertices) {
-        uint32_t vertices = vertex_count;
-        if (indexed && up_indices) {
-            uint32_t max = 0;
-            for (uint32_t i = 0; i < vertex_count; ++i) {
-                uint32_t v = up_index32 ? ((const uint32_t *)up_indices)[i] : ((const uint16_t *)up_indices)[i];
-                if (v > max) max = v;
-            }
-            vertices = max + 1;
-        }
+        uint32_t vertices = indexed ? min_index + num_vertices : vertex_count;
         up_bytes = vertices * up_stride;
         /* UP data through the streaming ring: a glBufferData per draw made the Adreno driver
          * allocate (and later free) GPU memory with an ioctl each, a third of the frame's CPU
@@ -1248,7 +1245,7 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
             glVertexAttribPointer((GLuint)i, f->size, f->type, f->norm, stride, (const void *)offset);
             c->buffer = buffer; c->size = f->size; c->type = f->type; c->norm = f->norm; c->stride = stride; c->offset = offset;
         }
-        GLuint divisor = (instances && (d->st.stream_freq[e->stream] & 0x80000000u)) ? 1u : 0u;
+        GLuint divisor = instances ? d3d_instance_divisor(d->st.stream_freq[e->stream]) : 0;
         if (c->divisor != divisor) { glVertexAttribDivisor((GLuint)i, divisor); c->divisor = divisor; }
         want |= 1u << i;
     }

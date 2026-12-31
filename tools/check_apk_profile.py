@@ -70,11 +70,16 @@ def check_package(base):
     for target in ('arm64', 'arm32'):
         (base / f'build/{target}-texconv').mkdir()
         (base / f'build/{target}-texconv/libs2texconv.so').write_bytes(target.encode())
+    # Packaging deliberately inherits the captured manifest/commit identity.
+    (base / 'SNAPSHOT.json').write_text('{}', encoding='utf-8')
+    (base / 'build/capture-commit.json').write_text('{"commit":"fixture"}', encoding='utf-8')
     (base / 'android/host').mkdir(parents=True)
     (base / 'android/port.json').write_bytes((ROOT / 'android/port.json').read_bytes())
     (base / 'android/app').mkdir()
     (base / 'android/app/AndroidManifest.xml').write_bytes((ROOT / 'android/app/AndroidManifest.xml').read_bytes())
     (base / 'android/host/fsr1.h').write_text('FSR1 fixture license')
+    (base / 'android/render').mkdir()
+    (base / 'android/render/sgsr1.h').write_text('SGSR1 fixture license')
     for encoder in ('astcenc', 'etcpak'):
         folder = base / 'reference' / encoder
         folder.mkdir(parents=True)
@@ -102,6 +107,7 @@ def check_package(base):
     (base / 'dependencies.json').write_text(json.dumps(pins), encoding='utf-8')
 
     def prepare(spec, manifest, out):
+        assert port_launcher.git_commit(base) == 'fixture'
         # A checkout without the optional CS report must keep a usable Legacy
         # launcher, including when an explicit/profile engine is being packed.
         prepared_spec = json.loads(Path(spec).read_text(encoding='utf-8'))

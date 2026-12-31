@@ -24,6 +24,7 @@
 #include "sims2_edition.h"
 #include "sims2_settings.h"
 #include "tool_cancel.h"
+#include "stories_tools.h"
 enum { TOOL_CANCEL = 0x8CA297E2u, MESSAGE_BYTES = 0x2C };
 enum { REFERENCE = 0x04, RELEASE = 0x08, SET_TYPE = 0x14, /* message */
        CURRENT_TOOL = 0x14,                               /* tool manager */
@@ -125,6 +126,42 @@ static const release_binding release_bindings[] = {
 };
 static const release_binding *release_current;
 static void_fn release_original, stairs_original;
+/* FTD217/223: the original SetActive(false) never relinquishes mouse capture.
+ * Escape/tool shortcuts can put a tool away before its queued Up is delivered.
+ * Reuse the original capture-release method, on the owner thread, before the
+ * virtual deactivation; no synthetic build release and no timing assumption. */
+typedef struct { uint32_t active, ungrab, up_slot; } inactive_binding;
+static const inactive_binding inactive_bindings[] = {
+    {0xA078DC46, 0xA078DB5C, 0xB0},
+    {0x005DC40F, 0x005DC7F0, 0xA8},
+    {0x005C9F2C, 0x005CA35E, 0xA8},
+    {0x005A3DDC, 0x005A421E, 0xA8},
+};
+static void_fn active_original;
+static const inactive_binding *inactive_current;
+static void active_hook(void)
+{
+    uint32_t tool = g_ecx;
+    if (void_vm_readable(g_esp + 4, 4) && !MEM8(g_esp + 4) &&
+        void_vm_readable(tool, 0x20)) {
+        void_regs saved;
+        void_regs_save(&saved);
+        if (MEM8(tool + 0x10)) {
+            void_call_guest_this(inactive_current->ungrab, tool, 0, NULL);
+            void_log("[tool] deactivation released mouse capture");
+        }
+        MEM32(tool + 0x1C) = 0;
+        uint32_t up = method(tool, inactive_current->up_slot);
+        if ((up == release_current->release || up == release_current->stairs) &&
+            void_vm_readable(tool + release_current->mark, 1)) {
+            MEM8(tool + release_current->mark) = 0;
+            if (release_current->wall && MEM32(tool) == release_current->wall)
+                MEM8(tool + release_current->good) = 0;
+        }
+        void_regs_load(&saved);
+    }
+    active_original();
+}
 
 /* thiscall, one argument (the place on the screen). */
 static int cancelled_release(void)
@@ -156,7 +193,78 @@ void s2_tool_release_init(void)
     release_current = b;
     void_dispatch_add(b->release, release_hook);
     void_dispatch_add(b->stairs, stairs_hook);
+    const inactive_binding *i = inactive_bindings + s2_edition()->id;
+    active_original = void_dispatch_find(i->active);
+    if (active_original && void_dispatch_find(i->ungrab)) {
+        inactive_current = i;
+        void_dispatch_add(i->active, active_hook);
+    } else void_log("[tool] deactivation capture repair unavailable");
 }
+
+static unsigned send_tool_message(const cancel_binding *b, uint32_t tool, uint32_t handler, uint32_t type)
+{
+    uint32_t bytes = MESSAGE_BYTES, handled = 0;
+    uint32_t message = handler ? void_call_guest(b->allocate, 1, &bytes, 0) : 0;
+    if (message) {
+        uint32_t args[2] = { message, 0 };
+        void_call_guest_this(b->construct, message, 0, NULL);
+        void_call_guest_this(MEM32(MEM32(message) + REFERENCE), message, 0, NULL);
+        void_call_guest_this(MEM32(MEM32(message) + SET_TYPE), message, 1, &type);
+        handled = void_call_guest_this(handler, tool, 2, args) & 255u;
+        void_call_guest_this(MEM32(MEM32(message) + RELEASE), message, 0, NULL);
+    }
+    return handled;
+}
+
+#ifdef VOID_ANDROID_APP
+/* Called on the input owner. No broadcast key, no draining the manager's
+ * queue. A tap performs one synchronous PC click on this very tool, so even
+ * an empty pick cannot leave a Delete waiting for some later mouse-up. */
+int s2_decoration_delete(s2_decoration expected, int x, int y)
+{
+    unsigned edition = s2_edition()->id;
+    if (edition != S2_EDITION_BASE && edition != S2_EDITION_CS) return 0;
+    int cs = edition == S2_EDITION_CS;
+    const cancel_binding *b = cancel_ready();
+    if (!b) return 0;
+    uint32_t manager = cs ? void_call_guest(b->manager, 0, NULL, 1) : s2_touch_tool_handler();
+    uint32_t current = method(manager, CURRENT_TOOL);
+    if (current != (cs ? 0x006019E3u : 0xA015E550u) || MEM32(manager) != b->table ||
+        waiting_press(b, manager - 8)) return 0;
+    uint32_t tool = void_call_guest_this(current, manager, 0, NULL);
+    uint32_t handler = method(tool, TOOL_MESSAGE), mouse = method(tool, 0x44);
+    uint32_t retain = method(tool, REFERENCE), release = method(tool, RELEASE);
+    if (!tool || tool != expected.tool || !retain || !release ||
+        handler != (cs ? 0x0049D2C2u : 0xA06B1F9Au) || mouse != (cs ? 0x0049D6B9u : 0xA06B2145u)) return 0;
+    void_call_guest_this(retain, tool, 0, NULL);
+    int handled = 0;
+    if (expected.state == S2_DECO_HAND && s2_decoration_read(tool).state == S2_DECO_HAND) {
+        uint32_t point = g_esp -= 8;
+        MEM32(point) = x; MEM32(point + 4) = y;
+        uint32_t args[] = { 0, 3, point };
+        int moved = void_call_guest_this(mouse, tool, 3, args) & 255;
+        s2_decoration hover = s2_decoration_read(tool);
+        if (moved && hover.state == S2_DECO_HAND && hover.object &&
+            void_call_guest_this(current, manager, 0, NULL) == tool) {
+            args[0] = LEFT; args[1] = PRESS;
+            int down = void_call_guest_this(mouse, tool, 3, args) & 255;
+            args[1] = 5;
+            int up = void_call_guest_this(mouse, tool, 3, args) & 255;
+            s2_decoration picked = s2_decoration_read(tool);
+            if (down && up && picked.object == hover.object) expected = picked;
+        }
+        g_esp += 8;
+    }
+    if (expected.state == S2_DECO_PICKED && void_call_guest_this(current, manager, 0, NULL) == tool) {
+        s2_decoration live = s2_decoration_read(tool);
+        if (live.state == expected.state && live.object == expected.object && live.record == expected.record &&
+            method(tool, TOOL_MESSAGE) == handler)
+            handled = send_tool_message(b, tool, handler, 0xECB3FB43u);
+    }
+    void_call_guest_this(release, tool, 0, NULL);
+    return handled;
+}
+#endif
 
 int s2_tool_cancel(void)
 {
@@ -183,16 +291,7 @@ int s2_tool_cancel(void)
         tool = void_call_guest_this(current, manager, 0, NULL);
         handler = method(tool, TOOL_MESSAGE);
     }
-    uint32_t bytes = MESSAGE_BYTES, type = TOOL_CANCEL;
-    uint32_t message = handler ? void_call_guest(b->allocate, 1, &bytes, 0) : 0;
-    if (message) {
-        uint32_t args[2] = { message, 0 };
-        void_call_guest_this(b->construct, message, 0, NULL);
-        void_call_guest_this(MEM32(MEM32(message) + REFERENCE), message, 0, NULL);
-        void_call_guest_this(MEM32(MEM32(message) + SET_TYPE), message, 1, &type);
-        handled = void_call_guest_this(handler, tool, 2, args) & 255u;
-        void_call_guest_this(MEM32(MEM32(message) + RELEASE), message, 0, NULL);
-    }
+    handled = send_tool_message(b, tool, handler, TOOL_CANCEL);
     void_regs_load(&saved);
     void_log("[tool] cancel: tool=%08X handled=%u waiting=%u%s", tool, handled, waiting, known ? "" : ", no tool manager");
     return known;

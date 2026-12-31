@@ -127,6 +127,9 @@ def filter_configuration(spec, manifest, selected):
         spec["options"].extend(record["options"])
         spec["folders"].extend(record["folders"])
     disabled = set(EDITIONS) - set(selected)
+    for option in spec["options"]:
+        if isinstance(option.get("only"), list):
+            option["only"] = [edition for edition in option["only"] if edition not in disabled]
     prefixes = spec["app"].get("downloadArchivePrefixes")
     if isinstance(prefixes, dict):
         for edition in disabled:

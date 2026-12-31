@@ -23,12 +23,17 @@ parts[-1]=parts[-1].replace(reader,'#undef S2_CRT_LIFT_TRACE\n'+modes[0]+'\n#def
 native=(root/'android/host/sims2_settings.c').read_text(encoding='utf-8')
 changed=function(native,'static void changed(const char *key')
 java={
+ 'android/os/Handler.java':'package android.os;public class Handler{public Handler(Looper l){}public void post(Runnable r){r.run();}}',
+ 'android/os/Looper.java':'package android.os;public class Looper{public static Looper getMainLooper(){return null;}}',
+ 'android/widget/Toast.java':'package android.widget;public class Toast{public static final int LENGTH_LONG=1;public static int count;public static Toast makeText(android.content.Context c,int id,int len){return new Toast();}public void show(){count++;}}',
+ 'org/sims2/port/R.java':'package org.sims2.port;class R{static class string{static int settings_save_failed=1;}}',
  'android/content/Context.java':'''package android.content;public class Context{private final java.io.File file;public Context(java.io.File f){file=f;}public java.io.File getFilesDir(){return file;}}''',
  'org/sims2/port/launcher/Work.java':'''package org.sims2.port.launcher;final class Work{static void warn(String s,Throwable e){System.err.println("expected store rejection: "+e.getClass().getSimpleName());}}''',
  'org/sims2/port/NativeStoreProbe.java':'''package org.sims2.port;
 public class NativeStoreProbe {public static void main(String[] args)throws Exception{
  android.content.Context c=new android.content.Context(new java.io.File(args[0]));NativeSettings.initialize(c);
  int result=NativeSettings.commit(args[1],Integer.parseInt(args[2]),Integer.parseInt(args[3]));
+ if("3".equals(args[3]))assert android.widget.Toast.count==(result<0?1:0);
  try(java.io.FileOutputStream out=new java.io.FileOutputStream(args[4])){out.write(Integer.toString(result).getBytes("US-ASCII"));}
 }}'''}
 java['org/sims2/port/NativeSettings.java']=(root/'android/app/src/org/sims2/port/NativeSettings.java').read_text(encoding='utf-8')
@@ -48,11 +53,13 @@ typedef int pthread_mutex_t;
 static int pthread_mutex_lock(int *p){assert(!*p);*p=1;return 0;}
 static int pthread_mutex_unlock(int *p){assert(*p);*p=0;return 0;}
 static unsigned char memory[65536];
+static uint32_t constants[12],constants_base;
 #define GPTR(a) (memory+(a))
 static uint32_t sound_vt,sound_fn,sound_method,sound_calls,sound_group,sound_value;
-static uint32_t *word(uint32_t p){if(p==sound_vt+0xCC&&sound_vt)return &sound_method;assert(p<sizeof memory-3);return(uint32_t*)GPTR(p);}
+static uint32_t *word(uint32_t p){if(constants_base&&p-constants_base<48)return constants+(p-constants_base)/4;if(p==sound_vt+0xCC&&sound_vt)return &sound_method;assert(p<sizeof memory-3);return(uint32_t*)GPTR(p);}
 #define MEM32(a) (*word(a))
-static uint32_t g_esp,g_eax,g_ecx,g_cur_func,g_ebp;
+static uint32_t g_esp,g_eax,g_ecx,g_cur_func,g_ebp,g_esi;
+#define MEM8(a) (*(uint8_t*)GPTR(a))
 #define ICALL_TRACE_SIZE 128
 #define RECOMP_RETADDR 0xDEAD0000u
 static uint32_t g_icall_trace[ICALL_TRACE_SIZE],g_icall_from[ICALL_TRACE_SIZE],g_icall_trace_idx;
@@ -60,8 +67,10 @@ typedef struct {uint32_t esp,eax,ecx,caller,ebp;} void_regs;
 static void void_regs_save(void_regs *r){*r=(void_regs){g_esp,g_eax,g_ecx,g_cur_func,g_ebp};}
 static void void_regs_load(void_regs *r){g_esp=r->esp;g_eax=r->eax;g_ecx=r->ecx;g_cur_func=r->caller;g_ebp=r->ebp;}
 typedef void (*void_fn)(void);
-static int void_vm_readable(uint32_t p,uint32_t n){return (p==sound_vt+0xCC&&sound_vt&&n==4)||(p&&p<sizeof memory&&n<=sizeof memory-p);}
+static int void_vm_readable(uint32_t p,uint32_t n){if(constants_base&&p-constants_base<48&&n<=48-(p-constants_base))return 1;return (p==sound_vt+0xCC&&sound_vt&&n==4)||(p&&p<sizeof memory&&n<=sizeof memory-p);}
+static int void_vm_writable(uint32_t p,uint32_t n){return void_vm_readable(p,n);}
 static unsigned fixture_ed,fixture_uint,notifications,notification_value;
+static unsigned camera_restored,camera_mirrors;
 static void original_set(void);
 void s2_setting_property(void (*)(void),int,uint32_t);
 static int notifier(uint32_t p){return p==0xA0C299E2||p==0xE6FF8E||p==0xE032ED||p==0xD927BC;}
@@ -69,6 +78,17 @@ static void getter_stub(void){}
 static void_fn void_dispatch_find(uint32_t p){return notifier(p)||p==sound_fn||p==0xA01BF670||p==0xE4FBBD||p==0xDE3B5A||p==0xD7334F?getter_stub:0;}
 static uint32_t void_call_guest_this(uint32_t fn,uint32_t self,int n,const uint32_t *args){
  if(notifier(fn)){
+  if(constants_base&&args[1]-constants_base<48){
+   assert(self==0x2000&&n==2);
+   const char *key=(const char *)GPTR(MEM32(args[0]));
+   unsigned index=!strcmp(key,"videoCaptureAudioOn");
+   assert(index||!strcmp(key,"videoCaptureQuality"));
+   if(!fixture_ed)assert(MEM32(args[0]+16)==strlen(key)&&MEM32(args[0]+20)>15);
+   else assert(MEM32(args[0]+4)==MEM32(args[0])+strlen(key));
+   assert(args[1]==constants_base+(index?0:16)&&MEM32(args[1]+4)==1);
+   assert(!(camera_restored&(1u<<index)));camera_restored|=1u<<index;
+   g_eax=g_ecx=g_esp=0;return 1;
+  }
   assert(self==0x2000&&n==2&&args[0]==0x3000&&args[1]==0x4000);++notifications;
   notification_value=MEM32(args[1]+4);g_esp=0x9000;MEM32(g_esp+4)=args[0];MEM32(g_esp+8)=args[1];
   s2_setting_property(original_set,fixture_ed==0,fixture_uint);return 1;
@@ -85,6 +105,7 @@ static unsigned xml_seed,mirror_audio,mirror_writes;static int mirror_ok=1;stati
 static const char *mirror_gain="55",*mirror_bool="true";
 static int edge_seed=-1;static char edge_mirror[8];
 static char *s2_xml_read(const char *p,size_t *n){(void)p;(void)n;return 0;}
+int s2_xml_string(const char *p,const char *k,char *v,size_t n){(void)p;(void)k;(void)v;(void)n;return 0;}
 static int s2_xml_uint(const char *p,const char *k,int *v){(void)p;
  if(!strcmp(k,"VOXVolume")&&xml_seed==2)return 0;
  if(!strcmp(k,"VoxVolume")&&xml_seed<2)return 0;
@@ -93,6 +114,7 @@ static int s2_xml_bool(const char *p,const char *k,int *v){(void)p;if(edge_seed>
 static int s2_graphics_preset_user_apply(int on,int (*guard)(void*),void *scope){(void)on;(void)guard;(void)scope;return 0;}
 static int clamp(int v,int lo,int hi){return v<lo?lo:v>hi?hi:v;}
 static int fps_limit=30,render_scale=100,render_msaa,ui_scale=200,ui_scale_choice=200;
+static uint64_t minimal_retry;
 static int minimal_requested,minimal_user_pending,phys_w=1920,phys_h=1080;
 static uint32_t graphics_panel,graphics_panel_table;
 static void s2_touch_reset_cas_pan(void){}
@@ -100,13 +122,21 @@ static void s2_ui_scale_requested(int value){assert(value>=100&&value<=300);}
 static int persist_graphics_setting(const char *key,int v){(void)key;(void)v;assert(0);return 0;}
 '''
 harness=r'''
+int s2_xml_project(const char *p,const s2_xml_change *c,size_t n,uint32_t *skipped){
+ *skipped=0;return s2_xml_update(p,c,n);
+}
 int s2_xml_update(const char *p,const s2_xml_change *c,size_t n){
  (void)p;
+ if(!xml_seed&&n==2){
+  assert(!strcmp(c[0].name,"videoCaptureQuality")&&!strcmp(c[0].element,"AnyUint32"));
+  assert(!strcmp(c[1].name,"videoCaptureAudioOn")&&!strcmp(c[1].element,"AnyBoolean"));
+  assert(!strcmp(c[1].value,"false"));++camera_mirrors;return mirror_ok;
+ }
  if(!xml_seed){ /* a user commit writes the original profile XML through (one key); startup mirrors use xml_seed */
   assert(n==1);++mirror_writes;snprintf(mirror_name,sizeof mirror_name,"%s",c[0].name);snprintf(mirror_element,sizeof mirror_element,"%s",c[0].element);
   snprintf(mirror_value,sizeof mirror_value,"%s",c[0].value);return mirror_ok;
  }
- mirror_audio=0;edge_mirror[0]=0;assert(n<=20);
+ mirror_audio=0;edge_mirror[0]=0;assert(n<=30);
  for(size_t i=0;i<n;i++){
   if(!strcmp(c[i].name,"edgeScrolling")){assert(!strcmp(c[i].element,"AnyBoolean"));snprintf(edge_mirror,sizeof edge_mirror,"%s",c[i].value);}
   if(audio_gain(c[i].name)||!strcmp(c[i].name,"VoxVolume")){
@@ -158,21 +188,92 @@ static void setup(unsigned ed,const char *key,uint32_t value,int notifying){
 /* The handler (radio/slider/group entry) made the last indirect call, to the wrapper; as the engine records it. */
 static void origin(unsigned ed,uint32_t from,int notifying){(void)ed;set_icall(from,setting_current()->notify);g_cur_func=notifying?setting_current()->notify:from;}
 static void invoke(unsigned ed){s2_setting_property(original_set,ed==0,setting_current()->uint32_type);assert(g_esp==0x100c&&g_ecx==0x2000&&g_ebp==0x7000);}
+#ifdef DIRECTORY
+static void camera_set(unsigned ed,int audio,int quality){
+ const setting_binding *b=setting_current();
+ int value=audio?0:quality;
+ setup(ed,camera_keys[audio],value,ed<2);
+ uint32_t type=audio?b->boolean_type:b->uint32_type;
+ uint32_t any=capture_constant(ed,audio?1:4,value);
+ MEM32(any)=type;MEM32(any+4)=value;
+ uint32_t prior=capture_constant(ed,audio?1:4,1);
+ MEM32(prior)=type;MEM32(prior+4)=1;
+ MEM32(g_ecx)=0x2200;MEM32(0x2200+b->getter_slot)=b->getter;
+ MEM32(0x5000)=type;MEM32(0x5004)=1;
+ MEM32(g_esp+8)=MEM32(g_esp+28)=any;
+ origin(ed,capture_page[ed].button,ed<2);
+ invoke(ed);
+}
+static void camera_cases(unsigned ed){
+ for(unsigned test=0;test<6;++test){
+  int quality=test==5?3:4;
+  assert(actual_store(camera_keys[0],1,0,0)==1);
+  int previous=actual_store(camera_keys[1],0,2,0);
+  if(!ed&&test<5)assert(previous==-1);
+  camera_restored=camera_mirrors=0;
+  unsigned before=store_calls;
+  s2_setting_camera_begin();
+  original_ok=test!=1;camera_set(ed,0,quality);original_ok=1;
+  assert(store_calls==before&&!camera_mirrors);
+  if(test==0){
+   /* An interrupted handler never crosses the durable boundary. */
+   s2_setting_batch_end();
+  }else{
+   original_ok=test!=2;camera_set(ed,1,quality);original_ok=1;
+   assert(store_calls==before&&!camera_mirrors);
+   if(test==3)assert(!_mkdir(DIRECTORY "/launcher/choices.tmp"));
+   s2_setting_camera_end();
+   if(test==3)assert(!_rmdir(DIRECTORY "/launcher/choices.tmp"));
+   assert(g_esp==0x100c&&g_ecx==0x2000);
+   assert(camera_restored==(test<4?3u:0u)&&camera_mirrors==(test>=4));
+   assert(store_calls==before+(test>=3));
+  }
+  assert(!batch.depth&&!batch.camera);
+  assert(actual_store(camera_keys[0],0,2,0)==(test>=4?quality:1));
+  assert(actual_store(camera_keys[1],0,2,0)==(test>=4?0:previous));
+ }
+ puts("PASS coupled camera writes, interruption, both setter failures, rejected replacement and one XML mirror");
+}
+#endif
 int main(void){
  assert(sizeof(void*)==POINTER_BYTES);s2_setting_store_bind(actual_store,0);
+ assert(actual_store("graphics.Shadows",3,0,0)==3);
+ for(int accept=0;accept<=1;accept++){
+  s2_setting_batch_begin(0);
+  assert(s2_setting_commit("graphics.Shadows",2,0)==2);
+  assert(s2_setting_commit("graphics.Reflection",0,0)==0);
+  assert(actual_store("graphics.Shadows",0,2,0)==3&&actual_store("graphics.Reflection",0,2,0)==-1);
+  unsigned calls=store_calls;
+  assert(s2_setting_batch_decide(accept));assert(store_calls==calls+accept);
+  assert(!s2_setting_applying());s2_setting_batch_end();
+  assert(actual_store("graphics.Shadows",0,2,0)==(accept?2:3)&&actual_store("graphics.Reflection",0,2,0)==(accept?0:-1));
+ }
+ assert(actual_store("graphics.SoundQuality",1,0,0)==1);
+ assert(actual_store("quickTips",0,0,0)==0);
+ for(int failure=1;failure>=0;--failure){
+  if(failure)assert(!_mkdir(DIRECTORY "/launcher/choices.tmp"));
+  s2_setting_batch_begin(1);restore_commit("quickTips",1);s2_setting_restore_quality(3);restore_commit("showXRayCursor",1);
+  s2_setting_batch_end();
+  if(failure)assert(!_rmdir(DIRECTORY "/launcher/choices.tmp"));
+  assert(actual_store("graphics.SoundQuality",0,2,0)==(failure?1:3)&&actual_store("quickTips",0,2,0)==!failure);
+  assert(actual_store("showXRayCursor",0,2,0)==-1);
+ }
+ puts("PASS Apply stages both keys, No preserves absence, Yes publishes once, atomic reset and save failure notice");
  assert(actual_store("s2FrameRateLimit",30,0,0)==30);assert(s2_setting_read("s2FrameRateLimit",60)==30);
- // Original authored voice spelling fills an ABSENT semantic shared request.
+ // A typed profile value of unknown origin stays local, including voice aliases.
  mirror_gain="77";mirror_bool="false";xml_seed=2;s2_setting_migrate_profile("fixture-only");
- assert(mirror_audio==8&&actual_store("VOXVolume",0,2,0)==77);xml_seed=0;mirror_gain="55";mirror_bool="true";
+ assert(!mirror_audio&&actual_store("VOXVolume",0,2,0)==-1);xml_seed=0;mirror_gain="55";mirror_bool="true";
  const char *names[]={"legacy","castaway","petstories","lifestories"};
  /* PS/LS (windowed, inert greyed row): their own ON never becomes the shared choice and is reset to the port's OFF;
-  * an absent or OFF value adds nothing. CS still shares its value, and a shared choice is mirrored everywhere. */
+  * an absent or OFF value adds nothing. Only an explicit CS edit shares the value, and a shared choice is mirrored everywhere. */
  xml_seed=1;mirror_gain="77";mirror_bool="false";
  for(unsigned ed=2;ed<4;++ed){assert(!_putenv_s("PORT_DISTRIBUTION",names[ed]));
   for(edge_seed=1;edge_seed>=-1;--edge_seed){s2_setting_migrate_profile("fixture-only");
    assert(actual_store("edgeScrolling",0,2,0)==-1&&!strcmp(edge_mirror,edge_seed==1?"false":""));}
  }
  edge_seed=1;assert(!_putenv_s("PORT_DISTRIBUTION",names[1]));s2_setting_migrate_profile("fixture-only");
+ assert(actual_store("edgeScrolling",0,2,0)==-1&&!edge_mirror[0]);
+ assert(s2_setting_commit("edgeScrolling",1,0)==1);s2_setting_migrate_profile("fixture-only");
  assert(actual_store("edgeScrolling",0,2,0)==1&&!strcmp(edge_mirror,"true"));
  edge_seed=0;assert(!_putenv_s("PORT_DISTRIBUTION",names[2]));s2_setting_migrate_profile("fixture-only");
  assert(actual_store("edgeScrolling",0,2,0)==1&&!strcmp(edge_mirror,"true"));
@@ -185,6 +286,11 @@ int main(void){
    assert(actual_store("s2FrameRateLimit",0,2,0)==value); // entirely fresh Java process reads the canonical file
   }
   setup(ed,"s2FrameRateLimit",60,0);g_cur_func=0x999;unsigned before=store_calls;invoke(ed);assert(store_calls==before&&!observations);
+  s2_setting_batch_begin(0);
+  assert(s2_setting_commit("s2FrameRateLimit",45,0)==-1);
+  setup(ed,"s2MinimalGraphics",1,1);invoke(ed);assert(!(g_eax&255)&&!original_calls&&!observations);
+  setup(ed,"s2RenderScale",80,0);invoke(ed);assert(!(g_eax&255)&&!original_calls&&!observations);
+  assert(!batch.count&&s2_setting_batch_decide(0));s2_setting_batch_end();
   /* L5: the real Apply/radio frame of the lifted engine commits exact 20 FPS and 100 % render scale, in both record modes. */
   for(ring_trace=0;ring_trace<2;++ring_trace)for(int notify=0;notify<2;++notify){
    setup(ed,"s2FrameRateLimit",20,notify);before=store_calls;invoke(ed);
@@ -338,11 +444,43 @@ int main(void){
  // Migration is a conditional write inside the same lock. Current global intent always wins.
  assert(s2_setting_commit("s2FrameRateLimit",30,1)==s2_policy_requested("s2FrameRateLimit",60));
  assert(s2_setting_commit("unknown",0,0)==-1&&s2_setting_commit("s2RenderMSAA",3,0)==-1);
- assert(s2_setting_commit("SoundOutputMode",0,0)==-1); /* Original string choice is never guessed as an integer. */
+ assert(s2_setting_commit("SoundOutputMode",0,0)==-1);
+ s2_setting_observe(0);
+ for(unsigned ed=0;ed<4;++ed){
+  assert(!_putenv_s("PORT_DISTRIBUTION",names[ed]));
+  const char *keys[]={"snapshotPictureQuality","snapshotPictureSize","videoCaptureSize","videoCaptureQuality","videoCaptureAudioOn","videoCaptureMaxRecordingSeconds"};
+  constants_base=capture_page[ed].constants;
+  camera_cases(ed);
+  for(unsigned i=0;i<6;i++){
+   const char *key=keys[i];int maximum=capture_max(key),before=maximum==1?0:1;
+   assert(!valid(key,-1)&&!valid(key,maximum+1)&&valid(key,maximum)&&valid(key,before));
+   assert(s2_setting_commit(key,before,0)==before);
+   setup(ed,key,maximum,ed<2);uint32_t arg=i==5?g_ebp-0x14:capture_constant(ed,maximum,maximum);
+   MEM32(arg)=i==4?setting_current()->boolean_type:fixture_uint;MEM32(arg+4)=maximum;
+   MEM32(g_esp+8)=MEM32(g_esp+28)=arg;
+   origin(ed,i==5?capture_page[ed].spinner:capture_page[ed].button,ed<2);
+   invoke(ed);assert(mirror_writes==1&&!strcmp(mirror_name,key)&&s2_setting_read(key,-1)==maximum);
+   assert(!strcmp(mirror_element,i==4?"AnyBoolean":"AnyUint32"));
+   setup(ed,key,before,0);invoke(ed);assert(!mirror_writes&&s2_setting_read(key,-1)==maximum);
+  }
+  setup(ed,"SoundOutputMode",0,ed<2);
+  uint32_t arg=g_ebp-0x24;MEM32(arg)=outputs[ed].type;MEM32(arg+4)=0x5000;
+  MEM32(g_esp+8)=MEM32(g_esp+28)=arg;
+  const char *mode=output_modes[ed];uint32_t len=(uint32_t)strlen(mode);
+  if(!ed){memcpy(GPTR(0x5004),mode,len);MEM32(0x5014)=len;MEM32(0x5018)=15;}
+  else{MEM32(0x5004)=0x5100;MEM32(0x5008)=0x5100+len;memcpy(GPTR(0x5100),mode,len);}
+  origin(ed,audio_editions[ed].group,ed<2);invoke(ed);
+  assert(mirror_writes==1&&!strcmp(mirror_element,"AnyString")&&!strcmp(mirror_value,mode));
+  assert(s2_setting_read("SoundOutputMode",-1)==(int)ed+1);
+  printf("PASS %s original capture and string output -> fresh JVM and typed XML mirror\n",names[ed]);
+ }
+
  return 0;
 }
 '''
-with tempfile.TemporaryDirectory(prefix='native-settings-',dir=root/'build/gen114/parityport/out') as name:
+scratch=Path(sys.argv[sys.argv.index('--scratch')+1]) if '--scratch' in sys.argv else root/'build/gen114/parityport/out'
+scratch.mkdir(parents=True,exist_ok=True)
+with tempfile.TemporaryDirectory(prefix='native-settings-',dir=scratch) as name:
     folder=Path(name);classes=folder/'classes';classes.mkdir();files=[]
     for path,text in java.items():
         target=classes/path;target.parent.mkdir(parents=True,exist_ok=True);target.write_text(text,encoding='utf-8');files.append(str(target))

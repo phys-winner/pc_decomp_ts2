@@ -4,6 +4,7 @@ A pie menu ends its modal loop with a posted message and then reads the picked e
 window. When input queued behind the click ran first, the entry changed and the game crashed.
 """
 import ctypes
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -19,11 +20,13 @@ def main():
         assert ', 0, 0, 1);' in body[:body.index('\n}')], name + ' does not mark its message as posted'
     code = r'''
 typedef unsigned int uint32_t;
-#define VOID_TOUCH_QUERY_MESSAGE 0x7FFF0001u
-#define VOID_TOUCH_QUERY_COOKIE 0x53325451u
 #define WM_QUIT 0x12u
 static uint32_t void_tick_ms(void){return 0;}
 ''' + source[source.index('typedef struct {\n    uint32_t hwnd, msg, wparam'):source.index('static queue_t queues[32];')]
+    # Queue cancellation now shares the touch-query channel; use production constants.
+    header = (ROOT / 'android/host/input.h').read_text(encoding='utf-8')
+    for name in ('VOID_TOUCH_QUERY_MESSAGE', 'VOID_TOUCH_QUERY_COOKIE', 'VOID_TOOL_CANCEL_COOKIE'):
+        code += re.search(r'^#define ' + name + r' .+$', header, re.M)[0] + '\n'
     code += ''.join(function(source, name) for name in
                     ('static int matches(', 'static int queue_first(', 'static int queue_take('))
     code += r'''

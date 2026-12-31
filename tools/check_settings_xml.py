@@ -63,6 +63,11 @@ int main(void){
  assert(s2_xml_update(path,&c,1));same(path,now,size);free(now);
  const s2_xml_change add={"s2UIScale","AnyUint32","0xeb61e4f7","275"};assert(s2_xml_update(path,&add,1));
  now=s2_xml_read(path,&size);assert(s2_xml_uint(now,"s2UIScale",&value)&&value==275);free(now);
+ const s2_xml_change output={"SoundOutputMode","AnyString","0x0b8bea18","stereo"};
+ assert(s2_xml_update(path,&output,1));now=s2_xml_read(path,&size);char mode[7];
+ assert(s2_xml_string(now,"SoundOutputMode",mode,sizeof mode)&&!strcmp(mode,"stereo"));
+ assert(!s2_xml_string(now,"SoundOutputMode",mode,6)&&!s2_xml_string(now,"s2UIScale",mode,sizeof mode));
+ assert(!s2_xml_string(now,"untouched",mode,sizeof mode));free(now);
  for(failure=1;failure<=5;++failure){put(path,original,sizeof original-1);assert(!s2_xml_update(path,&c,1));same(path,original,sizeof original-1);}failure=0;
  const char *bad[]={"", "<cGZPropertySetString>","<cGZPropertySetString><a></b></cGZPropertySetString>",
   "<other/>","<cGZPropertySetString/><cGZPropertySetString/>","<cGZPropertySetString a=no/>",
@@ -90,6 +95,18 @@ int main(void){
  const char *race=DIRECTORY "/race/nested/userProps.xml";assert(_access(race,0));failure=6;assert(!s2_xml_update(race,&c,1));failure=0;same(race,"concurrent",10);
  const char dup[]="<cGZPropertySetString><AnyUint32 key=\"s2FrameRateLimit\">1</AnyUint32><AnyUint32 key=\"s2FrameRateLimit\">2</AnyUint32></cGZPropertySetString>";
  put(path,dup,sizeof dup-1);assert(!s2_xml_update(path,&c,1));same(path,dup,sizeof dup-1);assert(!s2_xml_uint(dup,"s2FrameRateLimit",&value));
+ const s2_xml_change startup[]={output,{"snapshotPictureSize","AnyUint32","0xeb61e4f7","3"}};
+ const char *conflicts[]={
+  "<AnyString key=\"SoundOutputMode\">mono</AnyString><AnyString key=\"SoundOutputMode\">5.1</AnyString>",
+  "<AnyUint32 key=\"SoundOutputMode\">1</AnyUint32>"};
+ uint32_t skipped;
+ for(unsigned i=0;i<2;++i){
+  char doc[512];int length=snprintf(doc,sizeof doc,"<cGZPropertySetString>%s<AnyUint32 key=\"snapshotPictureSize\">1</AnyUint32></cGZPropertySetString>",conflicts[i]);
+  put(path,doc,length);assert(!s2_xml_update(path,startup,2));same(path,doc,length);
+  assert(s2_xml_project(path,startup,2,&skipped)&&skipped==1);
+  now=s2_xml_read(path,&size);assert(now&&strstr(now,conflicts[i])&&s2_xml_uint(now,"snapshotPictureSize",&value)&&value==3);free(now);
+ }
+ put(path,bad[0],strlen(bad[0]));assert(!s2_xml_project(path,startup,2,&skipped));same(path,bad[0],strlen(bad[0]));
  char nonterminated[21];memcpy(nonterminated,"<cGZPropertySetString>",21);assert(!s2_xml_valid(nonterminated,sizeof nonterminated));
  puts("PASS actual shared XML writer: complete/structural read validation, exact unrelated-byte preservation, comments/quoted attributes, 144Hz, insertion, duplicate rejection and five real-I/O failure boundaries");
  return 0;

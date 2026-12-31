@@ -26,6 +26,7 @@
 !/android/**/*.md
 !/android/**/*.png
 !/android/**/*.webp
+!/android/support/*.map
 
 !/config/
 /config/*

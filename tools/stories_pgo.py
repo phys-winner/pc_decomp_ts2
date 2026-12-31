@@ -25,7 +25,8 @@ def profile(build, edition):
         if not path.is_file():
             raise SystemExit(f'STORIES_PGO names a missing profile: {path}')
         return path
-    path = build.ROOT / 'build/pgo' / (NAMES[edition] + '.profdata')
+    import stories_pgo_transfer
+    path = stories_pgo_transfer.directory(build.ROOT) / (NAMES[edition] + '.profdata')
     return path if path.is_file() else None
 
 

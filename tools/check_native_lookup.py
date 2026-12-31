@@ -8,6 +8,7 @@ misses, duplicate/high-bit keys, empty containers, aliased hash outputs and
 tree iterator increments over balanced/skewed trees and sentinel transitions.
 Also covers persistence filename buckets against the original x86 routine.
 """
+import sys
 import hashlib
 import io
 import json
@@ -24,7 +25,7 @@ from unicorn import arm64_const as A, x86_const as X
 import build_android as B
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "build/test/native-lookup"
+OUT = Path(sys.argv[sys.argv.index("--scratch")+1]).resolve() if "--scratch" in sys.argv else ROOT / "build/test/native-lookup"
 OUT.mkdir(parents=True, exist_ok=True)
 source = OUT / "check.c"
 source.write_text('#include "host.h"\nrecomp_machine_t g_m;\n'
@@ -37,6 +38,8 @@ source.write_text('#include "host.h"\nrecomp_machine_t g_m;\n'
                   'void void_log(const char *format,...){ }\n'
                   'void *memcpy(void *d,const void *s,size_t n){for(size_t i=0;i<n;++i)((char *)d)[i]=((const char *)s)[i];return d;}\n'
                   f'#include "{ROOT.as_posix()}/android/host/sims2_fast.c"\n'
+                  'void sub_A07253D0_lifted(void){++fallback_calls;g_eax=0xFACADE;}\n'
+                  'uint32_t check_name(void){sub_A07253D0();return recomp_eflags(g_flag_k,g_flag_a,g_flag_b,g_flag_cf,1);}\n'
                   'uint32_t check(void) { sub_A014189B(); '
                   'return recomp_eflags(g_flag_k, g_flag_a, g_flag_b, g_flag_cf, 1); }\n'
                   'uint32_t check_tree(void) { sub_A0144C35(); '
@@ -53,7 +56,7 @@ source.write_text('#include "host.h"\nrecomp_machine_t g_m;\n'
 binary = OUT / "check.elf"
 subprocess.run([str(B.CLANG), "--target=aarch64-linux-android30", "-O2", "-DS2_NATIVE_LEAF_BENCHMARK", "-mno-outline-atomics", "-ffunction-sections",
                 "-fdata-sections", "-fno-stack-protector", "-nostdlib", "-Iandroid/runtime", "-Iandroid/host",
-                "-Wl,--gc-sections,-e,check,-u,check_tree,-u,check_next,-u,check_persistence,-u,check_resource,-u,check_material,-u,check_attribute", str(source), "-o", str(binary)], cwd=ROOT, check=True)
+                "-Wl,--gc-sections,-e,check,-u,check_tree,-u,check_name,-u,check_next,-u,check_persistence,-u,check_resource,-u,check_material,-u,check_attribute", str(source), "-o", str(binary)], cwd=ROOT, check=True)
 
 elf = ELFFile(io.BytesIO(binary.read_bytes()))
 symbols = {s.name: s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()}
@@ -317,3 +320,48 @@ print(f'native render/simulation leaves PASS: {leaf_cases} original-x86/actual-A
         (ROOT / 'android/host/sims2_fast.c').read_bytes()).hexdigest(),
     'limits': 'Original-x86 versus actual-AArch64 fixtures, not device performance; nondefault locale delegates to lifted original'
 }, indent=2))
+
+# Original UI name map, including identical prefixes, mixed case, SSO
+# boundary, external strings, high bytes under C locale and no candidate.
+arm.mem_write(guest_base + 0xA10DFCAC, bytes(4))
+rng = random.Random(0xA07253D0)
+for case in range(512):
+    memory = bytearray(0x10000)
+    def put(at, value):
+        struct.pack_into('<I',memory,at-0x10000,value)
+    def string(at, s):
+        data = at+4
+        if len(s)>15:
+            data = at+64
+            put(at+4,data)
+        put(at+20,len(s));put(at+24,max(15,len(s)))
+        memory[data-0x10000:data-0x10000+len(s)]=s
+    head,key,sp=0x11000,0x11400,0x80000
+    put(0x10000,head);memory[head+13-0x10000]=1
+    terms=sorted([rng.choice([b'',b'UI',b'Slider',b'X'*15,b'X'*16,b'\xf9'])+str(rng.randrange(12)).encode() for _ in range(case%32)],key=bytes.lower)
+    def tree(lo,hi):
+        if lo==hi:return head
+        mid=(lo+hi)//2
+        node=0x12000+mid*128
+        put(node,tree(lo,mid));put(node+8,tree(mid+1,hi))
+        string(node+16,terms[mid])
+        return node
+    put(head+4,tree(0,len(terms)))
+    string(key,rng.choice(terms+[b'',b'xx',b'ZZZ',b'\xff',b'X'*15,b'X'*16]).swapcase())
+    initial=[rng.getrandbits(32) for _ in range(8)]
+    initial[1]=0x10000;initial[3]=sp
+    compare(0xA07253D0,'check_name',memory,struct.pack('<II',stop,key),initial,f'name {case}')
+print('PASS 512 Legacy cRZString name trees, x86 vs ARM64, registers, flags and memory')
+# Non-ASCII after a locale switch must leave the entire search to the original.
+arm.mem_write(guest_base + 0xA10DFCAC, struct.pack('<I', 1))
+arm.mem_write(guest_base + key + 4, bytes([255, 0]))
+arm.mem_write(guest_base + key + 24, struct.pack('<I', 15))
+arm.mem_write(base + symbols['g_m'], struct.pack('<8I', *initial) + bytes(32))
+arm.mem_write(base + symbols['fallback_calls'], bytes(4))
+arm.reg_write(A.UC_ARM64_REG_SP, native_stack + 0xF000)
+arm.reg_write(A.UC_ARM64_REG_LR, stop)
+arm.emu_start(base + symbols['check_name'], stop, count=1000)
+assert struct.unpack('<I', arm.mem_read(base + symbols['fallback_calls'], 4))[0] == 1
+assert struct.unpack('<8I', arm.mem_read(base + symbols['g_m'], 32)) == (0xFACADE, *initial[1:])
+print('PASS original name lookup fallback before register publication')
+

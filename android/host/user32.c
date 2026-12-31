@@ -3,10 +3,13 @@
  * Android layer feeds (cursor position, key states). */
 #define _GNU_SOURCE
 #include "host.h"
+#include "game_alert.h"
 #include "sims2_pie_timing.h"
 #include <wctype.h>
 #include "input.h"
 #include "tool_cancel.h"
+#include "cursor_image.h"
+#include "zip_files.h"
 #ifdef VOID_HAS_CASTAWAY
 #include "sims2_cs_drag.h"
 #endif
@@ -159,6 +162,9 @@ WINAPI_EXPORT(U32, UnregisterClassW, 2) { return unregister_class(ARG(0), 1); }
 typedef struct {
     uint32_t hwnd, msg, wparam, lparam, time, x, y;
     unsigned posted; /* PostMessage/PostThreadMessage by the game */
+#if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+    unsigned drawing_serial;
+#endif
 #ifdef VOID_HAS_CASTAWAY
     unsigned host_mouse, point_serial, drag_serial, drag_phase;
 #endif
@@ -167,6 +173,13 @@ typedef struct queue {
     uint32_t thread;
     qmsg_t items[1024];
     int head, count;
+    int release_slots, cancel_slot;
+    unsigned reserved_buttons, refused_buttons;
+#if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+    unsigned drawing_owed;
+    uint32_t drawing_point, drawing_keys;
+    int drawing_check;
+#endif
     int quit;
     uint32_t quit_code;
 #ifdef VOID_HAS_CASTAWAY
@@ -212,15 +225,52 @@ static queue_t *queue_for(uint32_t thread)
     return &queues[queue_count++];
 }
 
-static void queue_post(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp, unsigned input, int warp, unsigned posted)
+static int queue_post(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp, unsigned input, int warp, unsigned posted)
 {
     pthread_mutex_lock(&user_lock);
     queue_t *q = queue_for(thread);
     int limit = 1024;
-#ifdef VOID_HAS_CASTAWAY
+#ifndef VOID_HAS_CASTAWAY
+    (void)warp;
+#else
     if (s2_is_castaway() && !warp) --limit; /* reserve one native warp feedback */
 #endif
-    if (q && q->count < limit) {
+    /* Split left presses reserve both Cancel and Up, including double clicks.
+     * Either can use its slot even when recenter feedback took the spare. */
+    int skip = 0;
+    if (q && input && msg == VOID_TOUCH_QUERY_MESSAGE && wp == VOID_TOOL_CANCEL_COOKIE && q->cancel_slot) {
+        q->cancel_slot = 0;
+        --q->release_slots;
+        limit = 1024;
+    } else if (q && input && msg >= 0x201 && msg <= 0x209) {
+        unsigned bit = 1u << ((msg - 0x201) / 3);
+        if ((msg - 0x201) % 3 == 1) {
+            if (q->reserved_buttons & bit) {
+                q->reserved_buttons &= ~bit;
+                --q->release_slots;
+                if (bit == 1) {
+                    q->release_slots -= q->cancel_slot;
+                    q->cancel_slot = 0;
+                }
+                limit = 1024;
+            } else if (q->refused_buttons & bit) {
+                q->refused_buttons &= ~bit;
+                skip = 1;
+            }
+        } else if (!(q->reserved_buttons & bit)) {
+            if (q->count + q->release_slots > limit - 2 - (bit == 1)) {
+                q->refused_buttons |= bit;
+                void_log("[touch-drop] User32 full; refused button pair %04X", msg);
+                skip = 1;
+            } else {
+                q->reserved_buttons |= bit;
+                q->release_slots += 1 + (bit == 1);
+                if (bit == 1) q->cancel_slot = 1;
+            }
+        }
+    }
+    int accepted = q && !skip && q->count + q->release_slots < limit;
+    if (accepted) {
         qmsg_t *m = &q->items[(q->head + q->count++) % 1024];
         *m = (qmsg_t){.hwnd = hwnd, .msg = msg, .wparam = wp, .lparam = lp, .time = void_tick_ms(), .posted = posted};
 #ifdef VOID_HAS_CASTAWAY
@@ -236,11 +286,12 @@ static void queue_post(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wp
             }
 #endif
         } else void_input_cursor(&m->x, &m->y);
-    } else if (q) {
+    } else if (q && !skip) {
         void_log("[void] message queue of thread %u is full; dropped %04X", thread, msg);
     }
     pthread_mutex_unlock(&user_lock);
     void_wait_broadcast();
+    return accepted;
 }
 
 static void queue_push(uint32_t thread, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
@@ -272,6 +323,38 @@ static uint32_t dblclk_translate(window_t *w, uint32_t msg, uint32_t lparam)
     return pair ? msg + 2u : msg;
 }
 
+int void_post_input_click(uint32_t hwnd, uint32_t point, uint32_t keys, unsigned serial)
+{
+    pthread_mutex_lock(&user_lock);
+    window_t *w = find_window(hwnd);
+    queue_t *q = w ? queue_for(w->thread) : NULL;
+    int limit = 1024;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) --limit;
+#endif
+    int ok = q && q->count + q->release_slots <= limit - 3;
+    if (ok) {
+        unsigned down = serial ? 0x201 : dblclk_translate(w, 0x201, point);
+        uint32_t tick = void_tick_ms();
+        for (int i = 0; i < 3; ++i) {
+            qmsg_t *m = &q->items[(q->head + q->count++) % 1024];
+            *m = (qmsg_t){.hwnd = hwnd, .msg = i == 1 ? down : 0x200u + i,
+                .wparam = keys | (i == 1), .lparam = point, .time = tick,
+                .x = (int16_t)point, .y = (int16_t)(point >> 16)};
+#ifdef VOID_HAS_CASTAWAY
+            m->host_mouse = 1;
+#endif
+#if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+            m->drawing_serial = serial;
+#endif
+        }
+    }
+    pthread_mutex_unlock(&user_lock);
+    if (ok) void_wait_broadcast();
+    else void_log("[touch-drop] User32 refused complete click %u", serial);
+    return ok;
+}
+
 void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam)
 {
     window_t *w = find_window(hwnd ? hwnd : main_window);
@@ -289,10 +372,10 @@ void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lp
 }
 
 #ifdef VOID_HAS_CASTAWAY
-void void_cs_post_input(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
+int void_cs_post_input(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
 {
     window_t *w = find_window(hwnd);
-    if (w) queue_post(w->thread, hwnd, dblclk_translate(w, msg, lp), wp, lp, 1, 0, 0);
+    return w && queue_post(w->thread, hwnd, dblclk_translate(w, msg, lp), wp, lp, 1, 0, 0);
 }
 
 void void_cs_post_recenter(uint32_t hwnd, uint32_t wp, uint32_t point)
@@ -401,7 +484,7 @@ int void_cs_queue_point(unsigned serial, int x, int y, int detents)
     /* A click with no preceding move leaves the hand tool on the old hover,
      * so a Sim mesh answers "no actions". Wheel ticks are not clicks. */
     int count = detents ? 1 : 3;
-    int ok = q && !q->mouse_keys && q->count <= 1023 - count;
+    int ok = q && !q->mouse_keys && q->count + q->release_slots <= 1023 - count;
     if (ok) {
         atomic_fetch_add(&cs_point_sequence, 1);
         /* Expand the just-dispatched FIFO marker, not the tail of a later
@@ -432,7 +515,7 @@ int s2_ui_scale_resize(int scale)
         qmsg_t *m=&q->items[(q->head+i)%1024];
         if(m->hwnd==w->hwnd&&m->msg==WM_SIZE&&!m->wparam){m->lparam=size;queued=1;break;}
     }
-    if(!queued&&q&&q->count<1024){
+    if(!queued&&q&&q->count+q->release_slots<1024){
         qmsg_t *m=&q->items[(q->head+q->count++)%1024];
         *m=(qmsg_t){.hwnd=w->hwnd,.msg=WM_SIZE,.lparam=size,.time=void_tick_ms()};queued=1;
     }
@@ -476,9 +559,16 @@ static int queue_first(const queue_t *q, uint32_t hwnd, uint32_t lo, uint32_t hi
 /* Remove the next matching message into out. Caller holds user_lock. */
 static int queue_take(queue_t *q, uint32_t hwnd, uint32_t lo, uint32_t hi, int remove, qmsg_t *out)
 {
+    int cancel_ahead = 0;
     for (int i = queue_first(q, hwnd, lo, hi); i < q->count; ++i) {
         qmsg_t *m = &q->items[(q->head + i) % 1024];
+        /* A mouse-only read must not release a tool past its pending Cancel. */
+        if (m->msg == VOID_TOUCH_QUERY_MESSAGE && m->wparam == VOID_TOOL_CANCEL_COOKIE) cancel_ahead = 1;
+        if (cancel_ahead && m->msg == 0x202) continue;
         if (!matches(m, hwnd, lo, hi)) continue;
+#if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+        if (m->drawing_serial && (i || !remove || q->drawing_check)) continue;
+#endif
         *out = *m;
         /* A filtered read must not acknowledge input that it skipped. */
         if (i && m->msg == VOID_TOUCH_QUERY_MESSAGE && m->wparam == VOID_TOUCH_QUERY_COOKIE) out->lparam = 0;
@@ -516,6 +606,39 @@ static int queue_read(queue_t *q, uint32_t hwnd, uint32_t lo, uint32_t hi, int r
     for (;;) {
         pthread_mutex_lock(&user_lock);
         int got = q && queue_take(q, hwnd, lo, hi, remove, out);
+#if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+        /* Never call the guest picker under user_lock. Nested pumps cannot
+         * take the rest of the group while the owner validates its head. */
+        if (got && out->drawing_serial) {
+            unsigned id = out->drawing_serial;
+            int up = out->msg == 0x202, press = out->msg == 0x201;
+            int alive = find_window(out->hwnd) != NULL;
+            int ok = alive && q->drawing_owed == id;
+            uint32_t point = q->drawing_point, keys = q->drawing_keys;
+            if (up) q->drawing_owed = 0;
+            else {
+                q->drawing_check = 1;
+                pthread_mutex_unlock(&user_lock);
+                ok = alive && message_depth == modal_message_depth &&
+                    s2_controls_drawing_take(id, press, &point, &keys);
+                if (!ok) s2_controls_drawing_drop(id);
+                pthread_mutex_lock(&user_lock);
+                q->drawing_check = 0;
+                if (ok && press) {
+                    q->drawing_owed = id;
+                    q->drawing_point = point;
+                    q->drawing_keys = keys;
+                }
+            }
+            pthread_mutex_unlock(&user_lock);
+            if (!ok) continue;
+            out->lparam = point;
+            out->x = (int16_t)point;
+            out->y = (int16_t)(point >> 16);
+            out->wparam = keys | (unsigned)press;
+            return 1;
+        }
+#endif
         pthread_mutex_unlock(&user_lock);
 #ifdef VOID_HAS_CASTAWAY
         if (got && out->drag_serial) {
@@ -939,10 +1062,19 @@ WINAPI_EXPORT(U32, DefWindowProcW, 4) { return def_window_proc(ARG(0), ARG(1), A
 static void notify_geometry(window_t *w)
 {
 #if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
-    if (w->hwnd == main_window) {
+    int whole = 1;
+#elif defined(VOID_HAS_CASTAWAY)
+    int whole = s2_is_castaway();
+#else
+    int whole = 0;
+#endif
+    if (whole && w->hwnd == main_window) {
         /* Stories subtracts a PC window margin even for this borderless
          * Android window. Publish the selected client extent consistently
-         * to GetClientRect, zero-sized D3D presentation parameters and UI. */
+         * to GetClientRect, zero-sized D3D presentation parameters and UI.
+         * Castaway does the same, and the first start of a new profile asks for
+         * 1024x768 in the middle of the desktop: the picture still fills the
+         * screen, so taps outside that rectangle found no window and were lost. */
         int width, height; s2_game_resolution(&width, &height);
         if (w->w != width || w->h != height) {
             void_log("[stories-display] borderless client %dx%d -> %dx%d", w->w, w->h, width, height);
@@ -950,7 +1082,6 @@ static void notify_geometry(window_t *w)
         }
         w->x = w->y = 0;
     }
-#endif
     uint32_t pos = void_galloc(28);
     MEM32(pos) = w->hwnd; MEM32(pos + 8) = (uint32_t)w->x; MEM32(pos + 12) = (uint32_t)w->y;
     MEM32(pos + 16) = (uint32_t)w->w; MEM32(pos + 20) = (uint32_t)w->h;
@@ -1323,15 +1454,100 @@ WINAPI_EXPORT(U32, SetCursorPos, 2)
     return 1;
 }
 
+/* Shared by the game thread and the optional Android hardware-pointer view.
+ * Registry is bounded, handles never alias freed slots, all art stays local. */
+static pthread_mutex_t cursor_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint32_t handle; s2_cursor_image *image; } cursor_images[256];
+static uint32_t cursor_selected, cursor_serial=1, cursor_revision=1;
+static uint64_t cursor_started;
+static size_t cursor_bytes;
 static int cursor_count;
+static uint32_t cursor_load_file(const char *windows)
+{
+    char *path=windows?void_path_to_host(windows):NULL;
+    if(!path)return 0;
+    FILE *file=fopen(path,"rb");
+    const zm_entry *zip=!file?s2_zip_find(path):NULL;
+    struct stat st; uint64_t size=0;
+    if(file){if(!fstat(fileno(file),&st)&&st.st_size>0)size=(uint64_t)st.st_size;}
+    else if(zip)size=zip->size;
+    uint8_t *bytes=size&&size<=8*1024*1024?malloc((size_t)size):NULL;
+    int read=bytes&&(file?fread(bytes,1,(size_t)size,file)==size:s2_zip_read(zip,bytes,(size_t)size,0)==(long long)size);
+    if(file)fclose(file);free(path);
+    s2_cursor_image *image=read?cursor_image_decode(bytes,(size_t)size):NULL;free(bytes);
+    if(!image)return 0;
+    size_t bytes_used=0;for(unsigned n=0;n<image->frames;n++)bytes_used+=(size_t)image->frame[n].w*image->frame[n].h*4;
+    uint32_t handle=0;
+    pthread_mutex_lock(&cursor_lock);
+    for(unsigned n=0;cursor_bytes+bytes_used<=16*1024*1024&&n<256;n++)if(!cursor_images[n].handle){
+        if(cursor_serial<0xFFFFFFu){handle=0x71000000u|cursor_serial++;cursor_images[n].handle=handle;cursor_images[n].image=image;cursor_bytes+=bytes_used;}
+        break;
+    }
+    pthread_mutex_unlock(&cursor_lock);
+    if(!handle)cursor_image_free(image);
+    return handle;
+}
+static int cursor_destroy(uint32_t handle)
+{
+    pthread_mutex_lock(&cursor_lock);
+    for(unsigned n=0;n<256;n++)if(cursor_images[n].handle==handle&&handle){
+        if(cursor_selected==handle){cursor_selected=0;++cursor_revision;}
+        s2_cursor_image *image=cursor_images[n].image;
+        for(unsigned f=0;f<image->frames;f++)cursor_bytes-=(size_t)image->frame[f].w*image->frame[f].h*4;
+        cursor_image_free(image);cursor_images[n].image=NULL;cursor_images[n].handle=0;break;
+    }
+    pthread_mutex_unlock(&cursor_lock);return 1;
+}
+#if defined(VOID_ANDROID_APP) || defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+#include <jni.h>
+/* Header: serial,width,height,hotspot x/y,cursor x/y,screen width/height.
+ * Pixels follow only when the image/animation frame changed. No guest calls. */
+jintArray s2_cursor_sample_jni(JNIEnv *env,jint previous)
+{
+    uint32_t x,y;int w,h;void_input_cursor(&x,&y);void_input_screen_size(&w,&h);
+    pthread_mutex_lock(&cursor_lock);
+    s2_cursor_image *image=NULL;
+    for(unsigned n=0;n<256;n++)if(cursor_images[n].handle==cursor_selected&&cursor_selected){image=cursor_images[n].image;break;}
+    jintArray result=NULL;
+    if(cursor_count<0||!cursor_selected){
+        /* A hidden native cursor is different from an unavailable asset:
+         * Android must hide its pointer too, and the controller ring stays off. */
+        result=(*env)->NewIntArray(env,9);
+        if(result){jint hidden[]={0,-1,-1,0,0,x,y,w,h};(*env)->SetIntArrayRegion(env,result,0,9,hidden);}
+    }else if(image){
+        unsigned step=cursor_image_step(image,void_monotonic_ns()-cursor_started);
+        s2_cursor_frame *frame=image->frame+image->sequence[step];
+        uint32_t serial=cursor_revision*257u+step;
+        int pixels=(uint32_t)previous==serial?0:(int)(frame->w*frame->h);
+        result=(*env)->NewIntArray(env,9+pixels);
+        if(result){
+            jint header[]={serial,frame->w,frame->h,frame->x,frame->y,x,y,w,h};
+            (*env)->SetIntArrayRegion(env,result,0,9,header);
+            if(pixels)(*env)->SetIntArrayRegion(env,result,9,pixels,(const jint *)frame->pixels);
+        }
+    }
+    pthread_mutex_unlock(&cursor_lock);return result;
+}
+JNIEXPORT jintArray JNICALL Java_org_sims2_port_GameInput_nativeCursorFrame(JNIEnv *env,jclass cls,jint previous)
+{ (void)cls;return s2_cursor_sample_jni(env,previous); }
+#endif
 WINAPI_EXPORT(U32, ShowCursor, 1)
 {
+    pthread_mutex_lock(&cursor_lock);
     cursor_count += ARG(0) ? 1 : -1;
-    return (uint32_t)cursor_count;
+    uint32_t result=(uint32_t)cursor_count;
+    pthread_mutex_unlock(&cursor_lock);
+    return result;
 }
 
 WINAPI_EXPORT(U32, ClipCursor, 1) { return 1; }
-WINAPI_EXPORT(U32, SetCursor, 1) { return 0x00020001u; }
+WINAPI_EXPORT(U32, SetCursor, 1)
+{
+    pthread_mutex_lock(&cursor_lock);
+    uint32_t before=cursor_selected;
+    if(before!=ARG(0)){cursor_selected=ARG(0);cursor_started=void_monotonic_ns();++cursor_revision;}
+    pthread_mutex_unlock(&cursor_lock);return before;
+}
 WINAPI_EXPORT(U32, GetKeyState, 1)
 {
     uint32_t vk = ARG(0) & 0xFFu;
@@ -1427,12 +1643,19 @@ static uint32_t message_box(uint32_t text_va, uint32_t caption_va, uint32_t type
 {
     char *text = wide ? void_wstr_utf8(text_va) : void_astr_utf8(text_va);
     char *caption = wide ? void_wstr_utf8(caption_va) : void_astr_utf8(caption_va);
-    void_log("[void] MessageBox(\"%s\", \"%s\", %08X) from %08X", caption ? caption : "", text ? text : "", type, g_cur_func);
+    void_log("[void] MessageBox [%s] type=%08X from %08X", s2_profile_game_name(), type, g_cur_func);
+    if (caption) s2_log_alert("MessageBox caption", caption);
+    if (text) s2_log_alert("MessageBox text", text);
+    void_log_flush();
+#ifdef VOID_ANDROID_APP
+    if ((caption && *caption) || (text && *text))
+        s2_android_game_alert(caption ? caption : "", text ? text : "", 0);
+#endif
     if (s2_is_castaway() && (type & 0xF0u) == 0x10u) {
         void_dump_state("Castaway error MessageBox");
     }
     free(text); free(caption);
-    /* No interactive dialogs: the affirmative default the guest offers. */
+    /* Keep the existing guest replies independent of UI acknowledgement. */
     switch (type & 0xFu) {
     case 1: return 1;      /* MB_OKCANCEL -> IDOK */
     case 2: return 3;      /* MB_ABORTRETRYIGNORE -> IDABORT */
@@ -1473,7 +1696,7 @@ static void timers_post_due(void)
         timer_t_ *t = &timers[i];
         if (!t->alive || t->pending || now < t->due) continue;
         queue_t *q = queue_for(t->thread);
-        if (!q || q->count >= 1024) continue;
+        if (!q || q->count + q->release_slots >= 1024) continue;
         t->pending = 1;
         t->due = now + (t->elapse ? t->elapse : 1);
         /* The caller holds user_lock (queue_push would take it again). */
@@ -1700,15 +1923,21 @@ WINAPI_EXPORT(U32, IsClipboardFormatAvailable, 1) { return 0; }
 WINAPI_EXPORT(U32, SetClipboardViewer, 1) { return 0; }
 WINAPI_EXPORT(U32, ChangeClipboardChain, 2) { return 1; }
 
-/* Cursors and icons: opaque handles (the touch port draws no OS cursor). */
+/* Other icon/bitmap handles remain opaque; file cursors have decoded images. */
 static uint32_t next_cursor = 0x00070001u;
-WINAPI_EXPORT(U32, LoadImageA, 6) { return next_cursor++; }
-WINAPI_EXPORT(U32, LoadImageW, 6) { return next_cursor++; }
+static uint32_t cursor_guest_file(uint32_t name,int wide)
+{
+    char *text=wide?void_wstr_utf8(name):void_astr_utf8(name);
+    uint32_t handle=cursor_load_file(text);free(text);return handle;
+}
+WINAPI_EXPORT(U32, LoadImageA, 6) { return ARG(2)==2&&(ARG(5)&0x10)?cursor_guest_file(ARG(1),0):next_cursor++; }
+WINAPI_EXPORT(U32, LoadImageW, 6) { return ARG(2)==2&&(ARG(5)&0x10)?cursor_guest_file(ARG(1),1):next_cursor++; }
 WINAPI_EXPORT(U32, CreateCursor, 7) { return next_cursor++; }
-WINAPI_EXPORT(U32, LoadCursorFromFileA, 1) { return next_cursor++; }
+WINAPI_EXPORT(U32, LoadCursorFromFileA, 1) { return cursor_guest_file(ARG(0),0); }
+WINAPI_EXPORT(U32, LoadCursorFromFileW, 1) { return cursor_guest_file(ARG(0),1); }
 WINAPI_EXPORT(U32, CreateIconIndirect, 1) { return next_cursor++; }
-WINAPI_EXPORT(U32, DestroyCursor, 1) { return 1; }
-WINAPI_EXPORT(U32, DestroyIcon, 1) { return 1; }
+WINAPI_EXPORT(U32, DestroyCursor, 1) { return cursor_destroy(ARG(0)); }
+WINAPI_EXPORT(U32, DestroyIcon, 1) { return cursor_destroy(ARG(0)); }
 WINAPI_EXPORT(U32, GetIconInfo, 2)
 {
     memset(GPTR(ARG(1)), 0, 20);
@@ -1720,8 +1949,10 @@ WINAPI_EXPORT(U32, GetCursorInfo, 1)
     uint32_t out = ARG(0);
     uint32_t x, y;
     void_input_cursor(&x, &y);
-    MEM32(out + 4) = 1;                      /* CURSOR_SHOWING */
-    MEM32(out + 8) = 0x00020001u;
+    pthread_mutex_lock(&cursor_lock);
+    MEM32(out + 4) = cursor_count>=0 && cursor_selected ? 1 : 0;
+    MEM32(out + 8) = cursor_selected;
+    pthread_mutex_unlock(&cursor_lock);
     MEM32(out + 12) = (uint32_t)x;
     MEM32(out + 16) = (uint32_t)y;
     return 1;

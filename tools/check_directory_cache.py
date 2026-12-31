@@ -2,10 +2,11 @@
 import subprocess
 
 import build_android as B
+from check_virtual_query import function
 
 
 def main():
-    out = B.ROOT/'build/test/directory-cache'
+    out = B.ROOT/'build/gen178/w/launch2/directory-cache'
     out.mkdir(parents=True, exist_ok=True)
     source, binary = out/'check.c', out/'check-directory-cache'
     source.write_text(r'''
@@ -25,7 +26,7 @@ static char root[]="/data/local/tmp/sims2/cache-audit-XXXXXX";
 const char *void_data_dir(void){return root;}
 void void_log(const char *fmt,...){(void)fmt;}
 _Noreturn void void_fatal(const char *fmt,...){(void)fmt;abort();}
-''' + '#include "' + (B.ROOT/'android/host/dircache.c').as_posix() + '"\n' + r'''
+''' + function((B.ROOT/'android/host/files.c').read_text(encoding='utf-8'), 'int s2_gallery_marker_name(') + '#include "' + (B.ROOT/'android/host/dircache.c').as_posix() + '"\n' + r'''
 static unsigned names;
 static void each(void *arg,const char *name,unsigned char type){(void)arg;(void)type;assert(strcmp(name,".")&&strcmp(name,".."));++names;}
 int main(void){

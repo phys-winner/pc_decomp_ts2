@@ -291,7 +291,7 @@ target_body = function(gles, 'static void bind_targets(')
 assert target_body.index('tilesafe_target(&k)') < target_body.index('fbo_for(&k')
 for body in (function(gles, 'static int gl_blit('), function(gles, 'static void gl_fill('),
              function(gles, 'static void gl_image_upload('), function(gles, 'static void gl_image_destroy('),
-             function(gles, 'static GLuint run_filters('), function(gles, 'static void gl_present(')):
+             function(gles, 'static GLuint run_filters('), function(gles, 'static int gl_present(')):
     assert 's2r_tilesafe' in body and 'glFinish()' in body
 assert 's2r_tilesafe ? 0 : (uint32_t)s2r_msaa_samples()' in gles
 assert 's2r_tilesafe ? 0 : (uint32_t)s2r_msaa_samples()' in source

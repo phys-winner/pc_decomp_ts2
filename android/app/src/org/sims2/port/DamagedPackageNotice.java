@@ -32,12 +32,8 @@ final class DamagedPackageNotice {
         final String hash, names;
         final int count;
         Notice(String hash, String names, int count) { this.hash=hash; this.names=names; this.count=count; }
-        String message(boolean russian, String profileName) {
-            String path="Sims2/"+profileName+"/damaged-packages.txt";
-            return (russian
-                ? "Пропущено повреждённых файлов .package: "+count+". В них нет данных (нет заголовка DBPF) — обычно файл скачался не полностью. Скачайте эти файлы заново. Список: "+path
-                : "Skipped "+count+" damaged .package files: they contain no data (no DBPF header), usually because the download did not finish. Download them again. List: "+path)
-                +"\n\n"+names;
+        String message(String formatted) {
+            return formatted+"\n\n"+names;
         }
     }
 

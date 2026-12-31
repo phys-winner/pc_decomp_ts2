@@ -33,6 +33,15 @@ static ring_t key_ring, mouse_ring;
 typedef struct { uint32_t msg, wparam, lparam, warp_hwnd; } pending_t;
 static pending_t pending[512];
 static int pending_count;
+static int drawing_start = -1;
+/* Split left presses can still become tool drags. Reserve Cancel and
+ * Up across pump batches until each is sent, or Up alone ends the press. */
+static int pending_cancel;
+static unsigned pending_releases;
+static int release_slots(void)
+{
+    return pending_cancel + (pending_releases & 1u) + ((pending_releases >> 1) & 1u) + ((pending_releases >> 2) & 1u);
+}
 #ifdef VOID_HAS_CASTAWAY
 static uint64_t pointer_generation = 1;
 #endif
@@ -40,9 +49,9 @@ static uint64_t pointer_generation = 1;
 static int pending_limit(void)
 {
 #ifdef VOID_HAS_CASTAWAY
-    if (s2_is_castaway()) return 511; /* one slot for guest recenter feedback */
+    if (s2_is_castaway()) return 511 - release_slots(); /* one slot for guest recenter feedback */
 #endif
-    return 512;
+    return 512 - release_slots();
 }
 
 void void_input_screen_size(int *w, int *h)
@@ -245,7 +254,7 @@ void void_input_cs_recenter(uint32_t hwnd, int x, int y)
     cursor_y = y;
     /* A guest warp is not DirectInput motion or another physical sample.
      * If a physical up is already pending, don't manufacture a held move. */
-    if (moved && (mouse_key_state() & 0x10u) && pending_count < 512)
+    if (moved && (mouse_key_state() & 0x10u) && pending_count < 512 - release_slots())
         pending[pending_count++] = (pending_t){0x0200u, mouse_key_state(),
             ((uint32_t)y << 16) | (uint16_t)x, hwnd};
     pthread_mutex_unlock(&input_lock);
@@ -290,10 +299,25 @@ int void_input_text(const uint16_t *text, uint32_t length)
  * generic VK in WM_KEYDOWN/UP. */
 void void_input_key(uint32_t vk, int down)
 {
+    if (vk == VOID_KEY_DRAW_PAIR) {
+        /* Only the two still-undelivered Win32 button messages belonging
+         * to this tap. Never send a tool command to a later selection. */
+        pthread_mutex_lock(&input_lock);
+        int start = drawing_start;
+        drawing_start = down ? pending_count : -1;
+        if (!down && start >= 0 && pending_count == start + 2 &&
+            pending[start].msg == 0x201 && pending[start + 1].msg == 0x202)
+            pending_count = start;
+        pthread_mutex_unlock(&input_lock);
+        return;
+    }
     if (vk == VOID_KEY_CANCEL_TOOL) {
         if (!down) return;
         pthread_mutex_lock(&input_lock);
-        pend(VOID_TOUCH_QUERY_MESSAGE, VOID_TOOL_CANCEL_COOKIE, 0);
+        if (pending_cancel) {
+            pending_cancel = 0;
+            pending[pending_count++] = (pending_t){VOID_TOUCH_QUERY_MESSAGE, VOID_TOOL_CANCEL_COOKIE, 0, 0};
+        } else pend(VOID_TOUCH_QUERY_MESSAGE, VOID_TOOL_CANCEL_COOKIE, 0);
         pthread_mutex_unlock(&input_lock);
         return;
     }
@@ -365,14 +389,46 @@ void void_input_mouse_button(int button, int down)
 #ifdef VOID_HAS_CASTAWAY
     if (s2_is_castaway()) ++pointer_generation;
 #endif
+    static unsigned rejected_buttons;
+    int reserved_up = 0;
+    if (button < 3) {
+        unsigned bit = 1u << button;
+        if (down) {
+            if ((pending_releases | rejected_buttons) & bit) {
+                pthread_mutex_unlock(&input_lock);
+                return;
+            }
+            if (pending_limit() - pending_count < 2 + (button == 0)) {
+                rejected_buttons |= bit;
+                pthread_mutex_unlock(&input_lock);
+                void_log("[touch-drop] pending queue full; refused button %d pair", button);
+                return;
+            }
+            pending_releases |= bit;
+            if (!button) pending_cancel = 1;
+        } else {
+            if (rejected_buttons & bit) {
+                rejected_buttons &= ~bit;
+                pthread_mutex_unlock(&input_lock);
+                return;
+            }
+            reserved_up = (pending_releases & bit) != 0;
+            pending_releases &= ~bit;
+            if (!button) pending_cancel = 0;
+        }
+    }
     mouse_buttons[button] = down ? 0x80 : 0;
     if (down) mouse_latched[button] = 0x80;
     static const uint8_t vks[3] = { 0x01, 0x02, 0x04 };
     if (button < 3) vk_down[vks[button]] = (uint8_t)(down != 0);
     ring_push(&mouse_ring, 12u + (uint32_t)button, down ? 0x80u : 0u);   /* DIMOFS_BUTTON0.. */
     static const uint32_t downs[3] = { 0x0201, 0x0204, 0x0207 }, ups[3] = { 0x0202, 0x0205, 0x0208 };
-    if (button < 3) pend(down ? downs[button] : ups[button], mouse_key_state(),
-                         ((uint32_t)(cursor_y & 0xFFFF) << 16) | (uint32_t)(cursor_x & 0xFFFF));
+    if (button < 3) {
+        uint32_t point = ((uint32_t)(cursor_y & 0xFFFF) << 16) | (uint16_t)cursor_x;
+        /* Castaway recenter feedback may already occupy its own spare slot. */
+        if (reserved_up) pending[pending_count++] = (pending_t){ups[button], mouse_key_state(), point, 0};
+        else pend(down ? downs[button] : ups[button], mouse_key_state(), point);
+    }
     pthread_mutex_unlock(&input_lock);
 }
 
@@ -398,6 +454,43 @@ uint64_t void_input_generation(void)
     pthread_mutex_lock(&input_lock);uint64_t generation=input_generation_locked();
     pthread_mutex_unlock(&input_lock);return generation;
 }
+#if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+#define DRAWING_COOKIE 0x53324452u
+int void_input_drawing_barrier(unsigned serial, uint64_t *generation)
+{
+    pthread_mutex_lock(&input_lock);
+    int ok = pending_count < pending_limit() && !(mouse_key_state() & 0x13u);
+    if (ok) {
+        *generation = input_generation_locked();
+        pend(VOID_TOUCH_QUERY_MESSAGE, DRAWING_COOKIE, serial);
+    }
+    pthread_mutex_unlock(&input_lock);
+    return ok;
+}
+
+/* User32 has already reserved all three slots. Only the removed Down
+ * commits the DirectInput edges. Never send the Win32 click a second time. */
+int void_input_drawing_edge(int x, int y, int press, uint64_t *generation, uint32_t *keys)
+{
+    pthread_mutex_lock(&input_lock);
+    int ok = *generation == input_generation_locked() && x >= 0 && y >= 0 && x < screen_w && y < screen_h;
+    for (unsigned i = 0; i < 8; ++i) if (mouse_buttons[i]) ok = 0;
+    if (ok) {
+        cursor_x = x;
+        cursor_y = y;
+        *keys = mouse_key_state();
+        if (press) {
+            mouse_latched[0] = 0x80;
+            ring_push(&mouse_ring, 12, 0x80u);
+            ring_push(&mouse_ring, 12, 0);
+        }
+        *generation = input_generation_locked();
+    }
+    pthread_mutex_unlock(&input_lock);
+    return ok;
+}
+#endif
+
 int void_input_point_if_generation(int x,int y,int detents,uint64_t generation)
 {
     if(detents<-8||detents>8)return 0;
@@ -468,16 +561,36 @@ void void_input_pump(void)
     n = pending_count;
     memcpy(local, pending, sizeof(pending_t) * (size_t)n);
     pending_count = 0;
+    drawing_start = -1;
     pthread_mutex_unlock(&input_lock);
     uint32_t hwnd = void_window_main();
     for (int i = 0; i < n; ++i) {
         const pending_t *p = &local[i];
+#if defined(VOID_PETSTORIES) || defined(VOID_LIFESTORIES)
+        if (p->msg == VOID_TOUCH_QUERY_MESSAGE && p->wparam == DRAWING_COOKIE) {
+            if (!hwnd || !void_post_input_click(hwnd, 0, 0, p->lparam))
+                s2_controls_drawing_drop(p->lparam);
+            continue;
+        }
+#endif
+        /* Preserve physical drags and interleaved input verbatim. */
+        if (p->msg == 0x200 && !p->warp_hwnd && i + 2 < n &&
+            p[1].msg == 0x201 && p[2].msg == 0x202 &&
+            p->lparam == p[1].lparam && p->lparam == p[2].lparam &&
+            (p->wparam | 1u) == p[1].wparam && p->wparam == p[2].wparam) {
+            if (hwnd) void_post_input_click(hwnd, p->lparam, p->wparam, 0);
+            i += 2;
+            continue;
+        }
 #ifdef VOID_HAS_CASTAWAY
         if (p->warp_hwnd) { void_cs_post_recenter(p->warp_hwnd, p->wparam, p->lparam); continue; }
         if (s2_is_castaway()) {
-            if (hwnd) void_cs_post_input(hwnd, p->msg, p->wparam, p->lparam);
-            else if (p->msg == VOID_TOUCH_QUERY_MESSAGE && p->wparam == VOID_TOUCH_QUERY_COOKIE)
-                s2_touch_cs_drop_marker(p->lparam);
+            int posted = hwnd && void_cs_post_input(hwnd, p->msg, p->wparam, p->lparam);
+            /* The poster has released user_lock before either path takes pick_lock. */
+            if (!posted && p->msg == VOID_TOUCH_QUERY_MESSAGE) {
+                if (p->wparam == VOID_CS_POINT_COOKIE) s2_touch_cs_drop_point(p->lparam);
+                else if (p->wparam == VOID_TOUCH_QUERY_COOKIE) s2_touch_cs_drop_marker(p->lparam);
+            }
             continue;
         }
 #endif

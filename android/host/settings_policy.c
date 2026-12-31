@@ -3,8 +3,14 @@
 #include "settings_policy.h"
 #include "settings_xml.h"
 #include <errno.h>
+#ifdef __ANDROID__
+#include <stdatomic.h>
+#endif
 #include <limits.h>
 #include <stdio.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 static int profile_fps_limit=60;
 static pthread_mutex_t policy_lock=PTHREAD_MUTEX_INITIALIZER;
 static int committed_fps=-1,committed_render=-1,committed_msaa=-1,committed_ui=-1,committed_minimal=-1;
@@ -55,16 +61,59 @@ int s2_policy_fps_limit(void)
     value=integer("S2_FPS_LIMIT",value,0,240);
     return value==0?0:value<5?5:value;
 }
+/* In a QA profile debug.s2.ui_test=50,2 permits matched pictures of a paused screen
+ * at 50% scene resolution with SGSR. Clearing the property restores the launcher's values. */
+#ifdef __ANDROID__
+static _Atomic int test_scale, test_filter = -1;
+void s2_policy_test_update(void)
+{
+    char v[PROP_VALUE_MAX] = "";
+    int scale, filter;
+    __system_property_get("debug.s2.ui_test", v);
+    if (sscanf(v, "%d,%d", &scale, &filter) != 2 || scale < 25 || scale > 200 || filter < 0 || filter > 2) {
+        scale = 0; filter = -1;
+    }
+    if (scale == test_scale && filter == test_filter) return;
+    test_scale = scale; test_filter = filter;
+    void_log("[settings] QA render scale %d%%, interface filter %d", scale, filter);
+}
+int s2_policy_test_scale(int configured) { int n = test_scale; return n ? n : configured; }
+int s2_policy_test_filter(int configured) { int n = test_filter; return n < 0 ? configured : n; }
+#else
+void s2_policy_test_update(void) {}
+int s2_policy_test_scale(int configured) { return configured; }
+int s2_policy_test_filter(int configured) { return configured; }
+#endif
 int s2_policy_render_scale(void)
 {
     int value=s2_policy_requested("s2RenderScale",100);
-    return integer("S2_RENDER_SCALE",value,25,200);
+    return s2_policy_test_scale(integer("S2_RENDER_SCALE",value,25,200));
 }
 int s2_policy_msaa(void)
 {
     int v=committed(&committed_msaa);if(v<0)v=integer("PORT_OPTION_RENDER_MSAA",0,0,4);return v==2||v==4?v:0;
 }
 int s2_policy_aa(void) { return integer("PORT_OPTION_RENDER_AA",0,0,1); }
-int s2_policy_ui_fsr(void) { return integer("PORT_OPTION_UI_FSR",0,0,1); }
+/* The interface's image filter: 0 off, 1 FSR 1, 2 SGSR 1. A profile that never chose has no value. */
+int s2_policy_ui_filter(void) { return integer("PORT_OPTION_UI_FSR",2,0,2); }
+/* Development: debug.s2.options="render_msaa=4;render_upscaler=1;..." stands in for the launcher's
+ * choices of this run (PORT_OPTION_<KEY>), for A/B runs started with adb on a phone without root. */
+void s2_policy_option_overrides(void)
+{
+#ifdef __ANDROID__
+    char value[92]="",*state=0;
+    __system_property_get("debug.s2.options",value);
+    for(char *item=strtok_r(value,";,",&state);item;item=strtok_r(0,";,",&state)) {
+        char *eq=strchr(item,'=');
+        if(!eq||eq==item||eq-item>40)continue;
+        char name[64]="PORT_OPTION_";
+        size_t n=strlen(name);
+        for(const char *c=item;c<eq&&n+1<sizeof name;++c)name[n++]=(char)(*c>='a'&&*c<='z'?*c-32:*c);
+        name[n]=0;
+        setenv(name,eq+1,1);
+        void_log("[settings] debug.s2.options: %s=%s",name,eq+1);
+    }
+#endif
+}
 int s2_policy_upscaler(void)
 { int v=integer("PORT_OPTION_RENDER_UPSCALER",0,0,3);return v==1||v==3?1:0; }

@@ -5,6 +5,7 @@ import android.os.Environment;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.security.MessageDigest;
@@ -94,19 +95,49 @@ final class StoriesEngine {
         final String language;
         final NeighborhoodBackup backup;
         private NeighborhoodBackup.Guard guard;
+        /** The session marker's state before this preparation's beginSession: what abandon restores. */
+        private final String sessionPrevious;
         Prepared(GamePreferences.Edition edition, Receipt receipt, File engine, File game, File profile, File runtime, String language,
-                NeighborhoodBackup backup,NeighborhoodBackup.Guard guard) {
+                NeighborhoodBackup backup,NeighborhoodBackup.Guard guard,String sessionPrevious) {
             this.edition = edition; this.receipt = receipt; this.engine = engine; this.game = game;
             this.profile = profile; this.runtime = runtime; this.language = language;
-            this.backup=backup;this.guard=guard;
+            this.backup=backup;this.guard=guard;this.sessionPrevious=sessionPrevious;
         }
-        synchronized void close(boolean clean) {
+        static final java.util.concurrent.ExecutorService IO = java.util.concurrent.Executors.newSingleThreadExecutor(job -> {
+            Thread thread = new Thread(job,"stories-prepare-io");
+            thread.setDaemon(true);
+            return thread;
+        });
+        private synchronized NeighborhoodBackup.Guard detach() {
+            NeighborhoodBackup.Guard lease=guard;
+            guard=null;
+            return lease;
+        }
+        void close(boolean clean) {
+            NeighborhoodBackup.Guard guard=detach();
             if(guard==null)return;
             try { if(clean)backup.finishSession(); }
             catch(IOException | RuntimeException error){android.util.Log.w("Sims2","Cannot mark Stories session clean",error);}
             finally {
                 try { guard.close(); }catch(IOException error){android.util.Log.w("Sims2","Stories neighborhood lock",error);}
-                guard=null;
+            }
+        }
+        /** The engine never took over this session (an early Back, a failed handoff): put the
+         *  session marker back exactly as the last real session left it, so the cancel does not
+         *  cost the next start its backup and a genuinely unclean session stays guarded (F5). */
+        void abandon() {
+            NeighborhoodBackup.Guard lease=detach();
+            if(lease!=null)IO.execute(()->restore(lease));
+        }
+        void abandonOnWorker() {
+            NeighborhoodBackup.Guard lease=detach();
+            if(lease!=null)restore(lease);
+        }
+        private void restore(NeighborhoodBackup.Guard lease) {
+            try { backup.abandonSession(sessionPrevious); }
+            catch(IOException | RuntimeException error){android.util.Log.w("Sims2","Cannot restore Stories session marker",error);}
+            finally {
+                try { lease.close(); }catch(IOException error){android.util.Log.w("Sims2","Stories neighborhood lock",error);}
             }
         }
     }
@@ -114,6 +145,8 @@ final class StoriesEngine {
     /** Called only by the entry worker, before a NativeActivity exists. */
     static Prepared prepare(Context context, Launch launch, GamePreferences.Edition edition, String requested,
             java.util.function.IntConsumer backupPercent) throws Exception {
+        GamePreferences.verifyStartup(context, launch);
+        GamePreferences.prepareControls(context);
         Receipt receipt = receipt(context, edition);
         File base = new File(Environment.getExternalStorageDirectory(), "Sims2");
         File profile = edition.profile(base, requested);
@@ -152,16 +185,23 @@ final class StoriesEngine {
                         NeighborhoodBackup.Status status=backup.mirror(30_000,progress,()->backupPercent.accept(
                                 progress.planned==0?100:(int)(100.0*progress.copied/progress.planned)));
                         SessionLog.append(new File(profile,SessionLog.LOG),"Neighborhood backup "+status+": "+progress.copied+" bytes");
+                    }catch(InterruptedIOException partial){
+                        SessionLog.append(new File(profile,SessionLog.LOG),"Neighborhood backup partial: resumes next start");
                     }catch(IOException | SecurityException error){
                         SessionLog.append(new File(profile,SessionLog.LOG),"Neighborhood backup skipped: "+error);
+                    }finally {
+                        // The progress overlay must not say "Backing up 100%" through the pack
+                        // install and the rest of the wait: the backup step is over (F6).
+                        backupPercent.accept(-1);
                     }
                 }else SessionLog.append(new File(profile,SessionLog.LOG),"Neighborhood backup held: "+held);
+                Launch.backupNotice(context, backup);
             }
             Sims2PackInstaller.installPending(profile,new File(profile,SessionLog.LOG));
             if(Thread.currentThread().isInterrupted())throw new java.io.InterruptedIOException("Stories preparation cancelled");
-            backup.beginSession();
             String language = launch.option(edition.languageOption);
-            Prepared prepared = new Prepared(edition, receipt, engine, game, profile, runtime, language == null ? "system" : language,backup,guard);
+            String sessionPrevious = backup.beginSession();
+            Prepared prepared = new Prepared(edition, receipt, engine, game, profile, runtime, language == null ? "system" : language,backup,guard,sessionPrevious);
             transferred=true;
             return prepared;
         }finally {

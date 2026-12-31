@@ -19,7 +19,6 @@ import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -51,6 +50,14 @@ final class ExtenderSettings {
         return new File(Environment.getExternalStorageDirectory(), "Sims2/userdata");
     }
 
+    /** The Extender row lives in the launcher's settings screen, so its texts follow the
+     *  launcher's language, exactly like NeighborhoodRecovery (FTD238). */
+    private static String text(Context context, int resource) {
+        android.content.res.Configuration language = new android.content.res.Configuration(context.getResources().getConfiguration());
+        language.setLocale(java.util.Locale.forLanguageTag(Launch.language(context)));
+        return context.createConfigurationContext(language).getString(resource);
+    }
+
     static View button(Context context) {
         LinearLayout controls = new LinearLayout(context);
         controls.setOrientation(LinearLayout.VERTICAL);
@@ -61,8 +68,7 @@ final class ExtenderSettings {
         controls.addView(button);
         if (context instanceof Activity) {
             Button archive = new Button(context);
-            boolean russian = "ru".equals(Launch.language(context));
-            archive.setText(russian ? "Импортировать LC ZIP" : "Import LC ZIP");
+            archive.setText(text(context, R.string.extender_import_zip));
             archive.setAllCaps(false);
             archive.setOnClickListener(view -> {
                 try {
@@ -70,7 +76,7 @@ final class ExtenderSettings {
                             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS));
                 }
                 catch (ActivityNotFoundException failure) {
-                    Toast.makeText(context, russian ? "Выбор файла недоступен" : "File picker unavailable", Toast.LENGTH_LONG).show();
+                    Toast.makeText(context, text(context, R.string.extender_picker_unavailable), Toast.LENGTH_LONG).show();
                 }
             });
             controls.addView(archive);
@@ -82,7 +88,6 @@ final class ExtenderSettings {
         if (request != PICK_LC_ZIP) return false;
         String path = result == Activity.RESULT_OK ? FileBrowserActivity.pickedPath(data) : null;
         if (path == null) return true;
-        boolean russian = "ru".equals(Launch.language(activity));
         new Thread(() -> {
             File temporary = null;
             String message;
@@ -103,10 +108,10 @@ final class ExtenderSettings {
                 ExtenderAssets.zipIni(temporary);
                 Files.move(temporary.toPath(), new File(directory, ExtenderAssets.ZIP_NAME).toPath(),
                         StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                message = russian ? "Архив TS2 Extender импортирован" : "TS2 Extender ZIP imported";
+                message = text(activity, R.string.extender_import_done);
             } catch (IOException | SecurityException failure) {
                 android.util.Log.w("Sims2", "TS2 Extender import", failure);
-                message = russian ? "Не удалось импортировать LC ZIP" : "Could not import the LC ZIP";
+                message = text(activity, R.string.extender_import_failed);
             } finally {
                 if (temporary != null && temporary.exists() && !temporary.delete())
                     android.util.Log.w("Sims2", "Cannot remove temporary Extender ZIP");
@@ -120,9 +125,7 @@ final class ExtenderSettings {
     private static void open(Context context) {
         File path = new File(profile(), ExtenderAssets.INI_NAME);
         AtomicFile file = new AtomicFile(path);
-        boolean russian = "ru".equals(Launch.language(context));
-        String error = russian ? "Не удалось открыть или сохранить TS2Extender.ini"
-                : "Could not open or save TS2Extender.ini";
+        String error = text(context, R.string.extender_ini_error);
         AlertDialog.Builder builder = new AlertDialog.Builder(context, R.style.PortDialog);
         EditText input = new EditText(builder.getContext());
         input.setTypeface(Typeface.MONOSPACE);
@@ -154,27 +157,31 @@ final class ExtenderSettings {
             Toast.makeText(context, error, Toast.LENGTH_LONG).show();
             return;
         }
+        String initial = input.getText().toString();
         AlertDialog dialog = builder.setTitle("TS2Extender.ini").setView(input)
                 .setNegativeButton(R.string.cancel, null)
-                .setPositiveButton(russian ? "Сохранить" : "Save", null).create();
+                .setPositiveButton(text(context, R.string.extender_ini_save), null).create();
         dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
                 | android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         dialog.show();
         if(android.os.Build.VERSION.SDK_INT>=29)dialog.getWindow().getDecorView().setForceDarkAllowed(false);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            byte[] bytes = input.getText().toString().getBytes(StandardCharsets.UTF_8);
-            FileOutputStream out = null;
-            try {
-                if (bytes.length > MAX_BYTES) throw new IOException("INI too large");
-                if(!org.sims2.port.launcher.OriginalTasteCompat.userEdit(context,input.getText().toString()))throw new IOException("Cannot save shared preferences");
-                out = file.startWrite();
-                out.write(bytes);
-                file.finishWrite(out);
-                dialog.dismiss();
-            } catch (IOException failure) {
-                if (out != null) file.failWrite(out);
-                Toast.makeText(context, error, Toast.LENGTH_LONG).show();
-            }
+            String edited = input.getText().toString();
+            view.setEnabled(false);
+            dialog.setCancelable(false);
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
+            new Thread(() -> {
+                boolean saved = org.sims2.port.launcher.OriginalTasteCompat.userEdit(context,edited,initial);
+                view.post(() -> {
+                    if (saved) dialog.dismiss();
+                    else {
+                        view.setEnabled(true);
+                        dialog.setCancelable(true);
+                        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
+                        Toast.makeText(context, error, Toast.LENGTH_LONG).show();
+                    }
+                });
+            }, "Extender save").start();
         });
     }
 }

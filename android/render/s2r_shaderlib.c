@@ -10,8 +10,8 @@
  * offset and range is checked here, so a damaged or foreign file is refused
  * with a log line, not read past.
  *
- * Format 2 adds the UI FSR 1 SPIR-V of every pixel shader (and of the
- * fixed-function pixel shader), so with UI FSR 1 on Vulkan compiles nothing
+ * Format 2 adds the interface-filter SPIR-V of every pixel shader (and of the
+ * fixed-function pixel shader), so with that filter on Vulkan compiles nothing
  * on the device for a shader the library knows.
  *
  * What the library lacks (a material the capture never saw, a ps_1_x
@@ -97,6 +97,7 @@ static int parse(lib_file *f, s2r_lib *lib)
     uint32_t words = f->count[S_SPV], maps = f->count[S_MAPS], shaders = f->count[S_SHADERS];
 
     s2r_lib_shader *sh = (s2r_lib_shader *)calloc(shaders + 1, sizeof *sh);
+    if (!sh) return 0;
     reader r = { f->data + f->offset[S_SHADERS] };
     for (uint32_t i = 0; i < shaders; ++i) {
         s2r_lib_shader *s = &sh[i];
@@ -120,9 +121,11 @@ static int parse(lib_file *f, s2r_lib *lib)
             (uint32_t)s->map_first + s->fmap_count + s->imap_count + s->bmap_count > maps) f->bad = 1;
     }
     s2r_lib_map *mp = (s2r_lib_map *)calloc(maps + 1, sizeof *mp);
+    if (!mp) { free(sh); return 0; }
     r.p = f->data + f->offset[S_MAPS];
     for (uint32_t i = 0; i < maps; ++i) { mp[i].dst = r16(&r); mp[i].reg = r16(&r); mp[i].count = r16(&r); }
     s2r_lib_builtin *bi = (s2r_lib_builtin *)calloc(S2R_BUILTIN_COUNT, sizeof *bi);
+    if (!bi) { free(mp); free(sh); return 0; }
     if (f->count[S_BUILTINS] != S2R_BUILTIN_COUNT) f->bad = 1;
     r.p = f->data + f->offset[S_BUILTINS];
     for (uint32_t i = 0; i < f->count[S_BUILTINS] && i < S2R_BUILTIN_COUNT; ++i) {
@@ -146,7 +149,7 @@ static int parse(lib_file *f, s2r_lib *lib)
         sh[i].spirv_ui = sh[i].spv_ui_words ? lib->spv + sh[i].spv_ui : NULL;
         with_ui += sh[i].spirv_ui != NULL;
     }
-    S2R_LOG("shader library %s/%s: %u bytes, %u game shaders (%u with UI FSR 1 SPIR-V), %u bytes of SPIR-V, "
+    S2R_LOG("shader library %s/%s: %u bytes, %u game shaders (%u with interface-filter SPIR-V), %u bytes of SPIR-V, "
         "inputs %s... (mapped)", folder, LIB_FILE, (unsigned)f->size, shaders, with_ui, 4u * words, exe);
     return 1;
 }
@@ -286,6 +289,7 @@ static rt_shader *runtime_entry(int pixel, const uint8_t *code, uint32_t size, u
         return NULL;
     }
     rt_shader *r = (rt_shader *)calloc(1, sizeof *r);
+    if (!r) { s2r_translation_free(&t); return NULL; }
     s2r_lib_shader *s = &r->lib;
     s->hash = h; s->size = size; s->pixel = (uint8_t)(pixel != 0); s->variant_types = types;
     s->major = (uint8_t)t.major; s->minor = (uint8_t)t.minor; s->writes_fog = (uint8_t)t.writes_fog;
@@ -303,6 +307,7 @@ static rt_shader *runtime_entry(int pixel, const uint8_t *code, uint32_t size, u
     s->f_total = (uint16_t)t.f_total; s->i_total = (uint16_t)t.i_total; s->b_total = (uint16_t)t.b_total;
     s->fmap_count = (uint16_t)t.map_count[0]; s->imap_count = (uint16_t)t.map_count[1]; s->bmap_count = (uint16_t)t.map_count[2];
     s2r_lib_map *maps = (s2r_lib_map *)calloc((size_t)(t.map_count[0] + t.map_count[1] + t.map_count[2]) + 1, sizeof *maps);
+    if (!maps) { free(r); s2r_translation_free(&t); return NULL; }
     int n = 0;
     for (int set = 0; set < 3; ++set)
         for (int k = 0; k < t.map_count[set]; ++k, ++n) {
@@ -377,11 +382,11 @@ const s2r_lib_shader *s2r_lib_shader_for(int pixel, const uint8_t *code, uint32_
 void s2r_lib_forget_modules(void)
 {
     for (uint32_t i = 0; i < s2r_shader_library.shader_count; ++i) {
-        ((s2r_lib_shader *)&s2r_shader_library.shaders[i])->backend_module = 0;
+        memset(((s2r_lib_shader *)&s2r_shader_library.shaders[i])->backend_module, 0, sizeof(uint64_t[2]));
         ((s2r_lib_shader *)&s2r_shader_library.shaders[i])->backend_gl = 0;
     }
     pthread_mutex_lock(&rt_lock);
-    for (rt_shader *r = rt_shaders; r; r = r->next) { r->lib.backend_module = 0; r->lib.backend_gl = 0; }
+    for (rt_shader *r = rt_shaders; r; r = r->next) { memset(r->lib.backend_module, 0, sizeof r->lib.backend_module); r->lib.backend_gl = 0; }
     pthread_mutex_unlock(&rt_lock);
 }
 
@@ -402,14 +407,17 @@ const char *s2r_builtin_gles(int which)
     return s2r_builtin_gles_text[which];
 }
 
-const uint32_t *s2r_builtin_spirv(int which, uint32_t *words)
+const uint32_t *s2r_builtin_spirv(int which, uint32_t *words) { return s2r_builtin_spirv_for(which, 0, words); }
+
+/* ui: the fixed-function pixel shader with the interface's texture filter (s2r_uifilter.c) */
+const uint32_t *s2r_builtin_spirv_for(int which, int ui, uint32_t *words)
 {
-    static uint32_t *compiled[S2R_BUILTIN_COUNT], counts[S2R_BUILTIN_COUNT];
+    static uint32_t *all[2][S2R_BUILTIN_COUNT], all_counts[2][S2R_BUILTIN_COUNT];
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     *words = 0;
     if (which < 0 || which >= S2R_BUILTIN_COUNT) return NULL;
-    /* UI FSR 1: the fixed-function pixel shader with its 2D reads through EASU (no library SPIR-V) */
-    int ui = which == S2R_BUILTIN_FF_PS && s2r_ui_fsr();
+    ui = ui && which == S2R_BUILTIN_FF_PS;
+    uint32_t **compiled = all[ui], *counts = all_counts[ui];
     if (s2r_lib_load()) {
         const s2r_lib_builtin *b = &s2r_shader_library.builtins[which];
         if (!ui && b->spv_words) { *words = b->spv_words; return s2r_shader_library.spv + b->spv; }

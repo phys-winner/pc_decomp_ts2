@@ -7,11 +7,13 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h);
 int s2_ui_scale(void);          /* percent, 100..300 */
 int s2_fps_limit(void);         /* frames per second, 0 = off */
 int s2_render_scale(void);      /* percent of the screen's pixels */
-int s2_ui_fsr(void);
+int s2_ui_fsr(void);              /* FSR 1 chosen for the interface */
+int s2_ui_filter(void);           /* the interface's image filter: 0 off, 1 FSR 1, 2 SGSR 1 */
 int s2_render_aa(void);
 int s2_render_msaa(void);
 int s2_render_upscaler(void);
 int s2_ui_drawing(void);
+int s2_font_batch(void);          /* the current draws are the glyphs of a text (sims2_ui_quality.c) */
 int s2_ui_scaled_draw(void);   /* a screen UI draw that the renderer magnifies by s2_ui_factor */
 /* Physical main-scene background clear; caller must target the backbuffer. */
 int s2_ui_scene_clear_rect(uint32_t rect[4]);
@@ -28,6 +30,7 @@ void s2_ui_resized(void);
 /* The main thread's message pump: a fit that closed returns the UI to its scale. */
 void s2_fit_tick(void);
 void s2_load_present(uint64_t work_ns);
+int s2_cs_loading(void);
 const char *s2_neighborhood_failure_info(void);
 int s2_loading_animations(void);
 void s2_fit_scene_attached(void);

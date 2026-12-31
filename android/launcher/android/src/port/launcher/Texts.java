@@ -88,6 +88,8 @@ final class Texts {
         MISPLACED_ZIP_ADVICE = 299;
     static final int GAME_LANGUAGE_FALLBACK = 300, GAME_LANGUAGE_UNCHECKED = 301;
     static final int R_EDITION_RENDERER = 302;
+    /** Last neighborhood backup attempt (SUM4-4-F4): one 21-language table, see BACKUP_NOTE_TEXTS. */
+    static final int BACKUP_PARTIAL = 303, BACKUP_LOW_SPACE = 304, BACKUP_FAILED = 305, BACKUP_FAILED_REASON = 306, BACKUP_HELD = 307;
     static final int LAST = R_EDITION_RENDERER;
     private static final String[] EDITION_RENDERER_REASON = {
         "This renderer is not connected to this edition's current engine.",
@@ -163,6 +165,125 @@ final class Texts {
     };
 
     private static final int BASE_LANGUAGE_COUNT = 4;
+
+    /** The storage card's note about the last neighborhood backup attempt; columns follow LANGUAGES. */
+    private static final String[][] BACKUP_NOTE_TEXTS = {
+        {
+            "The last neighborhood backup did not finish. It continues at the next start of the game.",
+            "Последняя резервная копия кварталов не завершилась. Она продолжится при следующем запуске игры.",
+            "Die letzte Viertel-Sicherung wurde nicht abgeschlossen. Sie setzt beim nächsten Spielstart fort.",
+            "Ostatnia kopia zapasowa dzielnic nie została ukończona. Zostanie dokończona przy następnym uruchomieniu gry.",
+            "La dernière sauvegarde des quartiers ne s'est pas terminée. Elle reprendra au prochain lancement du jeu.",
+            "L'ultimo backup dei quartieri non è terminato. Verrà completato al prossimo avvio del gioco.",
+            "La última copia de seguridad de los barrios no terminó. Continuará en el próximo inicio del juego.",
+            "Den senaste säkerhetskopieringen av stadsdelarna slutfördes inte. Den fortsätter vid nästa start av spelet.",
+            "Viimea kaupunginosien varmuuskopiointi ei valmistunut. Se jatkuu pelin seuraavassa käynnistyksessä.",
+            "De laatste back-up van de buurten is niet voltooid. Deze gaat verder bij de volgende start van het spel.",
+            "Den seneste sikkerhedskopiering af kvartererne blev ikke fuldført. Den fortsætter ved næste start af spillet.",
+            "O último backup dos bairros não foi concluído. Ele continua na próxima inicialização do jogo.",
+            "Poslední záloha čtvrtí nebyla dokončena. Dokončí se při dalším spuštění hry.",
+            "前回の街のバックアップが完了しませんでした。次回のゲーム起動時に続行されます。",
+            "마지막 동네 백업이 완료되지 않았습니다. 다음 게임 시작 시 계속됩니다.",
+            "上一次街区备份未完成。将在下次启动游戏时继续。",
+            "上一次街區備份未完成。將在下次啟動遊戲時繼續。",
+            "การสำรองข้อมูลย่านล่าสุดยังไม่เสร็จสมบูรณ์ จะดำเนินการต่อเมื่อเปิดเกมครั้งถัดไป",
+            "Den siste sikkerhetskopieringen av nabolagene ble ikke fullført. Den fortsetter ved neste start av spillet.",
+            "A última cópia de segurança dos bairros não foi concluída. Continua no próximo arranque do jogo.",
+            "Az utolsó városrész-mentés nem fejeződött be. A játék következő indításakor folytatódik."
+        },
+        {
+            "The last neighborhood backup was skipped: not enough free space. Free up some space; the next start of the game tries again.",
+            "Последняя резервная копия кварталов пропущена: недостаточно свободного места. Освободите место; следующий запуск игры попробует снова.",
+            "Die letzte Viertel-Sicherung wurde übersprungen: nicht genug freier Speicher. Schaffen Sie Platz; der nächste Spielstart versucht es erneut.",
+            "Ostatnia kopia zapasowa dzielnic została pominięta: za mało wolnego miejsca. Zwolnij miejsce; następne uruchomienie gry spróbuje ponownie.",
+            "La dernière sauvegarde des quartiers a été ignorée : pas assez d'espace libre. Libérez de l'espace ; le prochain lancement du jeu réessaie.",
+            "L'ultimo backup dei quartieri è stato saltato: spazio libero insufficiente. Libera spazio; il prossimo avvio del gioco riproverà.",
+            "Se omitió la última copia de seguridad de los barrios: no hay suficiente espacio libre. Libera espacio; el próximo inicio del juego lo intentará de nuevo.",
+            "Den senaste säkerhetskopieringen av stadsdelarna hoppades över: inte tillräckligt med ledigt utrymme. Frigör utrymme; nästa start av spelet försöker igen.",
+            "Viimea kaupunginosien varmuuskopiointi ohitettiin: ei tarpeeksi vapaata tilaa. Vapauta tilaa; pelin seuraava käynnistys yrittää uudelleen.",
+            "De laatste back-up van de buurten is overgeslagen: niet genoeg vrije ruimte. Maak ruimte vrij; de volgende start van het spel probeert het opnieuw.",
+            "Den seneste sikkerhedskopiering af kvartererne blev sprunget over: ikke nok ledig plads. Frigør plads; næste start af spillet prøver igen.",
+            "O último backup dos bairros foi pulado: espaço livre insuficiente. Libere espaço; a próxima inicialização do jogo tentará novamente.",
+            "Poslední záloha čtvrtí byla vynechána: málo volného místa. Uvolněte místo; další spuštění hry to zkusí znovu.",
+            "前回の街のバックアップはスキップされました: 空き容量が不足しています。容量を空けてください。次回のゲーム起動時に再試行します。",
+            "마지막 동네 백업이 건너뛰어졌습니다: 여유 공간이 부족합니다. 공간을 확보하세요. 다음 게임 시작 시 다시 시도합니다.",
+            "上一次街区备份已跳过：可用空间不足。请释放一些空间；下次启动游戏时会再次尝试。",
+            "上一次街區備份已略過：可用空間不足。請釋放一些空間；下次啟動遊戲時會再次嘗試。",
+            "การสำรองข้อมูลย่านล่าสุดถูกข้าม: พื้นที่ว่างไม่เพียงพอ โปรดเพิ่มพื้นที่ว่าง เปิดเกมครั้งถัดไปจะลองอีกครั้ง",
+            "Den siste sikkerhetskopieringen av nabolagene ble hoppet over: ikke nok ledig plass. Frigjør plass; neste start av spillet prøver igjen.",
+            "A última cópia de segurança dos bairros foi ignorada: espaço livre insuficiente. Liberte espaço; o próximo arranque do jogo tenta novamente.",
+            "Az utolsó városrész-mentés kihagyva: nincs elég szabad hely. Szabadítson fel helyet; a játék következő indítása újra megpróbálja."
+        },
+        {
+            "The last neighborhood backup failed: %1$s. The next start of the game tries again.",
+            "Ошибка последней резервной копии кварталов: %1$s. Следующий запуск игры попробует снова.",
+            "Die letzte Viertel-Sicherung ist fehlgeschlagen: %1$s. Der nächste Spielstart versucht es erneut.",
+            "Ostatnia kopia zapasowa dzielnic nie powiodła się: %1$s. Następne uruchomienie gry spróbuje ponownie.",
+            "Échec de la dernière sauvegarde des quartiers : %1$s. Le prochain lancement du jeu réessaie.",
+            "L'ultimo backup dei quartieri non è riuscito: %1$s. Il prossimo avvio del gioco riproverà.",
+            "Falló la última copia de seguridad de los barrios: %1$s. El próximo inicio del juego lo intentará de nuevo.",
+            "Den senaste säkerhetskopieringen av stadsdelarna misslyckades: %1$s. Nästa start av spelet försöker igen.",
+            "Viimea kaupunginosien varmuuskopiointi epäonnistui: %1$s. Pelin seuraava käynnistys yrittää uudelleen.",
+            "De laatste back-up van de buurten is mislukt: %1$s. De volgende start van het spel probeert het opnieuw.",
+            "Den seneste sikkerhedskopiering af kvartererne mislykkedes: %1$s. Næste start af spillet prøver igen.",
+            "O último backup dos bairros falhou: %1$s. A próxima inicialização do jogo tentará novamente.",
+            "Poslední záloha čtvrtí selhala: %1$s. Další spuštění hry to zkusí znovu.",
+            "前回の街のバックアップに失敗しました: %1$s。次回のゲーム起動時に再試行します。",
+            "마지막 동네 백업이 실패했습니다: %1$s. 다음 게임 시작 시 다시 시도합니다.",
+            "上一次街区备份失败：%1$s。下次启动游戏时会再次尝试。",
+            "上一次街區備份失敗：%1$s。下次啟動遊戲時會再次嘗試。",
+            "การสำรองข้อมูลย่านล่าสุดล้มเหลว: %1$s เปิดเกมครั้งถัดไปจะลองอีกครั้ง",
+            "Den siste sikkerhetskopieringen av nabolagene feilet: %1$s. Neste start av spillet prøver igjen.",
+            "A última cópia de segurança dos bairros falhou: %1$s. O próximo arranque do jogo tenta novamente.",
+            "Az utolsó városrész-mentés sikertelen: %1$s. A játék következő indítása újra megpróbálja."
+        },
+        {
+            "unknown reason",
+            "неизвестная причина",
+            "unbekannter Grund",
+            "nieznana przyczyna",
+            "raison inconnue",
+            "motivo sconosciuto",
+            "motivo desconocido",
+            "okänd orsak",
+            "tuntematon syy",
+            "onbekende reden",
+            "ukendt årsag",
+            "motivo desconhecido",
+            "neznámá příčina",
+            "原因不明",
+            "알 수 없는 이유",
+            "未知原因",
+            "未知原因",
+            "สาเหตุไม่ทราบ",
+            "ukjent årsak",
+            "motivo desconhecido",
+            "ismeretlen ok"
+        },
+        {
+            "Neighborhood backup was skipped to protect the last good copy: the previous game session did not finish cleanly or a save could not be loaded. Restore a backup before trying again.",
+            "Резервное копирование районов пропущено для защиты последней исправной копии: предыдущий сеанс завершился некорректно или сохранение не загрузилось. Восстановите резервную копию перед повторной попыткой.",
+            "Die Viertel-Sicherung wurde zum Schutz der letzten guten Kopie übersprungen: Die letzte Spielsitzung endete nicht ordnungsgemäß oder ein Spielstand konnte nicht geladen werden. Stelle vor einem erneuten Versuch eine Sicherung wieder her.",
+            "Pominięto kopię dzielnic, aby chronić ostatnią dobrą kopię: poprzednia sesja nie zakończyła się prawidłowo lub nie udało się wczytać zapisu. Przywróć kopię przed ponowną próbą.",
+            "La sauvegarde des quartiers a été ignorée pour protéger la dernière copie valide : la session précédente ne s’est pas terminée correctement ou une partie n’a pas pu être chargée. Restaurez une sauvegarde avant de réessayer.",
+            "Il backup dei quartieri è stato saltato per proteggere l’ultima copia valida: la sessione precedente non si è conclusa correttamente o un salvataggio non è stato caricato. Ripristina un backup prima di riprovare.",
+            "Se omitió la copia de los barrios para proteger la última copia válida: la sesión anterior no terminó correctamente o no se pudo cargar una partida. Restaura una copia antes de volver a intentarlo.",
+            "Säkerhetskopieringen av stadsdelarna hoppades över för att skydda den senaste fungerande kopian: föregående spelsession avslutades inte korrekt eller en sparfil kunde inte läsas in. Återställ en kopia innan du försöker igen.",
+            "Kaupunginosien varmuuskopiointi ohitettiin viimeisen toimivan kopion suojaamiseksi: edellinen peli ei päättynyt oikein tai tallennusta ei voitu ladata. Palauta varmuuskopio ennen uutta yritystä.",
+            "De back-up van de buurten is overgeslagen om de laatste goede kopie te beschermen: de vorige speelsessie eindigde niet goed of een opgeslagen spel kon niet worden geladen. Herstel een back-up voordat je het opnieuw probeert.",
+            "Sikkerhedskopiering af kvarterer blev sprunget over for at beskytte den sidste gyldige kopi: den forrige spilsession sluttede ikke korrekt, eller et gemt spil kunne ikke indlæses. Gendan en kopi, før du prøver igen.",
+            "O backup dos bairros foi ignorado para proteger a última cópia válida: a sessão anterior não terminou corretamente ou um jogo salvo não pôde ser carregado. Restaure um backup antes de tentar novamente.",
+            "Záloha čtvrtí byla vynechána, aby se zachovala poslední platná kopie: předchozí hra neskončila správně nebo se nepodařilo načíst uloženou hru. Před dalším pokusem obnovte zálohu.",
+            "最後の正常なコピーを保護するため、街のバックアップをスキップしました。前回のゲームが正常に終了しなかったか、セーブデータを読み込めませんでした。再試行の前にバックアップを復元してください。",
+            "마지막 정상 사본을 보호하기 위해 동네 백업을 건너뛰었습니다. 이전 게임이 정상적으로 종료되지 않았거나 저장 파일을 불러오지 못했습니다. 다시 시도하기 전에 백업을 복원하세요.",
+            "为保护最后一份有效副本，已跳过街区备份：上次游戏未正常结束，或存档无法加载。请先恢复备份再重试。",
+            "為保護最後一份有效副本，已略過街區備份：上次遊戲未正常結束，或存檔無法載入。請先還原備份再重試。",
+            "ข้ามการสำรองข้อมูลย่านเพื่อปกป้องสำเนาล่าสุดที่ใช้งานได้: เกมครั้งก่อนจบไม่สมบูรณ์หรือโหลดไฟล์บันทึกไม่ได้ โปรดกู้คืนข้อมูลสำรองก่อนลองอีกครั้ง",
+            "Sikkerhetskopiering av nabolag ble hoppet over for å beskytte den siste gyldige kopien: forrige spilløkt ble ikke avsluttet riktig, eller et lagret spill kunne ikke lastes. Gjenopprett en kopi før du prøver igjen.",
+            "A cópia dos bairros foi ignorada para proteger a última cópia válida: a sessão anterior não terminou corretamente ou não foi possível carregar um jogo guardado. Restaure uma cópia antes de tentar novamente.",
+            "A városrészek mentése kimaradt az utolsó jó másolat védelmében: az előző játék nem zárult le megfelelően, vagy egy mentést nem sikerült betölteni. Újabb próbálkozás előtt állíts vissza egy biztonsági másolatot."
+        }
+    };
 
     private static final String[][] TEXTS = {
         {"Play", "Играть", "Spielen", "Graj"},
@@ -737,6 +858,7 @@ final class Texts {
         int index = chosenIndex(context);
         if (id >= SAVE_IMPORT && id <= SAVE_DONE) return SaveImportTexts.get(index, id - SAVE_IMPORT);
         if (id == R_EDITION_RENDERER) return EDITION_RENDERER_REASON[index];
+        if (id >= BACKUP_PARTIAL && id <= BACKUP_HELD) return BACKUP_NOTE_TEXTS[id - BACKUP_PARTIAL][index];
         if (id >= GAME_LANGUAGE_FALLBACK && id <= GAME_LANGUAGE_UNCHECKED) return GAME_LANGUAGE_TEXTS[id - GAME_LANGUAGE_FALLBACK][index];
         if (id >= SAVE_EXPORT && id <= MISPLACED_ZIP_ADVICE) return SaveTransferTexts.get(index, id - SAVE_EXPORT);
         if (index < BASE_LANGUAGE_COUNT) return TEXTS[id][index];

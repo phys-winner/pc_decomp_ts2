@@ -737,6 +737,10 @@ static long long fd_identity[101];
 static void *malloc(size_t n){return n<=sizeof heap?heap:NULL;}
 static void free(void*p){}
 static void void_log(const char *fmt,...){if(!strcmp(fmt,"[gallery] snapshot export failed: %.120s"))failures++;else exported++;}
+/* files.c descriptor accounting (P5): the extracted file_destroy reports closes; the probe tracks them here. */
+static int probe_fd_closes, fd_accounting_broken;
+void void_fs_fd_closed(void){++probe_fd_closes;}
+void void_fs_fd_opened(void){}
 static char *realpath(const char*p,char*out){copy(out,p);return out;}
 static int path_below(const char*p,const char*r){return 1;}
 static int gallery_snapshot_path(const char*p){return 1;}
@@ -833,7 +837,7 @@ static void reset(void){
  marker_present=1;real_entry=recreate=rmdir_calls=replace_part=rename_fail=identity_counter=atomic_error=atomic_calls=fallback_calls=atomic_race=overwritten=0;last_error=77;source_size=6;source_data[5]=217;
 }
 static int find(const char*name){for(int i=0;i<101;i++)if(photos[i].exists&&!strcmp(photos[i].name,name))return i;return -1;}
-static void destroy(int sticky){file_t f;memset(&f,0,sizeof f);f.fd=10;f.direct_read_fd=-1;f.host_path=(char*)source_path;f.gallery_snapshot=f.gallery_written=1;f.gallery_write_failed=sticky;void_object o={&f};file_destroy(&o);}
+static void destroy(int sticky){file_t f;memset(&f,0,sizeof f);f.fd=10;f.direct_read_fd=-1;f.host_path=(char*)source_path;f.gallery_snapshot=f.gallery_written=1;f.gallery_write_failed=sticky;void_object o={&f};int before=probe_fd_closes;file_destroy(&o);if(source_closed&&probe_fd_closes!=before+1)fd_accounting_broken=1;}
 #ifdef _WIN32
 /* Freestanding Windows fixture: probe large extracted POSIX stack frames. */
 __attribute__((naked)) void ___chkstk_ms(void){
@@ -877,6 +881,8 @@ EXPORT int gallery_fixture(void){
  reset();atomic_error=EPERM;destroy(0);if(failures||exported!=1||fallback_calls!=1)return 25;
  reset();atomic_error=EIO;destroy(0);if(failures!=1||fallback_calls||exported)return 26;
  reset();atomic_race=1;destroy(0);if(failures||exported!=1||fallback_calls||atomic_calls!=2||overwritten||photos[1].data[0]!=77)return 27;
+ /* descriptor accounting: every destroy that closed the source reported it exactly once */
+ if(fd_accounting_broken)return 28;
  return 0;
 }
 """
@@ -1050,7 +1056,9 @@ def source_contract(java, native):
     assert "now - file.lastModified() > WALK_INTERVAL" in java and "file.delete()" in java
     assert "confirmed.size() == scans.size()" in java
     assert activity.index("neighborhoodBackup.beginSession()") < activity.index("GalleryHygiene.run(this, galleryProfile);")
-    assert "if (neighborhoodSession != null) GalleryHygiene.run(this, galleryProfile);" in pause
+    # Preparation may hold a session while Back is cancelling extraction.
+    # Gallery writes begin only after native startup (presetfix/rev3afix).
+    assert "if (started && neighborhoodSession != null) GalleryHygiene.run(this, galleryProfile);" in pause
     assert "BUSY.compareAndSet(false, true)" in java and "finally { BUSY.set(false); scheduleRequests(); }" in java
     assert "WALK_INTERVAL = 10 * 60 * 1000" in java and "scanTime - lastWalk >= WALK_INTERVAL" in java
     assert "albumTime == prefs.getLong(albumKey" in java and "!scannedNames.contains(stamp)" in java

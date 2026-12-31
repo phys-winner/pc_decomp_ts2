@@ -17,7 +17,7 @@ def main():
         'private void drawStars(', 'static float waterLevel('))
     methods = methods.replace('android.graphics.ColorFilter', 'Object').replace('android.graphics.PixelFormat.TRANSLUCENT', '0')
     fixture = ROOT / 'android/launcher/android/test/port/launcher/CheckPlayArt.java'
-    output = ROOT / 'build/gen114/launcher/buttons'
+    output = ROOT / 'build/gen178/w/launch2/play-buttons'
     spec = json.loads((ROOT / 'android/port.json').read_text(encoding='utf-8'))
     themes = [spec['theme'], spec['distributions'][1]['theme'],
               spec['storiesEditions']['petstories']['distribution']['theme'],

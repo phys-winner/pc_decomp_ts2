@@ -30,6 +30,8 @@ int s2_zip_init(const char *root)
     return 1;
 }
 
+int s2_zip_mounted(void) { return game_zip != NULL; }
+
 static const char *relative(const char *host)
 {
     size_t n = strlen(zip_root);

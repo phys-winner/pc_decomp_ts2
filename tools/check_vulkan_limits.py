@@ -92,6 +92,7 @@ static void one_draw(uint32_t inputs, d3d_state *st, draw_info *draw)
 {
     vk_module module = { inputs }, *vs = &module; void *d = NULL; VkCommandBuffer cb = NULL;
     vk_pipe_key k; memset(&k, 0, sizeof k);
+    VkBuffer up_buffer = V.stream.buf;
     uint32_t up_vb = 0; uint64_t vertex_end = 0;
 DRAW
     const vk_pipe_key *key = &k;

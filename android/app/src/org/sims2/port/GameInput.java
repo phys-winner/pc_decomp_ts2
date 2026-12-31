@@ -2,9 +2,15 @@ package org.sims2.port;
 
 /** One gesture policy; only the owner/engine boundary changes between editions. */
 final class GameInput {
+    private static native int[] nativeCursorFrame(int previous);
+    static int[] cursorFrame(int previous) {
+        Backend selectedBackend=backend;
+        return selectedBackend!=null?selectedBackend.nativeCursorFrame(previous):nativeCursorFrame(previous);
+    }
     private static final java.util.concurrent.atomic.AtomicLong inputSerial=new java.util.concurrent.atomic.AtomicLong();
     static long inputSerial(){return inputSerial.get();}
     interface Backend {
+        default int[] nativeCursorFrame(int previous){return null;}
         void nativeKey(int vk,boolean down);
         void nativeMouseButton(int button,boolean down);
         void nativeMouseMove(float x,float y,boolean relative);
@@ -13,7 +19,7 @@ final class GameInput {
         int nativeTouchContext();
         boolean nativeTouchRewards();
         int nativeTouchHitKind(float x,float y);
-        boolean nativeCsPoint(float x,float y,int detents,long epoch);
+        boolean nativeCsPoint(float x,float y,int detents,long epoch,long expected);
         void nativeCsCancelPoint();
         int nativeCsDragBegin(int key,float x,float y,long epoch);
         void nativeCsDragSample(int id,int phase,float x,float y,float dx,float dy);
@@ -124,11 +130,11 @@ final class GameInput {
         if(selectedBackend!=null){return selectedBackend.nativeTouchHitKind(x,y);}
         return GameActivity.nativeTouchHitKind(x,y);
     }
-    static boolean nativeCsPoint(float x,float y,int detents,long epoch) {
+    static boolean nativeCsPoint(float x,float y,int detents,long epoch,long expected) {
         inputSerial.incrementAndGet();
         Backend selectedBackend=backend;
-        if(selectedBackend!=null){return selectedBackend.nativeCsPoint(x,y,detents,epoch);}
-        return GameActivity.nativeCsPoint(x,y,detents,epoch);
+        if(selectedBackend!=null){return selectedBackend.nativeCsPoint(x,y,detents,epoch,expected);}
+        return GameActivity.nativeCsPoint(x,y,detents,epoch,expected);
     }
     static void nativeCsCancelPoint() {
         inputSerial.incrementAndGet();
@@ -236,6 +242,15 @@ final class GameInput {
         Backend selectedBackend=backend;
         if(selectedBackend!=null){return selectedBackend.nativeBuildToolMode();}
         return GameActivity.nativeBuildToolMode();
+    }
+    /** The town's decoration tool, S2_DECO_* in the low two bits. Pet and Life Stories have no decorations in the town. */
+    static int nativeDecorationToken() {return backend!=null?0:GameActivity.nativeDecorationToken();}
+    static int nativeRemoveDecoration(int token,float x,float y,long gameSize,long layoutEpoch,int probe) {
+        inputSerial.incrementAndGet();
+        return backend==null?GameActivity.nativeRemoveDecoration(token,x,y,gameSize,layoutEpoch,probe):0;
+    }
+    static int nativeDecorationResult(int serial) {
+        return backend==null?GameActivity.nativeDecorationResult(serial):-1;
     }
     /** The game's own tooltip of the button at this point, if it has one: ui_tips.c. */
     static boolean nativeTouchTooltip(float x,float y,boolean hold) {

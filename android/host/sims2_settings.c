@@ -21,6 +21,7 @@
 #include "sims2_settings.h"
 #include "stories_fill.h"
 #include "settings_policy.h"
+#include "scene_start.h"
 #include "settings_commit.h"
 #include "stories_preview.h"
 #include "settings_xml.h"
@@ -40,8 +41,8 @@
 static _Atomic int ui_scale = 300;
 static int adaptive_ui;
 static _Atomic int fps_limit = 60;
-static int render_scale = 100;
-static int ui_fsr,render_aa,render_upscaler;
+static _Atomic int render_scale = 100;
+static int ui_filter,render_aa,render_upscaler;
 static _Atomic int render_msaa;
 static int ui_scale_choice;
 static int ui_startup_fit;
@@ -74,6 +75,7 @@ static int phys_w = 2780, phys_h = 1264;
 static int minimal_graphics, minimal_requested = -1, minimal_resume, minimal_startup;
 static int minimal_applying;
 static int minimal_user_pending;
+static uint64_t minimal_retry;
 /* The Graphics/Performance panel's controller (its second interface, as its refresh gets it) and that
  * interface's table: the pointer is used only while Options are open and the table still matches. */
 static uint32_t graphics_panel, graphics_panel_table;
@@ -127,8 +129,9 @@ static void read_display_rates(void)
 
 int s2_ui_scale(void) { return ui_scale; }
 int s2_fps_limit(void) { return fps_limit; }
-int s2_render_scale(void) { return render_scale; }
-int s2_ui_fsr(void) { return ui_fsr; }
+int s2_render_scale(void) { return s2_policy_test_scale(render_scale); }
+int s2_ui_filter(void) { return s2_policy_test_filter(ui_filter); }
+int s2_ui_fsr(void) { return ui_filter == 1; }
 int s2_render_aa(void) { return render_aa; }
 int s2_render_msaa(void) { return render_msaa; }
 int s2_render_upscaler(void) { return render_upscaler; }
@@ -459,6 +462,36 @@ unsigned s2_cs_tracked_mode(uint32_t owner);
 int s2_cs_town_page(uint32_t manager, uint32_t root);
 #endif
 
+/* GetOption is safe only once the edition has a live configuration.
+ * Guest calls can pump messages recursively, including during replay. */
+int void_is_main_guest_thread(void);
+static void graphics_tick(void)
+{
+    if (!void_is_main_guest_thread() || minimal_applying) return;
+    minimal_applying = 1;
+    s2_graphics_choices_tick();
+    if(void_monotonic_ns()<minimal_retry){minimal_applying=0;return;}
+    if (minimal_requested >= 0) {
+        int on = minimal_requested, resume = on && minimal_resume;
+        minimal_requested = -1;
+        if (resume) minimal_resume = 0;
+        if (!apply_minimal_graphics(on, resume)) {
+            minimal_requested = on;
+            if (resume) minimal_resume = 1;
+        }
+    } else if (minimal_startup) {
+        if (apply_minimal_graphics(1, 0)) minimal_startup = 0;
+    } else if (minimal_resume) {
+        minimal_resume = 0;
+        if (!apply_minimal_graphics(1, 1)) minimal_resume = 1;
+    } else if(s2_graphics_preset_pending()){
+        apply_minimal_graphics(s2_graphics_preset_desired(),0);
+    }
+    if(minimal_requested>=0||minimal_startup||minimal_resume||s2_graphics_preset_pending())
+        minimal_retry=void_monotonic_ns()+UINT64_C(1000000000);
+    minimal_applying = 0;
+}
+
 void s2_fit_tick(void)
 {
 #ifdef VOID_HAS_CASTAWAY
@@ -505,28 +538,11 @@ void s2_fit_tick(void)
         if (card && manager == card_manager && root == card_root)
             cs_fit_window(manager, root, card, old_w, old_h);
         cs_fit_panels(manager, root);
+        if (!menu || graphics_panel) graphics_tick();
         return;
     }
 #endif
-    /* Loading userProps.xml also queues changes; GetOption cannot run before the game's configuration is ready. */
-    if (!minimal_applying && (ui_fit_chooser || ui_fit_town_loading || ui_fit_option)) {
-        minimal_applying = 1;
-        if (minimal_requested >= 0) {
-            int on = minimal_requested, resume = on && minimal_resume;
-            minimal_requested = -1;
-            if (resume) minimal_resume = 0;
-            if (!apply_minimal_graphics(on, resume)) {
-                minimal_requested = on;
-                if (resume) minimal_resume = 1;
-            }
-        } else if (minimal_startup) {
-            if (apply_minimal_graphics(1, 0)) minimal_startup = 0;
-        } else if (minimal_resume) {
-            minimal_resume = 0;
-            if (!apply_minimal_graphics(1, 1)) minimal_resume = 1;
-        }
-        minimal_applying = 0;
-    }
+    if (ui_fit_chooser || ui_fit_town_loading || ui_fit_option) graphics_tick();
     ui_sync_chooser();
     if (ui_fit_linger && void_monotonic_ns() >= ui_fit_linger_until) {
         ui_fit_linger = 0;
@@ -589,7 +605,37 @@ static _Thread_local unsigned cs_scene_drawing;
 static _Thread_local uint32_t cs_scene_window;
 #endif
 int s2_font_drawing(void);
-int s2_ui_drawing(void) { return !cs_scene_drawing && (ui_sampling_depth!=0 || s2_font_drawing()); }
+
+/* The portrait is a child window. Its paint (slot +194h) sets up the
+ * subviewport and calls A05CCA98. The pie's own paint and RunModal also
+ * dispatch unrelated work, so neither of those is a portrait scope. */
+static void_fn pie_paint_original;
+static _Thread_local uint32_t pie_paint_window;
+
+static void pie_paint(void)
+{
+    uint32_t previous = pie_paint_window;
+    pie_paint_window = ui_pie_depth && void_vm_readable(g_ecx, 4) && MEM32(g_ecx) == 0xA0DD9274u &&
+        void_vm_readable(touch_modal_window, 4) && MEM32(touch_modal_window) == 0xA0DDA24Cu ? touch_modal_window : 0;
+    pie_paint_original();
+    pie_paint_window = previous;
+}
+
+static void install_pie_paint(void)
+{
+    if (pie_paint_original || !void_vm_readable(0xA0DD9274u + 0x194, 4) ||
+        MEM32(0xA0DD9274u + 0x194) != 0xA05C26CFu) return;
+    pie_paint_original = void_dispatch_find(0xA05C26CFu);
+    if (pie_paint_original) void_dispatch_add(0xA05C26CFu, pie_paint);
+}
+
+/* The interface is painted now: a window of the UI draws, and not the 3D window that is part of its tree. */
+int s2_ui_drawing(void)
+{
+    if (cs_scene_drawing || s2_scene_painting()) return 0;
+    return ui_sampling_depth || s2_font_drawing() ||
+        (ui_pie_depth && pie_paint_window && pie_paint_window == touch_modal_window && s2_scene_paint_known());
+}
 int s2_ui_scaled_draw(void) { return s2_is_castaway() && s2_ui_drawing(); }
 
 /* The main 3D window belongs to the logical UI tree, while its scene is
@@ -1316,7 +1362,11 @@ void sub_A0972F48(void)
      * the fit instead (no resize now, and none to a floor in between). */
     /* Story procs stay attached after Close; fit only their RunModal lifetime. */
     int story = !pie && ui_story_window(g_ecx, window);
-    int fit = !pie && (ui_fit_linger || story || !ui_modal_fits(g_ecx, window));
+    /* cTSWinProcSimlessLotValueUI opens Lot Information over the lot.
+     * Its rect fits at 1024x460, but the Build HUD covers Close (y=300..340).
+     * Use the full-height layout only for this RunModal call (A062DEE1). */
+    int lot_value = g_cur_func == 0xA062DE90u;
+    int fit = !pie && (ui_fit_linger || story || lot_value || !ui_modal_fits(g_ecx, window));
     int saved_right = ui_modal_floor_right, saved_bottom = ui_modal_floor_bottom;
     int width, height;
     int dialog = fit && void_vm_readable(window, 4) && MEM32(window) == 0xA0DE3704u;
@@ -1330,7 +1380,10 @@ void sub_A0972F48(void)
         if (right > ui_modal_floor_right) ui_modal_floor_right = right;
         if (bottom > ui_modal_floor_bottom) ui_modal_floor_bottom = bottom;
     }
-    if (pie) ++ui_pie_depth;
+    if (pie) {
+        install_pie_paint();
+        ++ui_pie_depth;
+    }
     ++touch_modal_depth;
     touch_modal_window = window;
     touch_publish();
@@ -1684,6 +1737,36 @@ void sub_A0C471DA(void)
     if (!(g_eax & 0xFF)) ui_owner_fit(&ui_fit_town_loading, self, 0);
 }
 
+/* CS posts 8D0D0923 (neighborhood) and 2CFD59EF (lot) from setup.
+ * The dispatchers repost only while the step returns true in AL. Keep the
+ * picture across pumps independently of the touch context and of each other. */
+static _Atomic uint32_t cs_hood_loader, cs_lot_loader;
+int s2_cs_loading(void) { return cs_hood_loader || cs_lot_loader; }
+
+static void cs_loader_done(_Atomic uint32_t *owner, uint32_t self)
+{
+    atomic_compare_exchange_strong(owner, &self, 0);
+}
+
+#ifdef VOID_HAS_CASTAWAY
+void sub_00E82673_lifted(void);
+void sub_00E82673(void) { cs_hood_loader = g_ecx; sub_00E82673_lifted(); }
+void sub_00E825B0_lifted(void);
+void sub_00E825B0(void) { cs_loader_done(&cs_hood_loader, g_ecx); sub_00E825B0_lifted(); }
+
+void sub_00E83F41_lifted(void);
+void sub_00E83F41(void) { cs_lot_loader = g_ecx; sub_00E83F41_lifted(); }
+void sub_00E83D44_lifted(void);
+void sub_00E83D44(void) { cs_loader_done(&cs_lot_loader, g_ecx); sub_00E83D44_lifted(); }
+void sub_00E84097_lifted(void);
+void sub_00E84097(void)
+{
+    uint32_t self = g_ecx;
+    sub_00E84097_lifted();
+    if (!(g_eax & 0xFF)) cs_loader_done(&cs_lot_loader, self);
+}
+#endif
+
 void sub_00E82C71_lifted(void);
 void sub_00E82C71(void)
 {
@@ -1693,9 +1776,10 @@ void sub_00E82C71(void)
      * is a normal location load (0.5-dev exited 68 there: "file damaged" on
      * story travel). Only a null hood is fatal, as in the original case 6. */
     if (void_vm_readable(self, hood_fail_cs.readable) && MEM32(self + hood_fail_cs.step_off) == 6 &&
-        !MEM32(self + hood_fail_cs.hood_off))
+        !MEM32(self + hood_fail_cs.hood_off)) {
+        cs_loader_done(&cs_hood_loader, self);
         neighborhood_load_exit(self, &hood_fail_cs);
-    else {
+    } else {
         static int logged;
         if (logged < 8 && void_vm_readable(self, hood_fail_cs.readable) &&
             MEM32(self + hood_fail_cs.step_off) == 6 && !MEM8(self + hood_fail_cs.result_off)) {
@@ -1704,6 +1788,7 @@ void sub_00E82C71(void)
                      MEM32(self + hood_fail_cs.hood_off));
         }
         sub_00E82C71_lifted();
+        if (!(g_eax & 0xFF)) cs_loader_done(&cs_hood_loader, self);
     }
 }
 void sub_A0C46C58_lifted(void);
@@ -1860,27 +1945,6 @@ static char *xml_set(char *text, const char *element, const char *name, const ch
     return out;
 }
 
-/* Development: debug.s2.options="render_msaa=4;render_upscaler=1;..." stands in for the launcher's
- * choices of this run (PORT_OPTION_<KEY>), for A/B runs started with adb on a phone without root. */
-static void option_overrides(void)
-{
-#ifdef __ANDROID__
-    char value[92] = "";
-    __system_property_get("debug.s2.options", value);
-    for (char *item = strtok(value, ";,"); item; item = strtok(NULL, ";,")) {
-        char *eq = strchr(item, '=');
-        if (!eq || eq == item || eq - item > 40) continue;
-        char name[64] = "PORT_OPTION_";
-        size_t n = strlen(name);
-        for (const char *c = item; c < eq && n + 1 < sizeof name; ++c)
-            name[n++] = (char)(*c >= 'a' && *c <= 'z' ? *c - 32 : *c);
-        name[n] = 0;
-        setenv(name, eq + 1, 1);
-        void_log("[settings] debug.s2.options: %s=%s", name, eq + 1);
-    }
-#endif
-}
-
 static void minimal_backup_path(char *out, size_t size)
 {
     snprintf(out, size, "%.*s/port-graphics-before-minimal.txt",
@@ -1890,7 +1954,7 @@ static void minimal_backup_path(char *out, size_t size)
 void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
 {
     read_display_rates();
-    option_overrides();
+    s2_policy_option_overrides();
     if (screen_w > 0 && screen_h > 0) {
         phys_w = screen_w > screen_h ? screen_w : screen_h;    /* the game runs in landscape */
         phys_h = screen_w > screen_h ? screen_h : screen_w;
@@ -1920,13 +1984,10 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
     struct stat snapshot;
     minimal_backup_path(backup, sizeof backup);
     minimal_resume = !stat(backup, &snapshot) && snapshot.st_size > 0;
-    /* A saved snapshot already owns the preset. The launcher's request must not
-     * take a new snapshot of the lowered options and overwrite the originals. */
-    const char *minimal_request = getenv("PORT_OPTION_MINIMAL_GRAPHICS");
-    if (minimal_request && !strcmp(minimal_request, "1") && !minimal_resume)
-        minimal_startup = 1;
+    /* The shared request can also come from an edit in another edition. */
+    minimal_startup = s2_graphics_preset_pending() && s2_graphics_preset_desired() && !minimal_resume;
     if(s2_graphics_preset_pending()&&!s2_graphics_preset_desired()){
-        minimal_requested=0;minimal_resume=minimal_startup=0;
+        minimal_requested=0;minimal_resume=0;
     }
     void_log("[settings] minimal graphics preset %s",
              minimal_startup ? "requested" : minimal_resume ? "saved" : "off");
@@ -1941,13 +2002,13 @@ void s2_settings_init(const char *data_dir, int screen_w, int screen_h)
     int saved_ui = ui_scale, saved_fps = fps_limit, saved_render = render_scale;
     const char *resolution=getenv("PORT_OPTION_SCREEN_RESOLUTION");
     int percent=resolution?atoi(resolution):0;
-    const char *fsr = getenv("PORT_OPTION_UI_FSR"), *aa = getenv("PORT_OPTION_RENDER_AA");
-    ui_fsr = fsr && !strcmp(fsr, "1");
+    const char *aa = getenv("PORT_OPTION_RENDER_AA");
+    ui_filter = s2_policy_ui_filter();
     render_aa = aa && !strcmp(aa, "1");
     const char *upscaler=getenv("PORT_OPTION_RENDER_UPSCALER");
     /* "3" was FSR 3.1 (removed: too slow on phones); a profile that chose it keeps an upscaler, FSR 1 */
     render_upscaler=upscaler && (!strcmp(upscaler,"1") || !strcmp(upscaler,"3"))?1:0;
-    void_log("[settings] launcher resolution %d%%, UI FSR1 %d, FXAA %d, render upscaler %d",percent,ui_fsr,render_aa,render_upscaler);
+    void_log("[settings] launcher resolution %d%%, interface filter %d, FXAA %d, render upscaler %d",percent,ui_filter,render_aa,render_upscaler);
     const char *ui_override = getenv("S2_UI_SCALE"), *fps_override = getenv("S2_FPS_LIMIT"),
                *render_override = getenv("S2_RENDER_SCALE");
     double extender_reference = s2_extender_ui_reference();
@@ -2024,7 +2085,7 @@ static void changed(const char *key, uint32_t value)
         persist_value = render_msaa;
     } else if (!strcmp(key, "s2MinimalGraphics")) {
         int v = value ? 1 : 0;
-        minimal_requested = v;minimal_user_pending=1;
+        minimal_requested = v;minimal_user_pending=1;minimal_retry=0;
     } else if (!strcmp(key, "s2UIScale")) {
         int v = clamp((int)value, 100, 300);
         if (v != ui_scale_choice) {
@@ -2062,7 +2123,7 @@ int s2_ui_scale_apply(int scale)
         constructor = binding->user_props; release = binding->release_props; uint32_type = binding->any_uint32;
     }
 #endif
-    if (scale < 100 || scale > 300 || getenv("S2_UI_SCALE")) goto done;
+    if (scale < 100 || scale > 300 || getenv("S2_UI_SCALE") || s2_setting_batch_open()) goto done;
     stage = "allocation";
     slot = void_galloc(72);
     if (!slot) goto done;
@@ -2182,12 +2243,15 @@ static void put_live_settings(void)
 static int apply_minimal_graphics(int on, int resume)
 {
     if(minimal_user_pending){
+        int result=s2_graphics_preset_user_try(on,NULL,NULL);
+        if(result<0)return 0;
         minimal_user_pending=0;
-        if(!s2_graphics_preset_user_apply(on,NULL,NULL))void_log("[settings] original minimal edit rejected");
+        minimal_startup=minimal_resume=0;
+        if(!result)void_log("[settings] original minimal edit rejected");
     }else if(!s2_graphics_preset_apply(on,resume,NULL,NULL))return 0;
     minimal_graphics=s2_graphics_preset_active();
     void_regs saved;void_regs_save(&saved);
-    if(ui_fit_option&&graphics_panel&&void_vm_readable(graphics_panel,4)&&MEM32(graphics_panel)==graphics_panel_table)
+    if((ui_fit_option||s2_is_castaway())&&graphics_panel&&void_vm_readable(graphics_panel,4)&&MEM32(graphics_panel)==graphics_panel_table)
         void_call_guest_this(s2_is_castaway()?0x0050AF70u:0xA064CB41u,graphics_panel,0,NULL);
     void_regs_load(&saved);
     return 1;

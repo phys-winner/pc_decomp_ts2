@@ -106,7 +106,8 @@ static void glBlitFramebuffer(GLint x0,GLint y0,GLint x1,GLint y1,GLint dx0,GLin
     } else if(main_samples)assert(finishes);
     ++copies;
 }
-static void gl_check(const char *label) { (void)label; }
+static int transfer_error;
+static int gl_check(const char *label) { (void)label; return transfer_error; }
 /* A stencil clear that was put off (clear_rects) is written before the copy, on the framebuffer of its own buffer. */
 static unsigned late_writes; static GLuint last_late_fbo; static GLuint bound_depth_rb; static GLuint current_depth_rb(void) { return bound_depth_rb; }
 static void stencil_late_write(gl_tex *t) {
@@ -145,6 +146,9 @@ int main(void) {
     /* An unbound destination retains the standalone FBO path. */
     memset(bound_colors,0,sizeof bound_colors);destination_bound=0;main_samples=0;
     assert(gl_blit(&dev,&src,rect,&dst,rect,1));
+    transfer_error=1;
+    assert(!gl_blit(&dev,&src,rect,&dst,rect,1));
+    transfer_error=0;
     /* A bound depth/stencil destination uses its main FBO as well. */
     from.depth=to.depth=1;srcimg.scale=dstimg.scale=1;
     expected_src_end=expected_dst_end=640;expected_filter=GL_NEAREST;
@@ -180,7 +184,7 @@ int main(void) {
     expected_src_end=128;expected_dst_end=384;
     uint32_t small[4]={0,0,128,64},disjoint[4]={256,0,384,64};
     assert(gl_blit(&dev,&src,small,&src,disjoint,1));
-    assert(copies==12);
+    assert(copies==13); /* includes the injected post-blit error */
     puts("PASS production GLES blits: bound destination/MRT selected without alias FBO; other MRTs preserved and draw buffers restored; masks/scissor reset; MSAA ends before alias; exact self-copy is a no-op, non-overlapping copy preserved, overlapping/stretched copy rejected; independent render scales retained");
     return 0;
 }

@@ -19,11 +19,15 @@
  *   0xA00E9E0D  fill: render up to the FIFO's high mark  (GetCurrentPosition, Lock, Unlock)
  *   0xA00EA0DD  service thread: runs when the output asks (a 10 ms Sleep loop)
  *
- * SND retains its voices, streams, mixer lock and thread lifetime. Both games'
- * four-point interpolation kernel below is native; the rest of its mix runs
+ * SND retains its voices, streams, mixer lock and thread lifetime. The shared
+ * four-point interpolation kernel is native; the rest of its mix runs
  * unchanged. DirectSound itself is not provided any more. */
 #include "host.h"
 #include <stdlib.h>
+#include "snd_cubic.h"
+#ifdef VOID_ANDROID_APP
+#include "movie_clock.h"
+#endif
 
 #include "petstories_audio.h"
 #define SND_ADDRESS(legacy, castaway) PS_SND_##castaway
@@ -84,9 +88,28 @@ void sub_A00E9C68(void)
     }
     uint32_t low = MEM16(SND_RATE_MIN), high = MEM16(SND_RATE_MAX);
     if (!low || low > high) { low = 11025; high = 48000; }
+#ifdef VOID_ANDROID_APP
+    movie_clock_install();
+#endif
     uint32_t rate = void_audio_open(low, high);
     MEM16(SND_RATE) = MEM16(SNAPSHOT(SND_RATE)) = (uint16_t)rate;
-    /* Original PS interpolation configuration and kernels stay active. */
+    /* PS selector 01005ACE installs this entry in processor+24. Its calls
+     * are indirect, so both ARM ABIs reach the dispatch replacement. */
+    void_dispatch_add(0x01006CD0u, s2_snd_cubic);
+    /* Original default 25 is linear; >=50 selects the four-point processor.
+     * Preserve explicitly configured alternatives, as in Legacy/Castaway. */
+    if (MEM8(SND_CONFIG + 0x1Cu) == 25) {
+        const char *cubic = getenv("PORT_OPTION_AUDIO_CUBIC");
+        if (cubic && cubic[0] == '1' && cubic[1] == '\0') {
+            MEM8(SND_CONFIG + 0x1Cu) = MEM8(SND_SNAPSHOT + 0x1Cu) = 100;
+            MEM8(0x013E5916u) = 100;
+            void_log("[snd] default interpolation: linear (25) -> native cubic (100) (port option)");
+        } else {
+            void_log("[snd] default interpolation: linear (25) (port option off)");
+        }
+    }
+    void_log("[snd] interpolation quality: config=%u snapshot=%u applied=%u",
+             MEM8(SND_CONFIG + 0x1Cu), MEM8(SND_SNAPSHOT + 0x1Cu), MEM8(0x013E5916u));
     if (start_mixer) {
         g_esp = sp - 16;                /* the parameter block, below the caller's frame */
         uint32_t params = g_esp;

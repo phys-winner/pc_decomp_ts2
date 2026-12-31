@@ -2,6 +2,7 @@
 #if defined(VOID_LIFESTORIES) && defined(VOID_ANDROID_APP)
 #define _GNU_SOURCE
 #include "host.h"
+#include "game_alert.h"
 #include "input.h"
 #include "../render/s2r.h"
 #include "stories_renderer.h"
@@ -52,6 +53,12 @@ static void stories_callback(const char *method, int code)
     if(clazz) (*env)->DeleteLocalRef(env,clazz);
     if(attached) (*vm)->DetachCurrentThread(vm);
 }
+void s2_android_game_alert(const char *caption, const char *text, int fatal)
+{
+    if (main_session && application && application->activity)
+        s2_game_alert_relay(application->activity->vm, application->activity->clazz, caption, text, fatal);
+}
+
 void void_android_game_exited(int code)
 {
     static int notified;
@@ -154,6 +161,7 @@ static void on_command(struct android_app *app,int32_t command)
         __atomic_store_n(&pause_state,((state&~UINT64_C(1))+2u)|(paused?1u:0u),__ATOMIC_RELEASE);
         void_clock_pause(paused); void_audio_wake();
         if(paused){s2_lifecycle_pause_flush();void_registry_flush();}
+        else d3d_rt_window_changed();
     }
     if(command==APP_CMD_INIT_WINDOW || command==APP_CMD_TERM_WINDOW) {
         pthread_mutex_lock(&window_lock);
@@ -167,6 +175,7 @@ static void on_command(struct android_app *app,int32_t command)
         ++window_serial;
         pthread_cond_broadcast(&window_cond);
         pthread_mutex_unlock(&window_lock);
+        if(window) d3d_rt_window_changed();
         if(window && !__atomic_exchange_n(&started,1,__ATOMIC_ACQ_REL)) {
             /* Match the shared Android engine's native guest-thread stack. */
             pthread_t t; pthread_attr_t attributes;

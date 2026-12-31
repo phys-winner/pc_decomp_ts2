@@ -4,8 +4,8 @@ Checks the format number and the record sizes both sides declare, then, when
 generated/shaders/s2r_shaderlib.bin exists, reads it the way s2r_shaderlib.c
 does: every section inside the file, every text offset in the pool, every
 SPIR-V range in the word pool and starting with the SPIR-V magic, and every
-pixel shader with a UI FSR 1 SPIR-V (format 2), so Vulkan compiles nothing on
-the device for the library's shaders with UI FSR 1 on.
+pixel shader with an interface-filter SPIR-V (format 2), so Vulkan compiles nothing on
+the device for the library's shaders with the interface filter on.
 
     python -X utf8 -B tools/check_shaderlib_format.py
 """
@@ -29,6 +29,9 @@ def c_side():
 
 
 def main():
+    for prefix in ("", "castaway-", "petstories-", "lifestories-"):
+        assert L.PROFILE.fullmatch(prefix + "userdata-qa-g178-test")
+        assert not L.PROFILE.fullmatch(prefix + "userdata-qa-../test")
     fmt, sizes = c_side()
     py_sizes = [struct.calcsize(L.SHADER_RECORD), 6, 1, 4, struct.calcsize(L.BUILTIN_RECORD)]
     assert fmt == L.FORMAT, f"format: reader {fmt}, writer {L.FORMAT}"
@@ -61,7 +64,7 @@ def main():
         if is_pixel:
             pixel += 1
             if ui_n:
-                spirv(ui, ui_n, f"shader {i}: UI FSR 1 SPIR-V")
+                spirv(ui, ui_n, f"shader {i}: interface-filter SPIR-V")
                 with_ui += 1
         else:
             assert not ui_n, f"vertex shader {i} carries a UI SPIR-V"
@@ -70,11 +73,11 @@ def main():
         name, gles, spv, spv_n, ui, ui_n = struct.unpack_from(L.BUILTIN_RECORD, data, sections[4][0] + i * sizes[4])
         spirv(spv, spv_n, f"builtin {i}: SPIR-V")
         if ui_n:
-            spirv(ui, ui_n, f"builtin {i}: UI FSR 1 SPIR-V")
+            spirv(ui, ui_n, f"builtin {i}: interface-filter SPIR-V")
             builtin_ui += 1
-    assert with_ui == pixel, f"{pixel - with_ui} pixel shaders without a UI FSR 1 SPIR-V"
-    assert builtin_ui == 1, "the fixed-function pixel shader needs its UI FSR 1 SPIR-V"
-    print(f"PASS format {fmt}: {shaders} game shaders, UI FSR 1 SPIR-V for all {pixel} pixel shaders and the "
+    assert with_ui == pixel, f"{pixel - with_ui} pixel shaders without an interface-filter SPIR-V"
+    assert builtin_ui == 1, "the fixed-function pixel shader needs its interface-filter SPIR-V"
+    print(f"PASS format {fmt}: {shaders} game shaders, interface-filter SPIR-V for all {pixel} pixel shaders and the "
           f"fixed-function pixel shader, {len(data) / 1e6:.2f} MB")
 
 

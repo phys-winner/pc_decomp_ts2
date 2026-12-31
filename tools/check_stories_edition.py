@@ -35,7 +35,7 @@ final class GalleryHygiene {static void runGameData(android.content.Context c,ja
   assert prefs.logFile(c,id).replace(java.io.File.separatorChar,'/').endsWith(id+"-userdata/sims2.log");
   java.io.File identity=new java.io.File(c.getFilesDir(),"identity-"+id);
   String logo="TSData/Res/Movies/"+(id.equals("petstories")?"Sims_Pet_Stories_logo_whtie.movie":"LifeStoriesLogo.movie");
-  String[] markers={logo,"TSData/Res/Config/globalProps.xml","TSData/Res/Objects/objects.package"};
+  String[] markers=GamePreferences.requiredGameData(id);
   for(String path:markers){java.io.File marker=new java.io.File(identity,path);marker.getParentFile().mkdirs();java.nio.file.Files.write(marker.toPath(),new byte[]{1});}
   assert prefs.missing(c,id,"game",identity).isEmpty();
   for(String path:markers){java.io.File marker=new java.io.File(identity,path);java.nio.file.Files.write(marker.toPath(),new byte[0]);

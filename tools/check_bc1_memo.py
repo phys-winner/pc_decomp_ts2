@@ -108,7 +108,7 @@ from unicorn import Uc,UC_ARCH_ARM,UC_ARCH_ARM64,UC_MODE_ARM,arm_const as R
 from elftools.elf.elffile import ELFFile
 import io,subprocess
 folder=ROOT/'build/relay-gen35/W16c-portrait/bc1-memo-status'
-folder.mkdir(exist_ok=True)
+folder.mkdir(parents=True,exist_ok=True)
 probe=folder/'probe.c'
 probe.write_text('''#include "host.h"
 #include <stdint.h>

@@ -203,6 +203,15 @@ int s2_xml_uint32(const char *text,const char *name,uint32_t *out)
     }
     *out=value;return 1;
 }
+/* Plain, short enum tokens only. Do not interpret XML entities as options. */
+int s2_xml_string(const char *text,const char *name,char *out,size_t capacity)
+{
+    if(!text||!out||!s2_xml_valid(text,strlen(text)))return 0;
+    const char *start=0,*finish=0;if(property(text,name,"AnyString",&start,&finish)!=1)return 0;
+    size_t n=(size_t)(finish-start);
+    if(!n||n>=capacity||memchr(start,'&',n))return 0;
+    memcpy(out,start,n);out[n]=0;return 1;
+}
 int s2_xml_bool(const char *text,const char *name,int *out)
 {
     if(!text||!s2_xml_valid(text,strlen(text)))return 0;
@@ -255,7 +264,7 @@ static int publish_new(const char *temporary,const char *path){
 static int publish_new(const char *temporary,const char *path){return !link(temporary,path);}
 #endif
 static int update_locked(const char *path,const s2_xml_change *changes,size_t count,
-                         char *snapshot,size_t snapshot_bytes,int use_snapshot)
+                         char *snapshot,size_t snapshot_bytes,int use_snapshot,uint32_t *skipped)
 {
     if(!path||!changes||!count||strlen(path)>1500){if(use_snapshot)free(snapshot);return 0;}
     size_t bytes=snapshot_bytes;char *before=use_snapshot?snapshot:s2_xml_read(path,&bytes),*after=0;int ok=0,creating=0;
@@ -264,7 +273,16 @@ static int update_locked(const char *path,const s2_xml_change *changes,size_t co
         static const char empty[]="<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<cGZPropertySetString>\n</cGZPropertySetString>\n";
         bytes=sizeof empty-1;before=malloc(bytes+1);if(!before)goto done;memcpy(before,empty,bytes+1);creating=1;
     }after=malloc(bytes+1);if(!after)goto done;memcpy(after,before,bytes+1);
-    for(size_t i=0;i<count;++i){char *next=change(after,changes+i);if(!next)goto done;free(after);after=next;}
+    for(size_t i=0;i<count;++i){
+        const s2_xml_change *c=changes+i;
+        const char *start,*finish;
+        if(skipped&&c->name&&c->element&&property(before,c->name,c->element,&start,&finish)<0){
+            *skipped|=UINT32_C(1)<<i;
+            continue;
+        }
+        char *next=change(after,c);if(!next)goto done;
+        free(after);after=next;
+    }
     size_t length=strlen(after);if(!s2_xml_valid(after,length))goto done;
     if(bytes==length&&!memcmp(before,after,bytes)){ok=1;goto done;}
     char temporary[1560];snprintf(temporary,sizeof temporary,"%s.native-XXXXXX",path);
@@ -286,7 +304,16 @@ done:
 int s2_xml_update(const char *path,const s2_xml_change *changes,size_t count)
 {
     pthread_mutex_lock(&xml_lock);
-    int ok=update_locked(path,changes,count,0,0,0);
+    int ok=update_locked(path,changes,count,0,0,0,0);
+    pthread_mutex_unlock(&xml_lock);
+    return ok;
+}
+int s2_xml_project(const char *path,const s2_xml_change *changes,size_t count,uint32_t *skipped)
+{
+    if(!skipped||count>32)return 0;
+    *skipped=0;
+    pthread_mutex_lock(&xml_lock);
+    int ok=update_locked(path,changes,count,0,0,0,skipped);
     pthread_mutex_unlock(&xml_lock);
     return ok;
 }
@@ -299,7 +326,7 @@ int s2_xml_update_uint32_or(const char *path,const char *name,const char *type,u
     value|=previous;
     char number[11];snprintf(number,sizeof number,"%u",(unsigned)value);
     const s2_xml_change change={name,"AnyUint32",type,number};
-    int ok=update_locked(path,&change,1,text,bytes,1);
+    int ok=update_locked(path,&change,1,text,bytes,1,0);
     pthread_mutex_unlock(&xml_lock);
     return ok;
 }

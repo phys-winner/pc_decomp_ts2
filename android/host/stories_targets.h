@@ -19,6 +19,7 @@ typedef struct {
     void *scope;
     int (*current)(void *);
     uint32_t (*pick)(void *,int,int);
+    uint64_t scan_until; /* soft ray deadline; current() remains the hard owner/expiry fence */
 } s2_target_access;
 const s2_target_binding *s2_targets_binding(void);
 int s2_targets_scan(const s2_target_access *,int,int,int,uint64_t,s2_world_targets *);

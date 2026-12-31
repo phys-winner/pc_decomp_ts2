@@ -558,12 +558,20 @@ int void_vm_claim(uint32_t address, uint32_t size, uint32_t protect)
     return ok;
 }
 
-int void_vm_free(uint32_t address, uint32_t size, uint32_t type)
+static int vm_free(uint32_t address, uint32_t size, uint32_t type, int unmap)
 {
     pthread_mutex_lock(&vm_lock);
     uint32_t page = address >> 12;
     if (type & MEM_RELEASE_) {
         if (size || (address & 0xFFFu) || page_state[page] == ST_FREE || ((uint32_t)page_alloc[page] << 4) != page) {
+            pthread_mutex_unlock(&vm_lock);
+            void_set_last_error(ERROR_INVALID_PARAMETER_);
+            return 0;
+        }
+        /* Windows VirtualFree cannot free/decommit a mapped view. Keep the existing
+         * backing marker (also used by snapshots) independent of host page size.
+         * UnmapViewOfFile alone may take the release path below. */
+        if (alloc_file_backed[page_alloc[page]] && !unmap) {
             pthread_mutex_unlock(&vm_lock);
             void_set_last_error(ERROR_INVALID_PARAMETER_);
             return 0;
@@ -603,14 +611,13 @@ int void_vm_free(uint32_t address, uint32_t size, uint32_t type)
         for (uint32_t p = first; p <= last; ++p) {
             if (page_state[p] == ST_FREE) { pthread_mutex_unlock(&vm_lock); void_set_last_error(ERROR_INVALID_ADDRESS_); return 0; }
         }
+        /* Check the entire range before any host operation or metadata mutation. */
+        for (uint32_t p = first; p <= last; ++p) if (alloc_file_backed[page_alloc[p]]) {
+            pthread_mutex_unlock(&vm_lock);
+            void_set_last_error(ERROR_INVALID_PARAMETER_);
+            return 0;
+        }
         if (host_page > GUEST_PAGE) {
-            /* A mapped view is released by UnmapViewOfFile; decommitting it
-             * cannot be emulated by zeroing a shared file on recommit. */
-            for (uint32_t p = first; p <= last; ++p) if (granule_used[page_alloc[p]] == 2) {
-                pthread_mutex_unlock(&vm_lock);
-                void_set_last_error(ERROR_INVALID_ADDRESS_);
-                return 0;
-            }
             if (!host_protect_range(first, last, ST_RESERVE, 0)) {
                 pthread_mutex_unlock(&vm_lock);
                 void_set_last_error(ERROR_INVALID_PARAMETER_);
@@ -650,6 +657,11 @@ int void_vm_free(uint32_t address, uint32_t size, uint32_t type)
     }
     pthread_mutex_unlock(&vm_lock);
     return 1;
+}
+
+int void_vm_free(uint32_t address, uint32_t size, uint32_t type)
+{
+    return vm_free(address, size, type, 0);
 }
 
 int void_vm_protect(uint32_t address, uint32_t size, uint32_t protect, uint32_t *old)
@@ -757,14 +769,13 @@ uint32_t void_vm_map_file(int fd, uint64_t offset, uint32_t size, int writable, 
     }
     alloc_file_backed[base >> 16] = 1;
     set_pages(base >> 12, span >> 12, ST_COMMIT, (uint16_t)(writable ? PAGE_READWRITE_ : PAGE_READONLY_), base >> 12);
-    if (host_page > GUEST_PAGE) granule_used[base >> 16] = 2;
     pthread_mutex_unlock(&vm_lock);
     return base;
 }
 
 int void_vm_unmap_file(uint32_t address)
 {
-    return void_vm_free(address & ~(GUEST_PAGE - 1), 0, MEM_RELEASE_);
+    return vm_free(address & ~(GUEST_PAGE - 1), 0, MEM_RELEASE_, 1);
 }
 
 static int range_access(uint32_t address, uint32_t size, int write)

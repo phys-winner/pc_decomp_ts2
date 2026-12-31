@@ -17,7 +17,8 @@ SOURCES = ('android/host/dircache.c', 'android/host/readcache.c',
            'android/host/zip_files.c', 'android/launcher/native/zipmount.c')
 ROOT_IMPORTS = frozenset(('void_log', 'void_fatal', 'void_data_dir',
     's2_gallery_marker_name', 'void_blocking_begin', 'void_blocking_end',
-    'void_stat_now', 'void_stat_add', 's2_host_edition_v1'))
+    'void_stat_now', 'void_stat_add', 's2_host_edition_v1',
+    'void_fs_fd_opened', 'void_fs_fd_closed'))
 CALLBACK_STEMS = frozenset(('core', 'threads', 'files', 'iostat', 'state_storage'))
 
 
@@ -62,7 +63,7 @@ def audit(path):
 
 
 def build_library(build, abi, jobs, support_library):
-    from shader_support import check_disk
+    from shader_support import check_disk, object_response
     directory = Path(support_library).parent / 'host'
     directory.mkdir(parents=True, exist_ok=True)
     triple = 'armv7a-linux-androideabi26' if abi == 'arm32' else 'aarch64-linux-android26'
@@ -95,9 +96,10 @@ def build_library(build, abi, jobs, support_library):
     if not output.exists() or old.get('fingerprint') != fingerprint or old.get('sha256') != build.sha_file(output):
         check_disk(directory)
         command = [str(build.CLANG), '--target=' + triple, '-shared', '-fuse-ld=lld',
-            '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,-z,max-page-size=16384',
+            '-Wl,--threads='+str(min(jobs,4)), '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,-z,max-page-size=16384',
             '-Wl,--pack-dyn-relocs=android', '-Wl,-soname,' + NAME, '-Wl,-rpath,${ORIGIN}',
-            '-Wl,--version-script=' + str(version), *[str(t[1]) for t in tasks], '-o', str(output), '-pthread']
+            '-Wl,--version-script=' + str(version), object_response(directory/'link.rsp', (t[1] for t in tasks)),
+            '-o', str(output), '-pthread']
         (directory / 'link-command.json').write_text(json.dumps(command, indent=2) + '\n', encoding='utf-8')
         result = subprocess.run(command, cwd=build.ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace')
         (directory / 'link.log').write_text(result.stdout + result.stderr, encoding='utf-8')
@@ -111,7 +113,7 @@ def build_library(build, abi, jobs, support_library):
 
 
 def prepare_objects(build, objects, library):
-    """Change only visibility of the nine witnessed root callback definitions.
+    """Change only visibility of the witnessed root callback definitions.
 
     No section, symbol value, binding, relocation, dispatch or shim-table byte
     changes. Protected callbacks retain direct calls from inside their root.

@@ -286,7 +286,9 @@ static struct {unsigned marker,kind,request;struct timespec expiry;}cs_text_comm
 static struct {uint32_t manager,root,thread;int modal,running,waiting;}cs_touch;
 static struct cs_reward_snapshot {uint32_t thumbnail,manager,root,product,cell;unsigned epoch;uint64_t size;int x,y;}cs_reward_offer,cs_catalog_offer;
 static struct {int x,y,amount;unsigned epoch;uint64_t owner;}cs_menu_scroll;
-enum {CS_MENU_SCROLL=0x4353,CS_CHEAT_COMMAND=7,CS_SCALE_COMMAND=1,CS_TARGET_COMMAND=9,CS_REWARD_INFO_COMMAND=0x5249,CS_CATALOG_INFO_COMMAND=0x4349};
+static struct {unsigned epoch;} cs_tools_request;
+static int cs_tool_menu_apply(uint32_t m,uint32_t r){calls=999;return 0;}
+enum {CS_TOOL_MENU=0x544D,CS_MENU_SCROLL=0x4353,CS_CHEAT_COMMAND=7,CS_SCALE_COMMAND=1,CS_TARGET_COMMAND=9,CS_REWARD_INFO_COMMAND=0x5249,CS_CATALOG_INFO_COMMAND=0x4349};
 static void pthread_mutex_lock(pthread_mutex_t *p){++*p;}
 static void pthread_mutex_unlock(pthread_mutex_t *p){--*p;}
 static int clock_gettime(int id,struct timespec *v){*v=now;return 0;}

@@ -5,7 +5,9 @@
  * CPU profile shows none of the waiting; these counters attribute it.
  *
  * A reporter thread logs the change every 2 seconds while anything moved:
- *   [iostat] 2.0 s main cpu 0.31 held 0.40 | path 812 0.71 s, open 120 0.12 s, read 3400 1.20 s 34.1 MB ...
+ *   [iostat] 2.0 s main cpu 0.31 | elapsed 2.000 s; path 812 0.71 s, open 120 0.12 s, read 3400 1.20 s 34.1 MB ...
+ * Both iostat and memory lines carry elapsed seconds since reporter start,
+ * including silent ticks; counters still describe only the latest tick.
  * Each family is "calls seconds" over the interval; main: the main guest
  * thread's share of the same counters. S2_IOSTAT=0 turns the reporter off. */
 #define _GNU_SOURCE
@@ -88,7 +90,7 @@ static long proc_kb(const char *path, const char *key)
     return value;
 }
 
-static void report_memory(void)
+static void report_memory(double elapsed)
 {
     uint64_t committed, reserved, resident, footprint, peak, released, live_bytes, live_blocks;
     int heaps;
@@ -105,7 +107,7 @@ static void report_memory(void)
     void_log("[mem] rss %.0f MB swap %.0f MB | guest committed %.0f resident %.0f heaps %d footprint %.0f peak %.0f MB "
         "(freed pages returned %.0f MB) guest live %.1f MB blocks %llu | "
         "host malloc %.0f MB | gl textures %llu %.0f MB surfaces %llu %.0f MB buffers %llu %.0f MB %s %llu gles_programs %llu gles_stages %llu samplers %llu/%llu/%llu/%llu "
-        "(links %llu %.2f s, compiles %llu %.2f s; binaries loaded %llu, missed %llu, stored %.1f MB)",
+        "(links %llu %.2f s, compiles %llu %.2f s; binaries loaded %llu, missed %llu, stored %.1f MB) | elapsed %.3f s",
         proc_kb("/proc/self/status", "VmRSS:") / 1024.0, proc_kb("/proc/self/status", "VmSwap:") / 1024.0,
         committed / mb, resident / mb, heaps, footprint / mb, peak / mb, released / mb, live_bytes / mb, (unsigned long long)live_blocks, (double)host.uordblks / mb,
         (unsigned long long)gpu.textures, gpu.texture_bytes / mb, (unsigned long long)gpu.surfaces, gpu.surface_bytes / mb,
@@ -114,7 +116,7 @@ static void report_memory(void)
         (unsigned long long)gpu.sampler_entries, (unsigned long long)gpu.sampler_creates,
         (unsigned long long)gpu.sampler_deletes, (unsigned long long)gpu.sampler_overflow,
         (unsigned long long)gpu.links, gpu.link_ns / 1e9, (unsigned long long)gpu.compiles, gpu.compile_ns / 1e9,
-        (unsigned long long)hits, (unsigned long long)misses, stored / mb);
+        (unsigned long long)hits, (unsigned long long)misses, stored / mb, elapsed);
 }
 
 static void *reporter(void *arg)
@@ -125,11 +127,14 @@ static void *reporter(void *arg)
     unsigned tick = 0;
     uint64_t last_all[VS_COUNT][3] = {{0}}, last_main[VS_COUNT][3] = {{0}};
     double last_cpu = 0;
+    uint32_t last_fds_live = 0, last_fds_peak = 0;
     uint64_t last_time = void_stat_now(), last_hits = 0, last_misses = 0, last_writes = 0, last_runs = 0;
+    const uint64_t started = last_time;
     for (;;) {
         struct timespec ts = { 2, 0 };
         while (nanosleep(&ts, &ts)) {}
         uint64_t now = void_stat_now();
+        double elapsed = (double)(now - started) / 1e9;
         char line[1600];
         int at = 0, cap = (int)sizeof line, moved = 0;
         double cpu = atomic_load(&main_known) ? thread_cpu(main_thread) : 0;
@@ -147,7 +152,7 @@ static void *reporter(void *arg)
              * waits over 100 ms in total or real sleeping count as activity. */
             if (k == VS_MACHINE ? 0 : k == VS_SLEEP || k == VS_WAIT ? d[k][1] > 100000000ull : d[k][0] != 0) moved = 1;
         }
-        at += snprintf(line, sizeof line, "[iostat] %.1f s main cpu %.2f |", (double)(now - last_time) / 1e9, cpu - last_cpu);
+        at += snprintf(line, sizeof line, "[iostat] %.1f s main cpu %.2f | elapsed %.3f s;", (double)(now - last_time) / 1e9, cpu - last_cpu, elapsed);
         for (int k = 0; k < VS_COUNT; ++k) at = append(line, at, cap, names[k], m[k][0], m[k][1], m[k][2]);
         if (at < cap) at += snprintf(line + at, (size_t)(cap - at), " | all");
         for (int k = 0; k < VS_COUNT; ++k) at = append(line, at, cap, names[k], d[k][0], d[k][1], d[k][2]);
@@ -165,10 +170,17 @@ static void *reporter(void *arg)
                 (unsigned long long)(writes - last_writes), (unsigned long long)(runs - last_runs));
         last_writes = writes;
         last_runs = runs;
+        /* Runtime-owned descriptors (files.c): descriptor pressure/leaks vs game handles. */
+        uint32_t fds_live, fds_peak;
+        void_fs_handle_stats(&fds_live, &fds_peak);
+        if (at < cap && (fds_live != last_fds_live || fds_peak != last_fds_peak))
+            at += snprintf(line + at, (size_t)(cap - at), " | fds live %u peak %u", fds_live, fds_peak);
+        last_fds_live = fds_live;
+        last_fds_peak = fds_peak;
         last_cpu = cpu;
         last_time = now;
         if (moved) void_log("%s", line);
-        if (memory_every && ++tick % (unsigned)memory_every == 0) report_memory();
+        if (memory_every && ++tick % (unsigned)memory_every == 0) report_memory(elapsed);
         void_files_trace_flush();
     }
     return NULL;

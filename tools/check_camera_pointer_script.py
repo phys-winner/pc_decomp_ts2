@@ -32,7 +32,8 @@ static void void_input_mouse_move(int x,int y){log_call('M');packets+=(x!=0||y!=
 static void void_input_mouse_warp(int x,int y){(void)x;(void)y;log_call('W');++packets;}
 static void void_input_mouse_button(int b,int down){log_call(b<0||b>7?'X':down?'D':'U');packets+=(b>=0&&b<=7);}
 static void void_input_mouse_wheel(int delta){log_call('L');packets+=(delta!=0);}
-static void s2_touch_request_pick(int x,int y){(void)x;(void)y;log_call('T');}
+static void request_pick(int x,int y){(void)x;(void)y;log_call('T');}
+static void (*s2_touch_request_pick)(int,int)=request_pick;
 static void hold(double t){(void)t;log_call('H');}
 typedef void (*run_fn)(const script_event *);
 static void check(run_fn f,script_event e,const char *calls,unsigned r,unsigned p){
@@ -60,6 +61,8 @@ int main(void){
  check(run_touchpick,(script_event){10,20,0},"T",0,0);
  check(run_click,(script_event){10,20,0},"CRMHRDHU",2,2);
  check(run_click,(script_event){10,20,-1},"CRMHXHX",1,0);
+ s2_touch_request_pick=0;
+ check(run_touchpick,(script_event){10,20,0},"",0,0);
  s2_touch_camera_pointer_intent=0;
  check(run_cursor,(script_event){10,20,0},"CM",0,0);
  check(run_warp,(script_event){10,20,0},"W",0,1);

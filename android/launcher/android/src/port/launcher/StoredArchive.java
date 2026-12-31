@@ -152,6 +152,29 @@ final class StoredArchive {
         return result;
     }
 
+    /** Nonempty stored files only: sidecar records are checked against the real filesystem. */
+    static java.util.Map<String,Long> files(File index) throws IOException {
+        java.util.Map<String,Long> result = new java.util.HashMap<>();
+        try (java.io.DataInputStream in = new java.io.DataInputStream(
+                new java.io.BufferedInputStream(new java.io.FileInputStream(index), 1 << 16))) {
+            if (in.readInt() != 0x5A4D4931) throw new IOException("Invalid archive index");
+            long count = Integer.toUnsignedLong(Integer.reverseBytes(in.readInt()));
+            if (index.length() < 48 || count > (index.length() - 48) / 34) throw new IOException("Invalid index count");
+            in.readFully(new byte[40]);
+            for (long i = 0; i < count; ++i) {
+                in.readLong(); // offset
+                long size = Long.reverseBytes(in.readLong());
+                in.readInt(); // CRC
+                int flags = Integer.reverseBytes(in.readInt());
+                in.readLong(); // modification time
+                int length = in.readUnsignedByte() | (in.readUnsignedByte() << 8);
+                byte[] path = new byte[length]; in.readFully(path);
+                if (size > 0 && flags == 0) result.put(key(new String(path, StandardCharsets.UTF_8)), size);
+            }
+        }
+        return result;
+    }
+
     private static void u32(DataOutputStream out, long value) throws IOException {
         for (int shift = 0; shift < 32; shift += 8) out.write((int) (value >>> shift) & 0xFF);
     }

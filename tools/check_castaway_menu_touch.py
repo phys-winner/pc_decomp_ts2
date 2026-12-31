@@ -39,7 +39,7 @@ def fixture(source, input_source, user_source, temp, cc, env, review=False, gran
         blocks.insert(2, 'static float touch_float(uint32_t);')
         flags += ['-DS2_CS_CAMERA_REVIEW']
     from check_virtual_query import function
-    blocks.insert(0, function(source, 'static uint32_t touch_guest_pick('))
+    blocks.insert(0, ''.join(function(source, 'static uint32_t touch_' + name) for name in ('guest_pick(', 'under_description(')))
     # Back closes the "..." drawer: the shared walk, the button centre and the Legacy half.
     pie = (ROOT / 'android/host/pie_hit.c').read_text(encoding='utf-8')
     blocks[0:0] = [next(line for line in source.splitlines() if line.startswith('enum { TOUCH_DRAWER_EXIT')),
@@ -76,6 +76,8 @@ def fixture(source, input_source, user_source, temp, cc, env, review=False, gran
         inserted = settings[scope_start:scope_end + len('} s2_cs_text_scope;')] + '\n' + inserted
     if packet:
         flags += ['-DFIXTURE_PACKET']
+        inserted += ('\n#define touch_query(x,y,r,p,k,t) cs_touch_query_radius(x,y,r,p)\n'
+                     + function(source, 'int s2_touch_ui_pick(') + '#undef touch_query\n')
         # The packet probe predates the ordinary hover queued before a click.
         # Keep checking the protected pair after consuming that hover.
         packet_fixture = (HERE / 'fixtures/castaway_point_packets.h').read_text()
@@ -105,7 +107,7 @@ def fixture(source, input_source, user_source, temp, cc, env, review=False, gran
         user = user.replace('static void timers_post_due(void);\nstatic void timer_delivered(uint32_t hwnd, uint32_t id);', '')
         user += user_source[user_source.index('static int matches('):user_source.index('static void store_msg(')]
         a = user_source.index('WINAPI_EXPORT(U32, SetCursorPos, 2)')
-        user += user_source[a:user_source.index('static int cursor_count;', a)]
+        user += function(user_source, 'WINAPI_EXPORT(U32, SetCursorPos, 2)')
         a = user_source.index('WINAPI_EXPORT(U32, GetKeyState, 1)')
         user += user_source[a:user_source.index('WINAPI_EXPORT(U32, LoadCursorA, 2)', a)]
         test = test.replace('/* INSERT POINT TRANSPORT HERE */', fifo + '\n' + user)
@@ -196,7 +198,7 @@ def main():
     print('PASS: pinned original window flag getter (+D8)')
     sources = dict(production_sources())
     compile(sources['tools/build_android.py'], 'tools/build_android.py', 'exec')
-    with TemporaryDirectory(prefix='menu-touch-check-', dir=ROOT / 'build/gen114/parityport/out', ignore_cleanup_errors=True) as scratch:
+    with TemporaryDirectory(prefix='menu-touch-check-', dir=Path(os.environ.get('S2_CHECK_TMP', str(ROOT / 'build/gen114/parityport/out'))), ignore_cleanup_errors=True) as scratch:
         temp = Path(scratch)
         env = dict(os.environ, TMP=scratch, TEMP=scratch, TMPDIR=scratch,
                    ZIG_GLOBAL_CACHE_DIR=str(temp / 'zig-global-cache'), ZIG_LOCAL_CACHE_DIR=str(temp / 'zig-cache'))

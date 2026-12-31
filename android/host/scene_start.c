@@ -26,6 +26,7 @@ static void_fn scene_original;
 static _Thread_local uint32_t scene_window;
 
 int s2_scene_painting(void) { return scene_window != 0; }
+int s2_scene_paint_known(void) { return scene_current != NULL; }
 
 uint32_t s2_ui_scene_startup_window(void)
 {

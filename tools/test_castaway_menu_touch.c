@@ -37,6 +37,11 @@ void s2_cs_drag_interrupt(uint32_t manager) { (void)manager; }
  * complete production text owner/session is exercised by check_castaway_text. */
 int s2_touch_cs_text_editable(uint32_t window) { (void)window; return 0; }
 static unsigned fill_cancel_calls;
+#ifndef FIXTURE_PACKET
+uint64_t void_input_generation(void) { return 1; }
+int void_input_point_if_generation(int x,int y,int detents,uint64_t generation)
+{ (void)x;(void)y;(void)detents;(void)generation;return 0; }
+#endif
 void s2_fill_cancel(void){++fill_cancel_calls;}
 void s2_touch_cancel_text(void) {}
 void s2_touch_text_pump(uint32_t manager) { (void)manager; }
@@ -65,7 +70,15 @@ uint32_t void_cs_drag_window(unsigned id) { (void)id; return 0; }
 #define pthread_mutex_unlock mock_unlock
 #define pthread_cond_broadcast mock_broadcast
 static int pick_lock, pick_ready, broadcasts;
-static void mock_lock(int *lock) { assert(!*lock); *lock = 1; }
+#ifdef FIXTURE_PACKET
+static int user_lock;
+#endif
+static void mock_lock(int *lock) {
+#ifdef FIXTURE_PACKET
+    if (lock == &pick_lock) assert(!user_lock);
+#endif
+    assert(!*lock); *lock = 1;
+}
 static void mock_unlock(int *lock) { assert(*lock); *lock = 0; }
 static void mock_broadcast(int *cond) { assert(cond == &pick_ready && pick_lock); ++broadcasts; }
 
@@ -100,7 +113,7 @@ static uint32_t g_ecx, g_esp, g_eax, g_flags, thread_id = 7;
 static uint32_t g_cur_func;
 #endif
 static int castaway = 1, has_picker = 1, native_picks, width = 800, height = 600;
-static uint32_t chosen = BUTTON;
+static uint32_t chosen = BUTTON, cover, under; /* under: what the picker finds while the window cover is hidden */
 static unsigned host_context, modal_depth, modal_enters, modal_leaves;
 static int pick_x, pick_y, pick_pending, pick_result;
 static int pick_radius;
@@ -196,8 +209,8 @@ static uint32_t void_call_guest_this(uint32_t va, uint32_t self, int n, const ui
     assert(va == 0x006CB8D4 && self == ROOT && n == 2 && args[0] == 11 && args[1] == 19);
     ++native_picks;
     if (in_pick) in_pick();
-    g_eax = chosen; g_ecx = 0x55;
-    return chosen;
+    g_eax = cover && !(MEM32(cover + 0xD8) & 1) ? under : chosen; g_ecx = 0x55;
+    return g_eax;
 }
 
 static void cs_touch_barrier(unsigned serial);
@@ -217,20 +230,26 @@ static int mock_clock_gettime(int clk, struct timespec *ts)
 #ifdef FIXTURE_GRANT
 #define VOID_TOUCH_QUERY_MESSAGE 0x7FFF0001u
 #define VOID_TOUCH_QUERY_COOKIE 0x53325451u
+#define VOID_CS_POINT_COOKIE 0x43535054u
 static int input_lock, pump_lock;
 static unsigned wire_count;
 static struct { uint32_t msg, wparam, lparam; } wire[512];
 static void s2_touch_pump(void) {}
 static uint32_t void_window_main(void) { return 1; }
-static void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam)
+static int void_post_input_click(uint32_t h,uint32_t p,uint32_t k,unsigned s){
+    (void)h;(void)p;(void)k;(void)s;assert(0);return 0;
+}
+static int void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam)
 {
     assert(hwnd == 1 && pump_lock && !input_lock && wire_count < 512);
     wire[wire_count].msg = msg;
     wire[wire_count].wparam = wparam;
     wire[wire_count++].lparam = lparam;
+    return 1;
 }
 #define void_cs_post_input void_post_message
 static void void_cs_post_recenter(uint32_t hwnd, uint32_t wp, uint32_t lp) { void_post_message(hwnd, 0x200, wp, lp); }
+void s2_touch_cs_drop_point(unsigned serial);
 void s2_touch_cs_drop_marker(unsigned serial);
 /* INSERT INPUT FIFO HERE */
 #endif
@@ -292,6 +311,9 @@ static uint32_t s2_ui_mouse_pick(uint32_t root, int x, int y)
 { assert(root == ROOT && x == EXIT_X && y == EXIT_Y); return legacy_mouse_hit; }
 static int touch_ui_button(uint32_t window) { return (MEM32(window + 0xE8) & 3) == 3; }
 static void touch_window_center(uint32_t window, double factor, int *x, int *y);
+static uint64_t fixture_tool;
+static uint64_t s2_touch_tool_token(void) { return fixture_tool; }
+static int s2_touch_tool(void) { return (int)(uint32_t)fixture_tool; }
 /* INSERT PROPOSED CODE HERE */
 
 static unsigned s2_touch_context(void) { return host_context | (s2_touch_cs_modal_active() ? S2_TOUCH_MODAL : 0); }
@@ -450,7 +472,10 @@ typedef int pthread_mutex_t;
 static uint32_t void_tick_ms(void) { return (uint32_t)(ns / 1000000u); }
 static size_t void_utf8_encode(uint32_t c, char *s) { *s = (char)c; return 1; }
 static void void_wait_broadcast(void) {}
-static void void_log(const char *fmt, ...) { (void)fmt; }
+static unsigned point_refusals;
+static void void_log(const char *fmt, ...) {
+    if (strstr(fmt, "point marker")) ++point_refusals;
+}
 static void s2_touch_pump(void) {}
 uint32_t void_window_main(void);
 void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
@@ -593,6 +618,9 @@ static void drawer_tests(void)
 
 int main(void)
 {
+    assert(!cs_tool_menu_queue(-1,S2_TOUCH_BUILD,0,0));
+    assert(!cs_tool_menu_queue(5,S2_TOUCH_BUILD,0,0));
+    assert(!cs_tool_menu_queue(9,S2_TOUCH_BUILD,0,0));
 #ifdef FIXTURE_PACKET
     void_input_set_screen_size(width, height);
 #endif
@@ -695,7 +723,17 @@ int main(void)
     MEM32(BUTTON + 0x58) = OTHER; MEM32(OTHER) = CS_SCENE_VT; pick(0, 1); MEM32(BUTTON + 0x58) = ROOT;
     thread_id++; pick(0, 0); thread_id--;
     has_picker = 0; pick(0, 0); has_picker = 1;
-    MEM32(MANAGER + 0x30) = BUTTON; pick(0, 0); MEM32(MANAGER + 0x30) = 0;
+    /* A prior released UI press still owns original capture. Keep its FIFO
+     * marker pending, then resume only after the original update drops capture. */
+    MEM32(MANAGER + 0x30) = BUTTON;
+    unsigned release_serial=queue();int release_calls=native_picks;
+    cs_touch_barrier(release_serial);
+    assert(pick_pending&&cs_touch.waiting&&cs_pick_deferred==release_serial&&native_picks==release_calls);
+    MEM32(MANAGER + 0x30) = 0;cs_touch_barrier(release_serial);consume(release_serial,1);
+    assert(!cs_pick_deferred);
+    MEM32(MANAGER + 0x30) = BUTTON;release_serial=queue();cs_touch_barrier(release_serial);
+    s2_touch_cs_drop_marker(release_serial);consume(release_serial,0);
+    MEM32(MANAGER + 0x30) = 0;cs_touch_barrier(release_serial);assert(native_picks==release_calls+1);
     host_context = S2_TOUCH_LOADING; pick(0, 0); host_context = 0;
     MEM32(MANAGER + 0x17C) = 1; pick(0, 0); MEM32(MANAGER + 0x17C) = 0;
     in_pick = change_root; pick(0, 1); in_pick = NULL;

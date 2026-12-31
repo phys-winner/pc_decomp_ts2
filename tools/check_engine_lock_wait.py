@@ -16,9 +16,22 @@ def main():
     assert start.index('lock = waitForBackupLock();') < start.index('neighborhoodBackup.recoverRestore();')
     assert start.index('lock = waitForBackupLock();') < start.index('GameAssets.prepare(')
     assert '},"Port resources").start();' in start
-    assert 'if(active!=this||isFinishing()||isDestroyed())return;' in start
+    assert 'if(active!=this||isFinishing()||isDestroyed())return;' in method(game,'    private void reportStartupFailure(')
+    assert 'if (!posted) cleanupStartup(' in start and 'engineOwner=null' not in start
     assert 'class CastawayActivity extends GameActivity' in (app / 'CastawayActivity.java').read_text(encoding='utf-8')
     helper = method(game, '    private NeighborhoodBackup.Guard waitForBackupLock(')
+    helper += method(game, '    private void backUpNeighborhoods(')
+    assert start.index('engineStarted = nativeStart(') < start.index('started = true;') < start.index('attachGameControls();')
+    assert start.index('if(startupCancelled||active!=this||isFinishing()||isDestroyed())return;') < start.index('launch.engineStarting();')
+    helper += method(game, '    private void checkPreparation(')
+    stages = ['GamePreferences.verifyStartup(', 'GamePreferences.prepareControls(', 'lock = waitForBackupLock();',
+              'neighborhoodBackup.recoverRestore();', 'backUpNeighborhoods(neighborhoodBackup, loadingText)',
+              'neighborhoodBackup.generations()', 'neighborhoodBackup.beginSession()', 'Sims2PackInstaller.installPending(',
+              'scanMods(data)', 'GameAssets.prepare(', 'ExtenderAssets.prepare(', 'final NeighborhoodBackup.Guard startupLock']
+    for a,b in zip(stages,stages[1:]):
+        assert 'checkPreparation();' in start[start.index(a):start.index(b)], (a,b)
+    assert start.index('started = true;') < start.index('GalleryHygiene.run(')
+    assert 'root.addView(touch,' not in start and 'root.addView(touch,' in method(game,'    private void attachGameControls(')
     assert '30_000' in helper and 'Thread.sleep(Math.min(100, remaining))' in helper
     backup = (ROOT / 'android/launcher/android/src/port/launcher/NeighborhoodBackup.java').read_text(encoding='utf-8')
     sources = {
@@ -37,7 +50,11 @@ def main():
                 final File dir; LockCheck(File d){dir=d;active=this;}
                 File getFilesDir(){return dir;} boolean isFinishing(){return finishing;}
                 boolean isDestroyed(){return destroyed;} String text(int id){return "engine failed";}
-                static class R {static class string {static int engine_start_failed;}}
+                volatile boolean startupCancelled;Thread backupWorker;
+                static class R {static class string {static int engine_start_failed,neighborhood_backup_progress,loading;}}
+                static class TextView {void setText(String s){}}
+                void runOnUiThread(Runnable r){r.run();}
+                String text(int id,int percent){return ""+percent;}
             ''' + helper + '''
                 static Process holder(File dir) throws Exception {
                     Process p=new ProcessBuilder(System.getProperty("java.home")+"/bin/java",
@@ -57,6 +74,30 @@ def main():
                         return;
                     }
                     LockCheck c=new LockCheck(dir);
+                    for(boolean castaway:new boolean[]{false,true}){
+                        c.startupCancelled=false;
+                        NeighborhoodBackup backup=new NeighborhoodBackup(dir,castaway){
+                            @Override public Status mirror(long timeout,Progress progress,Runnable update)throws IOException{
+                                progress.planned=100;progress.copied=2;update.run();
+                                assert !Thread.currentThread().isInterrupted();
+                                assert c.backupWorker==Thread.currentThread();
+                                c.startupCancelled=true;c.backupWorker.interrupt();
+                                assert Thread.currentThread().isInterrupted();
+                                throw new InterruptedIOException();
+                            }
+                        };
+                        try(NeighborhoodBackup.Guard g=c.waitForBackupLock()){
+                            assert g!=null;
+                            c.backUpNeighborhoods(backup,new TextView());assert c.backupWorker==null;
+                            assert !Thread.currentThread().isInterrupted();
+                            try{c.checkPreparation();throw new AssertionError("advanced after Back");}
+                            catch(InterruptedIOException expected){}
+                            assert NeighborhoodBackup.tryLock(dir)==null;
+                        }
+                        released(dir);
+                    }
+                    c.startupCancelled=false;
+                    System.out.println("PASS Legacy and Castaway copy cancellation, clean rollback thread, guard reacquired");
                     try(NeighborhoodBackup.Guard g=c.waitForBackupLock()){assert g!=null;}
                     ExecutorService worker=Executors.newSingleThreadExecutor();
                     try {

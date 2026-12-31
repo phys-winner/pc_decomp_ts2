@@ -165,6 +165,7 @@ struct d3d_texture {
     int cache_state;              /* D3D_TEXCACHE_* (d3d9_texcache.h): undecided, RGBA8, converted, ATC; render thread */
     uint64_t gl_bytes;            /* estimated GL storage ([mem] report); render thread */
     void *s2r;                    /* the native renderer's image; render thread */
+    uint32_t upload_frame, upload_run; /* consecutive uploads a few frames apart (a movie); render thread */
 };
 
 typedef struct d3d_buffer {
@@ -271,7 +272,10 @@ typedef struct d3d_stateblock {
 struct d3d_device {
     void_com_object com;
     int ui_draw;
+    int ui_font;                  /* the recorded draw comes from the game's font renderer */
     float ui_scale;               /* recorded UI composition scale; scene/offscreen draws use 1 */
+    float ui_rect[4];             /* the texture cut of the recorded interface quad (u0 v0 u1 v1); u0 > u1: not known */
+    float ui_factor;              /* recorded interface factor, by the guest (Legacy) or the renderer */
     float projection[3];
     uint32_t d3d9;                /* parent IDirect3D9 guest object */
     uint32_t window, behavior;
@@ -401,6 +405,7 @@ void d3d_stateblock_apply(d3d_stateblock *sb);
  * D3D pixel; the D3D side never sees it (sizes, locks, viewports stay in D3D
  * pixels). d3d9_resource.c allocates, d3d9_gl.c scales rectangles. */
 float d3d_screen_scale(uint32_t backbuffer_width);
+float d3d_screen_scale_at(uint32_t backbuffer_width, int percent);   /* the same for another render scale */
 float d3d_scale_of(const d3d_surface *s);
 uint32_t d3d_scaled_size(uint32_t size, float scale);
 void d3d_scaled_add(d3d_surface *s, d3d_texture *t);
@@ -431,8 +436,25 @@ void d3d_gl_delete_program(GLuint program);
 GLuint d3d_filter_present(GLuint input,int width,int height,int output_width,int output_height);
 int d3d_filter_output(GLuint input,int x,int y,int width,int height);
 void d3d_gl_apply_state(d3d_device *dev);
+static inline uint32_t d3d_instance_divisor(uint32_t freq)
+{
+    return (freq & 0x80000000u) ? freq & 0x3fffffffu : 0;
+}
+
+static inline uint32_t d3d_fit_primitives(uint32_t type, uint32_t available)
+{
+    switch (type) {
+    case 1: return available;
+    case 2: return available / 2;
+    case 3: return available > 1 ? available - 1 : 0;
+    case 4: return available / 3;
+    case 5: case 6: return available > 2 ? available - 2 : 0;
+    default: return 0;
+    }
+}
+
 int d3d_gl_draw(d3d_device *dev, uint32_t primitive, uint32_t start_vertex, uint32_t vertex_count,
-    uint32_t prim_count, int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index,
+    uint32_t prim_count, int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index, uint32_t num_vertices,
     const void *up_vertices, uint32_t up_stride, const void *up_indices, int up_index32);
 void d3d_gl_clear(d3d_device *dev, uint32_t count, const uint32_t *rects, uint32_t flags, uint32_t color, float z,
     uint32_t stencil);

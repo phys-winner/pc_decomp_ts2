@@ -24,6 +24,8 @@ static const char *last_stage;
 char *getenv(const char *key){return env_override?(char *)"200":NULL;}
 int s2_ui_scale(void){return current_scale;}
 static unsigned command_open;
+static int batch_open;
+int s2_setting_batch_open(void){return batch_open;}
 void s2_setting_command_begin(void){++command_open;}
 void s2_setting_command_end(void){if(!command_open)bad=10;else --command_open;}
 int void_vm_readable(uint32_t a,uint32_t n){
@@ -85,6 +87,7 @@ unsigned scale_cases;
 uint32_t selftest(void){
  setup(0);REQUIRE(s2_ui_scale_apply(300) && current_scale==300 && sets==1 && gets==1 && releases==1 && frees==1 && persists==1 && !bad && !command_open && !strcmp(last_stage,"done"));++scale_cases;
  setup(0);REQUIRE(!s2_ui_scale_apply(99) && !allocations && current_scale==200 && !strcmp(last_stage,"bounds"));++scale_cases;
+ setup(0);batch_open=1;REQUIRE(!s2_ui_scale_apply(300) && !allocations && !sets && !persists);batch_open=0;++scale_cases;
  setup(0);env_override=1;REQUIRE(!s2_ui_scale_apply(300) && !allocations);++scale_cases;
  const char *stages[]={"allocation","service","service","table","methods","readback","readback","valueType","value","live"};
  for(unsigned m=1;m<=10;++m){setup(m);REQUIRE(!s2_ui_scale_apply(300) && !persists && !bad && !strcmp(last_stage,stages[m-1]));

@@ -43,6 +43,8 @@ public class CheatsActivityCheck {
   AlertDialog money=a.cheatDialog;choose(money,0);AlertDialog command=a.cheatDialog;assert editor(command).getText().toString().equals("motherLode")&&blocked(a);
   String help=((TextView)((LinearLayout)((ScrollView)command.view).child).children.get(1)).text;
   assert help.contains("50 000")&&help.contains("Синтаксис и справка оригинальной игры:\nAdd money");
+  command.showing=false;command.getButton(-1).performClick();assert GameActivity.nativeCheatRequests==1;
+  command.showing=true;a.cheatDialog=money;command.getButton(-1).performClick();assert GameActivity.nativeCheatRequests==1;a.cheatDialog=command;
   GameActivity.cheatReply=(10L<<32)|1;command.getButton(-1).performClick();assert a.cheatSerial==10&&!command.getButton(-1).enabled&&GameActivity.nativeCheatRequests==2;
   command.getButton(-1).performClick();assert GameActivity.nativeCheatRequests==2;
   command.dismiss();assert a.cheatDialog==null&&GameActivity.nativeCheatCancels==1&&blocked(a)&&!a.gamepad.enabled;
@@ -76,9 +78,10 @@ def main():
         'private TextView targetRadiusText(','private void positionTargetRadiusControls(',
         'private void closeToolMenu(',
         'private boolean canUsePhotoControls(','private void photoKey(',
-        'private boolean cheatUi(','private String cheatText(','private boolean cheatMenuValid(',
+        'private boolean cheatUi(','private String[] cheatGroupNames(','private String cheatTitle(','private String cheatHelp(','private boolean cheatMenuValid(',
         'private void showCheats(','private void showCheatDialog(','private AlertDialog.Builder cheatBuilder(',
         'private void showCheatGroups(','private void showCheatGroup(','private void showCheatConsole(',
+        'private void bindCheatSubmit(',
         'private void handleCheatReceipt(','static void touchObjectControlsChanged(','static void touchCheatsRequested(',
         'private Button objectButton(','private void createObjectControls(','private void refreshObjectControls(',
         'private void releaseBuildButtons(', 'boolean touchBlockJustified(', 'static void logTouchDrop(',
@@ -93,8 +96,10 @@ def main():
     native=native.replace(' LinearLayout heightControls;',' android.content.Context strings=this;static long nativeTouchCursor(){return 0;} LinearLayout heightControls;')
     native+='\n'.join(T.method(activity,s) for s in signatures)+'\n}'
     stubs=dict(T.STUBS)
+    stubs['android/view/KeyEvent.java']='package android.view;public class KeyEvent{public static final int ACTION_DOWN=0,KEYCODE_ENTER=66,KEYCODE_NUMPAD_ENTER=160;public int getAction(){return ACTION_DOWN;}public int getRepeatCount(){return 0;}}'
+    stubs['android/widget/EditText.java']=stubs['android/widget/EditText.java'].replace('public class EditText extends TextView {','public class EditText extends TextView {public interface Key{boolean key(Object v,int code,android.view.KeyEvent event);}public void setOnKeyListener(Key listener){}')
     view=stubs['android/view/View.java'];assert view.count('public void setEnabled(')==1
-    stubs['android/view/View.java']=view.replace('public void setEnabled(','public int getVisibility(){return visibility;}public Object parent;public Object getParent(){return parent;}public int getLeft(){return 0;}private boolean selected;public void setSelected(boolean b){selected=b;}public boolean isSelected(){return selected;}public Object getBackground(){return background;}public android.content.res.Resources getResources(){return context.getResources();}public void setEnabled(')
+    stubs['android/view/View.java']=view.replace('public void setEnabled(','public int getVisibility(){return visibility;}public Object parent;public Object getParent(){return parent;}public int getLeft(){return 0;}public int getTop(){return 0;}private boolean selected;public void setSelected(boolean b){selected=b;}public boolean isSelected(){return selected;}public Object getBackground(){return background;}public android.content.res.Resources getResources(){return context.getResources();}public void setEnabled(')
     stubs['org/sims2/port/WorldTargetMenu.java']='package org.sims2.port;class WorldTargetMenu extends android.widget.FrameLayout{WorldTargetMenu(){super(new android.content.Context());}}'
     stubs['org/sims2/port/GamepadLayer.java']='package org.sims2.port;class GamepadLayer{boolean enabled=true;void release(){}void setEnabledInput(boolean v){enabled=v;}}'
     stubs['org/sims2/port/GalleryHygiene.java']='package org.sims2.port;final class GalleryHygiene{static void run(android.content.Context c,java.io.File profile){}}'
@@ -108,7 +113,7 @@ def main():
     dialog=dialog.replace('public Pair negative,choice;','public Pair negative,choice,neutral;')
     dialog=dialog.replace('public Builder setNegativeButton(String s,Pair p)',
         'public Builder setItems(String[] a,Pair p){d.choices=a;d.choice=p;return this;}public Builder setNeutralButton(String s,Pair p){d.neutral=p;return this;}public Builder setNegativeButton(String s,Pair p)')
-    stubs['android/app/AlertDialog.java']=dialog
+    stubs['android/app/AlertDialog.java']=dialog.replace('public static class Button extends','public boolean isShowing(){return showing;}public static class Button extends')
     stubs['android/text/InputType.java']=stubs['android/text/InputType.java'].replace('TYPE_CLASS_TEXT=1','TYPE_TEXT_FLAG_NO_SUGGESTIONS=0x80000,TYPE_CLASS_TEXT=1')
     translations={s.attrib['name']:s.text for s in ET.parse(T.ROOT/'android/app/res/values-ru/strings.xml').getroot()}
     names=list(translations)

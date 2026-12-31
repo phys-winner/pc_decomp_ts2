@@ -81,6 +81,12 @@ final class TouchLayer extends android.view.View {
     boolean productionStylusPans(int kind){throw new AssertionError("production method not installed");}
     void releaseAll(){if(cancelStylus!=null)cancelStylus.run();releaseFingerInput();}
     void releaseFingerInput(){releases++;}
+    // Drawing cancellation and finger clearing are covered by check_touch.
+    // Record their current releaseAll boundary while executing the real pen hook.
+    boolean retired,clearSend;int drawingCancels;
+    void cancelDrawing(){drawingCancels++;}
+    boolean toolDrags(){return false;}
+    void clear(boolean send,boolean escape){assert drawingCancels>0;clearSend=send;releaseFingerInput();}
     // production TEXT_LABEL
 }""",
     "org/sims2/port/GameActivity.java": """package org.sims2.port;
@@ -406,6 +412,10 @@ public class StylusCheck {
         t.accepts=false;hover(MotionEvent.ACTION_HOVER_MOVE,SIDE,400,400);Handler.advance(1000);
         expect(buttons(),"left down","left up");
     }
+    static void retiredRelease(){
+        fresh();t.retired=true;t.releaseAll();
+        assert t.drawingCancels==1&&!t.clearSend&&t.releases==1;
+    }
     static void cameraTapInvalidation(){
         // Each captured part of the environment is checked both at lift and at delayed press.
         for(int afterLift=0;afterLift<2;afterLift++)for(int change=0;change<6;change++){
@@ -432,7 +442,7 @@ public class StylusCheck {
         Handler.advance(120);expect(buttons(),"right down","right up");
     }
     public static void main(String[] args){
-        lifecycleCancellation();cameraTapInvalidation();fingerTakesHoverPress();
+        lifecycleCancellation();retiredRelease();cameraTapInvalidation();fingerTakesHoverPress();
         hoverOnlyMoves();steadyHoverTap();tapWithoutHoverSettles();upBeforeSettlePresses();penDrag();fingersStayTouchLayers();
         sideButtonContactIsRight();hoverSideButtonClicks();blockedSendsNothing();penJoinsFingerGesture();textFieldTap();textLabelTap();
         penDragMovesCamera();cameraTapClicks();cameraPanEnds();

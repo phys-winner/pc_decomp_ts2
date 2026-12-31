@@ -19,6 +19,9 @@ import java.nio.file.*;
 import java.lang.reflect.*;
 import java.util.*;
 public class DamagedPackageNoticeCheck {
+ static String template;
+ static class R {static class string {static int damaged_packages_text;}}
+ static String text(int id,Object...args){return String.format(Locale.ROOT,template,args);}
  static void require(boolean value,String what){if(!value)throw new AssertionError(what);}
  static void write(File file,String value)throws Exception{Files.write(file.toPath(),value.getBytes(StandardCharsets.UTF_8));}
  static void scheduling(File profile)throws Exception{
@@ -54,9 +57,17 @@ public class DamagedPackageNoticeCheck {
   DamagedPackageNotice.Notice n=DamagedPackageNotice.read(report);
   require(n!=null&&n.count==200,"bounded count");
   require(n.names.split("\n").length==5&&!n.names.contains("mod005"),"first five names only");
-  require(n.message(false,"userdata").contains("Skipped 200 damaged .package files:"),"English count");
-  require(n.message(true,"castaway-userdata").contains("Пропущено повреждённых файлов .package: 200."),"Russian count");
-  require(n.message(true,"castaway-userdata").contains("Sims2/castaway-userdata/damaged-packages.txt"),"edition profile path");
+  File galleryProfile=new File("castaway-userdata");
+  DamagedPackageNotice.Notice notice=n;
+  for(int i=1;i<args.length;i++){
+   template=args[i];
+   String message=__DIALOG__;
+   String path="Sims2/castaway-userdata/damaged-packages.txt";
+   require(message.contains("200")&&message.endsWith(n.names),"localized count and file list");
+   require(message.contains(path)&&message.indexOf("Sims2/")==message.lastIndexOf("Sims2/")
+       &&message.indexOf("damaged-packages.txt")==message.lastIndexOf("damaged-packages.txt"),"exact edition path");
+  }
+  require(args.length>=22,"all locales");
   List<String> reversed=Arrays.asList(rows.toString().trim().split("\n"));Collections.reverse(reversed);
   write(report,String.join("\n",reversed)+"\n");
   require(n.hash.equals(DamagedPackageNotice.read(report).hash),"set hash ignores enumeration order");
@@ -302,7 +313,7 @@ def main():
     descriptor = c_function(cache_metadata, r"if \(fd >= 0\)")
     assert "fstat(fd, identity)" in descriptor and not re.search(r"\bstat\s*\(", descriptor)
     assert "package_cached_metadata(path, fd, result, &identity, &current)" in probe
-    assert "!own_fd ? (current = identity, 1) : !stat(path, &current)" in probe
+    assert "!own_fd && !refresh ? (current = identity, 1) : !stat(path, &current)" in probe
     assert probe.index("int cacheable =") < probe.index("void_blocking_end();")
     blocked = probe.split("void_blocking_begin();", 1)[1].split("void_blocking_end();", 1)[0]
     assert not re.search(r"(?:\*direct_result|\*result|\bp->\w+|\bf->\w+)\s*=(?!=)", blocked), "probe writes guest-visible state while released"
@@ -368,8 +379,14 @@ def main():
     for root in ("The Sims 2 Legacy/", "The Sims Castaway Stories/"):
         assert root in native
     assert "damaged-packages.shown" in java and 'getInstance("SHA-256")' in java
-    assert "Skipped " in java and "damaged .package files: they contain no data (no DBPF header)" in java
-    assert "Пропущено повреждённых файлов .package: " in java and "Скачайте эти файлы заново. Список: " in java
+    import xml.etree.ElementTree as ET
+    resources = ROOT / "android/app/res"
+    templates = []
+    for folder in resources.glob("values*"):
+        strings = ET.parse(folder / "strings.xml").getroot()
+        value = next(row.text for row in strings if row.get("name") == "damaged_packages_text")
+        assert "%1$d" in value and "%2$s" in value
+        templates.append(value)
     assert "i<5" in java and "lines.length>200" in java
     assert "worker.execute" in java and "modified<launchedAt" in java
     assert "modified!=reportMtime || size!=reportSize" in java and "Notice notice=cached" in java
@@ -396,10 +413,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sims2-damaged-") as temporary:
         out = Path(temporary)
         fixture = out / "DamagedPackageNoticeCheck.java"
-        fixture.write_text(FIXTURE, encoding="utf-8")
+        expression = show.split("help.setText(", 1)[1].split(");", 1)[0]
+        fixture.write_text(FIXTURE.replace("__DIALOG__", expression), encoding="utf-8")
         subprocess.run([javac, "--release", "8", "-encoding", "UTF-8", "-d", str(out),
                         str(APP / "DamagedPackageNotice.java"), str(fixture)], check=True)
-        subprocess.run([jvm, "-cp", str(out), "org.sims2.port.DamagedPackageNoticeCheck", str(out / "profile")],
+        subprocess.run([jvm, "-cp", str(out), "org.sims2.port.DamagedPackageNoticeCheck", str(out / "profile"), *templates],
                        check=True, timeout=30)
 
 

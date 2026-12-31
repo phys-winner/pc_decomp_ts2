@@ -14,7 +14,7 @@ final class DesktopInput {
     private final HashMap<Long,Integer> keys=new HashMap<>();
     private boolean penGesture, implicitLeft;
     private int buttons;
-    private long clickEpoch;
+    private long clickEpoch,clickTool;
     private float clickX,clickY;
     private boolean worldTap;
     private float wheelRest;
@@ -23,9 +23,13 @@ final class DesktopInput {
         this.touch=touch;
         this.stylus=stylus;
         touch.cancelStylus=()->{stylus.cancel();release();};
-        touch.setOnHoverListener((view,e)->rawTouchpad(e)||(mouse(e)?pointer(e):stylus.onHover(view,e)));
+        touch.setOnHoverListener((view,e)->{
+            if(touch.hardwareCursor!=null&&!mouse(e))touch.hardwareCursor.accept(false);
+            return rawTouchpad(e)||(mouse(e)?pointer(e):stylus.onHover(view,e));
+        });
         touch.setOnGenericMotionListener((view,e)->rawTouchpad(e)||mouse(e)&&pointer(e));
         touch.setOnTouchListener((view,e)->{
+            if(touch.hardwareCursor!=null&&!mouse(e))touch.hardwareCursor.accept(false);
             if(rawTouchpad(e))return true;
             if(mouse(e))return pointer(e);
             int action=e.getActionMasked();
@@ -67,6 +71,7 @@ final class DesktopInput {
     }
     private boolean pointer(MotionEvent e){
         int action=e.getActionMasked();
+        if(touch.hardwareCursor!=null)touch.hardwareCursor.accept(action!=MotionEvent.ACTION_HOVER_EXIT&&action!=MotionEvent.ACTION_CANCEL);
         if(action==MotionEvent.ACTION_CANCEL){worldTap=implicitLeft=false;updateButtons(0);return true;}
         if(action==MotionEvent.ACTION_HOVER_EXIT){
             // Some touchpads end a contact with hover-exit instead of an UP delivered
@@ -93,6 +98,7 @@ final class DesktopInput {
             if(touch.fingerOwnsCursor())touch.releaseFingerInput();
             stylus.cancel();
             implicitLeft=state==0; // adb input mouse tap can omit BUTTON_PRIMARY
+            if(implicitLeft&&touch.castaway)clickTool=GameInput.nativeTouchToolToken();
             worldTap=implicitLeft&&touch.castaway&&(GameInput.nativeTouchHitKind(x,y)&3)==2;
             if(worldTap){
                 clickEpoch=GameInput.nativeTouchLayoutEpoch();clickX=x;clickY=y;
@@ -104,7 +110,7 @@ final class DesktopInput {
         if(worldTap){
             if(action==MotionEvent.ACTION_UP){
                 worldTap=implicitLeft=false;
-                GameInput.nativeCsPoint(clickX,clickY,0,clickEpoch);
+                GameInput.nativeCsPoint(clickX,clickY,0,clickEpoch,clickTool);
                 return true;
             }
             if(action!=MotionEvent.ACTION_MOVE||(x==clickX&&y==clickY))return true;

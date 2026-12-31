@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILES = ('legacy.profdata', 'petstories.profdata', 'petstories.hot.txt',
+PROFILES = ('legacy.profdata', 'castaway.hot.txt', 'petstories.profdata', 'petstories.hot.txt',
             'lifestories.profdata', 'lifestories.hot.txt')
 
 
@@ -34,7 +34,8 @@ def probe(edition, abi):
     started = time.monotonic()
     folders={'legacy':'generated/sims2-x86','castaway':'generated/castaway-x86','petstories':'generated/petstories/petstories-x86','lifestories':'generated/lifestories/lifestories-x86'}
     directory=ROOT/folders[edition]
-    profile=ROOT/'build/pgo'/('legacy.profdata' if edition in ('legacy','castaway') else edition+'.profdata')
+    import stories_pgo_transfer
+    profile=stories_pgo_transfer.directory(ROOT)/('legacy.profdata' if edition in ('legacy','castaway') else edition+'.profdata')
     hot=pgo_profile.hottest(build.TOOLCHAIN/'bin/llvm-profdata.exe',profile,6000)
     rank={name.removesuffix('_lifted'):i for i,name in enumerate(hot)}
     ranked=[]
@@ -90,7 +91,7 @@ def probe(edition, abi):
             if edition in ('legacy', 'castaway'):
                 sys.argv = ['tools/build_android.py', '--abi', abi, '--shared', '--jobs', '4',
                             '--output', str(out), '--no-castaway' if edition == 'legacy' else '--castaway-only',
-                            '--pgo-use', str(ROOT / 'build/pgo/legacy.profdata')]
+                            '--pgo-use', str(profile)]
                 build.main()
             else:
                 from petstories_build import configure_abi
@@ -125,6 +126,7 @@ def main():
     os.environ.pop('STORIES_PGO_PS', None)
     os.environ.pop('STORIES_PGO_LS', None)
     os.environ['RECOMP_REG_SYNC']=os.environ.get('FULL_REG_SYNC','0')
+    os.environ.setdefault('RECOMP_CROSS_PGO', '1')
     os.environ.update(RECOMP_SHARE_LIFTED='0', RECOMP_EP9_REBASE='0',
                       RECOMP_DENSITY='1', RECOMP_DENSITY_DISP='0', RECOMP_DENSITY_COLD_ADDR='0')
     if args.plan:

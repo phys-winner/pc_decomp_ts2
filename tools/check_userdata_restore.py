@@ -376,7 +376,8 @@ def main():
         # model. The dispatcher/continuation are contract stubs, not the original PE.
         eh_source, eh_exe = root / 'eh.c', root / 'eh'
         eh_source.write_text(EH_HARNESS, encoding='utf-8')
-        subprocess.run([cc, '-std=gnu11', '-O2', '-D_GNU_SOURCE', '-DVOID_DESKTOP_TEST',
+        # The guest SSE header uses STDC FENV_ACCESS, unsupported by GCC.
+        subprocess.run([shutil.which('clang') or cc, '-std=gnu11', '-O2', '-D_GNU_SOURCE', '-DVOID_DESKTOP_TEST',
                         '-ffunction-sections', '-fdata-sections', '-Wall', '-Wextra', '-Werror',
                         '-Wno-unused-parameter', '-Wno-unused-function', '-Wno-unused-variable',
                         '-I', str(ROOT), '-I', str(ROOT / 'android/host'),

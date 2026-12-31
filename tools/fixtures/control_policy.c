@@ -69,7 +69,13 @@ int main(void)
     _putenv_s(keys[4],"2");assert(s2_policy_msaa()==2);
     _putenv_s(keys[4],"4");assert(s2_policy_msaa()==4);
     _putenv_s(keys[4],"3");assert(s2_policy_msaa()==0);
-    _putenv_s(keys[5],"1");_putenv_s(keys[6],"1");assert(s2_policy_aa()&&s2_policy_ui_fsr());
+    _putenv_s(keys[5],"1");_putenv_s(keys[6],"1");assert(s2_policy_aa()&&s2_policy_ui_filter()==1);
+    /* the interface filter: an explicit choice stays, a profile that never chose (or a broken value) gets SGSR 1 */
+    _putenv_s(keys[6],"0");assert(s2_policy_ui_filter()==0);
+    _putenv_s(keys[6],"2");assert(s2_policy_ui_filter()==2);
+    _putenv_s(keys[6],"3");assert(s2_policy_ui_filter()==2);
+    _putenv_s(keys[6],"on");assert(s2_policy_ui_filter()==2);
+    _putenv_s(keys[6],"");assert(s2_policy_ui_filter()==2);
     _putenv_s(keys[7],"3");assert(s2_policy_upscaler()==1);
     _putenv_s(keys[7],"2");assert(s2_policy_upscaler()==0);
     puts("PASS shared frame ring: 304 intervals, wrap, pause epoch, resume baseline, GPU strings; global render/FPS/MSAA policy and malformed input");

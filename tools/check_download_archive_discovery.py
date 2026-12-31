@@ -20,11 +20,19 @@ def main():
     expected = {'legacy': 'ts2_game_data_md5_', 'castaway': 'ts2_cs_game_data_md5_',
                 'petstories': 'ts2_ps_game_data_md5_', 'lifestories': 'ts2_ls_game_data_md5_'}
     assert spec['app']['downloadArchivePrefixes'] == expected
-    renderer.validate(spec)
+    # The descriptor deliberately names optional Stories audio editions (parity2).
+    # The packager filters them before passing the spec to the shared launcher.
+    def validate_base(value):
+        prepared, _ = stories.filter_configuration(copy.deepcopy(value), manifest, [])
+        renderer.validate(prepared)
+
+    validate_base(spec)
     for selected in ([], ['petstories'], ['lifestories'], ['petstories', 'lifestories']):
         filtered, _ = stories.filter_configuration(copy.deepcopy(spec), manifest, selected)
         assert set(filtered['app']['downloadArchivePrefixes']) == {'legacy', 'castaway'} | set(selected)
         renderer.validate(filtered)
+        audio = next(option for option in filtered['options'] if option['key'] == 'audio_cubic')
+        assert set(audio['only']) == {'legacy', 'castaway'} | set(selected)
         filtered['distributions'] = [d for d in filtered['distributions'] if d['id'] != 'castaway']
         filtered['app']['downloadArchivePrefixes'].pop('castaway')
         filtered['options'] = [o for o in filtered['options'] if o.get('only') != ['castaway']]
@@ -37,16 +45,16 @@ def main():
         broken = copy.deepcopy(spec)
         broken['app']['downloadArchivePrefixes'] = bad
         try:
-            renderer.validate(broken)
+            validate_base(broken)
             raise AssertionError(f'accepted invalid prefixes: {bad!r}')
         except renderer.SpecError:
             pass
     old = copy.deepcopy(spec)
     del old['app']['downloadArchivePrefixes']
-    renderer.validate(old)
+    validate_base(old)
     new_only = copy.deepcopy(spec)
     del new_only['app']['downloadArchivePrefix']
-    renderer.validate(new_only)
+    validate_base(new_only)
     activity = (launcher / 'android/src/port/launcher/LauncherActivity.java').read_text(encoding='utf-8')
     assert 'ArchiveDiscovery.find(downloadsFolder(), prefixes, ready)' in activity
     assert 'ArchiveDiscovery.forEdition(installed.downloads, d.id)' in activity
@@ -61,7 +69,20 @@ def main():
         work = Path(directory)
         sources = renderer.render_sources(package, work / 'src')
         sources += sorted((ROOT / 'android/app/src').rglob('*.java'))
-        generated_r = ROOT / 'build/android-game/generated/org/sims2/port/R.java'
+        # Generate symbols from current resources; an older APK's R.java may omit new strings.
+        import xml.etree.ElementTree as ET
+        generated_r = work / 'R.java'
+        resource_root = ROOT / 'android/app/res'
+        groups = {}
+        for path in (resource_root / 'values').glob('*.xml'):
+            for row in ET.parse(path).getroot():
+                if row.get('name') and row.tag not in ('item', 'declare-styleable'):
+                    groups.setdefault(row.tag.replace('-', '_'), set()).add(row.get('name'))
+        for kind in ('drawable', 'mipmap', 'xml'):
+            groups[kind] = {p.stem for folder in resource_root.glob(kind + '*') for p in folder.iterdir() if p.is_file()}
+        generated_r.write_text('package org.sims2.port; public final class R {' + ''.join(
+            'public static final class ' + kind + '{' + ''.join('public static final int ' + name + '=' + str(i+1) + ';' for i,name in enumerate(sorted(names))) + '}'
+            for kind,names in groups.items()) + '}', encoding='utf-8')
         assert generated_r.is_file(), 'existing generated R.java required for this no-APK check'
         sources.append(generated_r)
         test = work / fixture.name

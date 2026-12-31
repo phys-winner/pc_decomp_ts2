@@ -24,6 +24,8 @@ static uint32_t void_call_guest_this(uint32_t va, uint32_t self, int count, cons
     ++moves; move_va = va; move_from = args[0];
     return 0;
 }
+typedef struct { uint32_t tool, object, record; unsigned state; } s2_decoration;
+enum { S2_DECO_HAND = 1, S2_DECO_NEW, S2_DECO_PICKED };
 /* PRODUCTION */
 #define TOOL 0x1000u
 #define TREE 0x2000u

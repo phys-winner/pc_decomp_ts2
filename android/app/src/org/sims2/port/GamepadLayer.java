@@ -21,7 +21,42 @@ final class GamepadLayer extends View implements InputManager.InputDeviceListene
     private long lastTick;
     private int cameraDrag,cameraButton;
     private float dragX,dragY,zoomRest;
-    private boolean ticking,enabled=true;
+    private boolean ticking,enabled=true,mousePointer;
+    private int cursorSerial;
+    private android.graphics.Bitmap cursorBitmap;
+    private boolean hiddenOsPointer;
+    private void mousePointer(boolean active){
+        mousePointer=active;
+        if(active&&enabled){setVisibility(VISIBLE);invalidate();}
+        else hidePointer();
+    }
+    private void osPointer(boolean hidden){
+        if(hiddenOsPointer==hidden)return;hiddenOsPointer=hidden;
+        android.view.PointerIcon icon=android.view.PointerIcon.getSystemIcon(getContext(),hidden?android.view.PointerIcon.TYPE_NULL:android.view.PointerIcon.TYPE_DEFAULT);
+        touch.setPointerIcon(icon);setPointerIcon(icon);
+    }
+    private boolean drawOriginalCursor(Canvas canvas){
+        if(!enabled||!touch.acceptsStylus())return false;
+        int[] sample;
+        try{sample=GameInput.cursorFrame(cursorSerial);}catch(UnsatisfiedLinkError unavailable){sample=null;}
+        if(sample!=null&&sample.length>=9&&sample[1]==-1){
+            cursorBitmap=null;cursorSerial=0;osPointer(mousePointer);return true;
+        }
+        if(sample==null||sample.length<9||sample[1]<=0||sample[2]<=0||sample[7]<=0||sample[8]<=0){
+            cursorBitmap=null;cursorSerial=0;osPointer(false);return false;
+        }
+        if(sample.length==9+sample[1]*sample[2]){
+            cursorBitmap=android.graphics.Bitmap.createBitmap(sample,9,sample[1],sample[1],sample[2],android.graphics.Bitmap.Config.ARGB_8888);
+            cursorSerial=sample[0];
+        }
+        if(cursorBitmap==null)return false;
+        float scale=Math.min(getWidth()/(float)sample[7],getHeight()/(float)sample[8]);
+        float left=mousePointer?(getWidth()-sample[7]*scale)*.5f+(sample[5]-sample[3])*scale:x*getWidth()-sample[3]*scale;
+        float top=mousePointer?(getHeight()-sample[8]*scale)*.5f+(sample[6]-sample[4])*scale:y*getHeight()-sample[4]*scale;
+        paint.setStyle(Paint.Style.FILL);paint.setColor(Color.WHITE);
+        canvas.drawBitmap(cursorBitmap,null,new android.graphics.RectF(left,top,left+sample[1]*scale,top+sample[2]*scale),paint);
+        osPointer(mousePointer);return true;
+    }
     private final CafController cafController=new CafController(new CafController.Owner(){
         public int context(){return GameInput.nativeTouchContext();}
         public long epoch(){return GameInput.nativeTouchLayoutEpoch();}
@@ -32,7 +67,7 @@ final class GamepadLayer extends View implements InputManager.InputDeviceListene
         public void wheel(int delta){GameInput.nativeMouseWheel(delta);}
     });
     private static final class Pad {float x,y,rx,ry,lt,rt;boolean left,right,tilt,slow,leftTrigger,rightTrigger;int hx,hy;long scrolled;}
-    GamepadLayer(Context context,TouchLayer touch){super(context);this.touch=touch;setVisibility(GONE);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);}
+    GamepadLayer(Context context,TouchLayer touch){super(context);this.touch=touch;touch.hardwareCursor=this::mousePointer;setVisibility(GONE);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);}
     static float normalize(float value,float flat){
         if(!Float.isFinite(value)||!Float.isFinite(flat))return 0;
         flat=Math.min(.95f,Math.max(.16f,flat));
@@ -44,10 +79,10 @@ final class GamepadLayer extends View implements InputManager.InputDeviceListene
         return normalize(event.getAxisValue(axis),range==null?0:range.getFlat());
     }
     private Pad pad(int id){Pad result=pads.get(id);if(result==null){result=new Pad();pads.put(id,result);}return result;}
-    private void start(){if(!enabled)return;setVisibility(VISIBLE);if(!ticking){ticking=true;lastTick=SystemClock.uptimeMillis();postDelayed(tick,16);}}
+    private void start(){if(!enabled)return;mousePointer=false;osPointer(false);setVisibility(VISIBLE);if(!ticking){ticking=true;lastTick=SystemClock.uptimeMillis();postDelayed(tick,16);}}
     void setEnabledInput(boolean value){enabled=value;if(!value)release();}
-    void hidePointer(){setVisibility(GONE);}
-    void release(){cafController.cancel();endCamera(TouchLayer.CS_CANCEL);zoomRest=0;pads.clear();removeCallbacks(tick);ticking=false;setVisibility(GONE);}
+    void hidePointer(){mousePointer=false;osPointer(false);setVisibility(GONE);}
+    void release(){cafController.cancel();endCamera(TouchLayer.CS_CANCEL);zoomRest=0;pads.clear();removeCallbacks(tick);ticking=false;hidePointer();}
     @Override public void onInputDeviceAdded(int id){}
     @Override public void onInputDeviceChanged(int id){onInputDeviceRemoved(id);}
     @Override public void onInputDeviceRemoved(int id){pads.remove(id);cafController.cancel();endCamera(TouchLayer.CS_CANCEL);if(pads.isEmpty())release();}
@@ -98,7 +133,7 @@ final class GamepadLayer extends View implements InputManager.InputDeviceListene
             zoomRest=Math.max(-8,Math.min(8,zoomRest+zoom*7));
             int steps=(int)zoomRest;
             if(steps!=0&&(GameInput.nativeTouchHitKind(x,y)&3)==2
-                    &&GameInput.nativeCsPoint(x,y,steps,GameInput.nativeTouchLayoutEpoch()))zoomRest-=steps;
+                    &&GameInput.nativeCsPoint(x,y,steps,GameInput.nativeTouchLayoutEpoch(),GameInput.nativeTouchToolToken()))zoomRest-=steps;
             if(zoom==0)zoomRest=0;
             return;
         }
@@ -153,6 +188,9 @@ final class GamepadLayer extends View implements InputManager.InputDeviceListene
         invalidate();ticking=moving;if(moving)postDelayed(this,16);
     }};
     @Override protected void onDraw(Canvas canvas){
+        // Refresh ANI frames while the hardware pointer is visible; no finger cost.
+        postInvalidateDelayed(16);
+        if(drawOriginalCursor(canvas)||mousePointer)return;
         float xx=x*getWidth(),yy=y*getHeight(),radius=9*getResources().getDisplayMetrics().density;
         paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(5);paint.setColor(Color.BLACK);canvas.drawCircle(xx,yy,radius,paint);
         paint.setStrokeWidth(2);paint.setColor(Color.WHITE);canvas.drawCircle(xx,yy,radius,paint);

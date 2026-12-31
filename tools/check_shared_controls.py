@@ -16,10 +16,10 @@ sources.update({
  'android/widget/CheckBox.java':'''package android.widget;public class CheckBox extends TextView{private boolean checked;public CheckBox(android.content.Context c){super(c);}public void setChecked(boolean b){checked=b;}public boolean isChecked(){return checked;}@Override public void performClick(){checked=!checked;super.performClick();}}''',
  'android/widget/LinearLayout.java':'''package android.widget;public class LinearLayout extends android.view.View{public java.util.List<android.view.View> items=new java.util.ArrayList<>();public LinearLayout(android.content.Context c){}public void addView(android.view.View v){items.add(v);}}''',
  'android/widget/SeekBar.java':'''package android.widget;public class SeekBar extends android.view.View{public interface OnSeekBarChangeListener{void onProgressChanged(SeekBar b,int v,boolean user);void onStartTrackingTouch(SeekBar b);void onStopTrackingTouch(SeekBar b);}private OnSeekBarChangeListener listener;private int progress,max;public SeekBar(android.content.Context c){}public void setMax(int v){max=v;}public int getProgress(){return progress;}public void setProgress(int v){progress=Math.max(0,Math.min(max,v));if(listener!=null)listener.onProgressChanged(this,progress,false);}public void user(int v){progress=v;listener.onProgressChanged(this,v,true);}public void setOnSeekBarChangeListener(OnSeekBarChangeListener l){listener=l;}public void stop(){listener.onStopTrackingTouch(this);}}''',
- 'android/widget/Toast.java':'''package android.widget;public class Toast{public static final int LENGTH_LONG=1;public static int shown;public static Toast makeText(android.content.Context c,String s,int n){++shown;return new Toast();}public void show(){}}''',
+ 'android/widget/Toast.java':'''package android.widget;public class Toast{public static final int LENGTH_LONG=1;public static int shown;public static Toast makeText(android.content.Context c,int s,int n){++shown;return new Toast();}public static Toast makeText(android.content.Context c,String s,int n){++shown;return new Toast();}public void show(){}}''',
  'org/sims2/port/TouchLayer.java':'''package org.sims2.port;class TouchLayer{final boolean castaway;final android.content.Context context;TouchLayer(){this(false,new GameActivity());}TouchLayer(boolean stories,android.content.Context context){castaway=stories;this.context=context;}android.content.Context getContext(){return context;}static String old="";int area,releases;static String readText(java.io.File f){return old;}void releaseAll(){++releases;}void showTargetArea(int r){area=r;}}''',
  'org/sims2/port/GameInput.java':'''package org.sims2.port;class GameInput{static String text(int n,Object...args){return n+":"+(args.length>0?args[0]:"");}}''',
- 'org/sims2/port/R.java':'''package org.sims2.port;public class R{public static class string{public static final int settings_save_failed=1,ui_swipe_controls=2,object_height_buttons=3,object_height_buttons_summary=4,show_game_tools=5,target_area_diameter=6,verbose_logging=7,single_core=8,scale_value=9,scale_busy=10,camera_sensitivity=11,camera_inertia=12,camera_inertia_summary=13,settings_edition_limits=14;}}''',
+ 'org/sims2/port/R.java':'''package org.sims2.port;public class R{public static class string{public static final int settings_save_failed=1,ui_swipe_controls=2,object_height_buttons=3,object_height_buttons_summary=4,show_game_tools=5,target_area_diameter=6,verbose_logging=7,single_core=8,scale_value=9,scale_busy=10,camera_sensitivity=11,camera_inertia=12,camera_inertia_summary=13,settings_edition_limits=14,game_data_incomplete=15;}}''',
 })
 for name in ('LegacyIntro.java',):sources['org/sims2/port/launcher/'+name]=(LAUNCHER/name).read_text(encoding='utf-8').replace('port.launcher','org.sims2.port.launcher')
 sources['org/sims2/port/launcher/OriginalTasteCompat.java']=(root/'android/app/src/org/sims2/port/launcher/OriginalTasteCompat.java').read_text(encoding='utf-8')
@@ -43,7 +43,8 @@ public class SharedControlsCheck{
   if(args.length>0&&args[0].equals("take")){GamePreferences.initControls(c);System.out.println(GamePreferences.takeTestingCheatsHint(false)?"TAKEN":"SEEN");return;}
   File profile=new File(System.getProperty("java.io.tmpdir"),"Sims2/userdata");assert profile.mkdirs();
   File ini=new File(profile,"TS2Extender.ini");try(FileOutputStream f=new FileOutputStream(ini)){f.write(("[General]\nConsole=true\n[Advanced]\nSingleCore=true\n").getBytes("UTF-8"));}
-  GamePreferences.initControls(c);assert GamePreferences.verboseLogging()&&GamePreferences.singleCore();
+  GamePreferences.initControls(c);assert !GamePreferences.verboseLogging()&&!GamePreferences.singleCore();
+  GamePreferences.prepareControls(c);assert GamePreferences.verboseLogging()&&GamePreferences.singleCore();
   assert GamePreferences.verboseLogging(false);assert OriginalTasteCompat.migrate(c);assert !GamePreferences.verboseLogging();
   assert OriginalTasteCompat.userEdit(c,"[General]\nConsole=true\n[Advanced]\nSingleCore=false\n");assert GamePreferences.verboseLogging()&&!GamePreferences.singleCore();
   assert OriginalTasteCompat.userEdit(c,"[General invalid]\nConsole=false\n[Advanced]\nSingleCore=maybe\n");assert GamePreferences.verboseLogging();
@@ -53,7 +54,7 @@ public class SharedControlsCheck{
   TouchLayer touch=new TouchLayer();LinearLayout view=new LinearLayout(c);TouchControlSettings.append(c,view,touch,()->{});
   boolean height=GamePreferences.objectHeightButtons(),tools=GamePreferences.showGameTools();
   LinearLayout stories=new LinearLayout(c);TouchControlSettings.append(c,stories,new TouchLayer(true,new GameActivity()),()->{});
-  assert stories.items.size()==10:"switches without effect in Castaway: "+stories.items.size();
+  assert stories.items.size()==11:"Castaway has the same tools switch and no object height: "+stories.items.size();
   stories=new LinearLayout(c);TouchControlSettings.append(c,stories,new TouchLayer(true,c),()->{});
   assert stories.items.size()==11:"Pet and Life Stories have the tools menu, but no object height: "+stories.items.size();
   assert GamePreferences.objectHeightButtons()==height&&GamePreferences.showGameTools()==tools;

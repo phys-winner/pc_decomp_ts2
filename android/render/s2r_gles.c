@@ -174,6 +174,7 @@ typedef struct gl_state {
     struct { gl_fbo_key key; GLuint fbo; GLenum status; } fbos[64];
     int fbo_count;
     gl_ring uniforms, stream;
+    GLuint large_up[2];
     uint8_t last_block[4][4096];
     uint32_t last_block_size[4];
     /* frame fences: serial `frame` is being recorded; `completed` is the newest finished */
@@ -490,6 +491,13 @@ static int mali_g51_r18(const char *renderer, const char *version)
     return mali_g51(renderer) && version && strstr(version, "v1.r18p0");
 }
 
+/* TIME_ELAPSED queries on this driver cause GPU translation faults, a later
+ * impossible duration and lost texture uploads (GL_OUT_OF_MEMORY). */
+static int mali_g76_r26(const char *renderer, const char *version)
+{
+    return mali_model(renderer, "Mali-G76") && version && strstr(version, "v1.r26p0");
+}
+
 static int gl_init(s2r_device *d)
 {
     (void)d;
@@ -694,6 +702,7 @@ static void gl_shutdown(s2r_device *d)
     if (G.display == EGL_NO_DISPLAY) return;
     linkers_stop();
     gl_program_cache_clear();
+    glDeleteBuffers(2, G.large_up);
     if (G.feedback_tex) glDeleteTextures(1, &G.feedback_tex);
     /* Delete while this context is still current; these are cache samplers only. */
     for (int i = 0; i < G.sampler_count; ++i) {
@@ -827,6 +836,7 @@ static int gl_image_create(s2r_device *d, s2r_image *img)
     (void)d;
     own_thread();
     gl_tex *t = (gl_tex *)calloc(1, sizeof *t);
+    if (!t) return 0;
     gl_format(img->gpu, &t->internal, &t->format, &t->type, &t->compressed);
     t->width = img->width; t->height = img->height; t->levels = img->levels;
     t->depth = img->depth_stencil;
@@ -834,8 +844,12 @@ static int gl_image_create(s2r_device *d, s2r_image *img)
         glGenRenderbuffers(1, &t->rb);
         glBindRenderbuffer(GL_RENDERBUFFER, t->rb);
         glRenderbufferStorage(GL_RENDERBUFFER, t->internal, (GLsizei)img->width, (GLsizei)img->height);
+        if (gl_check("depth surface") || !t->rb) {
+            glDeleteRenderbuffers(1, &t->rb);
+            free(t);
+            return 0;
+        }
         tilesafe_initialize(img, t);
-        gl_check("depth surface");
         img->backend = t;
         return 1;
     }
@@ -915,6 +929,7 @@ static void gl_image_upload(s2r_device *d, s2r_image *img, uint32_t face, uint32
     bind_scratch(t);
     GLenum target = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : t->target;
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    GLenum e = GL_NO_ERROR;
     if (t->compressed) {
         uint32_t size = s2r_gpu_pitch(img, w) * s2r_gpu_rows(img, h);
         glCompressedTexSubImage2D(target, (GLint)level, (GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, t->internal, (GLsizei)size, data);
@@ -923,11 +938,27 @@ static void gl_image_upload(s2r_device *d, s2r_image *img, uint32_t face, uint32
         glPixelStorei(GL_UNPACK_ROW_LENGTH, pitch && pitch != w * bpp ? (GLint)(pitch / bpp) : 0);
         if (t->target == GL_TEXTURE_3D)
             glTexSubImage3D(target, (GLint)level, (GLint)x, (GLint)y, 0, (GLsizei)w, (GLsizei)h, (GLsizei)(depth ? depth : 1), t->format, t->type, data);
-        else glTexSubImage2D(target, (GLint)level, (GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, t->format, t->type, data);
+        else {
+            gl_check("before glTexSubImage2D");
+            glTexSubImage2D(target, (GLint)level, (GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, t->format, t->type, data);
+            e = glGetError();
+            if (e == GL_OUT_OF_MEMORY) {
+                /* Mali-G76 r26p0 can leave a loading tile empty. An immediate retry or
+                 * glFlush fails too. Drain once, separating the finish error from the
+                 * retry while the original pixels and unpack row length are still live. */
+                glFinish();
+                GLenum finish = glGetError();
+                glTexSubImage2D(target, (GLint)level, (GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, t->format, t->type, data);
+                e = glGetError();
+                static int retries;
+                if (retries++ < 24)
+                    LOGGL("glTexSubImage2D %ux%u level %u: GL_OUT_OF_MEMORY, finish %04X, retry %04X", w, h, level, finish, e);
+            }
+        }
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     }
     if (s2r_tilesafe) glFinish();
-    GLenum e = glGetError();
+    if (!e) e = glGetError();
     if (e) {
         static int logged;
         if (logged++ < 24)
@@ -1091,6 +1122,23 @@ static GLuint current_depth_rb(void)
     return 0;
 }
 
+/* Each distinct pass state once per session, as log_msaa_pass in s2r_vulkan.c: the passes of one frame
+ * alternate between the scene, shadow and thumbnail targets, so logging every change of state wrote
+ * thousands of lines a minute. Render thread only; states beyond the table are not logged. */
+static void log_msaa_pass(uint32_t w, uint32_t h, uint32_t samples, int bb, int screen, uint32_t depth_ms)
+{
+    static struct { uint32_t w, h, samples, depth_ms; int bb, screen; } seen[32];
+    static unsigned count;
+    if (count == sizeof seen / sizeof seen[0]) return;
+    for (unsigned i = 0; i < count; ++i)
+        if (seen[i].w == w && seen[i].h == h && seen[i].samples == samples && seen[i].bb == bb &&
+            seen[i].screen == screen && seen[i].depth_ms == depth_ms) return;
+    seen[count].w = w; seen[count].h = h; seen[count].samples = samples;
+    seen[count].bb = bb; seen[count].screen = screen; seen[count].depth_ms = depth_ms;
+    ++count;
+    LOGGL("msaa pass %ux%u samples %u bb %d color_screen %d depth_ms %u", w, h, samples, bb, screen, depth_ms);
+}
+
 static void bind_targets(s2r_device *d)
 {
     if (G.gpu_arm) { G.gpu_arm = 0; gpu_timer_begin(d); }
@@ -1182,13 +1230,7 @@ static void bind_targets(s2r_device *d)
     {
         int bb = one_color && c[0].img ? c[0].img->is_backbuffer : 0;
         int cs = one_color && c[0].img ? c[0].img->screen_sized : 0;
-        uint32_t dm = zt ? zt->ms_samples : 0;
-        static uint32_t lw, lh, ls, ld;
-        static int lb, lc, seen;
-        if (!seen || lw != tw || lh != th || ls != samples || lb != bb || lc != cs || ld != dm) {
-            seen = 1; lw = tw; lh = th; ls = samples; lb = bb; lc = cs; ld = dm;
-            LOGGL("msaa pass %ux%u samples %u bb %d color_screen %d depth_ms %u", tw, th, samples, bb, cs, dm);
-        }
+        log_msaa_pass(tw, th, samples, bb, cs, zt ? zt->ms_samples : 0);
     }
     if (G.cur_fbo != fbo) {
         GLuint old_fbo = G.cur_fbo;
@@ -1446,9 +1488,12 @@ static gl_stage *stage_get(int pixel, const s2r_lib_shader *lib, uint64_t varian
             s2r_shader_defines(defines + n, sizeof defines - n, 0, modes, 0, 0, 0);
         }
     }
+    if (pixel && draw->ui_filter) {
+        size_t n = strlen(defines);
+        snprintf(defines + n, sizeof defines - n, "#define S2R_UI_MODE %d\n", draw->ui_filter);
+    }
     char *src = s2r_gles_program_text(body, defines);
-    if (pixel && s2r_ui_fsr()) {
-        /* UI FSR 1: the interface's 2D reads through EASU (port_vpos.w, set per draw) */
+    if (pixel && (variant & S2R_VARIANT_UI)) {
         char *filtered = s2r_ui_filter_source(src);
         if (filtered) { free(src); src = filtered; }
     }
@@ -1489,6 +1534,9 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t wake, done;
     link_job *head, *tail;
+    int startup;                          /* 0 probing, 1 accepted, -1 rejected */
+    GLuint probe[LINKERS_MAX], render_probe;
+    char render_source[96], probe_source[LINKERS_MAX][96];
     int threads, stop, state;               /* state: 0 untried, 1 on, -1 off */
     pthread_t thread[LINKERS_MAX];
     EGLContext context[LINKERS_MAX];
@@ -1512,13 +1560,70 @@ static GLuint linker_compile(GLenum type, const char *src)
     return 0;
 }
 
+/* Startup only: compare contents, not names (unshared namespaces can reuse the same id).
+ * Each worker reads the render shader, then publishes its own shader for the reverse check.
+ * Shaders are deleted only by their creator, after the reader has finished. */
+static int linker_probe_matches(GLuint shader, const char *expected)
+{
+    char seen[sizeof L.render_source] = "";
+    GLsizei length = 0;
+    if (!shader || shader == (GLuint)-1) return 0;
+    glGetShaderSource(shader, sizeof seen, &length, seen);
+    return glGetError() == GL_NO_ERROR && length == (GLsizei)strlen(expected) &&
+        !strcmp(seen, expected);
+}
+
+static GLuint linker_probe_create(const char *text)
+{
+    GLuint shader = glCreateShader(GL_VERTEX_SHADER);
+    if (shader) glShaderSource(shader, 1, &text, NULL);
+    glFinish();
+    if (glGetError() == GL_NO_ERROR) return shader;
+    if (shader) glDeleteShader(shader);
+    return 0;
+}
+
+/* A single monotonic deadline for all workers. Do not join here: a driver can hang in
+ * make-current/finish. Rejected workers own their cleanup and are joined at teardown. */
+static int linkers_share_objects(void)
+{
+    struct timespec limit;
+    clock_gettime(CLOCK_MONOTONIC, &limit);
+    limit.tv_sec += 2;
+    pthread_mutex_lock(&L.lock);
+    int ok = 1;
+    for (int i = 0; i < L.threads && ok; ++i) {
+        while (!L.probe[i]) {
+            if (pthread_cond_timedwait(&L.done, &L.lock, &limit)) { ok = 0; break; }
+        }
+        if (ok) ok = linker_probe_matches(L.probe[i], L.probe_source[i]);
+    }
+    L.startup = ok ? 1 : -1;
+    if (!ok) L.stop = 1;
+    pthread_cond_broadcast(&L.wake);
+    pthread_mutex_unlock(&L.lock);
+    return ok;
+}
+
 static void *linker_main(void *arg)
 {
     int i = (int)(intptr_t)arg;
     char name[16];
     snprintf(name, sizeof name, "s2-link%d", i);
     pthread_setname_np(pthread_self(), name);
-    eglMakeCurrent(G.display, L.surface[i], L.surface[i], L.context[i]);
+    int current = eglMakeCurrent(G.display, L.surface[i], L.surface[i], L.context[i]);
+    GLuint probe = current && linker_probe_matches(L.render_probe, L.render_source) ? linker_probe_create(L.probe_source[i]) : 0;
+    pthread_mutex_lock(&L.lock);
+    L.probe[i] = probe ? probe : (GLuint)-1;
+    pthread_cond_broadcast(&L.done);
+    while (!L.startup && !L.stop) pthread_cond_wait(&L.wake, &L.lock);
+    int accepted = L.startup > 0 && !L.stop;
+    pthread_mutex_unlock(&L.lock);
+    if (probe) glDeleteShader(probe);
+    if (!accepted) {
+        if (current) eglMakeCurrent(G.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        return NULL;
+    }
     for (;;) {
         pthread_mutex_lock(&L.lock);
         while (!L.head && !L.stop) pthread_cond_wait(&L.wake, &L.lock);
@@ -1580,6 +1685,13 @@ static int linkers_ready(void)
     pthread_cond_destroy(&L.done);
     pthread_cond_init(&L.done, &monotonic);
     pthread_condattr_destroy(&monotonic);
+    snprintf(L.render_source, sizeof L.render_source, "// s2r render probe %p %llu",
+        (void *)&L, (unsigned long long)s2r_now_ns());
+    for (int i = 0; i < LINKERS_MAX; ++i)
+        snprintf(L.probe_source[i], sizeof L.probe_source[i], "// s2r linker %d probe %p %llu",
+            i, (void *)&L, (unsigned long long)s2r_now_ns());
+    L.render_probe = linker_probe_create(L.render_source);
+    if (!L.render_probe) return 0;
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     int want = cpus >= 8 ? 3 : cpus >= 4 ? 2 : 1;
     const EGLint ctx[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, G.gles_minor, EGL_NONE };
@@ -1600,15 +1712,17 @@ static int linkers_ready(void)
         }
         ++L.threads;
     }
-    if (L.threads) L.state = 1;
-    LOGGL("%d background program linker%s%s", L.threads, L.threads == 1 ? "" : "s",
-        L.threads ? "" : " (shared contexts unavailable: programs link on the render thread)");
+    if (L.threads && linkers_share_objects()) L.state = 1;
+    /* Retain the render probe until teardown: a timed-out worker may still be reading it. */
+    if (!L.threads) { glDeleteShader(L.render_probe); L.render_probe = 0; }
+    LOGGL("%d background program linker%s%s", L.state > 0 ? L.threads : 0, L.threads == 1 ? "" : "s",
+        L.state > 0 ? "" : " (sharing unverified: programs link on the render thread)");
     return L.state > 0;
 }
 
 static void linkers_stop(void)
 {
-    if (L.state <= 0) return;
+    if (!L.threads) { L.state = 0; return; }
     pthread_mutex_lock(&L.lock);
     L.stop = 1;
     pthread_cond_broadcast(&L.wake);
@@ -1620,7 +1734,11 @@ static void linkers_stop(void)
     }
     for (link_job *j = L.head, *next; j; j = next) { next = j->next; free(j); }
     L.head = L.tail = NULL;
+    if (L.render_probe) glDeleteShader(L.render_probe);
     L.threads = 0;
+    L.startup = 0;
+    L.render_probe = 0;
+    memset(L.probe, 0, sizeof L.probe);
     L.stop = 0;
     L.state = 0;
 }
@@ -1650,9 +1768,10 @@ static gl_program *program_get(s2r_device *d, const s2r_draw *draw)
     uint64_t decode = s2r_decode_modes(d, draw->vs, 0, modes) | (uint64_t)draw->fog_depth << 48;
     gl_stage *vs = draw->vs ? stage_get(0, draw->vs, decode, NULL, 0, draw, modes)
                             : stage_get(0, NULL, decode, draw->ff.vs, sizeof draw->ff.vs, draw, modes);
-    uint64_t ps_variant = draw->ps ? (uint64_t)draw->alpha_func | ((uint64_t)draw->fog << 4) : 0;
+    uint64_t ps_variant = (draw->ps ? (uint64_t)draw->alpha_func | ((uint64_t)draw->fog << 4) : 0) |
+        s2r_ui_variant(draw->ui_filter);
     gl_stage *ps = draw->ps ? stage_get(1, draw->ps, ps_variant, NULL, 0, draw, NULL)
-                            : stage_get(1, NULL, 0, draw->ff.ps, sizeof draw->ff.ps, draw, NULL);
+                            : stage_get(1, NULL, ps_variant, draw->ff.ps, sizeof draw->ff.ps, draw, NULL);
     if (!vs || !ps) return NULL;
     unsigned slot = (vs->uid * 31u + ps->uid) & 255u;
     for (gl_program *p = G.programs[slot]; p; p = p->next)
@@ -1794,7 +1913,22 @@ static uint32_t rebased_indices(const d3d_buffer *ib, int wide, const s2r_draw *
     return ring_put(&G.stream, copy, bytes);
 }
 
-static void setup_vertices(s2r_device *d, const s2r_draw *draw, int32_t base_shift, uint32_t up)
+/* Orphan the exceptional large store on each use. The common path keeps
+ * its fenced ring and never needs another copy of UP indices. */
+static GLuint up_buffer(const void *data, uint32_t bytes, unsigned index, uint32_t *offset)
+{
+    if (bytes <= G.stream.chunk_size) {
+        *offset = ring_put(&G.stream, data, bytes);
+        if (*offset != UINT32_MAX) return G.stream.name;
+    }
+    *offset = 0;
+    if (!G.large_up[index]) glGenBuffers(1, &G.large_up[index]);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, G.large_up[index]);
+    glBufferData(GL_COPY_WRITE_BUFFER, bytes, data, GL_STREAM_DRAW);
+    return G.large_up[index];
+}
+
+static void setup_vertices(s2r_device *d, const s2r_draw *draw, int32_t base_shift, uint32_t up, GLuint up_vb)
 {
     uint32_t wanted = 0;
     uint32_t inputs = draw->vs ? draw->vs->input_mask : S2R_FF_INPUTS;
@@ -1809,7 +1943,7 @@ static void setup_vertices(s2r_device *d, const s2r_draw *draw, int32_t base_shi
         uintptr_t offset;
         if (draw->up_vertices) {
             if (e->stream) continue;
-            buffer = G.stream.name;
+            buffer = up_vb;
             stride = draw->up_stride;
             offset = up + e->offset;
         } else {
@@ -1821,7 +1955,7 @@ static void setup_vertices(s2r_device *d, const s2r_draw *draw, int32_t base_shi
             offset = d->dev->st.stream_offset[e->stream] + e->offset;
         }
         wanted |= 1u << loc;
-        GLuint divisor = draw->instances && e->stream < 16 && (d->dev->st.stream_freq[e->stream] & 0x80000000u) ? 1u : 0u;
+        GLuint divisor = draw->instances ? d3d_instance_divisor(d->dev->st.stream_freq[e->stream]) : 0;
         /* a base vertex moves the per-vertex data only (an instance stream is read by instance) */
         if (!draw->up_vertices && !divisor) offset += (uintptr_t)((int64_t)base_shift * stride);
         if (G.attr[loc].divisor != divisor) { DRAW_GL("glVertexAttribDivisor@1753", glVertexAttribDivisor(loc, divisor)); G.attr[loc].divisor = divisor; }
@@ -2235,7 +2369,6 @@ static void clear_rects(uint32_t flags, const int32_t *rects, uint32_t count, ui
         else { glEnable(GL_SCISSOR_TEST); glScissor(x0, y0, x1 - x0, y1 - y0); }
         glClear(bits);
     }
-    gl_check("clear");
 }
 
 static void gl_clear(s2r_device *d, uint32_t count, const int32_t *rects, uint32_t flags, uint32_t color, float z,
@@ -2269,6 +2402,11 @@ static void gl_clear(s2r_device *d, uint32_t count, const int32_t *rects, uint32
     for (uint32_t i = 0; i < 4 * n; ++i) clipped[i] = s2r_scaled(clipped[i], G.target_scale);
     clear_rects(flags, clipped, n, color, z, stencil, G.target_colors != 0,
         zt.img ? (gl_tex *)zt.img->backend : NULL, zt.img && zt.img->has_stencil);
+    if (gl_check("clear") && c[0].img && c[0].img == s2r_ui_target()) {
+        s2r_ui_return(d, "interface framebuffer clear failed");
+        gl_clear(d, count, rects, flags, color, z, stencil);
+        return;
+    }
     if (n && (flags & 1u) && c[0].img) {
         gl_tex *written = (gl_tex *)c[0].img->backend;
         if (written) ++written->write_serial;
@@ -2289,6 +2427,7 @@ static void gl_fill(s2r_device *d, const s2r_target *dst, const uint32_t *rect, 
     int32_t r[4] = { s2r_scaled((int32_t)rect[0], k), s2r_scaled((int32_t)rect[1], k), s2r_scaled((int32_t)rect[2], k),
                      s2r_scaled((int32_t)rect[3], k) };
     clear_rects(1, r, 1, color, 1.0f, 0, 1, NULL, 0);
+    gl_check("fill");
     gl_tex *written = dst->img ? (gl_tex *)dst->img->backend : NULL;
     if (written) ++written->write_serial;
     if (s2r_tilesafe) glFinish();
@@ -2605,16 +2744,11 @@ static void gl_draw(s2r_device *d, const s2r_draw *draw)
     ring_draw_begin(&G.uniforms);
     ring_draw_begin(&G.stream);
     uint32_t up = 0, up_index = 0;
-    if (draw->up_vertices) {
-        up = ring_put(&G.stream, draw->up_vertices, draw->up_vertex_bytes);
-        if (up == UINT32_MAX) { s2r_draw_skip(d, "gles_vertex_ring_failed"); draw_diag_active = 0; return; }
-        if (draw->up_indices) {
-            up_index = ring_put(&G.stream, draw->up_indices, draw->up_index_bytes);
-            if (up_index == UINT32_MAX) { s2r_draw_skip(d, "gles_index_ring_failed"); draw_diag_active = 0; return; }
-        }
-    }
+    GLuint up_vb = 0, up_ib = 0;
+    if (draw->up_vertices) up_vb = up_buffer(draw->up_vertices, draw->up_vertex_bytes, 0, &up);
+    if (draw->up_indices) up_ib = up_buffer(draw->up_indices, draw->up_index_bytes, 1, &up_index);
     int32_t shift = vertex_shift(d, draw);
-    setup_vertices(d, draw, shift, up);
+    setup_vertices(d, draw, shift, up, up_vb);
     static uint8_t constants[256 * 16 + 64 * 16];
     extern int s2r_trace_frame;
     if (s2r_trace_frame) dump_vertex_fetch(d, draw);
@@ -2677,7 +2811,7 @@ static void gl_draw(s2r_device *d, const s2r_draw *draw)
         uintptr_t offset;
         int32_t base = draw->base_vertex - shift;
         if (draw->up_indices) {
-            ebo = G.stream.name;
+            ebo = up_ib;
             type = draw->up_index32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
             offset = up_index;
             base = 0;
@@ -2862,8 +2996,7 @@ static int gl_blit(s2r_device *d, const s2r_target *src, const uint32_t *sr, con
     G.cur_fbo = (GLuint)-1;
     G.raster_valid = 0;
     if (s2r_tilesafe) glFinish();
-    gl_check("StretchRect");
-    return 1;
+    return !gl_check("StretchRect");
 }
 
 static int gl_image_read(s2r_device *d, s2r_image *img, uint32_t face, uint32_t level, const uint32_t *rect, void *out, uint32_t pitch)
@@ -2937,7 +3070,7 @@ static void gpu_timer_begin(s2r_device *d)
         G.gpu_u64 = (s2r_query_u64_fn)eglGetProcAddress("glGetQueryObjectui64vEXT");
         G.gpu_state = (!env || *env != '0') && has_ext("GL_EXT_disjoint_timer_query") && G.gpu_u64 ? 1 : -1;
         const char *renderer = (const char *)DRAW_GL_RET("glGetString@2779", glGetString(GL_RENDERER)), *version = (const char *)DRAW_GL_RET("glGetString@2779", glGetString(GL_VERSION));
-        if (mali_g51_r18(renderer, version)) G.gpu_state = -1;
+        if (mali_g51_r18(renderer, version) || mali_g76_r26(renderer, version)) G.gpu_state = -1;
         if (G.gpu_state > 0) DRAW_GL("glGenQueries@2781", glGenQueries(6, G.gpu_query));
         LOGGL("GPU frame timer %s", G.gpu_state > 0 ? "on" : "unavailable");
     }
@@ -3048,16 +3181,21 @@ static GLuint filter_program(int which)
     return prog;
 }
 
-static GLuint run_filters(GLuint input, const int *passes, int count, uint32_t w, uint32_t h)
+/* `into`: the texture the last pass writes (gl_upscale), 0: one of the filters' own. */
+static GLuint run_filters(GLuint input, const int *passes, int count, uint32_t w, uint32_t h, GLuint into)
 {
     int initialize = 0;
-    if (G.filter_w != w || G.filter_h != h || !G.filter_tex[0]) {
+    if ((!into || count > 1) && (G.filter_w != w || G.filter_h != h || !G.filter_tex[0])) {
         for (int i = 0; i < 2; ++i) {
             if (G.filter_tex[i]) { forget_texture(G.filter_tex[i], 0); glDeleteTextures(1, &G.filter_tex[i]); }
             glGenTextures(1, &G.filter_tex[i]);
             bind_unit_texture(31, GL_TEXTURE_2D, G.filter_tex[i]);
             set_active_unit(31);
             glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, (GLsizei)w, (GLsizei)h);
+        }
+        if (gl_check("filter storage") || !G.filter_tex[0] || !G.filter_tex[1]) {
+            G.filter_w = G.filter_h = 0;
+            return 0;
         }
         G.filter_w = w; G.filter_h = h;
         initialize = 1;
@@ -3082,8 +3220,14 @@ static GLuint run_filters(GLuint input, const int *passes, int count, uint32_t w
     for (int i = 0; i < count; ++i) {
         GLuint prog = filter_program(passes[i]);
         if (!prog) { result = 0; break; }
-        GLuint out = G.filter_tex[i & 1];
+        GLuint out = into && i == count - 1 ? into : G.filter_tex[i & 1];
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out, 0);
+        if (!G.filter_fbo || glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+            gl_check("filter framebuffer")) {
+            LOGGL("filter framebuffer unavailable on pass %d", i);
+            result = 0;
+            break;
+        }
         glViewport(0, 0, (GLsizei)w, (GLsizei)h);
         if (s2r_tilesafe && initialize && i < 2) {
             glClearColor(0, 0, 0, 0);
@@ -3104,11 +3248,26 @@ static GLuint run_filters(GLuint input, const int *passes, int count, uint32_t w
     glBindSampler(31, 0);
     G.sampler_unit[31] = 0;
     G.raster_valid = 0;
-    gl_check("present filters");
-    return result;
+    return gl_check("present filters") ? 0 : result;
 }
 
-static void gl_present(s2r_device *d)
+/* The scene of a lower render scale into the image the interface is drawn over (s2r_ui.c). */
+static int gl_upscale(s2r_device *d, s2r_image *src, s2r_image *dst)
+{
+    (void)d;
+    own_thread();
+    gl_tex *from = (gl_tex *)src->backend, *to = (gl_tex *)dst->backend;
+    if (!from || !to || to->internal != GL_RGBA8) return 0;
+    int passes[3];
+    int count = s2r_filter_chain(from->width, from->height, to->width, to->height, passes);
+    if (!count) passes[count++] = S2R_FILTER_LINEAR;
+    if (s2r_tilesafe) glFinish();
+    if (!run_filters(from->name, passes, count, to->width, to->height, to->name)) return 0;
+    ++to->write_serial;
+    return 1;
+}
+
+static int gl_present(s2r_device *d)
 {
     own_thread();
     if (gpusync) {
@@ -3131,7 +3290,7 @@ static void gl_present(s2r_device *d)
         s2r_pace();
         G.gpu_arm = 1;
         d->present_ms = 0;
-        return;
+        return 0;
     }
     EGLint sw = 0, sh = 0;
     eglQuerySurface(G.display, surface, EGL_WIDTH, &sw);
@@ -3160,7 +3319,7 @@ static void gl_present(s2r_device *d)
     int passes[3];
     int count = w > 0 && h > 0 ? s2r_filter_chain(bb->width, bb->height, (uint32_t)w, (uint32_t)h, passes) : 0;
     if (count) {
-        GLuint filtered = run_filters(bb->name, passes, count, (uint32_t)w, (uint32_t)h);
+        GLuint filtered = run_filters(bb->name, passes, count, (uint32_t)w, (uint32_t)h, 0);
         if (filtered) {
             image = filtered; image_w = (uint32_t)w; image_h = (uint32_t)h;
             fk.color[0] = filtered; fk.depth_rb = 0; fk.samples = 0;
@@ -3184,7 +3343,8 @@ static void gl_present(s2r_device *d)
     s2r_pace();
     uint64_t start = s2r_now_ns();
     d3d_rt_wait_begin();
-    if (!eglSwapBuffers(G.display, surface)) {
+    int displayed = eglSwapBuffers(G.display, surface) == EGL_TRUE;
+    if (!displayed) {
         EGLint error = eglGetError();
 #ifdef VOID_DESKTOP_TEST
         s2r_renderer_failed("OpenGL ES desktop pbuffer swap failed", error == EGL_CONTEXT_LOST);
@@ -3205,6 +3365,7 @@ static void gl_present(s2r_device *d)
     G.cur_fbo = (GLuint)-1;
     G.raster_valid = 0;
     gl_check("present");
+    return displayed;
 }
 
 /* ------------------------------------------------------------- queries */
@@ -3301,5 +3462,5 @@ static void gl_finish(s2r_device *d)
 const s2r_backend s2r_gles_backend = {
     "gles", gl_init, gl_shutdown, gl_image_create, gl_image_destroy, gl_image_upload, gl_image_mips, gl_image_read,
     gl_buffer_create, gl_buffer_write, gl_buffer_destroy, gl_clear, gl_draw, gl_blit, gl_fill, gl_present,
-    gl_query_create, gl_query_issue, gl_query_result, gl_query_destroy, gl_backbuffer, gl_finish,
+    gl_query_create, gl_query_issue, gl_query_result, gl_query_destroy, gl_backbuffer, gl_finish, gl_upscale,
 };

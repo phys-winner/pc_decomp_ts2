@@ -126,6 +126,7 @@ static void save_store(void){++saves;}
 '''
     # Compile actual ZIP adapter lookup/stat/list bodies plus the actual index reader above.
     zip_code = zip_source[zip_source.index("static const char *relative("):zip_source.index("long long s2_zip_read(")]
+    zip_code = function(files, "int s2_gallery_marker_name(") + "\n" + zip_code
     zip_code += '\nstatic int dircache_stat(const char *p,struct stat *st){return !lstat(p,st)?0:s2_zip_stat(p,st);}\n'
     reg_types = registry[registry.index("typedef struct reg_val"):registry.index("static char store_path")]
     reg_code = '\n'.join(function(registry, signature) for signature in (

@@ -42,7 +42,7 @@ final class State {
     }
 
     /** A missing store is new; an unreadable existing store must never be replaced by defaults. */
-    private static Properties load(File dir, String name) throws IOException {
+    static Properties load(File dir, String name) throws IOException {
         Properties values = new Properties();
         File file = new File(dir, name + ".properties");
         if (!file.exists()) return values;
@@ -58,24 +58,36 @@ final class State {
     /** Read, change and write back under the lock; false if it could not be written. */
     static boolean update(Context context, String name, Change change) { return update(folder(context), name, change); }
 
-    static synchronized boolean update(File dir, String name, Change change) {
+    static boolean update(File dir, String name, Change change) {
+        return locked(dir, name, values -> {
+            change.apply(values);
+            write(dir, name, values);
+        });
+    }
+
+    interface Transaction { void run(Properties values) throws IOException; }
+
+    static synchronized boolean locked(File dir, String name, Transaction transaction) {
+        boolean committed = false;
         try (RandomAccessFile lockFile = new RandomAccessFile(new File(dir, name + ".lock"), "rw");
              FileLock lock = lockFile.getChannel().lock()) {
-            Properties values = load(dir, name);
-            change.apply(values);
-            File part = new File(dir, name + ".tmp"), file = new File(dir, name + ".properties");
-            try (FileOutputStream out = new FileOutputStream(part)) {
-                values.store(out, null);
-                out.getFD().sync();
-            }
-            /* Android renames over the old file atomically; Windows (the PC checks) cannot. */
-            if (!part.renameTo(file) && !(File.separatorChar == '\\' && file.delete() && part.renameTo(file)))
-                throw new IOException("cannot replace " + file);
-            return true;
+            transaction.run(load(dir, name));
+            committed = true;
         } catch (IOException e) {
             Work.warn("state " + name + ": " + e, e);
-            return false;
         }
+        return committed;
+    }
+
+    /** Caller holds the corresponding store lock. Never unlink the old state to retry a rename. */
+    static void write(File dir, String name, Properties values) throws IOException {
+        File part = new File(dir, name + ".tmp"), file = new File(dir, name + ".properties");
+        try (FileOutputStream out = new FileOutputStream(part)) {
+            values.store(out, null);
+            out.getFD().sync();
+        }
+        java.nio.file.Files.move(part.toPath(), file.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     }
 
     /** Public: SessionLog.noteLog records the session log path through this method. */

@@ -79,12 +79,19 @@ public final class CheckNeighborhoodBackup {
         backup.restore(backup.complete());
         assert Files.readAllBytes(a)[0] == 7 && Files.readAllBytes(realTmp)[0] == 4;
         assert !Files.exists(b) && Files.isDirectory(live.resolve("Empty"));
-        assert Files.readAllBytes(replaced.resolve(a.getFileName()))[0] == 10;
-        assert !Files.exists(replaced.resolve("previous.package"));
+        assert Files.readAllBytes(replaced.resolve("previous.package"))[0] == 11;
+        try (java.util.stream.Stream<Path> displaced = Files.list(backups)) {
+            Path retained = displaced.filter(path -> path.getFileName().toString().startsWith("Neighborhoods.replaced-")).findFirst().get();
+            assert Files.readAllBytes(retained.resolve(a.getFileName()))[0] == 10;
+        }
         assert backup.complete().bytes == 4;
 
         Path ready = backups.resolve("Neighborhoods.restore-ready");
         Files.move(live, ready);
+        java.util.Properties receipt=new java.util.Properties(), published=new java.util.Properties();
+        published=NeighborhoodBackup.load(backups.resolve("Neighborhoods.manifest"));
+        receipt.setProperty("sha256",published.getProperty("sha256"));
+        try(java.io.OutputStream out=Files.newOutputStream(backups.resolve("Neighborhoods.restore-manifest"))){receipt.store(out,null);}
         Path staging = Files.createDirectory(backups.resolve("Neighborhoods.restoring"));
         Files.write(staging.resolve("partial.package"), new byte[]{12});
         backup.recoverRestore();

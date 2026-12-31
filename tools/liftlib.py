@@ -497,14 +497,27 @@ def complete_eh_owner(decoder, function, imports):
     # Sims2EP9 has 290 such thunk-fronted EH bodies; 5 of them have catch blocks, and without this they had
     # no landing pad: a throw they catch (a mod's material script error, nGZCommandParser::cError caught in
     # 0xA0ACFDEE) ended the game as uncaught.
-    head = 0
-    if (len(instructions) >= 2 and instructions[0].address == function.address
-            and instructions[0].mnemonic in ("sub", "add") and instructions[0].op_str.startswith("ecx, ")
-            and instructions[1].address == instructions[0].end_address and instructions[1].mnemonic == "jmp"):
-        target = instructions[1].get_branch_target()
-        head = next((k for k, i in enumerate(instructions) if i.address == target), 0)
-    body = instructions[head:]
-    opens = bool(body) and (head > 0 or body[0].address == function.address)
+    # Virtual-base thunks can adjust ECX twice and jump backwards. In that
+    # case the method sorts before its thunk (e.g. A0BD16BB -> A0B046B0).
+    body = instructions
+    opens = bool(body) and body[0].address == function.address
+    entry = function.blocks.get(function.address)
+    if entry:
+        prefix = entry.instructions
+        for n in (1, 2):
+            if len(prefix) <= n:
+                break
+            adjust, branch = prefix[n - 1:n + 1]
+            if (adjust.mnemonic not in ("sub", "add") or not adjust.op_str.startswith("ecx, ")
+                    or branch.address != adjust.end_address):
+                break
+            if branch.mnemonic == "jmp":
+                target = branch.get_branch_target()
+                if target in function.blocks:
+                    head = next(k for k, i in enumerate(instructions) if i.address == target)
+                    body = instructions[head:]
+                    opens = True
+                break
     scanner_instructions = body
     bias = 0
     if opens and len(body) >= 3 and body[0].mnemonic == "push" and body[0].op_str == "ebp":

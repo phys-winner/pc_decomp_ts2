@@ -9,7 +9,7 @@
 #endif
 typedef struct file_t {
     const char *host_path;
-    int fd, is_dir, lazy_flags, werr, wlen;
+    int fd, is_dir, lazy_flags, werr, wlen, gallery_write_failed;
     struct file_t *file_next;
 } file_t;
 typedef struct { unsigned word; } void_regs;
@@ -72,8 +72,8 @@ int main(void)
         char sibling[256]; strcpy(sibling, paths[castaway]);
         char *tail = strstr(sibling, "/Neighborhoods/"); assert(tail); strcpy(tail + 14, "-other");
         assert(!neighborhood_path(sibling));
-        file_t second = {paths[1 - castaway], 8, 0, 2, 1, 1, NULL};
-        file_t file = {paths[castaway], 7, 0, 2, 0, 0, &second}; live_files = &file;
+        file_t second = {paths[1 - castaway], 8, 0, 2, 1, 1, 1, NULL};
+        file_t file = {paths[castaway], 7, 0, 2, 0, 0, 0, &second}; live_files = &file;
         reset(); void_files_neighborhood_save_result(1);
         assert(neighborhood_saved && neighborhood_last_save == 1234 && neighborhood_save_sequence == 42);
         assert(word == 17 && flush_calls == 1 && sync_calls == 1);
@@ -83,6 +83,7 @@ int main(void)
         reset(); neighborhood_inflight = 1; void_files_neighborhood_save_result(1); rejected();
         reset(); sync_error = 5; void_files_neighborhood_save_result(1); rejected();
         reset(); file.werr = 5; void_files_neighborhood_save_result(1); rejected(); file.werr = 0;
+        reset(); file.gallery_write_failed = 1; void_files_neighborhood_save_result(1); rejected(); file.gallery_write_failed = 0;
         reset(); file.wlen = 1; void_files_neighborhood_save_result(1); rejected(); file.wlen = 0;
         reset(); file.lazy_flags = O_RDONLY; void_files_neighborhood_save_result(1);
         assert(neighborhood_saved && !sync_calls); file.lazy_flags = 2;

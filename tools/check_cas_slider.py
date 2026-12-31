@@ -328,8 +328,8 @@ void void_log(const char *s,...){
     actual += function(camera, 'int s2_camera_ground_delta(')
     actual += ''.join(function(core, s) for s in ('void void_regs_save(', 'void void_regs_load('))
     actual += '\n'.join(line for line in touch.splitlines() if not line.startswith('#include'))
-    actual += ''.join(function(u, s) for s in ('static queue_t *queue_for(', 'static void queue_post(', 'static void queue_push(',
-        'void void_post_message(', 'static int matches(', 'static int queue_first(', 'static int queue_take(', 'static void store_msg(',
+    actual += ''.join(function(u, s) for s in ('static queue_t *queue_for(', 'static int queue_post(', 'static void queue_push(',
+        'int void_post_input_click(', 'void void_post_message(', 'static int matches(', 'static int queue_first(', 'static int queue_take(', 'static void store_msg(',
         'static void message_returned(', 'static uint32_t send_message_owned(', 'static uint32_t send_message(', 'static uint32_t dispatch_message('))
     actual += ''.join(function(i, s) for s in ('static void pend(', 'int void_input_touch_barrier(', 'void void_input_pump('))
     actual += ''.join(function(threads, s) for s in ('uint32_t void_call_guest(', 'uint32_t void_call_guest_this('))

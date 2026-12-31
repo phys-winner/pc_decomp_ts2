@@ -1,0 +1,591 @@
+{
+  "schema": 1,
+  "edges": [
+    {
+      "module": "Sims2EP9",
+      "source": "A07F380E",
+      "target": "A07F37B0",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "7b65c2e8cb3100368d3e10db422768d99ef07169a7cee3aa30e6908aefd0ea88",
+      "reason": "A07F380E is the upper half of the A07F37AC dword at switch table A07F380C, not an instruction on a live path. Catalog owner A07F3340 returns at A07F3802; the sole fallthrough into table A07F3808 is call A07F3803 -> A082A797. That callee cannot return normally: it ends in call A082A7B4 followed by INT3. A082A7B4 either fast-fails or terminates the process. Generated source also traps at AAA A07F380D before this edge. Do not seed an undecodable address inside ADD EDI,0xC at A07F37AF.",
+      "owners": {
+        "A07F3340": "0682623bccb96dec7898d077b77ebb646a8a7fdba3c7ba927c134761e446549d"
+      },
+      "bytes": [
+        {
+          "address": "A07F380E",
+          "bytes": "7fa0e7367fa0ac377fa02c377fa0ac37"
+        },
+        {
+          "address": "A07F37B0",
+          "bytes": "c70c8b75a84383fb030f8266feffff5f"
+        }
+      ],
+      "supporting_functions": [
+        {
+          "file": "generated/sims2-x86/sims2_A0828000.c",
+          "owner": "A082A797",
+          "sha256": "7863f5f7a17b95e4704d71273905836cd5a7713a4822c16e198e1e7f04dabdc1"
+        },
+        {
+          "file": "generated/sims2-x86/sims2_A0828000.c",
+          "owner": "A082A7B4",
+          "sha256": "51bc3b9d9d94cb3691948263296b3df4b26cec4345562b907455bf6483fdc54e"
+        }
+      ]
+    },
+    {
+      "module": "Sims2EP9",
+      "source": "A07F381A",
+      "target": "A07F37BC",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "7b65c2e8cb3100368d3e10db422768d99ef07169a7cee3aa30e6908aefd0ea88",
+      "reason": "A07F381A is the upper half of the A07F372C dword at switch table A07F3818. From catalog owner A07F3340, the only path into table A07F3808 follows nonreturning A082A797 at A07F3803 (callee ends in INT3 if its termination helper returns). Generated paths into this table also stop at AAA A07F380D/A07F3815. A07F37BC is an operand byte of JB A07F37B9, not a missing function.",
+      "owners": {
+        "A07F3340": "0682623bccb96dec7898d077b77ebb646a8a7fdba3c7ba927c134761e446549d"
+      },
+      "bytes": [
+        {
+          "address": "A07F381A",
+          "bytes": "7fa0ac377fa059377fa0cccccccccccc"
+        },
+        {
+          "address": "A07F37BC",
+          "bytes": "feffff5f5b85f6742c8b4db08bc62bce"
+        }
+      ],
+      "supporting_functions": [
+        {
+          "file": "generated/sims2-x86/sims2_A0828000.c",
+          "owner": "A082A797",
+          "sha256": "7863f5f7a17b95e4704d71273905836cd5a7713a4822c16e198e1e7f04dabdc1"
+        },
+        {
+          "file": "generated/sims2-x86/sims2_A0828000.c",
+          "owner": "A082A7B4",
+          "sha256": "51bc3b9d9d94cb3691948263296b3df4b26cec4345562b907455bf6483fdc54e"
+        }
+      ]
+    },
+    {
+      "module": "SimsPS",
+      "source": "01418B50",
+      "target": "01418B51",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "d222cf42ac224c15d5f8b0996b180feb506ea52188008693a507c51e8c72551b",
+      "reason": "From the explicit reviewed seed owner(s), the original-byte xor loop reads 80 little-endian dwords at 01418AB0. ROR32(initial=00000000,count=0), then xor, AND FFFFFFFF, OR 00000000, XOR 00000000 yields 00000F46, exactly the comparison/subtraction constant. JE 01418B49 is always taken and skips JE 01418B50 into its own displacement. All intervening flag-save/restore and zero-count shifts were inspected; the generated CFG with the proved constant branches also excludes the source. Applies to pinned immutable image bytes and exact owner bodies; no other entry is reviewed.",
+      "owners": {
+        "01418AE0": "ebe34d5f45a62547bd6c3017249ab3261f2da9b40f36a03577270e1c6e854174"
+      },
+      "bytes": [
+        {
+          "address": "01418B50",
+          "bytes": "74ffeb00cc8b5424188b1233d08b4c24"
+        },
+        {
+          "address": "01418B51",
+          "bytes": "ffeb00cc8b5424188b1233d08b4c240c"
+        }
+      ],
+      "arithmetic": {
+        "start": 21072560,
+        "count": 80,
+        "operation": "xor",
+        "initial": 0,
+        "rotate": 0,
+        "mask": 4294967295,
+        "orbits": 0,
+        "xorbits": 0,
+        "expected": 3910
+      }
+    },
+    {
+      "module": "SimsPS",
+      "source": "016FC3A8",
+      "target": "016FC3A9",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "d222cf42ac224c15d5f8b0996b180feb506ea52188008693a507c51e8c72551b",
+      "reason": "From the explicit reviewed seed owner(s), the original-byte sum loop reads 55 little-endian dwords at 016FC310. ROR32(initial=2757C4B9,count=24), then sum, AND FFFFFFFE, OR 00000000, XOR 00000000 yields 00000DAA, exactly the comparison/subtraction constant. JLE 016FC3A1 is always taken and skips JE 016FC3A8 into its own displacement. All intervening flag-save/restore and zero-count shifts were inspected; the generated CFG with the proved constant branches also excludes the source. Applies to pinned immutable image bytes and exact owner bodies; no other entry is reviewed.",
+      "owners": {
+        "016FC342": "2b83a7bab17d6b4b98bb9e0759fef13da2c8db4ece0b724a978893f299a22c66"
+      },
+      "bytes": [
+        {
+          "address": "016FC3A8",
+          "bytes": "74ffeb00cc575f8b5424188b1233d08b"
+        },
+        {
+          "address": "016FC3A9",
+          "bytes": "ffeb00cc575f8b5424188b1233d08b74"
+        }
+      ],
+      "arithmetic": {
+        "start": 24101648,
+        "count": 55,
+        "operation": "sum",
+        "initial": 660063417,
+        "rotate": 24,
+        "mask": 4294967294,
+        "orbits": 0,
+        "xorbits": 0,
+        "expected": 3498
+      }
+    },
+    {
+      "module": "SimsPS",
+      "source": "0172CE0A",
+      "target": "0172CE0B",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "d222cf42ac224c15d5f8b0996b180feb506ea52188008693a507c51e8c72551b",
+      "reason": "From the explicit reviewed seed owner(s), the original-byte sum loop reads 81 little-endian dwords at 0172CD8C. ROR32(initial=39356B90,count=16), then sum, AND FFFFFFFF, OR 00000001, XOR 00000000 yields 00000A53, exactly the comparison/subtraction constant. JE 0172CE03 is always taken and skips JE 0172CE0A into its own displacement. All intervening flag-save/restore and zero-count shifts were inspected; the generated CFG with the proved constant branches also excludes the source. Applies to pinned immutable image bytes and exact owner bodies; no other entry is reviewed.",
+      "owners": {
+        "0172CD06": "983ead7e04eff15a28832a828c74245ca25df7daed5ec82a3a0499b78932f1a3"
+      },
+      "bytes": [
+        {
+          "address": "0172CE0A",
+          "bytes": "74ffeb00cc8b5424188b1233d0908b44"
+        },
+        {
+          "address": "0172CE0B",
+          "bytes": "ffeb00cc8b5424188b1233d0908b4424"
+        }
+      ],
+      "arithmetic": {
+        "start": 24300940,
+        "count": 81,
+        "operation": "sum",
+        "initial": 959802256,
+        "rotate": 16,
+        "mask": 4294967295,
+        "orbits": 1,
+        "xorbits": 0,
+        "expected": 2643
+      }
+    },
+    {
+      "module": "SimsPS",
+      "source": "01737F7A",
+      "target": "01737F7B",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "d222cf42ac224c15d5f8b0996b180feb506ea52188008693a507c51e8c72551b",
+      "reason": "From the explicit reviewed seed owner(s), the original-byte xor loop reads 120 little-endian dwords at 01737EBC. ROR32(initial=00000000,count=0), then xor, AND FFFFFFFF, OR 00000000, XOR 0001CA4F yields 0001C7B4, exactly the comparison/subtraction constant. JE 01737F73 is always taken and skips JE 01737F7A into its own displacement. All intervening flag-save/restore and zero-count shifts were inspected; the generated CFG with the proved constant branches also excludes the source. Applies to pinned immutable image bytes and exact owner bodies; no other entry is reviewed.",
+      "owners": {
+        "01737EA4": "cd11203f4f6acf25c33810fd1c75ce4614cd859b60bfec25dfd50cc37b26ca95"
+      },
+      "bytes": [
+        {
+          "address": "01737F7A",
+          "bytes": "74ffeb00cc8b5424188b1233d08b7424"
+        },
+        {
+          "address": "01737F7B",
+          "bytes": "ffeb00cc8b5424188b1233d08b74240c"
+        }
+      ],
+      "arithmetic": {
+        "start": 24346300,
+        "count": 120,
+        "operation": "xor",
+        "initial": 0,
+        "rotate": 0,
+        "mask": 4294967295,
+        "orbits": 0,
+        "xorbits": 117327,
+        "expected": 116660
+      }
+    },
+    {
+      "module": "SimsPS",
+      "source": "01864EAB",
+      "target": "01864EAC",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "d222cf42ac224c15d5f8b0996b180feb506ea52188008693a507c51e8c72551b",
+      "reason": "From the explicit reviewed seed owner(s), the original-byte sum loop reads 67 little-endian dwords at 01864E2C. ROR32(initial=427EA578,count=0), then sum, AND FFFFFFFF, OR 00000001, XOR 00000000 yields 00000B35, exactly the comparison/subtraction constant. JBE 01864EA6 is always taken and skips JE 01864EAB into its own displacement. All intervening flag-save/restore and zero-count shifts were inspected; the generated CFG with the proved constant branches also excludes the source. Applies to pinned immutable image bytes and exact owner bodies; no other entry is reviewed.",
+      "owners": {
+        "01864DEC": "7a79eaafb8600da77ba772d48f5b53de3cd7805a6bdca09ae4a81369e1b26b59"
+      },
+      "bytes": [
+        {
+          "address": "01864EAB",
+          "bytes": "74ffeb00cc908b4424108b542418eb00"
+        },
+        {
+          "address": "01864EAC",
+          "bytes": "ffeb00cc908b4424108b542418eb008b"
+        }
+      ],
+      "arithmetic": {
+        "start": 25579052,
+        "count": 67,
+        "operation": "sum",
+        "initial": 1115596152,
+        "rotate": 0,
+        "mask": 4294967295,
+        "orbits": 1,
+        "xorbits": 0,
+        "expected": 2869
+      }
+    },
+    {
+      "module": "SimsPS",
+      "source": "019451AA",
+      "target": "019451AB",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "d222cf42ac224c15d5f8b0996b180feb506ea52188008693a507c51e8c72551b",
+      "reason": "From the explicit reviewed seed owner(s), the original-byte xor loop reads 113 little-endian dwords at 0194512C. ROR32(initial=00000000,count=0), then xor, AND FFFFFFFF, OR 00000000, XOR 00000000 yields 00000F19, exactly the comparison/subtraction constant. JBE 019451A3 is always taken and skips JE 019451AA into its own displacement. All intervening flag-save/restore and zero-count shifts were inspected; the generated CFG with the proved constant branches also excludes the source. Applies to pinned immutable image bytes and exact owner bodies; no other entry is reviewed.",
+      "owners": {
+        "019450E6": "7dde16141d5f641380bac46d7ff2e71e44c3c910596ad5bee48b9b5e43f4a191"
+      },
+      "bytes": [
+        {
+          "address": "019451AA",
+          "bytes": "74ffeb00cc8b5424188b129033d0908b"
+        },
+        {
+          "address": "019451AB",
+          "bytes": "ffeb00cc8b5424188b129033d0908b54"
+        }
+      ],
+      "arithmetic": {
+        "start": 26497324,
+        "count": 113,
+        "operation": "xor",
+        "initial": 0,
+        "rotate": 0,
+        "mask": 4294967295,
+        "orbits": 0,
+        "xorbits": 0,
+        "expected": 3865
+      }
+    },
+    {
+      "module": "SimsPS",
+      "source": "01946962",
+      "target": "01946963",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "d222cf42ac224c15d5f8b0996b180feb506ea52188008693a507c51e8c72551b",
+      "reason": "From the explicit reviewed seed owner(s), the original-byte sum loop reads 101 little-endian dwords at 019468E0. ROR32(initial=E9CE6709,count=8), then sum, AND FFFFFFFE, OR 00000000, XOR 00000000 yields 00000876, exactly the comparison/subtraction constant. JBE 0194695A is always taken and skips JE 01946962 into its own displacement. All intervening flag-save/restore and zero-count shifts were inspected; the generated CFG with the proved constant branches also excludes the source. Applies to pinned immutable image bytes and exact owner bodies; no other entry is reviewed.",
+      "owners": {
+        "01946894": "4ee0ab10778c422b89cec3210f21b285b00c57439d1c9717945de7bedf227455",
+        "01946896": "315818390da3749b048fd7e4f00c36c828519d4e8e7444bdce1747c017942968"
+      },
+      "bytes": [
+        {
+          "address": "01946962",
+          "bytes": "74ffeb00cc8b5424188b1233d090eb00"
+        },
+        {
+          "address": "01946963",
+          "bytes": "ffeb00cc8b5424188b1233d090eb008b"
+        }
+      ],
+      "arithmetic": {
+        "start": 26503392,
+        "count": 101,
+        "operation": "sum",
+        "initial": 3922618121,
+        "rotate": 8,
+        "mask": 4294967294,
+        "orbits": 0,
+        "xorbits": 0,
+        "expected": 2166
+      }
+    },
+    {
+      "module": "SimsLS",
+      "source": "008989BC",
+      "target": "0089893E",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "279ec7aff8858ae1eccb637bff9f757f2a0de4021c7262d09f81647f348e56f5",
+      "reason": "Source 008989BC is the first two bytes of the 0089807F dword in the switch table beginning 008989A4. Catalog owner 00898000 normally returns at 00898984; the only table fallthrough is call 0089899F -> 00C25FB7. This is the C++ throw helper: it copies the exception template at 010F933C (E06D7363, flags=1, nargs=3, magic=19930520) and calls KERNEL32!RaiseException via IAT 0107720C. The noncontinuable C++ throw never returns to 008989A4. Destination 0089893E begins FF FF, inside a JMP displacement.",
+      "owners": {
+        "00898000": "b431c32779b375bb2f57a089c8ad52fe5abffdab3edbe8127b5d685bf3d35d1b"
+      },
+      "bytes": [
+        {
+          "address": "008989BC",
+          "bytes": "7f8089007f8089007b8089007f808900"
+        },
+        {
+          "address": "0089893E",
+          "bytes": "ffffd901d81d60de0801dfe0f6c44175"
+        },
+        {
+          "address": "010F933C",
+          "bytes": "63736de001000000000000000000000003000000200593190000000000000000"
+        }
+      ],
+      "supporting_functions": [
+        {
+          "file": "generated/lifestories/lifestories-x86/lifestories_00C20000.c",
+          "owner": "00C25FB7",
+          "sha256": "5ab0c095ca2cf2d2ab2387fa34c5af8fa817d4773acfd72fa1f1e0b94cbf8e36"
+        }
+      ]
+    },
+    {
+      "module": "SimsLS",
+      "source": "008989F8",
+      "target": "0089897A",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "279ec7aff8858ae1eccb637bff9f757f2a0de4021c7262d09f81647f348e56f5",
+      "reason": "Source 008989F8 is another 0089807F dword in the switch table beginning 008989A4. All fallthrough into that table from catalog owner 00898000 follows the nonreturning C++ throw at 0089899F -> 00C25FB7; its template 010F933C specifies E06D7363, flags=1, nargs=3, magic=19930520 and its IAT 0107720C is RaiseException. Normal control returns at 00898984. Destination 0089897A starts C6 5E..., an invalid C6 /3 inside MOV EAX,ESI, not a dispatch entry.",
+      "owners": {
+        "00898000": "b431c32779b375bb2f57a089c8ad52fe5abffdab3edbe8127b5d685bf3d35d1b"
+      },
+      "bytes": [
+        {
+          "address": "008989F8",
+          "bytes": "7f808900b183890047838900bd838900"
+        },
+        {
+          "address": "0089897A",
+          "bytes": "c65e5d5b81c4c0000000c2080068b893"
+        },
+        {
+          "address": "010F933C",
+          "bytes": "63736de001000000000000000000000003000000200593190000000000000000"
+        }
+      ],
+      "supporting_functions": [
+        {
+          "file": "generated/lifestories/lifestories-x86/lifestories_00C20000.c",
+          "owner": "00C25FB7",
+          "sha256": "5ab0c095ca2cf2d2ab2387fa34c5af8fa817d4773acfd72fa1f1e0b94cbf8e36"
+        }
+      ]
+    },
+    {
+      "module": "SimsCS",
+      "source": "0148D13E",
+      "target": "0148D16A",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081",
+      "reason": "Seed owner 0148D076 reaches this region only through 0148D0CB. MOV EBP,0xC9B at 0148D105 and SUB EBP,0xC9B at 0148D10C establish ZF=1,SF=OF=0. PUSHFD/POPFD at 0148D120/0148D137 preserve these flags, and zero-count shifts preserve them. XOR EAX,EAX forces JE 0148D131 past the overlapping SHLD bytes. Thus JLE 0148D13C always skips JMP 0148D13E. Generated-C CFG confirms no alternate route from this owner.",
+      "owners": {
+        "0148D076": "64088eb3865a13ce4b34efcf9bedffa077e530256671d307067c07099ebaf0e0"
+      },
+      "bytes": [
+        {
+          "address": "0148D13E",
+          "bytes": "eb2ac1e5008b5c24148b6c241883c424"
+        },
+        {
+          "address": "0148D16A",
+          "bytes": "f0b841c7ffff8b8428af38000083ec04"
+        }
+      ]
+    },
+    {
+      "module": "SimsCS",
+      "source": "0152111D",
+      "target": "015210AC",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081",
+      "reason": "Seed owner 01521094 either returns via 015210A7 or enters 015210B0. MOV EDI,0x9F6 at 015210E8; CLC; SBB EDI,0x9F6 at 015210F4 gives zero. PUSHFD/POPFD preserve the result and XOR EAX,EAX forces JE 01521111 to skip overlapping bytes. JLE 01521117 is always taken to 01521121, so LOOPNE 0152111D (inside ADD ESP,0x3C) cannot run from this owner. Target 015210AC is FF /5 register, invalid.",
+      "owners": {
+        "01521094": "5b622b88a69844ef4848ccbd168454c541e8d19156f23817dc5af5f97a2426b2"
+      },
+      "bytes": [
+        {
+          "address": "0152111D",
+          "bytes": "e08d6d008b542408908b7c240c9083c4"
+        },
+        {
+          "address": "015210AC",
+          "bytes": "ffebf8c883ec18c744241434a79a43c7"
+        }
+      ]
+    },
+    {
+      "module": "SimsCS",
+      "source": "01559F1B",
+      "target": "01559F1C",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081",
+      "reason": "Seed owner 01559E79 enters the guarded region only via 01559EC7. MOV [ESP+0x18],0x477 at 01559EF1 overwrites the initial accumulator; OR byte [ESP+0x18],1 leaves 0x477; SUB 0x477 at 01559F0D gives zero. Shift count zero preserves flags, so JLE 01559F15 always skips JE 01559F1B. Independently EDX is the fixed address 01559E94, not 8. The target FF EB is invalid and is not justified by this branch.",
+      "owners": {
+        "01559E79": "eb66d97d35225b497f9d6e7e3f1a26428bf2c9277fbf3b6cd41e2a3bb0c15546"
+      },
+      "bytes": [
+        {
+          "address": "01559F1B",
+          "bytes": "74ffeb00cc8b442410908b5424108b44"
+        },
+        {
+          "address": "01559F1C",
+          "bytes": "ffeb00cc8b442410908b5424108b4424"
+        }
+      ]
+    },
+    {
+      "module": "SimsCS",
+      "source": "015DC07D",
+      "target": "015DC0A3",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081",
+      "reason": "Seed owner 015DBFD7 cannot enter JE 015DC07D. XOR EAX,EAX at 015DC03B forces JE 015DC03D to 015DC041, skipping the overlapping SHLD path at 015DC03F. With that false path removed, the generated CFG returns through RET at 015DC066/015DC078 and never enters the misaligned streams 015DC079/015DC07B. Source 015DC07D is the second byte of PUSH [ESP+4] at 015DC07C. This is a per-owner CFG proof, not a waiver for arbitrary overlapping entries.",
+      "owners": {
+        "015DBFD7": "54ed2decceab1e9edd69ea77bd6ac4efebdba607926bdea94a6feb91ce78fed7"
+      },
+      "bytes": [
+        {
+          "address": "015DC07D",
+          "bytes": "7424049debf56b9db89305feff908b80"
+        },
+        {
+          "address": "015DC0A3",
+          "bytes": "8f0e009debf9b883ec14c7442410d772"
+        }
+      ]
+    },
+    {
+      "module": "SimsCS",
+      "source": "0173AD35",
+      "target": "0173AD36",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081",
+      "reason": "Seed owner 0173AC46 reaches this guard only via 0173ACC0. MOV ECX,0xC99 at 0173ACFB, CLC and SBB ECX,0xC99 at 0173AD05 give CF=0,ZF=1. PUSHFD/POPFD preserve them; XOR EAX,EAX forces JE 0173AD22 past overlapping SHLD bytes. JBE 0173AD2B always skips the self-overlap JE 0173AD35 and its INT3 arm.",
+      "owners": {
+        "0173AC46": "381055b723ebd3f8fb1e0decd83f9e9cc62ddec5771f3f61584ce84fe43a505e"
+      },
+      "bytes": [
+        {
+          "address": "0173AD35",
+          "bytes": "74ffeb00cc8b5424188b1233d0eb008b"
+        },
+        {
+          "address": "0173AD36",
+          "bytes": "ffeb00cc8b5424188b1233d0eb008b6c"
+        }
+      ]
+    },
+    {
+      "module": "SimsCS",
+      "source": "0183A8C6",
+      "target": "0183A8C7",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081",
+      "reason": "Seed owner 0183A85A overwrites [ESP+0x18] with 0x981 at 0183A881. XOR EAX,EAX forces JE 0183A8A4 past junk SHLD. OR byte [ESP+0x18],1 leaves 0x981; CLC and SBB 0x981 at 0183A8B6 give CF=0,ZF=1. Zero-count SHRD preserves flags. JBE 0183A8BF always skips JE 0183A8C6 into its own displacement. The generated-C CFG includes overlapping labels but has no alternative path after these forced branches.",
+      "owners": {
+        "0183A85A": "bb57684ce5be62763a42ef73f0e906636d2664f475a10d1a676bb21eaa8d510d"
+      },
+      "bytes": [
+        {
+          "address": "0183A8C6",
+          "bytes": "74ffeb00cc908b5424188b128d3633d0"
+        },
+        {
+          "address": "0183A8C7",
+          "bytes": "ffeb00cc908b5424188b128d3633d08b"
+        }
+      ]
+    },
+    {
+      "module": "SimsCS",
+      "source": "019339CA",
+      "target": "019339CB",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081",
+      "reason": "Seed owner 019338F9 either returns before this guard or enters 01933977. MOV EDX,0x55A at 019339AC replaces the accumulator; XOR EDX,0x2E318 gives 0x2E642, equal to CMP immediate at 019339BB. JLE 019339C1 is therefore always taken and skips self-overlap JE 019339CA. No mutable code checksum assumption is needed.",
+      "owners": {
+        "019338F9": "67f89cd74a5b3ce619bdc7007382397aa4cb77892f465a1cb0c0332aaf8968d6"
+      },
+      "bytes": [
+        {
+          "address": "019339CA",
+          "bytes": "74ffeb00cc8b5424188b1233d00facc0"
+        },
+        {
+          "address": "019339CB",
+          "bytes": "ffeb00cc8b5424188b1233d00facc000"
+        }
+      ]
+    },
+    {
+      "module": "SimsCS",
+      "source": "0193A5DA",
+      "target": "0193A5DB",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081",
+      "reason": "Seed owner 0193A58B writes ECX=0xE41 at 0193A5C1, then CLC and SBB ECX,0xE41 at 0193A5CC give CF=0,ZF=1. LEA/NOP preserve flags. JBE 0193A5D2 always skips self-overlap JE 0193A5DA. The generated CFG has no other route to that source from the reviewed owner.",
+      "owners": {
+        "0193A58B": "43e8f8209ba569ad711eb61037f50d5fc9666504a9ffd5b8579ee61500ea9cfd"
+      },
+      "bytes": [
+        {
+          "address": "0193A5DA",
+          "bytes": "74ffeb00cc908b542418908b1233d0c1"
+        },
+        {
+          "address": "0193A5DB",
+          "bytes": "ffeb00cc908b542418908b1233d0c1ed"
+        }
+      ]
+    },
+    {
+      "module": "SimsCS",
+      "source": "019DD1D6",
+      "target": "019DD1D7",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081",
+      "reason": "Seed owner 019DD154 enters this region only via 019DD182. MOV [ESP+0x10],0x6D0 at 019DD1AB; OR low byte,1 makes 0x6D1; CLC; SBB 0x6D1 at 019DD1C2 gives zero. JLE 019DD1CB always skips self-overlap JE 019DD1D6. Zero-count SHLD is after the skipping branch and cannot change this decision.",
+      "owners": {
+        "019DD154": "9b2ceb94ae69b2217a2e8072d5c611f0721a85d593d6ce503d36843074a126d2"
+      },
+      "bytes": [
+        {
+          "address": "019DD1D6",
+          "bytes": "74ffeb00cc0fa4e8008b542418c1e200"
+        },
+        {
+          "address": "019DD1D7",
+          "bytes": "ffeb00cc0fa4e8008b542418c1e2008b"
+        }
+      ]
+    },
+    {
+      "module": "SimsCS",
+      "source": "01DEC3F4",
+      "target": "01DEC468",
+      "kind": "direct",
+      "status": "DEAD",
+      "source_sha256": "cf3a34df999fc50e73ca9b67ae1269702b903ab0cff3b5a9b64486c9adc10081",
+      "reason": "Even allowing the data-shaped seed owner 01DEC2C3 to be entered, the only decoded predecessor of JO 01DEC3F4 is TEST byte [ESI+0x2D],BH at 01DEC3F1. TEST unconditionally clears OF, so this edge cannot be taken. STC at 01DEC3F0 changes CF only. This does not classify the separate JNS edge at 01DEC3F7 or the data-shaped owner as safe.",
+      "owners": {
+        "01DEC2C3": "343ad21ff47049a1e1a69ad943f215174228c2f1af4e76c1d33578c62c5c2b60"
+      },
+      "bytes": [
+        {
+          "address": "01DEC3F4",
+          "bytes": "70724779900de4517302a2f7a2d3b758"
+        },
+        {
+          "address": "01DEC468",
+          "bytes": "f014e45173025dbcd20528b0a80035b9"
+        }
+      ]
+    }
+  ]
+}

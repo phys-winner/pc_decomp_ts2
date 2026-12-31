@@ -14,8 +14,7 @@ fixture=r'''
 #include <string.h>
 #include <math.h>
 #define WM_SIZE 5
-typedef struct {uint32_t hwnd,msg,wparam,lparam,time;} qmsg_t;
-typedef struct {qmsg_t items[1024];int head,count;} queue_t;
+/* QUEUE TYPES */
 typedef struct {uint32_t hwnd,thread;int w,h;} window_t;
 static queue_t queue;
 static window_t window={1,7,1280,720};static int present=1,input_w=1280,input_h=720,physical_w=2424,physical_h=1080;
@@ -49,6 +48,13 @@ int main(void){
   assert(queue.items[queue.head].lparam==((uint32_t)window.h<<16|(uint32_t)window.w));
   queue=(queue_t){.count=1024};int w=window.w,h=window.h,before=commits;
   assert(!s2_stories_scale_apply(100)&&s2_stories_scale_value()==200&&window.w==w&&window.h==h&&input_w==w&&input_h==h&&commits==before);
+  // Empty physical slots can still be owed to accepted button releases.
+  queue=(queue_t){.count=1022,.release_slots=2};before=commits;
+  assert(!s2_stories_scale_apply(100)&&s2_stories_scale_value()==200&&queue.count==1022&&queue.release_slots==2);
+  assert(window.w==w&&window.h==h&&input_w==w&&input_h==h&&commits==before);
+  queue=(queue_t){.count=1021,.release_slots=2};
+  assert(s2_stories_scale_apply(100)&&queue.count==1022&&queue.release_slots==2);
+  assert(s2_stories_scale_apply(200)&&queue.count==1022&&queue.release_slots==2);
   queue=(queue_t){0};present=0;assert(!s2_stories_scale_apply(150)&&s2_stories_scale_value()==200);present=1;
   _putenv_s("S2_UI_SCALE","250");assert(s2_stories_scale_value()==250&&!s2_stories_scale_apply(100));_putenv_s("S2_UI_SCALE","");
   assert(!s2_stories_scale_apply(99)&&!s2_stories_scale_apply(301));
@@ -58,7 +64,10 @@ int main(void){
 }
 '''
 edition=(root/'android/host/edition_binding.h').as_posix()
-source=fixture.replace('/* PRODUCTION */',f'#include "{edition}"\n'+policy+'\n'+resize)
+# Include the actual queue layout, including reserved release slots.
+queue_types=user[user.index('typedef struct {\n    uint32_t hwnd, msg, wparam'):
+                 user.index('static queue_t queues[32];')]
+source=fixture.replace('/* QUEUE TYPES */',queue_types).replace('/* PRODUCTION */',f'#include "{edition}"\n'+policy+'\n'+resize)
 audio_probe.ROOT=root/'build/gen114/parityport/out/host-fixtures'
 audio_probe.compile_probe('story-scale',source,{},compiler_override=audio_probe.CLANG,
     extra_flags=['/clang:--target=x86_64-pc-windows-msvc','/clang:-Wno-unused-function'])

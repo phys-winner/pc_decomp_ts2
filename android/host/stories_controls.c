@@ -54,6 +54,15 @@ static struct request {
     char **rows;unsigned row_count;
     s2_world_targets *targets;
 } request;
+/* A drawing tap has exactly one target. Publish by value under control_lock,
+ * independently of synchronous queries. The UI can revoke the ticket while
+ * the owner is in pick(), without waiting for that call or its lock. */
+static struct drawing_point {
+    unsigned id,epoch,context;
+    uint64_t expiry,generation,token,size;
+    int x,y,moved;
+} drawing;
+static _Atomic unsigned drawing_ticket;
 static void control_free_rows(char **rows,unsigned count)
 { for(unsigned i=0;i<count;++i)free(rows[i]);free(rows); }
 static _Atomic int target_live_warmed;
@@ -72,6 +81,7 @@ static const view_lifetime_binding view_lifetimes[]={
     {S2_EDITION_LS,0x116D028,0xF4ECB0,0xA4}
 };
 static uint32_t town_camera; /* Accessed only through the host atomic builtins. */
+static _Atomic uint32_t caf_shown;
 static _Atomic unsigned text_native_epoch,text_cancel_epoch;
 static struct {
     uint32_t window,manager,root,primary,release;
@@ -137,7 +147,10 @@ static void invalidate_locked(void)
     observed.camera=observed.view=observed.context=0;
     scroll_target=0;scroll_kind=0;scroll_token=0;
     shown_tool_token=0;shown_tool_cost=-1;s2_fill_cancel();
-    request.result=0;
+    drawing_ticket=0;
+    /* A completed preset is already durable even if the UI changes before
+     * the worker wakes to collect its receipt. */
+    if(request.state!=3||request.operation!=S2_OP_nativeSetMinimalGraphics)request.result=0;
     if(request.state==1)request.state=3;
     pthread_cond_broadcast(&control_ready);
 }
@@ -186,7 +199,10 @@ static void shutdown_hook(void)
 {
     target_offer_drop();scroll_drop_owner();
     pthread_mutex_lock(&control_lock);
-    if(g_ecx==observed.manager+4){invalidate_locked();observed.manager=observed.root=observed.scene=observed.thread=observed.caf=0;}
+    if(g_ecx==observed.manager+4){
+        invalidate_locked();observed.manager=observed.root=observed.scene=observed.thread=observed.caf=0;
+        __atomic_store_n(&town_camera,0,__ATOMIC_RELEASE);caf_shown=0;
+    }
     pthread_mutex_unlock(&control_lock);original_shutdown();
 }
 static unsigned modal_panels; /* open flyouts that kept the layout: a dialog over them still gets the full one */
@@ -211,7 +227,8 @@ static void destroy(unsigned index)
     if(g_ecx==observed.scene||g_ecx==observed.root)target_offer_drop();
     pthread_mutex_lock(&control_lock);
     if(g_ecx==observed.scene || g_ecx==observed.root){
-        invalidate_locked();observed.scene=0;
+        invalidate_locked();observed.scene=observed.caf=0;
+        __atomic_store_n(&town_camera,0,__ATOMIC_RELEASE);caf_shown=0;
         if(g_ecx==observed.root)observed.root=0;
     }
     pthread_mutex_unlock(&control_lock);
@@ -250,7 +267,6 @@ static uint32_t caf_current(void)
     uint32_t capture=foreign_capture();
     return !capture||s2_caf_rotation(s2_caf_binding_for(binding->edition),capture,observed.caf,observed.manager)?observed.caf:0;
 }
-static _Atomic uint32_t caf_shown;
 uint32_t s2_controls_caf_view(void)
 { uint32_t editor=caf_shown;return editor&&s2_caf_view(binding,editor)?editor:0; }
 static void caf_paint_hook(void)
@@ -267,7 +283,7 @@ static void caf_paint_hook(void)
 }
 static void caf_destroy_hook(void)
 {
-    if(caf_shown==g_ecx)caf_shown=0;
+    if(caf_shown==g_ecx){caf_shown=0;s2_stories_caf_reframe(0);}
     pthread_mutex_lock(&control_lock);
     if(observed.caf==g_ecx){invalidate_locked();observed.caf=0;}
     pthread_mutex_unlock(&control_lock);original_caf_destroy();
@@ -311,7 +327,10 @@ void s2_controls_init(void)
             view_hook=hook(v->entry,view_destroy_hook,&original_view_destroy);
     }
     if(!view_hook)admitted&=~S2_CONTROL_CAMERA;
-    void_log("[controls-camera] original virtual view-delete fence=%d; constructor/direct destructor lifetime remains unproved",view_hook);
+    /* PS FE5420 / LS F4EA70 have one direct caller each: the deleting
+     * method fenced above. Active views are resolved through the game getter,
+     * rather than admitted from a constructor that may never render. */
+    void_log("[controls-camera] original view-delete fence=%d; active-view getter admission",view_hook);
     int town_hook=hook(binding->camera_basis,camera_basis_hook,&original_camera_basis);
     void_log("[controls-camera] town original-basis observer=%d",town_hook);
     if(!binding->text||!hook(binding->text->focus,focus_hook,&original_focus))admitted&=~S2_CONTROL_TEXT;
@@ -328,7 +347,7 @@ void s2_controls_init(void)
     }
     void_log("[controls] %s runtime binding enabled=%02X hooks=%u/5 lifetime-hooks=%u",s2_edition()->distribution,admitted,hooks,destroy_count);
     s2_stories_adaptive_init();s2_world_label_install();
-    void_log("[controls] disabled: full cinematic/constructor admission; area primary-follow and unproved editing-tool adapters");
+    void_log("[controls] disabled: cinematic executor override; area primary-follow and unproved editing-tool adapters");
 }
 static void unavailable(unsigned operation)
 {
@@ -422,8 +441,14 @@ static _Atomic int floor_button_touched; /* the last touch began on one; its cli
 static __attribute__((unused)) void floor_click(int button,int down){if(!button&&down&&floor_button_touched)floor_button_used=1;}
 static int floor_button(uint32_t hit)
 {
-    return (MEM32(hit+0x10)==0x2000u||MEM32(hit+0x10)==0x2001u)&&void_vm_readable(MEM32(hit+0x58),0x14)&&
-        MEM32(MEM32(hit+0x58)+0x10)==0xF15C6B85u;
+    if(!void_vm_readable(hit,0x5C)||(MEM32(hit+0x10)!=0x2000u&&MEM32(hit+0x10)!=0x2001u))return 0;
+    uint32_t panel=MEM32(hit+0x58);if(!void_vm_readable(panel,0x5C))return 0;
+    if(MEM32(panel+0x10)==0xF15C6B85u)return 1;
+    /* LS UI A99D8A11/4905F85B omits the panel id. Its direct parent is the
+     * main HUD (51906A/51926A); portraits reuse 2000 under a different panel. */
+    uint32_t hud=MEM32(panel+0x58);
+    return binding->edition==S2_EDITION_LS&&!MEM32(panel+0x10)&&void_vm_readable(hud,0x14)&&
+        MEM32(hud+0x10)==0x480E8304u;
 }
 /* usable: may refuse a window with a wanted id; the search then goes on, as several of them can be visible. */
 static uint32_t visible_window(uint32_t parent,unsigned depth,unsigned *budget,int (*wanted)(uint32_t id),
@@ -565,11 +590,16 @@ static int camera_basis(void *scope,float distance,float matrix[9])
     }
     g_esp=sp;return camera_refresh(s);
 }
+static int request_scope_current(void *scope)
+{
+    struct request *r=scope;
+    return ready(r->epoch,0)&&void_input_generation()==r->generation&&
+           !MEM32(observed.manager+binding->manager_capture);
+}
 static int widget_request_current(void *scope)
 {
     struct request *r=scope;
-    return ready(r->epoch,0)&&void_monotonic_ns()<r->expiry&&void_input_generation()==r->generation&&
-           !MEM32(observed.manager+binding->manager_capture);
+    return void_monotonic_ns()<r->expiry&&request_scope_current(r);
 }
 static int text_lineage(uint32_t window,uint32_t path[32][7])
 {
@@ -818,7 +848,12 @@ static void target_process(struct request *r,int x,int y,int width,int height,in
     void_call_guest_this(add,scope.tools.tool,0,0);
     s2_world_targets *out=calloc(1,sizeof *out);
     s2_target_access access={b,binding->tools,observed.root,observed.scene,scope.tools.tool,scope.tools.slot,observed.context,
-        s2_ui_factor(),width,height,1,&scope,targets_current,targets_pick};
+        s2_ui_factor(),width,height,1,&scope,targets_current,targets_pick,0};
+    /* Eligibility/names now run as candidates are discovered. Retain the
+     * last 100 ms for a final in-flight guest call and guarded publication;
+     * neither a partial scan nor a cold service can extend the hard expiry. */
+    if(!confirm&&scope.tools.context==S2_TOUCH_LIVE)
+        access.scan_until=r->expiry>UINT64_C(100000000)?r->expiry-UINT64_C(100000000):0;
     int ok=out&&targets_current(&scope)&&s2_targets_scan(&access,x,y,confirm?0:(int)r->args[2],expected,out);
     if(!confirm&&scope.tools.context==S2_TOUCH_LIVE)target_live_warmed=1;
     if(confirm){r->result=ok;target_offer_drop();}
@@ -828,17 +863,25 @@ static void target_process(struct request *r,int x,int y,int width,int height,in
         target_offer.expiry=void_monotonic_ns()+UINT64_C(30000000000);target_offer.count=out->count;
         for(unsigned i=0;i<out->count;++i){target_offer.points[i].key=out->items[i].key;target_offer.points[i].x=out->items[i].x;target_offer.points[i].y=out->items[i].y;}
         r->targets=out;out=0;r->result=1;
+        void_log("[targets] published count=%u remaining=%.3f ms",target_offer.count,
+            (r->expiry-void_monotonic_ns())/1000000.0);
     }
     if(release)void_call_guest_this(release,scope.tools.tool,0,0);
     free(out);
 }
+/* Java normalizes Android coordinates by width/height, including a target
+ * point previously confirmed as an exact guest pixel. Multiplying by w-1
+ * moved the right/bottom half one pixel toward the origin, after validation.
+ * Match Legacy/CS view_to_game and keep the original edge clamping. */
+static int point_pixel(float normalized,int extent)
+{ return (int)lroundf(fmaxf(0,fminf((float)(extent-1),normalized*extent))); }
 static void process(struct request *r)
 {
     int w,h;void_input_screen_size(&w,&h);
     if(w<2||h<2||!ready(r->epoch,0)||void_monotonic_ns()>=r->expiry||void_input_generation()!=r->generation)return;
     if(r->operation==S2_OP_nativeTouchSetUiScale||r->operation==S2_OP_nativeSetUiScale){
         int wanted=(int)r->args[0];
-        if(ready(r->epoch,1)&&widget_request_current(r)&&!void_input_active()&&wanted>=100&&wanted<=300&&
+        if(!s2_setting_batch_open()&&ready(r->epoch,1)&&widget_request_current(r)&&!void_input_active()&&wanted>=100&&wanted<=300&&
             s2_setting_read("s2UIScale",-1)==wanted){
             r->result=s2_stories_scale_apply(wanted);
             if(r->result)s2_controls_cancel();
@@ -846,8 +889,14 @@ static void process(struct request *r)
         return;
     }
     if(r->operation==S2_OP_nativeSetMinimalGraphics){
-        if((r->args[0]==0||r->args[0]==1)&&widget_request_current(r))
-            r->result=s2_graphics_preset_user_apply((int)r->args[0],widget_request_current,r);
+        /* Expiry controls admission only. A cold material rebuild can outlast
+         * it. Keep the owner, epoch, capture and input checks through Apply. */
+        if((r->args[0]==0||r->args[0]==1)&&widget_request_current(r)){
+            uint64_t start=void_monotonic_ns();
+            r->result=s2_graphics_preset_user_apply((int)r->args[0],request_scope_current,r);
+            void_log("[settings] minimal request %u accepted=%d elapsed=%u ms",r->id,(int)r->result,
+                (unsigned)((void_monotonic_ns()-start)/1000000));
+        }
         return;
     }
     if(r->operation==S2_OP_nativeTouchReplaceText||r->operation==S2_OP_nativeReplaceText){
@@ -894,7 +943,7 @@ static void process(struct request *r)
             if(r->operation!=S2_OP_nativeTouchPan)return;
             pan_in_bar=1; /* view_args lets only a finger beside the picture come here: its pan goes on */
         }
-        x=(int)lroundf(nx*(w-1));y=(int)lroundf(ny*(h-1));
+        x=point_pixel(nx,w);y=point_pixel(ny,h);
     }
     if(r->operation==S2_OP_nativeTouchReadText||r->operation==S2_OP_nativeReadText){
         r->result=(admitted&S2_CONTROL_TEXT)&&(name_begin_shared(r,x,y)||text_begin_shared(r,x,y))?S2_SLIDER_CHANGED:S2_SLIDER_REJECTED;return;
@@ -904,7 +953,7 @@ static void process(struct request *r)
             MEM32(observed.manager+binding->manager_capture),binding->pie_vt,binding->window_flags);
         if(pie){
             r->result=pie_query(r,pie,w,h,&x,&y);r->point[0]=(float)r->result;
-            r->point[1]=(float)x/(w-1);r->point[2]=(float)y/(h-1);return;
+            r->point[1]=(float)x/w;r->point[2]=(float)y/h;return;
         }
     }
     /* Back with the "..." drawer open (TouchLayer.back sends a one-pixel pick). In a lot no key closes the
@@ -921,7 +970,7 @@ static void process(struct request *r)
         if(button&&widget_request_current(r)){
             int bx,by;s2_pie_center(button,s2_ui_factor(),&bx,&by);
             r->result=1|131072;r->point[0]=(float)r->result;
-            r->point[1]=(float)bx/(w-1);r->point[2]=(float)by/(h-1);return;
+            r->point[1]=(float)bx/w;r->point[2]=(float)by/h;return;
         }
     }
     if(r->operation==S2_OP_nativeTouchCatalogInfo){
@@ -1000,14 +1049,19 @@ static void process(struct request *r)
             }
             if(parent==observed.root)break;parent=MEM32(parent+0x58);
         }
-        r->point[0]=(float)kind;r->point[1]=(float)x/(w-1);r->point[2]=(float)y/(h-1);
+        r->point[0]=(float)kind;r->point[1]=(float)x/w;r->point[2]=(float)y/h;
         r->result=kind;
         if(r->operation==S2_OP_nativeCsPoint){
             r->result=0;
             if((unsigned)r->args[3]!=r->epoch||kind!=2||(observed.context&S2_TOUCH_CAS))return;
             if(shown_scope.owner&&!s2_tools_same(binding,&shown_scope))return;
             pthread_mutex_lock(&control_lock);
-            if(ready(r->epoch,1)&&void_monotonic_ns()<r->expiry)r->result=void_input_point_if_generation(x,y,(int)r->args[2],r->generation);
+            /* Drawing tools can only use the ordered ticket path. */
+            unsigned tool=(unsigned)shown_tool_token;
+            if(ready(r->epoch,1)&&void_monotonic_ns()<r->expiry&&
+               (r->args[2]||((tool!=3&&tool!=4)&&
+                (!(observed.context&(S2_TOUCH_BUILD|S2_TOUCH_BUY))||(uint64_t)r->args[4]==shown_tool_token))))
+                r->result=void_input_point_if_generation(x,y,(int)r->args[2],r->generation);
             pthread_mutex_unlock(&control_lock);
         }else if(r->operation==S2_OP_nativeTouchScroll||r->operation==S2_OP_nativeTouchFling){
             r->result=0;
@@ -1051,6 +1105,78 @@ static void process(struct request *r)
     }
     unavailable(r->operation);
 }
+void s2_controls_drawing_drop(unsigned serial)
+{
+    atomic_compare_exchange_strong(&drawing_ticket,&serial,0);
+}
+static void drawing_expire_locked(uint64_t now)
+{
+    if(drawing_ticket&&now>=drawing.expiry){
+        void_log("[touch-drop] Stories drawing point %u expired after 15000 ms",drawing.id);
+        s2_controls_drawing_drop(drawing.id);
+    }
+}
+static int drawing_submit(const int64_t *args,uint64_t token)
+{
+    float nx=real(args[0]),ny=real(args[1]);
+    if(!(nx>=0&&nx<=1&&ny>=0&&ny<=1))return 0;
+    pthread_mutex_lock(&control_lock);
+    uint64_t now=void_monotonic_ns();
+    drawing_expire_locked(now);
+    int w=(int)observed.size,h=(int)(observed.size>>32);
+    int ok=!request.state&&!drawing_ticket&&w>1&&h>1&&
+        (observed.context==S2_TOUCH_BUILD||observed.context==S2_TOUCH_BUY)&&
+        ((unsigned)token==3||(unsigned)token==4)&&token==shown_tool_token&&
+        (uint64_t)args[3]==observed.epoch;
+    if(ok){
+        if(!++next_request)++next_request;
+        drawing=(struct drawing_point){.id=next_request,.epoch=observed.epoch,.context=observed.context,
+            .size=observed.size,.token=token,.expiry=now+UINT64_C(15000000000),
+            .x=point_pixel(nx,w),.y=point_pixel(ny,h)};
+        /* Another pump can reject a full destination as soon as the
+         * input lock opens. Never resurrect a ticket that it dropped. */
+        drawing_ticket=drawing.id;
+        ok=void_input_drawing_barrier(drawing.id,&drawing.generation);
+        if(!ok){
+            s2_controls_drawing_drop(drawing.id);
+            void_log("[touch-drop] Stories drawing marker refused");
+        }
+    }
+    pthread_mutex_unlock(&control_lock);
+    if(ok)void_wait_broadcast();
+    return ok;
+}
+/* The original guest processes earlier keys and posted messages before
+ * this group. Check the owner at Move and again at Down, with the single
+ * scene pick immediately before the irrevocable button claim. */
+int s2_controls_drawing_take(unsigned serial,int press,uint32_t *point,uint32_t *keys)
+{
+    pthread_mutex_lock(&control_lock);
+    drawing_expire_locked(void_monotonic_ns());
+    struct drawing_point tap=drawing;
+    int ok=serial&&serial==drawing_ticket&&tap.id==serial&&tap.moved==press&&
+        tap.token==shown_tool_token&&tap.context==observed.context&&ready(tap.epoch,1);
+    pthread_mutex_unlock(&control_lock);
+    if(!ok)return 0;
+
+    void_regs saved;void_regs_save(&saved);
+    if(press)ok=hit_kind(pick(tap.epoch,tap.x,tap.y))==2;
+    if(ok)ok=s2_tools_same(binding,&shown_scope);
+    if(ok&&press)ok=void_files_neighborhood_active(1);
+    void_regs_load(&saved);
+    pthread_mutex_lock(&control_lock);
+    drawing_expire_locked(void_monotonic_ns());
+    ok=ok&&drawing_ticket==serial&&tap.token==shown_tool_token&&tap.context==observed.context&&
+        tap.size==observed.size&&ready(tap.epoch,1)&&
+        (!press||atomic_compare_exchange_strong(&drawing_ticket,&serial,0))&&
+        void_input_drawing_edge(tap.x,tap.y,press,&drawing.generation,keys);
+    if(ok){
+        drawing.moved=1;
+        *point=(uint32_t)(uint16_t)tap.y<<16|(uint16_t)tap.x;
+    }
+    pthread_mutex_unlock(&control_lock);
+    return ok;
+}
 void s2_controls_pump(void)
 {
     if(!binding || observed.thread!=void_thread_id())return;
@@ -1076,11 +1202,12 @@ void s2_controls_pump(void)
     }
     observed.capture=capture;
     unsigned epoch=observed.epoch;pthread_mutex_unlock(&control_lock);
+    if(ready(epoch,0))s2_graphics_choices_tick();
     static uint64_t preset_retry;
     if(s2_graphics_preset_pending()&&void_monotonic_ns()>=preset_retry&&ready(epoch,0)){
-        struct request startup={.epoch=epoch,.expiry=void_monotonic_ns()+UINT64_C(500000000),.generation=void_input_generation()};
+        struct request startup={.epoch=epoch,.generation=void_input_generation()};
         preset_retry=void_monotonic_ns()+UINT64_C(1000000000);
-        s2_graphics_preset_apply(s2_graphics_preset_desired(),0,widget_request_current,&startup);
+        s2_graphics_preset_apply(s2_graphics_preset_desired(),0,request_scope_current,&startup);
     }
     s2_tool_scope tools={0};int tools_ok=(admitted&S2_CONTROL_PREVIEW)&&ready(epoch,1)&&
         camera_window_ready(observed.scene)&&s2_tools_snapshot(binding,observed.scene,&tools);
@@ -1123,7 +1250,9 @@ void s2_controls_pump(void)
         pthread_mutex_lock(&control_lock);if(moved)invalidate_locked();
     }
     struct request local=request;int work=request.state==1&&!text_read_waits(&request);
-    if(work)request.state=2;pthread_mutex_unlock(&control_lock);
+    drawing_expire_locked(void_monotonic_ns());
+    if(work)request.state=2;
+    pthread_mutex_unlock(&control_lock);
     s2_fill_publish(observed.context==S2_TOUCH_BUILD?shown_scope.tool:0,shown_tool_token);
     if(shown_scope.tool)s2_build_tool_publish(s2_build_tool_mode(shown_scope.tool),shown_scope.tool,table(shown_scope.tool));
     s2_ui_tip_pump(manager,manager?observed.root:0);
@@ -1151,6 +1280,11 @@ static int64_t exchange_payload(unsigned operation,const int64_t *args,unsigned 
     if(text){size_t bytes=strlen(text);if(bytes>S2_TEXT_BYTES){request.state=0;pthread_mutex_unlock(&control_lock);return 0;}memcpy(request.text,text,bytes+1);}
     memcpy(request.args,args,count*sizeof *args);void_wait_broadcast();
     while(request.state==1||request.state==2)if(pthread_cond_timedwait(&control_ready,&control_lock,&until))break;
+    /* Only the stories-graphics worker calls SetMinimalGraphics. If the owner
+     * has claimed it, release the mutex and collect its actual completion.
+     * process() still rejects a claim that reaches admission too late. */
+    while(operation==S2_OP_nativeSetMinimalGraphics&&request.state==2)
+        pthread_cond_wait(&control_ready,&control_lock);
     int64_t result=request.state==3?request.result:0;
     if(point && request.state==3)memcpy(point,request.point,sizeof request.point);
     if(request.state!=3)invalidate_locked(); /* A timed-out owner may still be inside a guest call. */
@@ -1225,7 +1359,7 @@ static void pointer_input(int op,const int64_t *args)
     else {struct view_map view;view_open(&view);pointer_in_bar=!view_in(&view,&x,&y);}
     if(op==S2_OP_nativeMouseMove&&args[2])void_input_mouse_move((int)lroundf(fmaxf(-1,fminf(1,x))*w),(int)lroundf(fmaxf(-1,fminf(1,y))*h));
     else {
-        int px=(int)lroundf(fmaxf(0,fminf(1,x))*(w-1)),py=(int)lroundf(fmaxf(0,fminf(1,y))*(h-1));
+        int px=point_pixel(x,w),py=point_pixel(y,h);
         if(op==S2_OP_nativeMouseMove){uint32_t cx,cy;void_input_cursor(&cx,&cy);void_input_mouse_move(px-(int)cx,py-(int)cy);}
         else void_input_mouse_warp(px,py);
     }
@@ -1238,13 +1372,21 @@ static jlong JNICALL input_call(JNIEnv *env,jclass cls,jint op,jlongArray values
     (void)cls;
     int64_t args[8]={0};jsize n=values?(*env)->GetArrayLength(env,values):0;
     if(n>8||!s2_controls_args_valid((unsigned)op,(unsigned)n))return 0;if(n)(*env)->GetLongArrayRegion(env,values,0,n,(jlong *)args);
+    if(op==S2_OP_nativeCsCancelPoint){drawing_ticket=0;return 0;}
+    /* Withdrawal must not wait behind the guest it is trying to stop. */
+    if(op==S2_OP_nativeKey&&args[0]==VOID_KEY_DRAW_PAIR&&!args[1]){
+        void_input_key(VOID_KEY_DRAW_PAIR,0);return 0;
+    }
+    int drawing_request=op==S2_OP_nativeCsPoint&&!args[2]&&((unsigned)args[4]==3||(unsigned)args[4]==4);
     switch(op){
     case S2_OP_nativeKey:case S2_OP_nativeMouseButton:case S2_OP_nativeMouseMove:case S2_OP_nativeMouseWarp:case S2_OP_nativeMouseWheel:
     case S2_OP_nativeCsPoint:case S2_OP_nativeTouchPan:case S2_OP_nativeTouchCamera:
     case S2_OP_nativeTouchObjectPreview:case S2_OP_nativeTouchScroll:case S2_OP_nativeTouchFling:case S2_OP_nativeTouchToolMenu:
     case S2_OP_nativeTouchReplaceText:case S2_OP_nativeReplaceText:case S2_OP_nativeCheatExecute:
         s2_preview_budget_input();
-        if(!void_files_neighborhood_active(1))return op==S2_OP_nativeCheatExecute||op==S2_OP_nativeTouchReplaceText||op==S2_OP_nativeReplaceText?S2_SLIDER_REJECTED:0;
+        /* A drawing ticket rearms on the guest before its claim. The UI
+         * must still be able to revoke it while that thread is stalled. */
+        if(!drawing_request&&!void_files_neighborhood_active(1))return op==S2_OP_nativeCheatExecute||op==S2_OP_nativeTouchReplaceText||op==S2_OP_nativeReplaceText?S2_SLIDER_REJECTED:0;
         break;
     default:break;
     }
@@ -1266,7 +1408,7 @@ static jlong JNICALL input_call(JNIEnv *env,jclass cls,jint op,jlongArray values
     case S2_OP_nativeNeighborhoodBackground:return Java_org_sims2_port_GameActivity_nativeNeighborhoodBackground(env,cls);
     case S2_OP_nativeKey:
         if(args[0]==0x11B)__atomic_store_n(&back_escape,void_monotonic_ns()+UINT64_C(3000000000),__ATOMIC_RELEASE); /* GameInput.backEscape */
-        if((args[0]>=0&&args[0]<256)||args[0]==VOID_KEY_CANCEL_TOOL)void_input_key((uint32_t)args[0],args[1]!=0);return 0;
+        if((args[0]>=0&&args[0]<256)|| args[0] == VOID_KEY_DRAW_PAIR || args[0] == VOID_KEY_CANCEL_TOOL)void_input_key((uint32_t)args[0],args[1]!=0);return 0;
     case S2_OP_nativeMouseButton:
         if(!pointer_button((int)args[0],args[1]!=0))return 0;
         floor_click((int)args[0],args[1]!=0);
@@ -1284,16 +1426,16 @@ static jlong JNICALL input_call(JNIEnv *env,jclass cls,jint op,jlongArray values
     case S2_OP_nativeTouchCursor:{uint32_t x,y;void_input_cursor(&x,&y);return ((uint64_t)y<<32)|x;}
     case S2_OP_nativeTouchScrollOwner:return (int64_t)scroll_token;
     case S2_OP_nativeTouchStopFling:scroll_token=0;return 0;
-    case S2_OP_nativeCsCancelPoint:case S2_OP_nativeTouchCameraContact:return 0;
+    case S2_OP_nativeTouchCameraContact:return 0;
     case S2_OP_nativeTouchSwipeFeedback:return s2_swipe_feedback();
     case S2_OP_nativeTouchObjectCost:return shown_tool_cost;
     case S2_OP_nativeTouchFillKind:return s2_fill_visible();
     case S2_OP_nativeBuildToolMode:return s2_build_mode_shown();
     case S2_OP_nativeTextLimit:return text_limit;
     case S2_OP_nativeTouchTooltip:{float x=real(args[0]),y=real(args[1]);if(!isfinite(x)||!isfinite(y)||x<0||x>1||y<0||y>1)return 0;
-        int asked=s2_ui_tip_request((int)lroundf(x*(w-1)),(int)lroundf(y*(h-1)),args[2]!=0);if(asked)void_wait_broadcast();return asked;}
+        int asked=s2_ui_tip_request(point_pixel(x,w),point_pixel(y,h),args[2]!=0);if(asked)void_wait_broadcast();return asked;}
     case S2_OP_nativeTouchFillRoom:{float x=real(args[0]),y=real(args[1]);if(!isfinite(x)||!isfinite(y)||x<0||x>1||y<0||y>1)return S2_SLIDER_REJECTED;
-        return s2_fill_request((int)lroundf(x*(w-1)),(int)lroundf(y*(h-1)),(uint64_t)args[2],(unsigned)args[3],(uint64_t)args[4],(unsigned)args[5]);}
+        return s2_fill_request(point_pixel(x,w),point_pixel(y,h),(uint64_t)args[2],(unsigned)args[3],(uint64_t)args[4],(unsigned)args[5]);}
     case S2_OP_nativeTouchFillRoomStatus:return s2_fill_status((unsigned)args[0]);
     case S2_OP_nativeTouchRotateObject:
         unavailable((unsigned)op);return S2_SLIDER_REJECTED;
@@ -1316,16 +1458,25 @@ static jlong JNICALL input_call(JNIEnv *env,jclass cls,jint op,jlongArray values
     case S2_OP_nativeTouchHitKind:
         if(raw_ui_allowed())return raw_ui_hit(real(args[0]),real(args[1]));
         return exchange((unsigned)op,args,(unsigned)n,NULL);
-    case S2_OP_nativeCsPoint:case S2_OP_nativeTouchPan:case S2_OP_nativeTouchCamera:
+    case S2_OP_nativeCsPoint:{
+        if(drawing_request)return drawing_submit(args,(uint64_t)args[4]);
+        if(!args[2]&&(s2_controls_context()&(S2_TOUCH_BUY|S2_TOUCH_BUILD))&&
+           (uint64_t)args[4]!=shown_tool_token)return 0;
+        return exchange((unsigned)op,args,(unsigned)n,NULL);}
+    case S2_OP_nativeTouchPan:case S2_OP_nativeTouchCamera:
     case S2_OP_nativeTouchConfirmTarget:case S2_OP_nativeTouchObjectPreview:case S2_OP_nativeTouchCatalogInfo:
     case S2_OP_nativeTouchClearCatalog:case S2_OP_nativeTouchToolMenu:case S2_OP_nativeTouchScroll:case S2_OP_nativeTouchFling:return exchange((unsigned)op,args,(unsigned)n,NULL);
     default:unavailable((unsigned)op);return 0;
     }
 }
+/* Isolated engines register StoriesInput explicitly; parent-loader native
+ * method lookup cannot discover their file cursor registry. */
+extern jintArray s2_cursor_sample_jni(JNIEnv *env,jint previous);
 static jobject JNICALL input_query(JNIEnv *env,jclass cls,jint op,jlongArray values)
 {
     (void)cls;int64_t args[8]={0};jsize n=values?(*env)->GetArrayLength(env,values):0;
     if(n>8||!s2_controls_args_valid((unsigned)op,(unsigned)n))return NULL;if(n)(*env)->GetLongArrayRegion(env,values,0,n,(jlong *)args);
+    if(op==S2_OP_nativeCursorFrame)return (jobject)s2_cursor_sample_jni(env,(jint)args[0]);
     struct view_map view;if(!view_args(&view,op,args))return NULL;
     if(op==S2_OP_nativeTouchReadText||op==S2_OP_nativeReadText){
         char value[S2_TEXT_BYTES+1]={0};unsigned count=0;
@@ -1374,7 +1525,13 @@ static jobject JNICALL input_query(JNIEnv *env,jclass cls,jint op,jlongArray val
         "save-session-v1; Shared touch controls, area selection, preview/drop, room fill, catalog/reward information, scrolling, text input, cheats, graphics presets and CAF model controls. Height adjustment and persistent preview caches remain unavailable.");
     if(op==S2_OP_nativeTouchUiPick){
         float point[3]={0,real(args[0]),real(args[1])};int64_t accepted=0;
-        if(op==S2_OP_nativeTouchUiPick && raw_ui_allowed())point[0]=(float)raw_ui_hit(point[1],point[2]);
+        /* A following DOWN must not block dispatch of POINTER_DOWN. */
+        if(drawing_ticket&&!pthread_mutex_trylock(&control_lock)){
+            drawing_expire_locked(void_monotonic_ns());
+            pthread_mutex_unlock(&control_lock);
+        }
+        if(drawing_ticket)point[0]=-1;
+        else if(op==S2_OP_nativeTouchUiPick && raw_ui_allowed())point[0]=(float)raw_ui_hit(point[1],point[2]);
         else accepted=exchange((unsigned)op,args,(unsigned)n,point);
         view_out(&view,&point[1],&point[2]);
         jfloatArray out=(*env)->NewFloatArray(env,3);if(out)(*env)->SetFloatArrayRegion(env,out,0,3,point);return out;}

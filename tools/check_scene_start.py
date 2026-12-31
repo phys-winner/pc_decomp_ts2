@@ -2,7 +2,7 @@
 1. The four original executables: the paint is in the window's table, counts itself, clears
    while the game asks for it, and posts "scene ready" at count 3.
 2. The real scene_start.c and the present code of d3d9_device.c on a fake window: which frames are kept
-   back, and that dialogs, later black screens, a lost surface and the time limit show the frame."""
+   back, and that only an independent copy can survive a lost surface or a pause."""
 from pathlib import Path
 import re, struct, subprocess, tempfile
 import capstone
@@ -60,7 +60,7 @@ for name in ('petstories_platform.c', 'lifestories_platform.c'):
 
 start = device.index('static struct {\n    d3d_device *device;\n    uint64_t deadline')
 production = device[start:device.index('} scene_start;', start) + 15] + ''.join(function(device, s) for s in (
-    'static int scene_start_covers(', 'static int scene_start_picture(', 'static void scene_start_clear(', 'static int defer_scene_start_present('))
+    'static void run_loading_replay(', 'static int scene_start_covers(', 'static int scene_start_picture(', 'static void scene_start_clear(', 'static int defer_scene_start_present('))
 clear = function(device, 'COM_METHOD(dev, Clear, 7)')
 clear = clear[clear.index('    if ((a->flags & 1u) && d->rt[0] == d->backbuffer) {'):clear.index('    d3d_rt_commit();')]
 pictures = re.findall(r'if \((?:prim_count && )?scene_start_picture\(([^;]*?)\)\) scene_start\.content = 1;', device)
@@ -85,15 +85,38 @@ static void void_dispatch_add(uint32_t va,void_fn f){assert(va==dispatch_va);dis
 ''' + '\n'.join(l for l in text.splitlines() if not l.startswith('#include')) + r'''
 typedef struct {uint32_t width,height;} surface;typedef surface d3d_surface;
 typedef struct {surface *backbuffer,*rt[4];struct {uint32_t viewport[4];} st;} d3d_device;
-static uint64_t now=1;static int retained=1,allowed=1,ui,paused;
+static uint64_t now=1;static int allowed=1,ui,paused;
 static uint64_t void_monotonic_ns(void){return now;}
-static int scene_has_retained_frame(d3d_device *d){return d&&retained;}
+
 static int s2_ui_scene_hold_allowed(void){return allowed;}
 static int s2_ui_drawing(void){return ui;}
 static int s2_is_castaway(void){return edition.id==S2_EDITION_CS;}
 static uint64_t void_audio_pause_state(void){return (uint64_t)paused;}
 static void d3d_rt_sync_state(d3d_device *d){(void)d;}
 static void d3d_rt_flush(void){}
+static void d3d_rt_call(void (*fn)(void*),const void *arg,uint32_t size){assert(!size);fn(NULL);}
+#define VOID_ANDROID_APP
+#define pthread_mutex_t int
+#define PTHREAD_MUTEX_INITIALIZER 0
+#define pthread_mutex_lock(p) assert(!(*(p))++)
+#define pthread_mutex_unlock(p) assert(--(*(p))==0)
+static uint32_t serial;
+static int window_up,replays,swap_ok,cross,refs;
+static void *void_android_window_current(uint32_t *s,int block){*s=serial;if(!window_up)return NULL;++refs;return &serial;}
+static void ANativeWindow_release(void *w){assert(w==&serial&&refs>0);--refs;}
+static int s2r_on(void){return 1;}
+static int released,*s2r_dev=&released;
+static void s2r_ui_release(int *dev){assert(dev==s2r_dev);++*dev;}
+static int s2r_keep_loading(int loading){assert(!loading);return 0;}
+static int s2r_replay_loading(void);
+''' + device[device.index('typedef struct { uint64_t pause;'):device.index('/* A black clear of the whole')] + r'''
+static int s2r_replay_loading(void){
+ assert(!scene_present_lock&&window_up&&!(paused&1));++replays;
+ if(cross==1)++serial;
+ if(cross==2)paused+=2;
+ if(cross==3)scene_present_reset();
+ return swap_ok;
+}
 static int s2_ui_scene_clear_rect(uint32_t *r){(void)r;return 0;}
 static double factor=1;static double s2_ui_factor(void){return factor;}
 ''' + production + r'''
@@ -121,7 +144,9 @@ static void paint(void){
 static int frame(void){g_ecx=window;dispatch_fn();ui=1;draw();ui=0;
  int held=defer_scene_start_present(&dev);if(!held)scene_start.skipped=0;now+=900000000ull;return held;}
 static void lot(uint32_t frames){MEM32(window+count_at)=0;black_left=frames;memset(&scene_start,0,sizeof scene_start);
- retained=allowed=1;paused=late_draw=0;color=0xFF000000u;rect_w=1300;factor=1;dev.st.viewport[2]=1300;dev.st.viewport[3]=600;}
+ window_up=swap_ok=allowed=1;replays=cross=paused=late_draw=0;
+ int prev=released;scene_present_reset();assert(released==prev+1);scene_present.device=&dev;scene_present.ready=1;scene_present.surface=scene_surface_current();
+ color=0xFF000000u;rect_w=1300;factor=1;dev.st.viewport[2]=1300;dev.st.viewport[3]=600;}
 int main(void){
  for(unsigned e=0;e<4;++e){
   const scene_binding *b=scene_bindings+e;edition.id=e;scene_current=0;scene_original=0;count_at=b->count;
@@ -139,8 +164,24 @@ int main(void){
   black_left=3;MEM32(window+count_at)=4;for(int i=0;i<3;++i)assert(!frame());          /* a black screen later */
   lot(9);for(int i=0;i<4;++i)assert(frame());for(int i=0;i<5;++i)assert(!frame());     /* a longer one: four frames */
   lot(4);assert(frame());allowed=0;assert(!frame());                                   /* a dialog */
-  lot(4);retained=0;assert(!frame());                                                  /* nothing on the screen to keep */
+  lot(4);scene_present.ready=0;assert(!frame());                                                  /* nothing on the screen to keep */
   lot(4);paused=1;assert(!frame());
+  lot(4);++serial;assert(!frame());                       /* an old window alone is never reusable */
+  lot(4);scene_present.saved=1;assert(frame()&&!replays);
+  paused=3;window_up=0;++serial;assert(frame()&&!replays&&!scene_present.ready);
+  paused=4;d3d_replay_loading();assert(!replays);
+  ++serial;window_up=1;swap_ok=0;d3d_replay_loading();assert(replays==1&&!scene_present.ready);
+  swap_ok=1;assert(frame()&&replays==2&&scene_present.ready);
+  assert(frame()&&replays==2);assert(!frame());            /* real world goes through */
+  for(int n=1;n<=3;++n){
+   lot(4);scene_present.saved=1;cross=n;++serial;d3d_replay_loading();
+   assert(!scene_present.ready&&replays==1&&!refs);      /* TERM, pause epoch or Reset inside swap */
+   cross=0;d3d_replay_loading();assert(replays==(n==3?1:2));
+   if(n==3)assert(!frame());
+  }
+  lot(4);scene_present.saved=1;scene_present.device=NULL;assert(!frame());
+  lot(4);scene_present.saved=1;paused=3;allowed=0;assert(!frame());
+  lot(4);scene_present.saved=1;paused=3;assert(frame());now+=60000000000ull;assert(!frame());
   lot(4);assert(frame());now+=15000000000ull;assert(frame());now+=45000000000ull;assert(!frame());                         /* the time limit */
   lot(4);late_draw=1;assert(!frame());                                                 /* a picture over the clear */
   lot(4);for(int i=0;i<3;++i)assert(frame());late_draw=1;assert(!frame());             /* also over the last one */
@@ -150,7 +191,7 @@ int main(void){
   lot(4);dev.rt[0]=&other;assert(!frame());dev.rt[0]=&back;
   lot(4);game_clear(0,0,0,0xFF000000u);assert(!defer_scene_start_present(&dev));       /* not the 3D window */
  }
- puts("PASS first frames: 4 editions, lot and town kept back; dialog, later black, pause, no picture, time limit, partial clear shown");
+ puts("PASS first frames: 4 editions, lot and town kept back; dialog, later black, pause without copy, time limit, partial clear shown; saved loading survives Home; failed/crossed swaps and resets checked");
  return 0;}
 '''
 with tempfile.TemporaryDirectory() as folder:

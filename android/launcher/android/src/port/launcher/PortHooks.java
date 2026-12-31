@@ -44,6 +44,13 @@ public interface PortHooks {
      * committed. A game can hash its small EXE/DLL here; this never runs on the UI thread. */
     default void verifyInstallation(Context context, String distribution, String part, File folder) throws java.io.IOException { }
 
+    /** The staged archive includes stored and unpacked members, keyed by lower-case relative path.
+     * The identity folder only contains required files and the marker. */
+    default void verifyMount(Context context, String distribution, String part, File identity,
+            java.util.Map<String,Long> sizes) throws IOException {
+        verifyInstallation(context, distribution, part, identity);
+    }
+
     /** The renderer the game would start with when the game keeps the choice in its own settings
      *  (an in-game options page); null: the launcher keeps it. */
     default String renderer(Context context) { return null; }

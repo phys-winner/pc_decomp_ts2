@@ -5,9 +5,8 @@
  *     upscaler), a bilinear resample (the "Bilinear" upscaler when FXAA
  *     follows), FXAA at the output size (render antialiasing), and the copy a
  *     multisampled Vulkan attachment takes back its resolved image with;
- *   - UI FSR 1 (d3d9_filter.h d3d_ui_filter_source): the interface's 2D
- *     texture reads go through EASU while the game draws its UI, so the
- *     panels the port's UI scale magnifies stay sharp.
+ *   - the interface's texture filters are in s2r_uifilter.c, its split from
+ *     the scene's resolution in s2r_ui.c.
  *
  * The same text serves OpenGL ES (#version 310 es, plain uniforms) and Vulkan
  * (#version 450, glslang on the device: binding 0 and push constants). FSR 1
@@ -91,6 +90,7 @@ const char *s2r_filter_name(int which)
 int s2r_filter_chain(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, int passes[3])
 {
     int upscaler = s2_render_upscaler(), aa = s2_render_aa(), n = 0;
+    if (s2r_ui_filtered()) return 0;     /* the scene went through them before the interface (s2r_ui.c) */
     if (upscaler) { passes[n++] = S2R_FILTER_EASU; passes[n++] = S2R_FILTER_RCAS; }
     if (aa) {
         if (!upscaler && (in_w != out_w || in_h != out_h)) passes[n++] = S2R_FILTER_LINEAR;

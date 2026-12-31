@@ -16,7 +16,7 @@ def main():
     launch = (LAUNCHER / 'Launch.java').read_text(encoding='utf-8')
     launcher = (LAUNCHER / 'LauncherActivity.java').read_text(encoding='utf-8')
     game = (APP / 'GameActivity.java').read_text(encoding='utf-8')
-    signatures = ('    static boolean processRunning(', '    private static boolean gameTask(',
+    signatures = ('    static synchronized boolean engineOwnerAlive(', '    static boolean processRunning(', '    private static boolean gameTask(',
                   '    private static boolean gameComponent(', '    static boolean running(',
                   '    public static boolean moveGameTaskToFront(', '    static String taskActivity(', '    static String process(',
                   '    static boolean alive(', '    static boolean resume(')
@@ -31,7 +31,9 @@ def main():
     assert 'if(returnToEngineOwner())return;' in prefix
     assert create.index('returnToEngineOwner()') < create.index('Launch.attach(this)')
     assert game.index('engineOwner = this;') < game.index('engineStarted = nativeStart(')
-    assert 'if(engineOwner==this)engineOwner=null;' in game
+    release = method(game, '    private void releaseStartup(')
+    cleanup = method(game, '    private void cleanupStartup(')
+    assert cleanup.index('abandonSession(') < cleanup.index('closeBackupLock(lock)') < cleanup.index('runOnUiThread(this::releaseStartup)')
     assert 'keepCurrentTask' not in launch and 'finishAndRemoveTask' not in launch
     assert 'FLAG_ACTIVITY_NEW_TASK' in method(launch, '    static void start(')
     assert 'FLAG_ACTIVITY_CLEAR_TASK' in method(launch, '    public static void openLauncher(Activity activity, String distribution, boolean play)')
@@ -68,7 +70,7 @@ def main():
             public void setTheme(int id){} protected void onCreate(android.os.Bundle b){} }''',
         'android/app/ActivityManager.java': '''package android.app;import java.util.*;public class ActivityManager {
             public static final ActivityManager instance=new ActivityManager();public boolean throwTasks;
-            public static class RecentTaskInfo {public int persistentId,numActivities=1;public android.content.ComponentName baseActivity,topActivity;}
+            public static class RecentTaskInfo {public int id,persistentId,numActivities=1;public android.content.ComponentName baseActivity,topActivity;}
             public static class AppTask {public final RecentTaskInfo info=new RecentTaskInfo();public int moves;public boolean fail;
                 public RecentTaskInfo getTaskInfo(){return info;}public void moveToFront(){if(fail)throw new IllegalArgumentException();moves++;}}
             public static class RunningAppProcessInfo {public int uid=1000,pid=100;public String processName;
@@ -93,10 +95,12 @@ def main():
             static String of(android.content.Context c,String s){return s;}
             static String t(android.content.Context c,int id){return "text:"+id;}
             static String fmt(android.content.Context c,int id,Object...args){return t(c,id);}}''',
-        PKG + 'Launch.java': '''package org.sims2.port.launcher;import android.app.*;import android.content.*;import android.content.pm.*;import java.util.*;
+        PKG + 'State.java': '''package org.sims2.port.launcher;class State {static final java.io.File dir=new java.io.File(System.getenv("TEMP"),"engine-owner-"+System.nanoTime());static {dir.mkdirs();}static java.io.File folder(android.content.Context c){return dir;}}''',
+        PKG + 'Launch.java': '''package org.sims2.port.launcher;import android.app.*;import android.content.*;import android.content.pm.*;import java.util.*;import java.io.*;
             public class Launch {public static int opened;
             public static final Set<String> owners=new HashSet<>();
             public static boolean storiesOwnerAlive(Context c,String id){return owners.contains(id);}
+
             public static void openLauncher(Activity a,String id){opened++;}
             ''' + launch_methods + '\n}',
         PKG + 'SwitchCheck.java': '''package org.sims2.port.launcher;import java.util.*;import android.app.*;import android.content.*;
@@ -110,7 +114,7 @@ def main():
             boolean startEdition(Spec.Distribution d){starts++;return true;}
             void note(int section,String s,boolean error){timeouts++;}
             ''' + dialog_methods + '''
-            public static void main(String[] args) {
+            public static void main(String[] args) throws Exception {
                 ActivityManager m=ActivityManager.instance;
                 Spec.Distribution base=new Spec.Distribution("legacy","org.sims2.port.GameActivity");
                 Spec.Distribution cs=new Spec.Distribution("castaway","org.sims2.port.CastawayActivity");
@@ -128,7 +132,10 @@ def main():
                 task.info.numActivities=0;assert !Launch.running(c,base)&&!Launch.resume(c,base);
                 task.info.numActivities=1;live.uid=999;assert !Launch.running(c,base)&&!Launch.resume(c,base);live.uid=1000;
                 m.processes.clear();assert !Launch.resume(c,base);m.processes.add(live);
-                m.tasks.clear();assert c.offerGameSwitch(cs);assert c.ui.shown.positive==null;
+                task.info.id=-1;assert !Launch.processRunning(c,base)&&!Launch.running(c,base)&&!Launch.resume(c,base):"stale recent task must not turn a cached process into a game";task.info.id=7;
+                m.tasks.clear();assert !c.offerGameSwitch(cs):"cached Legacy process is not a game";java.io.RandomAccessFile ownerFile=new java.io.RandomAccessFile(new java.io.File(State.folder(c),"engine-legacy.owner"),"rw");
+                java.nio.channels.FileLock engineLease=ownerFile.getChannel().lock();
+                assert Launch.engineOwnerAlive(c,"legacy")&&c.offerGameSwitch(cs);assert c.ui.shown.positive==null;
                 assert c.ui.shown.message.contains("text:1")&&c.starts==0;
                 c.ui.shown.negative.onClick(null,0);
                 m.tasks.add(task);assert c.offerGameSwitch(cs);AlertDialog.Builder first=c.ui.shown;m.tasks.clear();
@@ -145,6 +152,7 @@ def main():
                 m.throwTasks=true;assert !Launch.running(c,base)&&!Launch.resume(c,base);m.throwTasks=false;
                 c.ui.shown.negative.onClick(null,0);c.offerGameSwitch(cs);c.ui.shown.neutral.onClick(null,0);
                 android.os.SystemClock.now=10001;c.handler.jobs.remove(0).run();assert c.timeouts==1&&c.starts==2;
+                engineLease.close();ownerFile.close();assert !Launch.engineOwnerAlive(c,"legacy");
                 m.tasks.clear();m.processes.clear();
                 for(String edition:new String[]{"PetStories","LifeStories"}){
                     Spec.Distribution story=new Spec.Distribution(edition.toLowerCase(),"org.sims2.port."+edition+"Activity");
@@ -162,8 +170,10 @@ def main():
             }}''',
         'org/sims2/port/GameActivity.java': '''package org.sims2.port;import org.sims2.port.launcher.Launch;import android.os.Bundle;
             public class GameActivity extends android.app.Activity {
-            static GameActivity engineOwner;int engineStarts;String distributionId(){return "legacy";}
-            ''' + method(game, '    private boolean returnToEngineOwner(') + '\n' + prefix + 'engineStarts++;\n}\n}',
+            static GameActivity engineOwner;GameActivity retryAfterCleanup;boolean started,startupCancelled;
+            void recreate(){onCreate(null);}void complete(){releaseStartup();}
+            int engineStarts;String distributionId(){return "legacy";}
+            ''' + release + method(game, '    private boolean returnToEngineOwner(') + '\n' + prefix + 'engineStarts++;\n}\n}',
         'org/sims2/port/GamePreferences.java': 'package org.sims2.port;class GamePreferences {static final String CASTAWAY="castaway";}',
         'org/sims2/port/R.java': 'package org.sims2.port;class R {static class style {static final int PortGame=1;}}',
         'org/sims2/port/CastawayActivity.java': (APP / 'CastawayActivity.java').read_text(encoding='utf-8'),
@@ -183,7 +193,16 @@ def main():
                     // Clearing the destroyed UI must not clear the engine owner or permit a second start.
                     m.tasks.clear();duplicate=cs?new CastawayActivity():new GameActivity();duplicate.onCreate(null);
                     assert duplicate.engineStarts==0&&duplicate.finishes==1&&Launch.opened==2;
-                    GameActivity.engineOwner=null;GameActivity unpackRecreate=cs?new CastawayActivity():new GameActivity();
+                    owner.startupCancelled=true;
+                    GameActivity retry=cs?new CastawayActivity():new GameActivity();
+                    retry.onCreate(null);
+                    assert retry.finishes==0&&retry.engineStarts==0&&Launch.opened==2&&GameActivity.engineOwner==owner;
+                    owner.complete();owner.complete();
+                    assert GameActivity.engineOwner==null&&retry.engineStarts==1;
+                    GameActivity.engineOwner=owner;retry=cs?new CastawayActivity():new GameActivity();
+                    retry.onCreate(null);retry.startupCancelled=true;owner.complete();
+                    assert retry.engineStarts==0&&Launch.opened==2&&GameActivity.engineOwner==null;
+                    GameActivity unpackRecreate=cs?new CastawayActivity():new GameActivity();
                     unpackRecreate.onCreate(null);assert unpackRecreate.engineStarts==1&&unpackRecreate.finishes==0;
                     Launch.opened=0;
                 }

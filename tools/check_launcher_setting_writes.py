@@ -29,7 +29,7 @@ def main():
     assert 'saveChoice(key, on ? "1" : "0")' in source
     spec = json.loads((ROOT / 'android/port.json').read_text(encoding='utf-8'))
     audio = next(o for o in spec['options'] if o['key'] == 'audio_cubic')
-    assert audio['only'] == ['legacy', 'castaway'] and audio['default'] == '0'
+    assert audio['only'] == ['legacy', 'castaway', 'petstories', 'lifestories'] and audio['default'] == '0'
     stubs = {
         'android/content/Context.java': '''package android.content;public class Context {
  public java.io.File files;public Context(java.io.File f){files=f;}public java.io.File getFilesDir(){return files;}}''',

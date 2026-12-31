@@ -34,7 +34,17 @@ if _CASTAWAY_REPORT.is_file() and "--no-castaway" not in sys.argv:
     MODULES = ("sims2", "ijl15", "castaway")
 CASTAWAY_NATIVE_CPS = frozenset(int(pc, 0) for pc in json.loads(
     (ROOT / "config/Castaway.json").read_bytes()).get("resolver_native_entries", []))
-NDK = Path(os.environ.get("ANDROID_NDK", str(Path(os.environ["LOCALAPPDATA"]) / "Android/Sdk/ndk/27.2.12479018")))
+def default_ndk() -> Path:
+    # ANDROID_NDK wins; the Windows default must not raise when LOCALAPPDATA is unset
+    # (tools import this module on hosts that have neither variable; the .exe toolchain
+    # routing below is unchanged). Fallback order: ANDROID_NDK, %LOCALAPPDATA%, ~/AppData/Local.
+    override = os.environ.get("ANDROID_NDK")
+    if override:
+        return Path(override)
+    return Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "Android/Sdk/ndk/27.2.12479018"
+
+
+NDK = default_ndk()
 TOOLCHAIN = NDK / "toolchains/llvm/prebuilt/windows-x86_64"
 CLANG = TOOLCHAIN / "bin/clang.exe"
 CLANGXX = TOOLCHAIN / "bin/clang++.exe"
@@ -291,6 +301,7 @@ NATIVE_OVERRIDES = (
     "sub_A07B6F59",   # lot information refresh: retain fit during hide/show (sims2_settings.c)
     "sub_A07B2A6F",   # lot information destructor: release any remaining fit (sims2_settings.c)
     "sub_A0931546",   # the window tree's search by ID, shared walk (android/host/sims2_base_window.c)
+    "sub_A07253D0",   # UI name tree lookup, with lifted fallback (sims2_fast.c)
     "sub_A014189B",   # uint32 hash-table lookup, with native bucket traversal (sims2_fast.c)
     "sub_A0ADFAE0",   # material parameter name vector and MSVC small-string selection (sims2_fast.c)
     "sub_A052F900",   # object/person bounded word attributes (sims2_fast.c)
@@ -325,6 +336,7 @@ NATIVE_OVERRIDES += ("sub_A0931A81",)  # CAS containers: visible-child input sha
 if "castaway" in MODULES:
     NATIVE_OVERRIDES += ("sub_004CF42D", "sub_004CAA1E", "sub_004CD4F2")  # shared owned-preview guards: direct and virtual entry
     NATIVE_OVERRIDES += ("sub_00CFF4DA", "sub_01053B20", "sub_010538A0", "sub_00CB2E80", "sub_0105FA18")  # sims2_userdata.c
+    NATIVE_OVERRIDES += ("sub_00E82673", "sub_00E825B0", "sub_00E83F41", "sub_00E83D44", "sub_00E84097")  # CS loading picture
     NATIVE_OVERRIDES += ("sub_00E87FF9",)  # copied shipped-data mask setter capture wrapper (copied_data_flag.c)
     NATIVE_OVERRIDES += ("sub_00E4FFE3", "sub_0050AF70", "sub_0050AC19")  # CS graphics bindings / persistence
     NATIVE_OVERRIDES += ("sub_01070E5C", "sub_01071024", "sub_01070C5C", "sub_01070CC2",
@@ -353,8 +365,9 @@ if "castaway" in MODULES:
     NATIVE_OVERRIDES += ("sub_0058E1C0", "sub_0058E485", "sub_00614B31")  # CS movies / selected-island single tap
     NATIVE_OVERRIDES += ("sub_009DC970",)  # CS neighbourhood camera constructor
     NATIVE_OVERRIDES += ("sub_009DE1D0", "sub_009DD5F0")  # CS live and buy/build lot cameras
+    NATIVE_OVERRIDES += ("sub_00CAF050", "sub_00CEC210")  # material command lookup and parsing
     NATIVE_OVERRIDES += ("sub_00CFF130", "sub_00D006B0", "sub_00CFFC90", "sub_00CFF0A0", "sub_00D03730",
-                         "sub_00D04A80", "sub_00D05190")
+                         "sub_00D04A80", "sub_00D05190", "sub_00CFFD48")
     NATIVE_OVERRIDES += ("sub_00F1A4D0", "sub_009D9640")  # projection and CAS focus observer (sims2_aspect.c)
     NATIVE_OVERRIDES += ("sub_00566BE1",)  # CAS post-layout child anchoring (sims2_cas_layout.c)
     NATIVE_OVERRIDES += ("sub_006C886B",)  # CAS containers: visible-child input shape for picking and message routing
@@ -1172,6 +1185,91 @@ def copied_data_flag_sites(text):
     return text, count
 
 
+# Original Apply entry, Yes and No/timeout blocks, then Game, Audio and
+# Camera Restore Defaults. Hook the compiled copy only. A failed atomic
+# publish takes the same guest rollback as No, with all original locals live.
+SETTING_HANDLERS = {
+    "sims2":     ("A064ADC6", "A064B4B0", "A064B5E4", "A0650E0D", "A064EC93", "A0652119"),
+    "castaway":  ("0050BFA4", "0050C978", "0050C77B", "00506C48", "005096EE", "00504CCE"),
+    "petstories":("004FC683", "004FCFA1", "004FCDCF", "004F767B", "004F9F39", "004F5C1F"),
+    "lifestories":("004E8FE9", "004E98F8", "004E9729", "004E44EC", "004E6915", "004E2B5D"),
+}
+
+
+# Quality 4 and 3 first set videoCaptureQuality, then videoCaptureAudioOn.
+# Legacy shares the second call with other buttons. The guard belongs to
+# this invocation, including through that common tail and nested events.
+CAMERA_PAIRS = {
+    "sims2":      ("A0652A1E", ("A0652E94", "A0652F85"), ("A06531E1", "A0652FB3")),
+    "castaway":   ("0050550B", ("00505E85", "00505FBF"), ("00505ED3", "0050600D")),
+    "petstories": ("004F6376", ("004F6BE7", "004F6CF7"), ("004F6C22", "004F6D32")),
+    "lifestories":("004E329C", ("004E3AD4", "004E3BDE"), ("004E3B0C", "004E3C16")),
+}
+
+
+def camera_pairs(body, entry, module):
+    _, quality, audio = CAMERA_PAIRS[module]
+    lines = body.splitlines(keepends=True)
+    found = set()
+    for i, line in enumerate(lines):
+        site = next((s for s in quality + audio if b"/* 0x" + s.encode() + b":" in line), None)
+        if not site:
+            continue
+        if site in found or b"RECOMP_ICALL(" not in line or b"RECOMP_FLAGS_IN();" not in lines[i + 1]:
+            raise ValueError(f"camera setter moved at {site}")
+        found.add(site)
+        if site in quality:
+            lines[i] = b"    s2_setting_camera_begin(); camera_pair = 1;\n" + line
+        else:
+            lines[i + 1] += (b"    if (camera_pair) { RECOMP_REGS_OUT(); "
+                             b"s2_setting_camera_end(); camera_pair = 0; }\n")
+    if len(found) != 4:
+        raise ValueError(f"missing camera setters for {module}: {found}")
+    return b"".join(lines).replace(entry, entry + b"""
+    extern void s2_setting_camera_begin(void);
+    extern void s2_setting_camera_end(void);
+    int camera_pair = 0;""")
+
+
+def setting_handlers(text, module):
+    if module not in SETTING_HANDLERS:
+        return text
+    apply, yes, no, *defaults = SETTING_HANDLERS[module]
+    first = re.search(rb"\nvoid sub_([0-9A-F]{8})(?:_lifted)?\(void\) \{", text)
+    if not first:
+        return text
+    camera = CAMERA_PAIRS[module][0]
+    for name in [apply, *defaults, camera]:
+        if int(first[1], 16) >> 15 != int(name, 16) >> 15:
+            continue
+        entry = b"\nvoid sub_%s(void) {" % name.encode()
+        if entry not in text:  # Legacy Apply also has a native shadow logger.
+            entry = b"\nvoid sub_%s_lifted(void) {" % name.encode()
+        start = text.index(entry)
+        end = text.index(b"\n}", start)
+        body = text[start:end]
+        if name == camera:
+            text = text[:start] + camera_pairs(body, entry, module) + text[end:]
+            continue
+        if body.count(b"RECOMP_RET_JUMP(") != 1 or body.count(b"return;") != 1:
+            raise ValueError(f"settings handler exits changed: {name}")
+        ret = body.rindex(b"\n", 0, body.index(b"RECOMP_RET_JUMP("))
+        body = body[:ret] + b"\n    s2_setting_batch_end();" + body[ret:]
+        if name == apply:
+            accept, reject = (b"L_" + label.encode() + b":" for label in (yes, no))
+            if body.count(accept) != 1 or body.count(reject) != 1 or b"0x53018149u" not in body:
+                raise ValueError(f"settings decision changed: {name}")
+            body = body.replace(accept, accept + b"\n    if (!s2_setting_batch_decide(1)) goto L_" + no.encode() + b";")
+            body = body.replace(reject, reject + b"\n    s2_setting_batch_decide(0);")
+        body = body.replace(entry, entry + b"""
+    extern void s2_setting_batch_begin(int);
+    extern int s2_setting_batch_decide(int);
+    extern void s2_setting_batch_end(void);
+    s2_setting_batch_begin(%d);""" % (name != apply))
+        text = text[:start] + body + text[end:]
+    return text
+
+
 def override_source(source, local_xmm):
     """The file to compile for a generated source and its extra flags: a
     patched copy under build/ when it defines one of NATIVE_OVERRIDES or (with
@@ -1286,6 +1384,7 @@ def override_source(source, local_xmm):
         if module in ("sims2", "castaway", "ijl15"):
             text = heaptrack_calls(text)
         text = cache_locks(text, module)
+        text = setting_handlers(text, module)
         # Last transform, Legacy lifted modules only. Castaway and the dispatch
         # table stay on the translation-unit -O2 (hot functions keep -O2 via the list).
         if module in ("sims2", "ijl15") and HOT_FUNCTIONS is not None:
@@ -1367,6 +1466,9 @@ def default_profile():
     """The trained profile of Legacy and Castaway (their function names are disjoint), or None."""
     for name in ("legacy.profdata", OLD_PROFILE):
         if (ROOT / "build/pgo" / name).is_file():
+            if name == "legacy.profdata":
+                import stories_pgo_transfer
+                return stories_pgo_transfer.directory(ROOT) / name
             return ROOT / "build/pgo" / name
     return None
 
@@ -1501,15 +1603,18 @@ def included_fragments(source, seen=None):
 
 
 def compile_one(source, obj, flags, fingerprint, cache):
+    fingerprint = object_reuse.compile_key(fingerprint, source, flags, ROOT)
     rel = source.relative_to(ROOT).as_posix() if source.is_relative_to(ROOT) else "ndk/" + source.as_posix().split("/third_party/", 1)[-1]
     entry = cache.get(rel)
-    if entry and entry.get("fingerprint") == fingerprint and obj.is_file() and sha_file(obj) == entry.get("object_sha256"):
-        return rel, "reused", 0.0, entry
+    if entry and object_reuse.matches(entry.get("fingerprint"), fingerprint, source, ROOT) and obj.is_file() and sha_file(obj) == entry.get("object_sha256"):
+        return rel, "reused", 0.0, dict(entry, fingerprint=fingerprint)
     obj.parent.mkdir(parents=True, exist_ok=True)
     start = time.time()
-    if REUSE_OBJECTS is not None and REUSE_OBJECTS.copy(fingerprint, obj):
+    if (REUSE_OBJECTS is not None and REUSE_OBJECTS.copy(fingerprint, obj)) or object_reuse.imported_copy(ROOT, source, obj, fingerprint):
         return rel, "reused", 0.0, {"fingerprint": fingerprint, "object_sha256": sha_file(obj)}
-    command = [str(CLANGXX if source.suffix == ".cpp" else CLANG)] + flags + ["-c", str(source), "-o", str(obj)]
+    # __FILE__ of a host source must not carry the path of this PC. Not part of the fingerprint: the code is the same.
+    paths = ["-ffile-prefix-map=" + spelling + "=." for spelling in (str(ROOT), ROOT.as_posix())]
+    command = [str(CLANGXX if source.suffix == ".cpp" else CLANG)] + flags + paths + ["-c", str(source), "-o", str(obj)]
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     elapsed = time.time() - start
     if result.returncode:
@@ -1790,13 +1895,13 @@ def main():
             root=ROOT, disabled_reason=fold_reason, context=fold_context)
         common_object = outlined.common_object
         for record in outlined.records:
-            fp = hashlib.sha256(json.dumps([
-                sha_file(record["source"]), record["digest"], compiler_sha, record["flags"]]).encode()).hexdigest()
+            fp = object_reuse.fingerprint([
+                sha_file(record["source"]), record["digest"], compiler_sha, record["flags"]], ROOT)
             generated_jobs.append((record["source"], record["obj"], record["flags"], fp))
         if outlined.common_source is not None:
-            fp = hashlib.sha256(json.dumps([
+            fp = object_reuse.fingerprint([
                 sha_file(outlined.common_source), header_digest(runtime_headers), compiler_sha,
-                GENERATED_FLAGS]).encode()).hexdigest()
+                GENERATED_FLAGS], ROOT)
             generated_jobs.append((outlined.common_source, common_object, list(GENERATED_FLAGS), fp))
         if len(generated_jobs) != len({str(job[1]) for job in generated_jobs}):
             raise SystemExit("duplicate generated compile job")
@@ -1812,13 +1917,13 @@ def main():
     native_enum = resource_enumeration_source(local_xmm=not args.global_regs)
     if native_enum is not None:
         obj = OUT / "obj/native-generated/sims2_resource_enum.o"
-        fp = hashlib.sha256(json.dumps([sha_file(native_enum), module_digest["sims2"], compiler_sha, GENERATED_FLAGS]).encode()).hexdigest()
+        fp = object_reuse.fingerprint([sha_file(native_enum), module_digest["sims2"], compiler_sha, GENERATED_FLAGS], ROOT)
         jobs.append((native_enum, obj, GENERATED_FLAGS, fp))
     for name in ([] if args.shared_support else MOJO_SOURCES):
         source = ROOT / MOJO_DIR / name
         obj = OUT / "obj/mojoshader" / (source.stem + ".o")
-        fp = hashlib.sha256(json.dumps([sha_file(source), header_digest(sorted((ROOT / MOJO_DIR).glob("*.h"))),
-                                        compiler_sha, MOJO_FLAGS]).encode()).hexdigest()
+        fp = object_reuse.fingerprint([sha_file(source), header_digest(sorted((ROOT / MOJO_DIR).glob("*.h"))),
+                                        compiler_sha, MOJO_FLAGS], ROOT)
         jobs.append((source, obj, MOJO_FLAGS, fp))
     host_flags = HOST_FLAGS + EMULATED_TLS + (["-DVOID_ANDROID_APP"] if args.shared else [])
     if has_castaway:
@@ -1851,7 +1956,7 @@ def main():
         inputs = [sha_file(source), host_digest, compiler_sha, flags]
         if fragments:
             inputs.append(header_digest(fragments))
-        fp = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+        fp = object_reuse.fingerprint(inputs, ROOT)
         jobs.append((source, obj, flags, fp))
     # The native renderers and glslang (s2r_glslang.cpp) for their device translations.
     render_flags = host_flags + ["-Iandroid/render", "-I" + MOJO_DIR, "-I" + RENDER_GEN.relative_to(ROOT).as_posix()]
@@ -1862,7 +1967,7 @@ def main():
         flags = render_flags + (shader_support.consumer_flags(sys.modules[__name__])
                                 if args.shared_support and source.stem in shader_support.CONSUMERS else [])
         inputs = [sha_file(source), host_digest, header_digest(sorted((ROOT / MOJO_DIR).glob("*.h"))), compiler_sha, flags]
-        jobs.append((source, obj, flags, hashlib.sha256(json.dumps(inputs).encode()).hexdigest()))
+        jobs.append((source, obj, flags, object_reuse.fingerprint(inputs, ROOT)))
     glslang_build_info()
     cxx_flags = COMMON + EMULATED_TLS + ["-O2", "-std=c++17", "-fno-exceptions", "-fno-rtti", "-DGLSLANG_OSINCLUDE_UNIX",
                           "-I" + str(GLSLANG), "-I" + str(RENDER_GEN)]
@@ -1872,7 +1977,7 @@ def main():
         rel = source.relative_to(GLSLANG).with_suffix(".o") if source.is_relative_to(GLSLANG) else Path(source.stem + ".o")
         obj = OUT / "obj/glslang" / rel
         flags = cxx_flags + (["-Wall"] if source.parent == RENDER_DIR else ["-w"])
-        fp = hashlib.sha256(json.dumps([sha_file(source), glslang_digest, cxx_sha, flags, "c++"]).encode()).hexdigest()
+        fp = object_reuse.fingerprint([sha_file(source), glslang_digest, cxx_sha, flags, "c++"], ROOT)
         jobs.append((source, obj, flags, fp))
     support_library = (shader_support.build_library(sys.modules[__name__], args.abi, args.jobs, args.support_dir)
                        if args.shared_support else None)
@@ -1956,6 +2061,7 @@ def main():
         shader_support.check_disk(OUT)
     link += lifted_link_flags
     start = time.time()
+    (OUT / "link-command.json").write_text(json.dumps(link, indent=2) + "\n", encoding="utf-8")
     result = subprocess.run(link, cwd=ROOT, capture_output=True, text=True)
     if result.returncode:
         (OUT / "link-errors.log").write_text(result.stderr, encoding="utf-8")

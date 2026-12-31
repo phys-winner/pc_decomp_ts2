@@ -34,7 +34,7 @@ static const font_abi font_base = {
     0xA0E507ECu, 0xA0E4F09Cu, 0xA0E4ED70u, 0x190,
     0x50, 0x58, 0x64, 0x94, 0x6C, 0x70, 0x80, 0x84, 0xA4, 0x104, 0xFC,
     0x44C, 0x448, 0x450, 0x454, 0x40, 0x24, 0,
-    8, 0xA0824632u, 0xA090A7DBu, 0, 0, 0xA08C2BCFu, 0xA08C2840u, 0, 0xA08C2D10u, 1, 0
+    8, 0xA0824632u, 0xA090A7DBu, 0, 0, 0xA08C2BCFu, 0xA08C2840u, 0, 0xA08C2D10u, 3, 1
 };
 static const font_abi font_cs = {
     0x01261D98u, 0x011F1F4Cu, 0x011F2130u, 0x15C,
@@ -239,6 +239,7 @@ static _Thread_local font_scope font_scopes[FONT_SCOPE_MAX];
 static _Thread_local unsigned font_scope_count,font_overflow,font_draw_count;
 static _Thread_local font_renderer_state font_overflow_state[FONT_SCOPE_MAX];
 static _Thread_local unsigned font_overflow_states;
+static _Thread_local unsigned font_batch_depth; /* any glyph draw, at the original density too */
 static _Thread_local font_draw_scope font_draw_scopes[FONT_DRAW_MAX];
 static uint32_t font_logged_clones[8];
 static unsigned font_clone_log_count,font_draw_log_count;
@@ -386,23 +387,30 @@ static unsigned font_density(int width,int height,int pw,int ph)
         (unsigned)(((int64_t)pw+width-1)/width):(unsigned)(((int64_t)ph+height-1)/height);
     return n>4?4:n;
 }
-/* Castaway keeps a full-size backbuffer and shrinks the UI root by s2_ui_factor.
- * Base density stays the backbuffer-to-panel ratio. */
+/* A glyph is magnified by the panel-to-canvas ratio (Pet and Life Stories draw a smaller desktop) and
+ * by the interface factor (Legacy scales its quads in the guest, the others in the renderer). */
+static double font_magnification(int width,int height,int pw,int ph)
+{
+    double x=width>0&&pw>0?(double)pw/width:1,y=height>0&&ph>0?(double)ph/height:1;
+    double ratio=x<y?x:y,factor=s2_ui_factor();
+    return (ratio>1?ratio:1)*(factor>1?factor:1);
+}
 static unsigned font_density_for(int width,int height,int pw,int ph)
 {
     unsigned n=font_density(width,height,pw,ph);
-#ifdef VOID_HAS_CASTAWAY
-    if(s2_is_castaway()){
-        double factor=s2_ui_factor();
-        if(factor>1.0){
-            /* Bilinear filtering covers at most two source texels per pixel.
-             * Stay within that footprint instead of rounding above it. */
-            unsigned scaled=(unsigned)(font_quality_enabled()?floor(factor*2.0):ceil(factor));
-            if(scaled>n)n=scaled;
-            if(n>4)n=4;
-        }
+    double scale=font_magnification(width,height,pw,ph);
+    if(scale>1.001){
+        /* Bilinear filtering covers at most two source texels per pixel.
+         * Stay within that footprint instead of rounding above it. */
+        unsigned scaled=(unsigned)(font_quality_enabled()?floor(scale*2.0+1e-6):ceil(scale-1e-3));
+        if(scaled>n)n=scaled;
     }
-#endif
+    n=n>4?4:n;
+    static double logged_scale;static unsigned logged_density; /* one line per change */
+    if(n!=logged_density||fabs(scale-logged_scale)>.005){
+        logged_scale=scale;logged_density=n;
+        void_log("[ui-quality] glyph density %u for UI magnification %.3f (canvas %dx%d, panel %dx%d)",n,scale,width,height,pw,ph);
+    }
     return n;
 }
 static void font_cs_installed(unsigned density,const char *reason)
@@ -572,7 +580,29 @@ void sub_A08C27E0(void)
     void_regs_load(&result);
 }
 
-static uint32_t font_high_records(font_scope *scope,uint32_t records,unsigned count)
+/* Integer ink bounds round outwards. Centre narrow stems with transparent
+ * columns in the bitmap itself. The guest draws the full original rectangle,
+ * so shrinking the texture transform instead would sample adjacent glyphs.
+ * Keep equal borders, leaving at most one texel of rounding. */
+static unsigned font_ink_border(int64_t width,unsigned bitmap,unsigned density)
+{
+    if(density<2||width<=0||width>4096||density>4096)return 0;
+    unsigned target=(unsigned)width*density;
+    return target<=4096&&target>bitmap ? (target-bitmap)/2 : 0;
+}
+
+static void font_pad_rows(uint8_t *dst,const uint8_t *src,unsigned pitch,unsigned width,unsigned height,unsigned border)
+{
+    unsigned stride=width+2*border;
+    for(unsigned y=0;y<height;++y){
+        memset(dst,0,border);
+        memcpy(dst+border,src+(size_t)y*pitch,width);
+        memset(dst+border+width,0,border);
+        dst+=stride;
+    }
+}
+
+static uint32_t font_high_records(font_scope *scope,uint32_t records,unsigned count,uint32_t *padded)
 {
     if(!count||count>FONT_GLYPHS_MAX||!void_vm_readable(records,count*36))return 0;
     uint32_t scratch=void_galloc(count*36);if(!scratch)return 0;
@@ -588,6 +618,10 @@ static uint32_t font_high_records(font_scope *scope,uint32_t records,unsigned co
     if(!cache||!void_vm_readable(cache,20))goto fail;
     uint32_t pixels=MEM32(cache+4),pitch=MEM32(cache+16),cache_width=MEM32(cache+8),cache_height=MEM32(cache+12);
     if(!cache_width||!cache_height||pitch<cache_width)goto fail;
+    unsigned density=0,borders[FONT_GLYPHS_MAX],total=0;
+#ifndef FONT_STORIES
+    if(font_use()==&font_base)density=font_clones[scope->lease-1].density;
+#endif
     for(unsigned n=0;n<count;++n){
         uint32_t record=scratch+n*36,glyph=MEM32(record+16);
         if(!void_vm_readable(glyph,24))goto fail;
@@ -604,9 +638,25 @@ static uint32_t font_high_records(font_scope *scope,uint32_t records,unsigned co
         if(pointer>0xFFFFFFFFu||bytes>0xFFFFFFFFu||!void_vm_readable((uint32_t)pointer,(uint32_t)bytes))goto fail;
         MEM32(record+16)=(uint32_t)pointer;MEM32(record+20)=pitch;
         MEM32(record+24)=(uint32_t)width;MEM32(record+28)=(uint32_t)height;
+        borders[n]=font_ink_border(ink_width,(unsigned)width,density);
+        if(borders[n]){
+            total+=((unsigned)width+2*borders[n])*(unsigned)height;
+            if(total>4u*1024*1024)goto fail;
+        }
         if(font_draw_log_count<16){++font_draw_log_count;
             void_log("[ui-font] source ink=%lldx%lld bitmap=%lldx%lld atlas=%ux%u hardware=1",
                 (long long)ink_width,(long long)ink_height,(long long)width,(long long)height,MEM32(cache+8),MEM32(cache+12));}
+    }
+    if(total){
+        uint32_t dst=void_galloc(total);if(!dst)goto fail;
+        *padded=dst;
+        for(unsigned n=0;n<count;++n)if(borders[n]){
+            uint32_t record=scratch+n*36,width=MEM32(record+24),height=MEM32(record+28);
+            uint32_t stride=width+2*borders[n];
+            font_pad_rows(GPTR(dst),GPTR(MEM32(record+16)),pitch,width,height,borders[n]);
+            MEM32(record+16)=dst;MEM32(record+20)=MEM32(record+24)=stride;
+            dst+=stride*height;
+        }
     }
     return scratch;
 fail:
@@ -629,11 +679,11 @@ void sub_A08C2840(void)
     void_regs entry;void_regs_save(&entry);
     uint32_t renderer=g_ecx,original=ARG(0),target=ARG(1),records=ARG(2),count=ARG(3);
     font_scope *scope=!font_overflow&&font_scope_count?font_scopes+font_scope_count-1:NULL;
-    uint32_t scratch=0,slot=g_esp+12,font_slot=g_esp+4;int dispatch=1;
+    uint32_t scratch=0,padded=0,slot=g_esp+12,font_slot=g_esp+4;int dispatch=1;
     if(scope&&scope->clone_node&&scope->renderer==renderer&&scope->original==original&&scope->target==target&&
         font_draw_count<FONT_DRAW_MAX&&font_scope_current(scope)&&font_scope_hardware(scope)&&
         font_select_cache(renderer,scope->clone)){
-        scratch=font_high_records(scope,records,count);
+        scratch=font_high_records(scope,records,count,&padded);
         if(scratch&&(!font_high_fits_atlas(renderer,scratch,count)||!font_scope_current(scope)||!font_scope_hardware(scope)||
             !font_select_cache(renderer,scope->clone))){
             void_gfree(scratch);scratch=0;
@@ -656,12 +706,13 @@ void sub_A08C2840(void)
     }else if(scope&&scope->clone_node&&font_renderer_valid(renderer)&&!MEM8(renderer+font_use()->r_soft))
         dispatch=font_select_cache(renderer,original)!=0; /* low records must never hit an unverified high-font key */
     void_regs_load(&entry);
-    if(dispatch)font_draw_lifted();
+    if(dispatch){++font_batch_depth;font_draw_lifted();--font_batch_depth;}
     else{
         g_eax&=~255u;g_esp+=32; /* original thiscall7 failure return, no unsafe draw */
         if(font_draw_log_count<16){++font_draw_log_count;void_log("[ui-font] draw skipped: original font key unavailable");}
     }
     void_regs result;void_regs_save(&result);
+    if(padded)void_gfree(padded);
     if(scratch){--font_draw_count;memset(font_draw_scopes+font_draw_count,0,sizeof *font_draw_scopes);MEM32(slot)=records;MEM32(font_slot)=original;void_gfree(scratch);}
     if(font_draw_count&&scope&&font_scope_current(scope)&&font_scope_hardware(scope)){
         font_draw_scope *parent=font_draw_scopes+font_draw_count-1;
@@ -719,6 +770,7 @@ void sub_A090A94E(void)
 }
 
 int s2_font_drawing(void) { return font_draw_count!=0; }
+int s2_font_batch(void) { return font_batch_depth!=0; }
 
 #ifdef VOID_HAS_CASTAWAY
 void sub_00932F60(void) { sub_A08C2670(); }

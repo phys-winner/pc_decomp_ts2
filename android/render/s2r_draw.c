@@ -8,6 +8,7 @@
  * frequency. Buffers are already up to date: the front end records every
  * write with a copy of the bytes (d3d_buffer_flush) before the draw. */
 #include "s2r_internal.h"
+#include "../host/sims2_settings.h"
 #include "s2r_spec.h"
 #include "../host/hud.h"
 #include <math.h>
@@ -106,6 +107,7 @@ int s2r_targets(s2r_device *d, s2r_target color[4], s2r_target *depth)
         if (color[i].img) n = i + 1;
     }
     memset(depth, 0, sizeof *depth);
+    if (color[0].img && color[0].img == s2r_ui_target()) { depth->img = s2r_ui_depth(d); return n; }
     if (d->dev->ds) s2r_surface_target(d->dev->ds, depth);
     return n;
 }
@@ -349,10 +351,11 @@ void s2r_port_block_fill(s2r_device *d, const s2r_draw *draw, float target_scale
        in Direct3D pixels of a target the render scale stores larger or smaller. */
     p->vpos[0] = 1.0f; p->vpos[1] = 0.0f;
     p->vpos[2] = target_scale > 0.0f ? 1.0f / target_scale : 1.0f;
-    /* UI FSR 1: the interface's 2D reads through EASU (s2r_ui_filter_source) */
-    p->vpos[3] = draw->ui && s2r_ui_fsr() ? 3.0f : -1.0f;
+    /* the interface's texture filter (s2r_ui_filter_source) */
+    p->vpos[3] = draw->ui_filter ? (float)draw->ui_filter : -1.0f;
     (void)target_h;
-    memcpy(p->fog, draw->fog_params, 16);
+    /* an interface draw with the filter has no fog: its place holds the cut (ui_clamp_of) */
+    memcpy(p->fog, draw->ui_filter ? draw->ui_clamp : draw->fog_params, 16);
 }
 
 /* ------------------------------------------------------------- tracing */
@@ -401,11 +404,11 @@ static void trace_draw(s2r_device *d, const s2r_draw *dr)
     s2r_target c[4], z;
     s2r_targets(d, c, &z);
     S2R_LOG("draw prim %u count %u idx %d base %d inst %u | vs %s ps %s fvf %X decl[%s ] | rt %ux%u fmt %u depth %s | "
-        "vp %u,%u %ux%u ui %u scale %.4f | op0 %u/%u/%u a %u/%u/%u op1 %u | blend %u %u/%u/%u z %u/%u/%u cull %u | fog %d atest %d",
+        "vp %u,%u %ux%u ui %u scale %.4f font %d filter %d split %d | op0 %u/%u/%u a %u/%u/%u op1 %u | blend %u %u/%u/%u z %u/%u/%u cull %u | fog %d atest %d",
         dr->primitive, dr->count, dr->indexed, dr->base_vertex, dr->instances, dr->vs ? dr->vs->name : "ff",
         dr->ps ? dr->ps->name : "ff", s->fvf, text, c[0].img ? c[0].img->width : 0, c[0].img ? c[0].img->height : 0,
         c[0].img ? c[0].img->d3dfmt : 0, z.img ? "yes" : "no", s->viewport[0], s->viewport[1], s->viewport[2],
-        s->viewport[3], (unsigned)d->dev->ui_draw, d->dev->ui_scale,
+        s->viewport[3], (unsigned)d->dev->ui_draw, d->dev->ui_scale, d->dev->ui_font, dr->ui_filter, s2r_ui_split(),
         s->tss[0][1], s->tss[0][2], s->tss[0][3], s->tss[0][4], s->tss[0][5], s->tss[0][6], s->tss[1][1],
         s->rs[27], s->rs[171], s->rs[19], s->rs[20], s->rs[7], s->rs[14], s->rs[23], s->rs[22], dr->fog, dr->alpha_func);
     /* Edge/seam diagnostics: keep guest scissors, depth bias and addressing in
@@ -439,6 +442,8 @@ static void trace_draw(s2r_device *d, const s2r_draw *dr)
             img ? s2r_gpu_name(img->gpu) : "no storage", t->levels, t->gl_lod, img ? img->kind : -1, img ? img->render_target : 0,
             s->ss[i][5], s->ss[i][6], s->ss[i][7], s->ss[i][10], s->ss[i][1], s->ss[i][2], s->ss[i][3], s->ss[i][4]);
     }
+    if (d->dev->ui_draw) S2R_LOG("  interface cut %.6f,%.6f-%.6f,%.6f clamp %.6f,%.6f-%.6f,%.6f", d->dev->ui_rect[0], d->dev->ui_rect[1],
+        d->dev->ui_rect[2], d->dev->ui_rect[3], dr->ui_clamp[0], dr->ui_clamp[1], dr->ui_clamp[2], dr->ui_clamp[3]);
     /* One traced frame only (debug.s2.trace). Cascade matches d3d_ff_stage_enabled. */
     {
         char stg[1100] = {0};
@@ -474,11 +479,79 @@ static void trace_draw(s2r_device *d, const s2r_draw *dr)
     }
 }
 
+/* Require a finite 2x2 footprint inside the picture on both axes. */
+static int ui_clamp_of(const float cut[4], const s2r_image *img, float out[4])
+{
+    for (int k = 0; k < 2; ++k) {
+        float size = (float)(k ? img->height : img->width);
+        if (!(cut[k] >= 0.0f && cut[k + 2] <= 1.0f && cut[k] < cut[k + 2])) return 0;
+        /* The game moves its corners a few hundredths of a texel off the border. */
+        float first = floorf(cut[k] * size + 0.25f), last = ceilf(cut[k + 2] * size - 0.25f) - 1.0f;
+        if (last <= first) return 0;
+        out[k] = (first + 0.5f) / size; out[k + 2] = (last + 0.5f) / size;
+    }
+    return 1;
+}
+
+/* Select artwork only. Fonts have a separate sampler policy. The shader
+ * checks the actual footprint again per pixel. */
+static int ui_filter_of(s2r_device *d, s2r_draw *draw, uint32_t samplers)
+{
+    if (!draw->ui || d->dev->ui_font || draw->instances || draw->fog || !(samplers & 1u)) return 0;
+    int choice = s2_ui_filter();
+    if (!choice) return 0;
+    const d3d_state *st = &d->dev->st;
+    /* A 3D head in the pie menu is part of the interface for resolution, but its materials
+     * need ordinary texture sampling. Require a known 2D picture, excluding unclassified batches. */
+    if (st->rs[7] || st->rs[52] || d->dev->ui_rect[0] > d->dev->ui_rect[2]) return 0;
+    const d3d_texture *t = (const d3d_texture *)st->textures[0];
+    const s2r_image *img = s2r_stage_image(d, 0);
+    if (!img || img->kind != S2R_TEX_2D || img->render_target || img->depth_stencil || img->width < 4 || img->height < 4) return 0;
+    const uint32_t *ss = st->ss[0];
+    if (!t || ss[5] > 2 || ss[6] > 2 || ss[7] || ss[8] ||
+        s2r_stage_first_level(d, 0, img->levels)) return 0;
+    /* A point-sampled portrait can be a premultiplied atlas tile. Only promote
+     * known fixed-function artwork. A custom shader may use explicit LOD or bias. */
+    if (ss[5] < 2 || ss[6] < 2) {
+        const char *quality = getenv("PORT_OPTION_FONT_QUALITY");
+        if (st->ps || (st->rs[27] && st->rs[19] == 2 && st->rs[20] == 6) ||
+            (quality && *quality == '0')) return 0;
+    }
+    if (t->upload_run >= 8u && d->frame - t->upload_frame <= 30u) return 0;            /* a movie */
+    s2r_target c[4], z;
+    s2r_targets(d, c, &z);
+    if (s2r_scale_of(c[0].img) * (d->dev->ui_factor > 1.0f ? d->dev->ui_factor : 1.0f) <= 1.001f) return 0;
+    const uint32_t *rs = st->rs;
+    if (!ui_clamp_of(d->dev->ui_rect, img, draw->ui_clamp)) return 0;
+    int mode = choice == 1 ? S2R_UI_EASU : S2R_UI_SGSR;
+    if (img->swizzle[3] == S2R_SW_ONE) return choice == 1 ? mode : mode | S2R_UI_OPAQUE;
+    return rs[27] && rs[19] == 2 && rs[20] == 6 ? mode | S2R_UI_PREMUL : mode;
+}
+
+/* Called only after target resolution and artwork selection. Fonts use the
+ * bitmap scale, even when the artwork filter is off. */
+static int ui_linear(s2r_device *d, const s2r_draw *draw, uint32_t used)
+{
+    const d3d_state *st = &d->dev->st;
+    if (!draw->ui || !(used & 1u) || !st->textures[0] || st->rs[7] || st->rs[52]) return 0;
+    if (!draw->ui_filter && !d->dev->ui_font) return 0;
+    const uint32_t *ss = st->ss[0];
+    if ((ss[5] >= 2 && ss[6] >= 2) || ss[5] > 2 || ss[6] > 2 || ss[8]) return 0;
+    if (!d->dev->ui_font) return 1;
+    s2r_target c[4], z;
+    s2r_targets(d, c, &z);
+    const s2r_image *img = s2r_stage_image(d, 0);
+    if (!img || img->kind != S2R_TEX_2D || img->render_target || img->depth_stencil || ss[7] ||
+        s2r_stage_first_level(d, 0, img->levels) || s2r_scale_of(c[0].img) * d->dev->ui_scale <= 1.001f) return 0;
+    const char *quality = getenv("PORT_OPTION_FONT_QUALITY");
+    return !quality || *quality != '0';
+}
+
 /* ---------------------------------------------------------------- draw */
 static int instancing_logged;
 
 void s2r_draw_primitive(s2r_device *d, uint32_t type, uint32_t start, uint32_t vertex_count, uint32_t prims, int indexed,
-    int32_t base_vertex, uint32_t min_index, const void *up_vertices, uint32_t up_stride, const void *up_indices,
+    int32_t base_vertex, uint32_t min_index, uint32_t num_vertices, const void *up_vertices, uint32_t up_stride, const void *up_indices,
     int up_index32)
 {
     const d3d_state *st = &d->dev->st;
@@ -493,9 +566,10 @@ void s2r_draw_primitive(s2r_device *d, uint32_t type, uint32_t start, uint32_t v
     draw.count = vertex_count;
     draw.base_vertex = base_vertex;
     draw.min_index = min_index;
-    draw.num_vertices = 0;
+    draw.num_vertices = num_vertices;
     /* UI callbacks also render portraits into textures; only filter the screen UI. */
     draw.ui = d->dev->ui_draw && d->dev->rt[0] == d->dev->backbuffer;
+    s2r_ui_before_draw(d, draw.ui);
     if (indexed && !up_indices && !st->indices) { s2r_draw_skip(d, "missing_indices"); return; }
     if (st->stream_freq[0] & 0x40000000u) {
         draw.instances = st->stream_freq[0] & 0x3FFFFFFFu;
@@ -509,6 +583,31 @@ void s2r_draw_primitive(s2r_device *d, uint32_t type, uint32_t start, uint32_t v
     draw.ps = ps ? pixel_entry(d, ps) : NULL;
     if (vs && !draw.vs) { s2r_draw_skip(d, "vertex_translation_failed"); return; }
     if (ps && !draw.ps) { s2r_draw_skip(d, "pixel_translation_failed"); return; }
+    /* Only resolved inputs can constrain DrawPrimitive. Keep a partial final
+     * vertex and never use a declaration tail to shorten the draw. Fixed
+     * function shaders can optimize away any input except position. */
+    if (!indexed && !up_vertices) {
+        uint32_t inputs = draw.vs ? draw.vs->input_mask : 1u;
+        uint32_t available = vertex_count;
+        for (unsigned loc = 0; loc < 16; ++loc) {
+            if (!(inputs & (1u << loc))) continue;
+            const d3d_vertex_element *e = s2r_input_element(d, draw.vs, loc);
+            if (!e || e->stream >= 16) continue;
+            unsigned s = e->stream;
+            const d3d_buffer *vb = st->streams[s];
+            uint32_t offset = st->stream_offset[s], stride = st->stream_stride[s];
+            if (!vb || !stride || (draw.instances && d3d_instance_divisor(st->stream_freq[s]))) continue;
+            uint32_t limit = offset < vb->size ? 1 + (vb->size - offset - 1) / stride : 0;
+            uint32_t left = start < limit ? limit - start : 0;
+            if (left < available) available = left;
+        }
+        if (available < vertex_count) {
+            uint32_t fit = d3d_fit_primitives(type, available);
+            if (!fit) { s2r_draw_skip(d, "empty_vertex_range"); return; }
+            draw.count = available - (type == 2 ? available % 2 : type == 4 ? available % 3 : 0);
+            prims = fit;
+        }
+    }
     const uint32_t *rs = st->rs;
     uint32_t func = rs[25], ref = rs[24] & 255u;
     /* Clamped 8-bit alpha makes GEQUAL 0 and LEQUAL 255 pass for every output. */
@@ -530,12 +629,7 @@ void s2r_draw_primitive(s2r_device *d, uint32_t type, uint32_t start, uint32_t v
         draw.up_stride = up_stride;
         uint32_t vertices = vertex_count;
         if (indexed && up_indices) {
-            uint32_t max = 0;
-            for (uint32_t i = 0; i < vertex_count; ++i) {
-                uint32_t v = up_index32 ? ((const uint32_t *)up_indices)[i] : ((const uint16_t *)up_indices)[i];
-                if (v > max) max = v;
-            }
-            vertices = max + 1;
+            vertices = min_index + num_vertices;
             draw.up_indices = up_indices;
             draw.up_index32 = up_index32;
             draw.up_index_bytes = vertex_count * (up_index32 ? 4u : 2u);
@@ -555,10 +649,16 @@ void s2r_draw_primitive(s2r_device *d, uint32_t type, uint32_t start, uint32_t v
         hud |= t->hud_tag;
         if (t->width >= 128 && t->height >= 128) picture = 1;
     }
+    draw.ui_filter = ui_filter_of(d, &draw, used);
     void_hud_draw(hud | (picture && d->dev->rt[0] == d->dev->backbuffer ? 0x80000000u : 0));
-    if (s2r_trace_frame) trace_draw(d, &draw);
     if (d->frame_draws >= trace_skip_lo && d->frame_draws <= trace_skip_hi) { s2r_draw_skip(d, "debug_skip_range"); ++d->frame_draws; return; }
+    uint32_t *ss = d->dev->st.ss[0], mag = ss[5], min_filter = ss[6];
+    int linear = ui_linear(d, &draw, used);
+    if (linear) ss[5] = ss[6] = 2;
+    if (s2r_trace_frame) trace_draw(d, &draw);
+    if (draw.ui && (rs[7] || rs[52])) s2r_ui_mirror_draw(d, &draw);
     d->be->draw(d, &draw);
+    if (linear) { ss[5] = mag; ss[6] = min_filter; }
     ++d->frame_draws;
     d->frame_prims += prims;
 }

@@ -20,7 +20,8 @@ ff = (ROOT / 'android/host/d3d9_ff.c').read_text()
 ff_types = ff[ff.index('typedef struct ff_held {'):ff.index('} ff_locs;') + len('} ff_locs;')]
 ff_start = ff.index('void d3d_ff_forget_program(')
 ff_cleanup = ff[ff_start:ff.index('\n}\n', ff_start) + 3]
-source = '#include "d3d9_internal.h"\n' + ff_types + '\nstatic ff_locs *locs_table[64];\n' + ff_cleanup + actual + r'''
+# Freestanding clang skips the system stdint.h used by the NDK fenv.h.
+source = 'typedef unsigned int __uint32_t;\n#include "d3d9_internal.h"\n' + ff_types + '\nstatic ff_locs *locs_table[64];\n' + ff_cleanup + actual + r'''
 #define COUNT 2048
 static program_t entries[COUNT + 4];
 static ff_locs locations[COUNT + 4];

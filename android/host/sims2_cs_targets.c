@@ -113,7 +113,7 @@ void cs_publish_tool(void)
     void_regs_save(&saved);
     static uint32_t logged_vt;
     static int logged_kind = -1;
-    uint32_t vt = 0, object = 0;
+    uint32_t vt = 0, object = 0, active = 0;
     int kind = 0;
     if (void_vm_readable(0x014440ECu, 4)) {
         uint32_t lot = MEM32(0x014440ECu);
@@ -122,6 +122,7 @@ void cs_publish_tool(void)
             uint32_t one = 1;
             uint32_t slot = void_call_guest_this(0x0060A25Cu, router - 8, 1, &one);
             uint32_t tool = slot && void_vm_readable(slot, 4) ? MEM32(slot) : 0;
+            active = tool;
             kind = cs_shown_kind(tool, &vt, &object);
             int cost = -1;
             if (kind == 2 && vt == 0x011A59F8u && void_dispatch_find(0x004C91EDu)) {
@@ -153,6 +154,9 @@ void cs_publish_tool(void)
             s2_build_tool_publish(s2_build_tool_mode(tool),tool,vt);
         }
     }
+#ifdef VOID_ANDROID_APP
+    s2_decoration_publish(s2_touch_cs_lot_context() == S2_TOUCH_TOWN ? active : 0);
+#endif
     if (vt != logged_vt || kind != logged_kind) {
         logged_vt = vt; logged_kind = kind;
         void_log("[touch] cs tool vt=%08x kind=%d", vt, kind);
@@ -187,7 +191,7 @@ static int cs_target_scan(const struct cs_packet_world *world,unsigned epoch,int
         if(expected)return 0;out->items[out->count++]=(s2_world_target){.x=x,.y=y,.anchor_x=x,.anchor_y=y};return s2_cs_drag_same(world,epoch,0,0);
     }
     struct cs_target_scope scope={world,epoch,slot,tool,expires};int width,height;void_input_screen_size(&width,&height);
-    s2_target_access access={s2_targets_binding(),s2_tools_binding(),world->root,world->scene,tool,slot,world->context,s2_ui_factor(),width,height,1,&scope,cs_target_current,cs_target_pick};
+    s2_target_access access={s2_targets_binding(),s2_tools_binding(),world->root,world->scene,tool,slot,world->context,s2_ui_factor(),width,height,1,&scope,cs_target_current,cs_target_pick,0};
     return s2_targets_scan(&access,x,y,radius,expected,out);
 }
 

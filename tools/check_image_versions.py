@@ -15,24 +15,28 @@ def main():
     declarations = text[text.index('typedef struct { const char *name; const char *file;'):
                         text.index('static const char *pseudo_names[]')]
     modules = json.loads((B.ROOT/'port.json').read_text())['modules']
-    pins = re.findall(r'\{"([^"]+)", "[^"]+", 0x[0-9A-F]+u, [01], 0, ([0-9]+)u, 0x([0-9A-F]+)u\}', declarations)
-    assert len(pins) == len(modules) == 2
+    modules.extend(json.loads((B.ROOT/'config'/f'{name}.json').read_text(encoding='utf-8'))
+                   for name in ('Castaway', 'PetStories', 'LifeStories'))
+    pins = re.findall(r'\{"([^"]+)", "[^"]+", 0x[0-9A-F]+u, [01], 0, ([0-9]+)u, 0x([0-9A-F]+)u, [0-9]+u,', declarations)
+    assert len(pins) == len(modules) == 5
+    assert {name for name, _, _ in pins} == {Path(m['file']).name for m in modules}
     for name, size, crc in pins:
         module = next(m for m in modules if name == Path(m['file']).name)
         raw = (B.ROOT/module['file']).read_bytes()
         assert len(raw) == int(size) and zlib.crc32(raw) == int(crc, 16)
         assert hashlib.sha256(raw).hexdigest() == module['sha256']
     assert text.index('if (!image_matches(spec, file, file_size))') < text.index('uint32_t lfanew =')
-    prelude = '#include <assert.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <zlib.h>\n'
+    prelude = '#include <assert.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <zlib.h>\n#include "edition_binding.h"\n'
     checks = r'''
 int main(int argc,char **argv){
- assert(argc==3);
- for(int i=0;i<2;++i){
+ const int count=sizeof lifted/sizeof *lifted;
+ assert(argc==count+1);
+ for(int i=0;i<count;++i){
   FILE *f=fopen(argv[i+1],"rb");assert(f);assert(!fseek(f,0,SEEK_END));long n=ftell(f);assert(n>0);rewind(f);
   uint8_t *data=malloc((size_t)n);assert(data&&fread(data,1,n,f)==(size_t)n);assert(!fclose(f));
   assert(image_matches(&lifted[i],data,n));
   assert(!image_matches(&lifted[i],data,n-1)&&!image_matches(&lifted[i],data,n+1));
-  assert(!image_matches(&lifted[1-i],data,n));
+  for(int j=0;j<count;++j)if(i!=j)assert(!image_matches(&lifted[j],data,n));
   long positions[]={0,n/2,n-1};
   for(unsigned j=0;j<3;++j){data[positions[j]]^=1;assert(!image_matches(&lifted[i],data,n));data[positions[j]]^=1;}
   assert(image_matches(&lifted[i],data,n));free(data);

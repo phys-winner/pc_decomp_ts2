@@ -95,6 +95,18 @@ static void wake(_Atomic int *sleeping, pthread_cond_t *cond)
     }
 }
 
+/* The looper is not a producer of guest records. Signal independently
+ * of the ring: the loader can spend seconds between calls to Present. */
+#ifdef VOID_ANDROID_APP
+extern void d3d_replay_loading(void);
+static _Atomic int window_changed;
+void d3d_rt_window_changed(void)
+{
+    atomic_store(&window_changed, 1);
+    wake(&render_sleeping, &to_render);
+}
+#endif
+
 /* The game's thread waits for the render thread to run up to `until` bytes
  * (or, with frames, until at most that many presents are queued). Only the
  * wait for a frame lets other guest threads have the machine: there, as at
@@ -234,12 +246,19 @@ static void *render_main(void *unused)
                 for (;;) {
                     atomic_store(&render_sleeping, 1);
                     if (atomic_load_explicit(&head, memory_order_seq_cst) != at) break;
+#ifdef VOID_ANDROID_APP
+                    if (atomic_load(&window_changed)) break;
+#endif
                     pthread_cond_wait(&to_render, &lock);
                 }
                 atomic_store(&render_sleeping, 0);
                 pthread_mutex_unlock(&lock);
             }
         }
+#ifdef VOID_ANDROID_APP
+        if (atomic_load_explicit(&window_changed, memory_order_relaxed) && atomic_exchange(&window_changed, 0))
+            d3d_replay_loading();
+#endif
         uint64_t published = atomic_load_explicit(&head, memory_order_acquire);
         while (at != published) {
             rec_t *r = (rec_t *)(ring + (at % RING_BYTES));
@@ -295,6 +314,7 @@ void *d3d_rt_begin(d3d_rt_fn fn, uint32_t size)
             free(inline_payload[d]);
             inline_cap[d] = size > 4096 ? size : 4096;
             inline_payload[d] = (uint8_t *)malloc(inline_cap[d]);
+            if (!inline_payload[d]) void_fatal("cannot allocate %zu bytes for inline render call", inline_cap[d]);
             if (void_mem_diag_enabled && inline_payload[d]) atomic_fetch_add(&md_rt_inline, inline_cap[d]);
         }
         inline_fn[d] = fn;
@@ -307,6 +327,14 @@ void *d3d_rt_begin(d3d_rt_fn fn, uint32_t size)
     if (size > BIG_BYTES) {
         /* Keep the requested length in the ring record; run_big owns it. */
         open_big = malloc(size);
+        if (!open_big) {
+            /* Previously queued uploads release their payloads in run_big. */
+            d3d_rt_finish();
+            open_big = malloc(size);
+        }
+        /* The ring only reserves space for the pointer and callback. Falling
+         * through with NULL would copy the full upload over queued commands. */
+        if (!open_big) void_fatal("cannot allocate %u bytes for queued render call", size);
         if (void_mem_diag_enabled && open_big) {
             atomic_fetch_add(&md_rt_big, size); atomic_fetch_add(&md_rt_big_allocs, 1);
         }

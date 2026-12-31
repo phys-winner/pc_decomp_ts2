@@ -63,6 +63,30 @@ public final class CheckNeighborhoodSession {
 
         Files.write(marker, new byte[0]);
         assert "previous session did not end cleanly".equals(backup.holdReason(false));
-        System.out.println("PASS: first/clean/unclean sessions, held backup preservation, failure record priority and profile isolation, clean-exit rearming");
+
+        // F5: beginSession reports the previous state and abandonSession puts it back exactly.
+        marker = profile.resolve("Backups/Neighborhoods.session.properties");
+        Files.deleteIfExists(marker);
+        NeighborhoodBackup fresh = new NeighborhoodBackup(profile.toFile());
+        assert fresh.beginSession() == null : "No marker means no previous state";
+        fresh.abandonSession(null);
+        assert !Files.exists(marker) : "abandon of a first session removes the marker";
+        backup.finishSession(); // marker: clean
+        String previous = fresh.beginSession();
+        assert "clean".equals(previous) : previous;
+        fresh.abandonSession(previous);
+        assert backup.holdReason(false) == null : "abandon restores the clean guard";
+        previous = fresh.beginSession();
+        assert "clean".equals(previous);
+        // An early Back over an older unclean session must not clear that guard either.
+        NeighborhoodBackup unclean = new NeighborhoodBackup(profile.toFile());
+        unclean.beginSession(); // previous was clean; now the marker says running
+        assert "running".equals(unclean.beginSession()) : "a running marker reports running";
+        unclean.abandonSession("running");
+        assert "previous session did not end cleanly".equals(backup.holdReason(false))
+                : "abandon keeps a genuinely unclean session guarded";
+        backup.finishSession();
+        assert backup.holdReason(false) == null;
+        System.out.println("PASS: first/clean/unclean sessions, held backup preservation, failure record priority and profile isolation, clean-exit rearming, F5 abandon restores the exact previous guard");
     }
 }

@@ -361,6 +361,51 @@ void sub_A015DC50(void)
  * equal under any table. */
 #define LOCALE_CHANGED_VA 0xA10DFCACu
 
+/* A07253D0 calls lower_bound (A0725400), then compares the candidate
+ * backwards (A0725490). Both use the same cRZString comparison A0725865.
+ * Keep the result of the last left turn instead of walking that string
+ * again. The search is read-only and no node survives the call. */
+static int native_names = 1;
+void s2_name_lookup_mode(int enabled) { native_names = enabled; }
+void sub_A07253D0_lifted(void);
+void sub_A07253D0(void)
+{
+    if (!native_names) { sub_A07253D0_lifted(); return; }
+    uint32_t head = MEM32(g_ecx), node = MEM32(head + 4), candidate = head;
+    uint32_t key = MEM32(g_esp + 4), last = g_edx, reverse = 0, text = 0;
+    int equal = 0, locale = MEM32(LOCALE_CHANGED_VA) != 0;
+    unsigned depth = 0;
+    while (!MEM8(node + 13)) {
+        uint32_t left = node + 20, right = key + 4;
+        if (MEM32(left + 20) > 15) left = MEM32(left);
+        if (MEM32(right + 20) > 15) right = MEM32(right);
+        if (!left || !right || ++depth > 64) { sub_A07253D0_lifted(); return; }
+        uint32_t x, y;
+        for (unsigned i = 0;; ++i) {
+            x = MEM8(left + i); y = MEM8(right + i);
+            /* Use the original path for locale-sensitive keys and unusual
+             * lengths. No result or scratch state has been published yet. */
+            if ((locale && (x | y) >= 128) || i == 1024) { sub_A07253D0_lifted(); return; }
+            if (x - 'A' < 26u) x += 32;
+            if (y - 'A' < 26u) y += 32;
+            if (x != y || !x) break;
+        }
+        last = y;
+        if (x < y) node = MEM32(node + 8);
+        else {
+            candidate = node; equal = x == y; text = left; reverse = x;
+            node = MEM32(node);
+        }
+    }
+    if (candidate != head) g_ecx = text;
+    /* __ascii_stricmp leaves the folded right byte in EDX. The port's
+     * ASCII-only locale fast path preserves EDX. */
+    if (!locale) g_edx = candidate == head ? last : reverse;
+    g_eax = equal ? candidate : head;
+    g_flag_k = FK_TEST; g_flag_a = g_flag_b = (uint32_t)equal; g_flag_cf = 0;
+    g_esp += 8;
+}
+
 static int same_ignoring_case(const uint8_t *a, const uint8_t *b, uint32_t n)
 {
     int locale = MEM32(LOCALE_CHANGED_VA) != 0;

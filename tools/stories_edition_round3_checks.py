@@ -41,7 +41,10 @@ def bridge(fixture):
 
 def inputs():
     with tempfile.TemporaryDirectory(prefix='stories-round3-inputs-') as temporary:
-        root=Path(temporary);key=root/'build/android/debug.keystore';key.parent.mkdir(parents=True);key.write_bytes(b'preserve')
+        root=Path(temporary)
+        manifest=root/'android/app/AndroidManifest.xml';manifest.parent.mkdir(parents=True)
+        manifest.write_bytes((build.ROOT/'android/app/AndroidManifest.xml').read_bytes())
+        key=root/'build/android/debug.keystore';key.parent.mkdir(parents=True);key.write_bytes(b'preserve')
         for abi,klass,machine in (('arm64',2,183),('arm32',1,40)):
             path=root/('build/'+abi+'/libsims2.so');path.parent.mkdir(parents=True)
             data=bytearray(20);data[:6]=b'\x7fELF'+bytes((klass,1));struct.pack_into('<HH',data,16,3,machine);path.write_bytes(data)

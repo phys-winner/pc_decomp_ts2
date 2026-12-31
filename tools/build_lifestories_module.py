@@ -44,6 +44,7 @@ def copied_data_flag_sites(text):
 
 
 def compile_module(build, args):
+    import object_reuse
     preparation_started = time.monotonic()
     import share_lifted_build
     share_lifted_build.module_ready(build,args,'LS')
@@ -134,9 +135,9 @@ def compile_module(build, args):
              for name,filename in (("lifestories-x86","SimsLS.exe"),("ijl15-x86","ijl15.dll"))}
 
     def fingerprint(path, options, is_dispatch=False):
-        return hashlib.sha256(json.dumps([
+        return object_reuse.fingerprint([
             build.sha_file(path), dispatch_digest if is_dispatch else digest, compiler, options, sync_identity,
-        ]).encode()).hexdigest()
+        ], root)
 
     for source in sources:
         if source != dispatch:
@@ -160,6 +161,7 @@ def compile_module(build, args):
             for pc in audio_overrides:
                 text = text.replace(f"void sub_{pc}(void) {{".encode(), f"void sub_{pc}_lifted(void) {{".encode())
             text = build.cache_locks(text, "lifestories")
+            text = build.setting_handlers(text, "lifestories")
             # The lifter's known-IAT block resumes its own saved return PC.
             # Other LS tail transfers use the general host continuation bridge.
             def raw_iat(match):

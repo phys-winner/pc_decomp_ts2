@@ -1,0 +1,15 @@
+SIMS_SUPPORT_1 {
+  global:
+    s2_support_abi;
+    s2_support_free;
+    s2r_glslang_compile;
+    s2r_translate;
+    s2r_translation_free;
+    MOJOSHADER_parse;
+    MOJOSHADER_freeParseData;
+    MOJOSHADER_assemble;
+};
+SIMS_HOST_STATE_1 {
+  global: s2_host_bind_v1; s2_host_state_v1;
+  local: *;
+} SIMS_SUPPORT_1;

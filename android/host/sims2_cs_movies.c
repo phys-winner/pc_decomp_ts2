@@ -7,6 +7,7 @@
 
 #ifdef VOID_HAS_CASTAWAY
 static _Atomic unsigned movie_active, movie_tap, movie_escape;
+int s2_cs_movie_visible(void) { return atomic_load(&movie_active) != 0; }
 
 /* Producer side: no guest memory reads. A tap skips only a published movie. */
 int s2_cs_movie_tap(void)

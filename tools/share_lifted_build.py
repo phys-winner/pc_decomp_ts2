@@ -30,8 +30,19 @@ def enabled():return os.environ.get('RECOMP_SHARE_LIFTED','0')=='1'
 def same_shared_builder(before,after):
     """Only host-library ownership/link glue may differ; guest code stays exact."""
     import ast
+    # compile_one names the source root of host files ("." for __FILE__). Lifted
+    # C has no file macro, so its objects are byte-identical with and without.
+    maps=[ast.dump(ast.parse(text).body[0],include_attributes=False) for text in (
+        'paths = ["-ffile-prefix-map=" + spelling + "=." for spelling in (str(ROOT), ROOT.as_posix())]',
+        'command = [str(CLANGXX if source.suffix == ".cpp" else CLANG)] + flags + paths + ["-c", str(source), "-o", str(obj)]')]
+    plain='command = [str(CLANGXX if source.suffix == ".cpp" else CLANG)] + flags + ["-c", str(source), "-o", str(obj)]'
     class HostGlue(ast.NodeTransformer):
         def visit_FunctionDef(self,node):
+            if node.name=='compile_one':
+                text=[ast.dump(item,include_attributes=False) for item in node.body]
+                for at in range(len(text)-1):
+                    if text[at:at+2]==maps:node.body[at:at+2]=ast.parse(plain).body;break
+                return node
             if node.name!='main':return node
             self.in_main=True
             result=self.generic_visit(node)

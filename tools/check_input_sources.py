@@ -27,7 +27,7 @@ SOURCES = {
     "org/sims2/port/Recorder.java": """package org.sims2.port;
 import android.view.*;import java.util.*;
 class TouchLayer {
- boolean castaway=true,enabled=true; Runnable cancelStylus; interface Listener{boolean event(TouchLayer v,MotionEvent e);}
+ boolean castaway=true,enabled=true; Runnable cancelStylus; java.util.function.Consumer<Boolean> hardwareCursor; interface Listener{boolean event(TouchLayer v,MotionEvent e);}
  Listener touch,hover,generic;
  void setOnTouchListener(Listener l){touch=l;} void setOnHoverListener(Listener l){hover=l;}
  void setOnGenericMotionListener(Listener l){generic=l;} boolean fingerOwnsCursor(){return false;}
@@ -43,7 +43,8 @@ class GameActivity{
  static void nativeMouseWheel(int i){events.add("wheel"+i);}
  static void nativeKey(int vk,boolean down){events.add("vk"+vk+"="+down);}
  static int nativeTouchHitKind(float x,float y){return kind;} static long nativeTouchLayoutEpoch(){return 7;}
- static boolean nativeCsPoint(float x,float y,int d,long epoch){assert x==.5f&&y==.2f&&d==0&&epoch==7;events.add("point");return true;}
+ static long nativeTouchToolToken(){return 0x100000003L;}
+ static boolean nativeCsPoint(float x,float y,int d,long epoch,long expected){assert expected==0x100000003L&&x==.5f&&y==.2f&&d==0&&epoch==7;events.add("point");return true;}
 }
 """,
     "org/sims2/port/InputCheck.java": """package org.sims2.port;
@@ -103,6 +104,14 @@ public class InputCheck{
    expect("vk80=true","vk80=false","vk49=true","vk49=false");
   }
   t.enabled=false;assert !d.key(k);expect();
+  // Original cursor presentation follows the actual source, never a finger/pen hover.
+  java.util.List<Boolean> visible=new ArrayList<>();t.hardwareCursor=visible::add;t.enabled=true;
+  e.source=InputDevice.SOURCE_MOUSE;e.action=2;e.state=0;e.x=50;e.y=20;t.hover.event(t,e);assert visible.get(visible.size()-1);
+  e.action=10;t.hover.event(t,e);assert !visible.get(visible.size()-1);
+  e.source=InputDevice.SOURCE_STYLUS;e.action=2;t.hover.event(t,e);assert !visible.get(visible.size()-1);
+  e.source=InputDevice.SOURCE_MOUSE;e.action=2;t.hover.event(t,e);assert visible.get(visible.size()-1);
+  e.source=0;e.action=0;t.touch.event(t,e);assert !visible.get(visible.size()-1);
+  e.source=InputDevice.SOURCE_MOUSE;e.action=3;t.touch.event(t,e);assert !visible.get(visible.size()-1);
  }
 }""",
 }

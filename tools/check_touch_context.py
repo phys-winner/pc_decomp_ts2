@@ -100,7 +100,7 @@ static int pthread_cond_timedwait(pthread_cond_t *c,pthread_mutex_t *p,const str
     pthread_mutex_unlock(p);tick();pthread_mutex_lock(p);return 0;
 }
 static void pthread_cond_broadcast(pthread_cond_t *c) { (void)c; }
-static uint32_t g_eax,g_ecx,g_esp;
+static uint32_t g_eax,g_ecx,g_esp,g_cur_func;
 static double g_st_window[8];
 static double *g_st=g_st_window;
 static uint32_t thread_id=1;
@@ -178,6 +178,7 @@ static void sub_A0972F48(void);
 static unsigned modal_messages;
 static unsigned void_begin_modal_messages(void){return modal_messages++;}
 static void void_end_modal_messages(unsigned previous){if(modal_messages!=previous+1)bad=11;modal_messages=previous;}
+static void install_pie_paint(void) {}
 static void sub_A0972F48_lifted(void) {
     ++modal_calls;
     if(!(s2_touch_context() & S2_TOUCH_MODAL) || modal_messages!=touch_modal_depth || touch_modal_window!=MEM32(g_esp+4) ||
@@ -357,6 +358,15 @@ __declspec(dllexport) int widgets(void) {
         typed(0x300,0x1000,0x1100,0x1200,names[i]);
         if(touch_widget(0x300)!=expected[i] || touch_text(0x300)!=(i==6 || i==7))return i+1;
     }
+    typed(0x300,0x1000,0x1100,0x1200,".?AVcGZWinBMP@@");
+    MEM32(0x310)=4;MEM32(0x358)=0x500;MEM32(0x558)=0x700;MEM32(0x710)=0xA6;
+    for(unsigned i=0;i<9;++i) {
+        MEM32(0x510)=0x4BDEFF00u+i;
+        if(touch_widget(0x300)!=(i>=1 && i<=7 ? 4u : 0u))return 80+i;
+    }
+    MEM32(0x510)=0x4BDEFF01u;MEM32(0x710)=0;
+    if(touch_widget(0x300))return 89;
+    MEM32(0x310)=MEM32(0x358)=MEM32(0x510)=MEM32(0x558)=0;
     typed(0x300,0x1000,0x1100,0x1200,".?AVcGZWinBtn@@");
     typed(0x1600,0x1700,0x1800,0x1900,".?AVcTSWinProcCatalog@@");
     MEM32(0x300+0xA0)=0x1500;MEM32(0x1500)=0x1510;MEM32(0x1510)=0x1500;MEM32(0x1518)=0x1600;

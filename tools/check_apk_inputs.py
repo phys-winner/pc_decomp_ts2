@@ -2,12 +2,13 @@
 from contextlib import redirect_stderr
 import io
 from pathlib import Path
-import struct
+import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
 
 import build_game_apk as apk
+from build_android import CLANG
 
 
 class ReachedCleanup(Exception):
@@ -17,17 +18,19 @@ class ReachedCleanup(Exception):
 def main():
     with tempfile.TemporaryDirectory(prefix='sims2-apk-inputs-') as temporary:
         root = Path(temporary)
+        manifest = root / 'android/app/AndroidManifest.xml'
+        manifest.parent.mkdir(parents=True)
+        manifest.write_bytes((apk.ROOT / 'android/app/AndroidManifest.xml').read_bytes())
         key = root / 'build/android/debug.keystore'
         key.parent.mkdir(parents=True)
         key.write_bytes(b'test signing key must be preserved')
         libraries = {}
-        for abi, elf_class, machine in [('arm64', 2, 183), ('arm32', 1, 40)]:
+        # The graph preflight reads program headers and .dynamic after e_machine.
+        for abi, target in [('arm64', 'aarch64-linux-android29'), ('arm32', 'armv7a-linux-androideabi29')]:
             library = root / f'build/engines/{abi}.so'
             library.parent.mkdir(exist_ok=True)
-            header = bytearray(20)
-            header[:6] = b'\x7fELF' + bytes([elf_class, 1])
-            struct.pack_into('<HH', header, 16, 3, machine)
-            library.write_bytes(header)
+            subprocess.run([str(CLANG), '--target=' + target, '-nostdlib', '-shared',
+                            '-x', 'c', '-', '-o', str(library)], input=b'int fixture;', check=True)
             libraries[abi] = library
         output = root / 'build/apk'
         output.mkdir()

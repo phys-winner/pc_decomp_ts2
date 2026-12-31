@@ -9,8 +9,8 @@
  * The game builds its shaders from its own material text at run time with the
  * D3DX linked into the exe; the bytecode it hands Direct3D only names a library
  * entry. A known shader needs no Direct3D shader work on the device: no
- * MojoShader, no glslang (pixel shaders carry a second SPIR-V with the UI FSR 1
- * reads, s2r_uifilter.c). Only a shader the library lacks (a mod's, a material
+ * MojoShader, no glslang (pixel shaders carry a second SPIR-V with the interface
+ * filter's reads, s2r_uifilter.c). Only a shader the library lacks (a mod's, a material
  * no capture saw) is still translated on the device; debug.s2.shaderlib=strict
  * refuses that, to check a capture's coverage. */
 #ifndef S2R_SHADERLIB_H
@@ -45,10 +45,10 @@ typedef struct s2r_lib_shader {
     const char *text;             /* the GLSL body */
     const s2r_lib_map *maps;      /* fmap, then imap, then bmap */
     const uint32_t *spirv;        /* NULL: translated on the device (Vulkan compiles the text with glslang) */
-    const uint32_t *spirv_ui;     /* pixel shaders: the SPIR-V with the UI FSR 1 reads; NULL: none in the library */
+    const uint32_t *spirv_ui;     /* pixel shaders: the SPIR-V with the interface filter's reads; NULL: none in the library */
     uint32_t spv_ui, spv_ui_words;
     int runtime;                  /* 1: not from the library */
-    uint64_t backend_module;      /* the Vulkan backend's module, made once */
+    uint64_t backend_module[2];   /* the Vulkan backend's modules, each made once: plain, interface filter */
     uint32_t backend_gl;          /* the OpenGL ES backend's compiled shader object(s), cached per entry */
 } s2r_lib_shader;
 

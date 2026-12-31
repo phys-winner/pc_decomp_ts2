@@ -9,6 +9,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import object_reuse
 import shader_support
 import build_android as b
 
@@ -28,7 +29,7 @@ def main():
         parser.error("--shared-support requires --shared")
     if not 1 <= args.jobs <= 12:
         parser.error("PS builds allow 1..12 jobs")
-    from petstories_build import configure_abi, android_abi
+    from petstories_build import configure_abi, android_abi, included_fragments
     configure_abi(b, args.abi)
     import share_lifted_build
     share_lifted_build.module_ready(b,args,'PS')
@@ -77,12 +78,18 @@ def main():
     headers = sorted((root / "android").rglob("*.h")) + sorted(b.RENDER_GEN.rglob("*.h")) + [b.RENDER_GEN / "s2r_builtins.inc"]
     headers.append(root / 'android/host/state_storage.inc')
     digest = b.header_digest(headers)
+    covered = set(headers)
     compiler = b.sha_file(b.CLANG)
     jobs = []
     for source, flags in sources:
         tag = hashlib.sha256(str(source).encode()).hexdigest()[:10]
         obj = out / "obj" / (source.stem + "-" + tag + ".o")
-        fp = hashlib.sha256(json.dumps([b.sha_file(source), digest, compiler, flags]).encode()).hexdigest()
+        inputs = [b.sha_file(source), digest, compiler, flags]
+        # Keep the existing key when all fragments already participate in digest.
+        fragments = [(str(p), b.sha_file(p)) for p in included_fragments(source, root, flags) if p not in covered]
+        if fragments:
+            inputs.append(fragments)
+        fp = object_reuse.fingerprint(inputs, root)
         jobs.append((source, obj, flags, fp))
     failures = []
     started = time.monotonic()
@@ -122,6 +129,7 @@ def main():
     command += lifted_flags
     import stories_pgo
     command += stories_pgo.link_flags(b, 'PS')
+    (out / "link-command.json").write_text(json.dumps(command, indent=2) + "\n", encoding="utf-8")
     result = subprocess.run(command, cwd=root, capture_output=True, text=True)
     (out / "link.log").write_text(result.stdout + result.stderr)
     print(result.stderr, flush=True)

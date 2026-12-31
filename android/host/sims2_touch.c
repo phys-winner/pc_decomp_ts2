@@ -84,7 +84,8 @@ static struct cs_packet_world cs_packet_world;
 static struct {
     struct cs_packet_world world;
     unsigned serial, epoch;
-    uint64_t physical, expires;
+    uint64_t physical, expires, drawing_token, expected_tool;
+    int check_tool;
     int x, y, width, height, detents, queued, shift;
     uint32_t keys; /* MK_SHIFT | MK_CONTROL of the latched build buttons */
 } cs_packet;
@@ -93,7 +94,7 @@ static struct {
     unsigned marker, kind, request;
     struct timespec expiry;
 } cs_text_command;
-enum { CS_MENU_SCROLL = 0x4353, CS_CHEAT_COMMAND = 7, CS_SCALE_COMMAND = 1, CS_TARGET_COMMAND = 9, CS_REWARD_INFO_COMMAND = 0x5249, CS_CATALOG_INFO_COMMAND = 0x4349 };
+enum { CS_TOOL_MENU = 0x544D, CS_MENU_SCROLL = 0x4353, CS_CHEAT_COMMAND = 7, CS_SCALE_COMMAND = 1, CS_TARGET_COMMAND = 9, CS_REWARD_INFO_COMMAND = 0x5249, CS_CATALOG_INFO_COMMAND = 0x4349 };
 int s2_cs_catalog_info(uint32_t button) __attribute__((weak));
 void s2_cs_targets_owner(unsigned serial, uint32_t manager) __attribute__((weak));
 int s2_ui_scale_apply(int scale) __attribute__((weak));
@@ -112,6 +113,9 @@ int s2_cs_scroll_hit(uint32_t hit, uint32_t manager, uint32_t root, uint32_t mod
 int s2_cs_scroll_near(uint32_t hit, uint32_t manager, uint32_t root, uint32_t modal, int x, int y, uint32_t *editor) __attribute__((weak));
 int s2_touch_time_index(void) __attribute__((weak));
 static int __attribute__((unused)) cs_menu_queue(int x, int y, int amount, unsigned context, uint64_t size, unsigned epoch,uint64_t owner);
+static int cs_tool_menu_queue(int action, unsigned context, uint64_t size, unsigned epoch);
+static int cs_tool_menu_apply(uint32_t manager, uint32_t root);
+static struct { int action; unsigned context, epoch; uint64_t size, generation; } cs_tools_request;
 static int cs_text_running;
 static _Atomic unsigned cs_text_native_epoch;
 static struct {
@@ -225,6 +229,14 @@ void s2_touch_cs_invalidate(void)
     pthread_mutex_lock(&pick_lock);
     cs_touch_transition();
     pthread_mutex_unlock(&pick_lock);
+}
+
+void s2_touch_cs_drop_point(unsigned serial)
+{
+    pthread_mutex_lock(&pick_lock);
+    if (cs_packet.serial == serial && !cs_packet.queued) cs_packet.serial = 0;
+    pthread_mutex_unlock(&pick_lock);
+    void_log("[touch-drop] Castaway point marker %u refused by User32", serial);
 }
 
 void s2_touch_cs_drop_marker(unsigned serial)
@@ -725,6 +737,9 @@ int s2_touch_catalog_info(int x, int y, unsigned context, uint64_t size, unsigne
 
 int s2_touch_tool_menu(int action, unsigned context, uint64_t size, unsigned epoch)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) return cs_tool_menu_queue(action, context, size, epoch);
+#endif
     return action >= 0 && action < 9 && touch_catalog_queue(0, 0, action + 1, context, size, epoch, 2, 0);
 }
 
@@ -1651,6 +1666,16 @@ static unsigned touch_widget(uint32_t window)
         const char *type = touch_type(window);
         int index, group = touch_swipe_group(window, &index);
         if (group) flags |= group == 1 ? 256 | touch_time_state(window) : group == 3 ? 256 : 512;
+        /* The seven Live skill meters are bitmaps, not cGZWinSliders.
+         * Let the guest decide whether testing cheats allow the drag. */
+        if (!depth && MEM32(window + 0x10) == 4 && !strcmp(type, ".?AVcGZWinBMP@@")) {
+            uint32_t row = MEM32(window + 0x58);
+            if (row && void_vm_readable(row, 0x5C) && MEM32(row + 0x10) - 0x4BDEFF01u < 7u) {
+                uint32_t skills = MEM32(row + 0x58);
+                if (skills && void_vm_readable(skills, 0x14) && MEM32(skills + 0x10) == 0xA6u)
+                    flags |= 4;
+            }
+        }
         /* Ordinary buttons keep clicks; portrait buttons have their own drag filter. */
         if (!depth && MEM32(window) == 0xA0E53EECu && !strcmp(type, ".?AVcGZWinBtn@@")) direct_button = 1;
         if (!depth && touch_ui_button(window)) {
@@ -1759,6 +1784,24 @@ static uint32_t touch_pick_under_overlay(uint32_t root, int x, int y, unsigned f
 static uint32_t touch_input_pick(uint32_t root, int x, int y)
 {
     return touch_pick_under_overlay(root, x, y, 0xE8, 0, touch_overlay_widget);
+}
+
+/* The description of the catalog item in the hand lies over the middle of the town. It hangs right under the root and has
+ * no id; everything else there hangs under C9615A3F. It closes once the cursor leaves the item, and the game gives the
+ * press to what was under it: that is what the finger touches. Same shape in both games, flag_at as in touch_guest_pick. */
+static uint32_t touch_under_description(uint32_t root, uint32_t hit, int x, int y, unsigned flag_at, int logical)
+{
+    uint32_t window = hit;
+    for (unsigned depth = 0; depth < 8 && window && window != root && void_vm_readable(window, 0xEC); ++depth) {
+        uint32_t parent = MEM32(window + 0x58), flags = MEM32(window + flag_at);
+        if (parent != root) { window = parent; continue; }
+        if (MEM32(window) != (flag_at == 0xE8 ? 0xA0E54498u : 0x011CC088u) || MEM32(window + 0x10)) break;
+        MEM32(window + flag_at) = flags & ~1u; /* hidden for this one question only */
+        uint32_t under = touch_guest_pick(root, x, y, 0xBC, logical);
+        MEM32(window + flag_at) = flags;
+        return under ? under : hit;
+    }
+    return hit;
 }
 
 static uint32_t touch_pie_owner(uint32_t window)
@@ -2553,6 +2596,37 @@ static int cs_scroll_context_ok(unsigned context)
     return (context & ~(unsigned)S2_TOUCH_MODAL) == (live & ~(unsigned)S2_TOUCH_MODAL);
 }
 
+/* Same FIFO and expiry as the catalog commands; the UI carries only values. */
+static int cs_tool_menu_queue(int action, unsigned context, uint64_t size, unsigned epoch)
+{
+    if (action < 0 || action > 8 || action == 5 ||
+        (context != S2_TOUCH_BUY && context != S2_TOUCH_BUILD)) return 0;
+    struct timespec expiry;
+    if (clock_gettime(CLOCK_MONOTONIC, &expiry)) return 0;
+    expiry.tv_nsec += 500000000;
+    if (expiry.tv_nsec >= 1000000000) { ++expiry.tv_sec; expiry.tv_nsec -= 1000000000; }
+    int accepted = 0, w, h;
+    pthread_mutex_lock(&pick_lock);
+    void_input_screen_size(&w, &h);
+    if (cs_touch.root && !cs_touch.waiting && !cs_touch.running && !cs_text_running &&
+        !cs_text_command_expire() && !cs_packet.serial && !s2_cs_drag_busy() &&
+        !(s2_touch_context() & ~S2_TOUCH_MODAL) && !(void_audio_pause_state() & 1u) &&
+        context == s2_touch_cs_lot_context() && epoch == s2_touch_layout_epoch() &&
+        size == ((uint64_t)(uint32_t)h << 32 | (uint32_t)w)) {
+        unsigned serial = pick_serial + 1;
+        if (!serial) ++serial;
+        if ((accepted = void_input_touch_barrier(serial))) {
+            pick_serial = serial;
+            cs_tools_request.action = action; cs_tools_request.context = context;
+            cs_tools_request.epoch = epoch; cs_tools_request.size = size;
+            cs_tools_request.generation = void_input_generation();
+            cs_text_command.marker = serial; cs_text_command.kind = CS_TOOL_MENU; cs_text_command.expiry = expiry;
+        }
+    }
+    pthread_mutex_unlock(&pick_lock);
+    return accepted;
+}
+
 static int __attribute__((unused)) cs_menu_queue(int x, int y, int amount, unsigned context, uint64_t size, unsigned epoch,uint64_t owner)
 {
     if (!s2_cs_menu_scroll || !amount || amount < -8 || amount > 8) return 0;
@@ -2674,6 +2748,8 @@ static int touch_query(int x, int y, int radius, uint64_t *point, uint64_t key, 
 }
 
 #ifdef VOID_HAS_CASTAWAY
+static int cs_packet_expired(uint64_t now);
+
 int s2_touch_cs_ui_pick(int x, int y, uint64_t *point)
 {
     return cs_touch_query(x, y, point);
@@ -2684,6 +2760,14 @@ int s2_touch_pick(int x, int y) { return touch_query(x, y, 0, NULL, 0, NULL); }
 
 int s2_touch_ui_pick(int x, int y, int side, uint64_t *point)
 {
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+        pthread_mutex_lock(&pick_lock);
+        int pending = cs_packet.serial && cs_packet.drawing_token && !cs_packet_expired(void_monotonic_ns());
+        pthread_mutex_unlock(&pick_lock);
+        if (pending) return -1; /* TouchLayer defers DOWN until the prior tap leaves the queue. */
+    }
+#endif
     return point && side > 0 && side <= 512 ? touch_query(x, y, -side, point, 0, NULL) : 0;
 }
 
@@ -3498,6 +3582,30 @@ static int cs_publish_on_owner(void)
 void cs_publish_tool(void) __attribute__((weak));
 #endif
 
+#ifdef VOID_ANDROID_APP
+/* Independent of kind 7 (also used by lots). The CS idle Hand normally has
+ * no gesture token. Hover changes are deliberately absent from its revision. */
+static s2_decoration decoration;
+static _Atomic unsigned decoration_token;
+unsigned s2_decoration_token(void) { return atomic_load(&decoration_token); }
+void s2_decoration_publish(uint32_t tool)
+{
+    static unsigned revision, layout;
+    static uint32_t scene;
+    static unsigned token;
+    s2_decoration next = s2_decoration_read(tool);
+    /* Empty while the button is down or a panel holds the mouse: the same tool returns with the same revision. */
+    if (!next.state) { atomic_store(&decoration_token, 0); return; }
+    if (next.state == S2_DECO_HAND) next.object = 0;
+    uint32_t owner = MEM32(next.tool + 4);
+    unsigned epoch = s2_touch_layout_epoch();
+    if (decoration.tool == next.tool && decoration.state == next.state && decoration.object == next.object &&
+        decoration.record == next.record && layout == epoch && scene == owner) { atomic_store(&decoration_token, token); return; }
+    decoration = next; layout = epoch; scene = owner;
+    atomic_store(&decoration_token, token = (++revision << 2) | next.state);
+}
+#endif
+
 void s2_touch_pump(void)
 {
 #ifdef VOID_HAS_CASTAWAY
@@ -3515,8 +3623,12 @@ void s2_touch_pump(void)
             int tools = lot == S2_TOUCH_TOWN || lot == S2_TOUCH_LIVE || lot == S2_TOUCH_BUY || lot == S2_TOUCH_BUILD;
             if (tools && cs_publish_tool)
                 cs_publish_tool();
-            else if (!tools)
+            else if (!tools) {
+#ifdef VOID_ANDROID_APP
+                s2_decoration_publish(0);
+#endif
                 s2_touch_publish_sample(0, 0, 0, 0, 0, -1, 0);
+            }
             const s2_control_binding *fill_binding=s2_controls_binding();
             if (fill_binding) s2_decoration_pump(fill_binding);
             uint32_t fill_manager=cs_touch.manager,fill_root=cs_touch.root,fill_scene=0;
@@ -3550,6 +3662,9 @@ void s2_touch_pump(void)
         (last_world_context==S2_TOUCH_BUY||last_world_context==S2_TOUCH_BUILD))input|=last_world_context;
     else if(touch_town_navigation()) input |= S2_TOUCH_TOWN;
     s2_touch_input_context(input);
+#ifdef VOID_ANDROID_APP
+    s2_decoration_publish(s2_touch_context() == S2_TOUCH_TOWN ? tool : 0);
+#endif
     s2_ui_tip_pump(win_manager, void_vm_readable(win_manager, 0x48) ? MEM32(win_manager + 0x44) : 0);
 #ifdef __ANDROID__
     if (s2_touch_context() & (S2_TOUCH_TOWN | S2_TOUCH_LIVE | S2_TOUCH_BUY | S2_TOUCH_BUILD))
@@ -4248,6 +4363,28 @@ int s2_cs_drag_hit(const struct cs_packet_world *world, int x, int y)
     return ok;
 }
 
+/* A released catalog click can retain its original widget capture until the
+ * next manager update. A queued read-only pick waits behind it. Keep only the
+ * identical world/view scope; never preserve a command or a physical hold. */
+static int cs_packet_releasing_ui(const struct cs_packet_world *old)
+{
+    struct cs_packet_world current;
+    uint32_t capture=MEM32(cs_touch.manager+0x30);
+    return pick_pending&&cs_touch.waiting&&!cs_touch.running&&!void_input_active()&&
+        (old->context&(S2_TOUCH_BUY|S2_TOUCH_BUILD))&&capture&&cs_owned_window(capture,cs_touch.manager)&&
+        cs_packet_identify_at(old->scene,&current,capture,void_cs_input_window())&&
+        cs_packet_selection(&current,old->view)&&!memcmp(old,&current,sizeof current);
+}
+/* Called with pick_lock held, including by the producer before replacing a ticket. */
+static int cs_packet_expired(uint64_t now)
+{
+    if (!cs_packet.serial || now < cs_packet.expires) return 0;
+    if (cs_packet.drawing_token)
+        void_log("[touch-drop] Castaway drawing point %u expired after 15000 ms", cs_packet.serial);
+    cs_packet.serial = 0;
+    return 1;
+}
+
 static void cs_packet_observe_locked(void)
 {
     if (!cs_touch.manager || cs_touch.thread != void_thread_id()) return;
@@ -4257,8 +4394,8 @@ static void cs_packet_observe_locked(void)
         cs_touch.root = root;
     }
     if (cs_packet_world.scene && !s2_cs_drag_busy() && !cs_packet_same(&cs_packet_world) &&
-        !cs_packet_clicking(&cs_packet_world)) cs_touch_transition();
-    if (cs_packet.serial && (void_monotonic_ns() >= cs_packet.expires ||
+        !cs_packet_clicking(&cs_packet_world)&&!cs_packet_releasing_ui(&cs_packet_world)) cs_touch_transition();
+    if (cs_packet.serial && (cs_packet_expired(void_monotonic_ns()) ||
         void_input_cs_point_generation(cs_packet.keys) != cs_packet.physical)) cs_packet.serial = 0;
 }
 
@@ -4284,6 +4421,8 @@ void s2_touch_cs_shift_clear(void)
     void_input_key(0xA0, 0);
 }
 
+static unsigned cs_pick_deferred;
+static void cs_touch_barrier (unsigned serial);
 void s2_touch_cs_observe(void)
 {
     cs_shift_tick();
@@ -4324,6 +4463,17 @@ void s2_touch_cs_observe(void)
         }
     }
     s2_touch_text_pump(0); /* stale refs are released only by their original owner */
+    /* A prior UI Up can still own native capture when its following FIFO
+     * marker arrives. Let the original update relinquish it; do not tick or
+     * drain guest managers out of their order. Only that already-seen marker
+     * may resume here, on its original owner. The normal query deadline applies. */
+    pthread_mutex_lock(&pick_lock);
+    unsigned resume=cs_pick_deferred;
+    int ready=resume&&resume==pick_serial&&pick_pending&&cs_touch.waiting&&!cs_touch.running&&
+        cs_touch.thread==void_thread_id()&&cs_pick_ready(cs_touch.manager,cs_touch.root);
+    if(resume!=pick_serial||!pick_pending||!cs_touch.waiting)cs_pick_deferred=0;
+    pthread_mutex_unlock(&pick_lock);
+    if(ready)cs_touch_barrier(resume);
 }
 
 /* MK_SHIFT and MK_CONTROL for the messages of this click. */
@@ -4333,7 +4483,14 @@ int s2_touch_cs_point_shift(unsigned serial)
     return !serial || cs_packet.serial != serial || cs_packet.detents ? 0 : cs_packet.shift ? 4 : (int)cs_packet.keys;
 }
 
-int s2_touch_cs_packet(int x, int y, int detents, unsigned epoch)
+/* A tap that ends here does nothing on the screen: name the reason, for a bounded number of taps. Wheel steps stay silent. */
+static void cs_packet_refused(const char *why, int x, int y)
+{
+    static unsigned lines;
+    if (lines++ < 64) void_log("[touch-drop] Castaway tap %d,%d refused: %s", x, y, why);
+}
+
+int s2_touch_cs_packet(int x, int y, int detents, unsigned epoch, uint64_t expected)
 {
     if (!s2_is_castaway() || detents < -8 || detents > 8) return 0;
     unsigned world = atomic_load(&cs_packet_context);
@@ -4348,22 +4505,36 @@ int s2_touch_cs_packet(int x, int y, int detents, unsigned epoch)
     uint32_t keys = !detents && world == S2_TOUCH_BUILD ? void_input_cs_held_keys() : 0;
     uint64_t now = void_monotonic_ns(), physical = void_input_cs_point_generation(keys);
     int ok = 0;
-    if (!s2_cs_drag_busy() && (!cs_packet.serial || now >= cs_packet.expires) && physical && cs_packet_world.scene &&
-        epoch == s2_touch_layout_epoch() && !s2_touch_context() && !(void_audio_pause_state() & 1u) &&
-        x >= 0 && y >= 0 && x < width && y < height) {
+    int drawing = !detents && ((unsigned)expected == 3 || (unsigned)expected == 4);
+    int check = drawing || (!detents && (world & (S2_TOUCH_BUY | S2_TOUCH_BUILD)));
+    const char *why = check && expected != s2_touch_tool_token() ? "the tool changed" :
+        s2_cs_drag_busy() ? "a camera drag runs" :
+        cs_packet.serial && !cs_packet_expired(now) ? "the last tap still waits" :
+        !physical ? "a mouse button, Shift, Ctrl or Alt is down" :
+        !cs_packet_world.scene ? "no scene" :
+        epoch != s2_touch_layout_epoch() ? "another layout" :
+        s2_touch_context() ? "a dialog is open" :
+        void_audio_pause_state() & 1u ? "the game is paused" :
+        x < 0 || y < 0 || x >= width || y >= height ? "outside the picture" : NULL;
+    if (!why) {
         if (!++cs_packet_serial) ++cs_packet_serial;
-        if ((ok = void_input_cs_point_barrier(cs_packet_serial))) {
+        if (!(ok = void_input_cs_point_barrier(cs_packet_serial))) why = "the input queue is full";
+        else {
             cs_packet.world = cs_packet_world;
             cs_packet.serial = cs_packet_serial;
             cs_packet.epoch = epoch;
+            cs_packet.expected_tool = expected;
+            cs_packet.check_tool = check;
+            cs_packet.drawing_token = drawing ? expected : 0;
             cs_packet.physical = physical;
             /* Catalog mesh uploads can stall a frame beyond 250 ms. The
              * generation/epoch/owner checks still revoke intervening input. */
-            cs_packet.expires = now + UINT64_C(1000000000);
+            cs_packet.expires = now + (drawing ? UINT64_C(15000000000) : UINT64_C(1000000000));
             cs_packet.x = x; cs_packet.y = y; cs_packet.width = width; cs_packet.height = height;
             cs_packet.detents = detents; cs_packet.queued = 0; cs_packet.shift = shift; cs_packet.keys = keys;
         }
     }
+    if (why && !detents) cs_packet_refused(why, x, y);
     if (world & (S2_TOUCH_BUY | S2_TOUCH_BUILD))
         void_log("[cs-buy] point queue=%d at=%d,%d epoch=%u live=%u idle=%llu scene=%08X pending=%u",
             ok, x, y, epoch, s2_touch_layout_epoch(), (unsigned long long)physical,
@@ -4385,17 +4556,24 @@ void s2_touch_cs_cancel_packet(void)
     pthread_mutex_unlock(&pick_lock);
 }
 
-static int cs_packet_ready(unsigned serial)
+/* Why the waiting point must not reach the game any more, NULL while it may. */
+static const char *cs_packet_stale(unsigned serial)
 {
-    return serial && cs_packet.serial == serial && cs_packet.epoch == s2_touch_layout_epoch() &&
-        void_monotonic_ns() < cs_packet.expires && void_input_cs_point_generation(cs_packet.keys) == cs_packet.physical &&
-        cs_packet_same(&cs_packet.world);
+    return !serial || cs_packet.serial != serial ? "withdrawn" :
+        cs_packet.epoch != s2_touch_layout_epoch() ? "another layout" :
+        cs_packet_expired(void_monotonic_ns()) ? "too late" :
+        void_input_cs_point_generation(cs_packet.keys) != cs_packet.physical ? "other input came between" :
+        cs_packet.check_tool && cs_packet.expected_tool != s2_touch_tool_token() ? "the tool changed" :
+        !cs_packet_same(&cs_packet.world) ? "another scene or view" : NULL;
 }
 
 void s2_touch_cs_point_barrier(unsigned serial)
 {
     pthread_mutex_lock(&pick_lock);
-    if (!cs_packet_ready(serial) || cs_packet.queued || cs_touch.running || !void_dispatch_find(CS_MOUSE_PICK)) {
+    int tap = !cs_packet.detents, x = cs_packet.x, y = cs_packet.y;
+    const char *why = cs_packet_stale(serial);
+    if (why || cs_packet.queued || cs_touch.running || !void_dispatch_find(CS_MOUSE_PICK)) {
+        if (tap) cs_packet_refused(why ? why : "the game is busy", x, y);
         if (serial == cs_packet.serial && !cs_packet.queued) cs_packet.serial = 0;
         pthread_mutex_unlock(&pick_lock);
         return;
@@ -4415,13 +4593,21 @@ void s2_touch_cs_point_barrier(unsigned serial)
 
     pthread_mutex_lock(&pick_lock);
     cs_touch.running = 0;
+    why = cs_packet_stale(serial);
     if (serial == cs_packet.serial) {
-        if (hit == cs_packet.world.scene && (!valid || memcmp(&world, &cs_packet.world, sizeof world)))
+        if (hit == cs_packet.world.scene && (!valid || memcmp(&world, &cs_packet.world, sizeof world))) {
+            why = "the scene changed";
             cs_touch_transition();
-        else if (valid && cs_packet_ready(serial) && !memcmp(&world, &cs_packet.world, sizeof world) &&
-            void_cs_queue_point(serial, cs_packet.x, cs_packet.y, cs_packet.detents)) cs_packet.queued = 1;
-        else cs_packet.serial = 0;
+        } else if (!valid || memcmp(&world, &cs_packet.world, sizeof world)) {
+            why = "a window is over the place";
+            cs_packet.serial = 0;
+        } else if (!why && void_cs_queue_point(serial, cs_packet.x, cs_packet.y, cs_packet.detents)) cs_packet.queued = 1;
+        else {
+            if (!why) why = "the window takes no click";
+            cs_packet.serial = 0;
+        }
     }
+    if (why && tap) cs_packet_refused(why, x, y);
     pthread_mutex_unlock(&pick_lock);
 }
 
@@ -4429,8 +4615,10 @@ int s2_touch_cs_packet_start(unsigned serial, int sx, int sy)
 {
     pthread_mutex_lock(&pick_lock);
     int shift = cs_packet.shift && !cs_packet.detents;
-    int ok = cs_packet_ready(serial) && cs_packet.queued &&
+    const char *why = cs_packet_stale(serial);
+    int ok = !why && cs_packet.queued &&
         void_input_cs_position(cs_packet.physical, cs_packet.width, cs_packet.height, sx, sy);
+    if (!ok && !cs_packet.detents) cs_packet_refused(why ? why : "other input came between", sx, sy);
     if (serial == cs_packet.serial) cs_packet.serial = 0;
     if (ok) cs_point_started = serial;
     pthread_mutex_unlock(&pick_lock);
@@ -5024,6 +5212,8 @@ static int cs_text_barrier(unsigned serial)
     if (kind == CS_REWARD_INFO_COMMAND || kind == CS_CATALOG_INFO_COMMAND) run = run && cs_text_command_expire() &&
         !cs_touch.modal && cs_pick_ready(manager, root) && reward.manager == manager &&
         reward.root == root && reward.epoch == s2_touch_layout_epoch();
+    if (kind == CS_TOOL_MENU) run = run && cs_text_command_expire() && !cs_touch.modal &&
+        cs_pick_ready(manager, root) && cs_tools_request.epoch == s2_touch_layout_epoch();
     if (kind == CS_SCALE_COMMAND) run = run && s2_ui_scale_apply && cs_text_command_expire() &&
         !cs_touch.modal && cs_pick_ready(manager, root);
     if (kind == CS_TARGET_COMMAND) run = run && s2_cs_targets_owner && cs_text_command_expire() &&
@@ -5064,6 +5254,7 @@ static int cs_text_barrier(unsigned serial)
             if(scroll_owner){if(s2_cs_menu_fling)s2_cs_menu_fling(manager,root,amount,scroll_owner);}
             else s2_cs_menu_scroll(manager, root, x, y, amount);
         }
+        else if (kind == CS_TOOL_MENU) cs_tool_menu_apply(manager, root);
         else if (kind == CS_TARGET_COMMAND) s2_cs_targets_owner(request, manager);
         else if (kind == CS_CHEAT_COMMAND) s2_cheats_owner(request, manager);
         else if (kind == CS_SCALE_COMMAND) s2_ui_scale_apply((int)request);
@@ -5136,6 +5327,52 @@ static void cs_push_children(uint32_t window, uint32_t *stack, unsigned *count, 
             stack[(*count)++] = child;
         node = MEM32(node);
     }
+}
+
+/* Original Buy/Build toolbar ids, as in Legacy and the Stories adapter.
+ * Only an enabled original button under the visible toolbar can be clicked. */
+static int cs_tool_menu_apply(uint32_t manager, uint32_t root)
+{
+    static const uint32_t ids[2][9] = {
+        {0xCC607031u,0xCC607032u,0xCC607030u,0xAEu,0xCC607035u,0,0xCC607036u,0xCC607033u,0xCC607034u},
+        {0xA5u,0xA4u,0xABu,0xAEu,0xAAu,0,0xA3u,0xA1u,0xA2u}
+    };
+    unsigned context = cs_tools_request.context, build = context == S2_TOUCH_BUILD;
+    int w,h; void_input_screen_size(&w,&h);
+    if (cs_tools_request.action < 0 || cs_tools_request.action > 8 ||
+        (context != S2_TOUCH_BUY && !build) || context != s2_touch_cs_lot_context() ||
+        cs_tools_request.epoch != s2_touch_layout_epoch() ||
+        cs_tools_request.size != ((uint64_t)(uint32_t)h << 32 | (uint32_t)w) ||
+        cs_tools_request.generation != void_input_generation() || !cs_pick_ready(manager,root) || cs_touch.modal) {
+        void_log("[cs-tools] expired scope action=%d context=%X lot=%X epoch=%u/%u generation=%d ready=%d modal=%d",cs_tools_request.action,
+            context,s2_touch_cs_lot_context(),cs_tools_request.epoch,s2_touch_layout_epoch(),
+            cs_tools_request.generation==void_input_generation(),cs_pick_ready(manager,root),!!cs_touch.modal);
+        return 0;
+    }
+    uint32_t panel_id = build ? 0x17D986A3u : 0x37D986A2u, id = ids[build][cs_tools_request.action];
+    if (!id) return 0;
+    uint32_t stack[2048] = {root}; unsigned count = 1, budget = 2048;
+    while (count && budget--) {
+        uint32_t window = stack[--count];
+        if (!cs_owned_window(window,manager) || !(MEM32(window+0xD8)&1)) continue;
+        uint32_t parent = MEM32(window+0x58);
+        if (MEM32(window+0x10) == id && parent && void_vm_readable(parent,0x14) &&
+            MEM32(parent+0x10) == panel_id && cs_button_hit(window,manager,root,0)) {
+            int l,t,r,b;
+            if (!cs_window_rect(window,&l,&t,&r,&b)) return 0;
+            int x,y;double factor=s2_ui_factor();
+            if (!(factor>=1&&factor<=8)) return 0;
+            s2_pie_center(window,factor,&x,&y);
+            if (touch_guest_pick(root,x,y,0xC0,0) != window || !cs_pick_ready(manager,root) ||
+                cs_tools_request.epoch != s2_touch_layout_epoch() || context != s2_touch_cs_lot_context()) return 0;
+            int sent=void_input_point_if_generation(x,y,0,cs_tools_request.generation);
+            void_log("[cs-tools] action=%d id=%08X sent=%d",cs_tools_request.action,id,sent);
+            return sent;
+        }
+        cs_push_children(window,stack,&count,2048);
+    }
+    void_log("[cs-tools] original toolbar control unavailable action=%d id=%08X budget=%u",cs_tools_request.action,id,budget);
+    return 0;
 }
 
 /* +24..+30 is the global rect (006C886B subtracts +24/+28 from the desktop
@@ -5380,6 +5617,11 @@ static void cs_touch_barrier(unsigned serial)
     }
     uint32_t manager = cs_touch.manager, root = cs_touch.root;
     if (!cs_pick_ready(manager, root)) {
+        if(cs_touch.thread==void_thread_id()&&!cs_touch.modal&&manager&&
+           void_vm_readable(manager,0x180)&&root&&root==cs_manager_root(manager)&&MEM32(manager+0x30)&&
+           !MEM32(manager+0x38)&&!MEM32(manager+0x17C)&&!void_input_active()){
+            cs_pick_deferred=serial;pthread_mutex_unlock(&pick_lock);return;
+        }
         if (manager && void_vm_readable(manager, 0x180)) void_log("[cs-menu] pick blocked manager=%08X root=%08X current=%08X capture=%08X focus=%08X modal=%08X depth=%u tracked=%u context=%X",
             manager, root, cs_manager_root(manager), MEM32(manager + 0x30), MEM32(manager + 0x34),
             MEM32(manager + 0x38), MEM32(manager + 0x17C), cs_touch.modal ? cs_touch.modal->depth : 0, s2_touch_context());
@@ -5387,6 +5629,7 @@ static void cs_touch_barrier(unsigned serial)
         pthread_mutex_unlock(&pick_lock);
         return;
     }
+    cs_pick_deferred=0;
     uint32_t modal = cs_touch.modal ? cs_touch.modal->window : 0;
     unsigned epoch = s2_touch_layout_epoch();
     s2_cs_text_scope text_before;
@@ -5458,6 +5701,8 @@ static void cs_touch_barrier(unsigned serial)
     uint32_t hit = broad == 0x006CB853u && void_dispatch_find(broad)
         ? touch_guest_pick(root, (int)args[0], (int)args[1], 0xBC, 1)
         : void_call_guest_this(method, root, 2, args);
+    if (!modal && atomic_load(&cs_lot_context) == S2_TOUCH_TOWN && s2_touch_tool() == 7)
+        hit = touch_under_description(root, hit, (int)args[0], (int)args[1], 0xD8, 1);
     uint32_t descended = 0;
     /* +C0 is the mouse hit (006CB8D4). +BC also returns ignoremouse plates.
      * Buy/build catalog container 011CC370 (id 00001002) is visible and
@@ -5672,8 +5917,130 @@ static void cs_touch_barrier(unsigned serial)
 }
 #endif
 
+#ifdef VOID_ANDROID_APP
+/* A Hand DOWN queues a read-only hit test. UP must name that exact probe.
+ * Both go through the input FIFO, even when UP arrives before the next frame.
+ * Picked objects need only the button command. No UI caller waits for a pick. */
+static struct decoration_request {
+    unsigned serial, token, epoch, probe;
+    int x, y, started, result;
+    uint64_t size, generation;
+    struct timespec until;
+} removal, decoration_down;
+
+static int decoration_expired(const struct decoration_request *r)
+{
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) || now.tv_sec > r->until.tv_sec ||
+        (now.tv_sec == r->until.tv_sec && now.tv_nsec >= r->until.tv_nsec);
+}
+
+unsigned s2_decoration_remove(unsigned token, int x, int y, uint64_t size, unsigned epoch, unsigned probe)
+{
+    int hand = (token & 3) == S2_DECO_HAND;
+    if ((!hand && ((token & 3) != S2_DECO_PICKED || probe)) ||
+        token != s2_decoration_token() || epoch != s2_touch_layout_epoch()) return 0;
+    struct timespec until;
+    if (clock_gettime(CLOCK_MONOTONIC, &until)) return 0;
+    until.tv_nsec += 240000000;
+    if (until.tv_nsec >= 1000000000) { ++until.tv_sec; until.tv_nsec -= 1000000000; }
+    if (pthread_mutex_trylock(&pick_lock)) return 0;
+    uint64_t generation = void_input_generation();
+    if ((removal.serial && !removal.result) || pick_pending || ui_command_kind || ui_command_started ||
+        (probe && (decoration_down.serial != probe || decoration_down.token != token ||
+        decoration_down.epoch != epoch || decoration_down.size != size || decoration_down.generation != generation ||
+        decoration_down.x != x || decoration_down.y != y))) {
+        pthread_mutex_unlock(&pick_lock); return 0;
+    }
+    unsigned serial = ++pick_serial;
+    if (!serial) serial = ++pick_serial;
+    if (void_input_touch_barrier(serial)) {
+        struct decoration_request *slot = hand && !probe ? &decoration_down : &removal;
+        *slot = (struct decoration_request){serial, token, epoch, probe, x, y, 0, 0, size, generation, until};
+    } else serial = 0;
+    pthread_mutex_unlock(&pick_lock);
+    return serial;
+}
+
+/* 0 pending, 1 handled, 2 panel tap, -1 rejected. Expire only unstarted work. */
+int s2_decoration_result(unsigned serial)
+{
+    if (pthread_mutex_trylock(&pick_lock)) return 0;
+    if (!removal.started && !removal.result && decoration_expired(&removal)) removal.result = -1;
+    int result = serial && removal.serial == serial ? removal.result : -1;
+    pthread_mutex_unlock(&pick_lock);
+    return result;
+}
+
+static int decoration_ready(const struct decoration_request *r)
+{
+    int w,h;
+    void_input_screen_size(&w, &h);
+    if (w <= 0 || h <= 0 || r->size != ((uint64_t)(unsigned)h << 32 | (unsigned)w) ||
+        r->epoch != s2_touch_layout_epoch() || r->token != s2_decoration_token() ||
+        r->generation != void_input_generation() || (void_audio_pause_state() & 1u)) return 0;
+    static const unsigned keys[] = {1,2,4,0x10,0x11,0x12};
+    for (unsigned i=0; i<sizeof keys/sizeof *keys; ++i)
+        if (void_input_key_state(keys[i]) & 0x8000) return 0;
+    int tap = (r->token & 3) == S2_DECO_HAND;
+    if (tap && (r->x < 0 || r->y < 0 || r->x >= w || r->y >= h)) return 0;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) {
+        if (atomic_load(&cs_lot_context) != S2_TOUCH_TOWN || cs_touch.modal ||
+            (atomic_load(&cs_ui_context) & (S2_TOUCH_MODAL|S2_TOUCH_OPTIONS|S2_TOUCH_CHOOSER|S2_TOUCH_FOCUSED_TEXT)) ||
+            !cs_pick_ready(cs_touch.manager, cs_touch.root)) return 0;
+        if (!tap) return 1;
+        uint32_t hit = touch_guest_pick(cs_touch.root, r->x, r->y, 0xC0, 0);
+        hit = touch_under_description(cs_touch.root, hit, r->x, r->y, 0xD8, 0);
+        if (!hit || !void_vm_readable(hit, 4)) return 0;
+        return MEM32(hit) == CS_SCENE_VT ? 1 : 2;
+    }
+#endif
+    if (s2_touch_context() != S2_TOUCH_TOWN || win_manager_thread != void_thread_id() ||
+        !win_manager || !void_vm_readable(win_manager, 0x48) || MEM32(win_manager + 0x34)) return 0;
+    if (!tap) return 1;
+    uint32_t root = MEM32(win_manager + 0x44);
+    uint32_t hit = root && void_vm_readable(root, 4) ? touch_input_pick(root, r->x, r->y) : 0;
+    if (!hit) return 0;
+    hit = touch_under_description(root, hit, r->x, r->y, 0xE8, 0);
+    return hit == scene_window || !strcmp(touch_type(hit), ".?AVcTSWinSceneGraph@@") ? 1 : 2;
+}
+
+static int decoration_barrier(unsigned serial)
+{
+    pthread_mutex_lock(&pick_lock);
+    int down = serial == decoration_down.serial;
+    struct decoration_request *slot = down ? &decoration_down : &removal;
+    if (!serial || serial != slot->serial) { pthread_mutex_unlock(&pick_lock); return 0; }
+    if (!slot->started && !slot->result && decoration_expired(slot)) slot->result = -1;
+    if (slot->started || slot->result) { pthread_mutex_unlock(&pick_lock); return 1; }
+    slot->started = 1;
+    struct decoration_request r = *slot;
+    int origin = r.probe ? (r.probe == decoration_down.serial ? decoration_down.result : 0) : 1;
+    if (r.probe) decoration_down.serial = 0; // A probe authorizes only one delivery.
+    pthread_mutex_unlock(&pick_lock);
+    void_regs saved;
+    void_regs_save(&saved);
+    s2_touch_pump();
+    int ready = decoration_ready(&r);
+    int handled = !down && ready == 1 && origin == 1 && s2_decoration_delete(decoration, r.x, r.y);
+    int result = down ? (ready ? ready : -1) : handled ? 1 : ready == 2 && origin == 2 ? 2 : -1;
+    s2_touch_pump();
+    void_regs_load(&saved);
+    if (getenv("PORT_OPTION_TOUCH_DIAGNOSTICS"))
+        void_log("[touch] decoration remove state=%u ready=%d handled=%d after=%u", r.token & 3, ready, handled, s2_decoration_token() & 3);
+    pthread_mutex_lock(&pick_lock);
+    if (slot->serial == serial) slot->result = result;
+    pthread_mutex_unlock(&pick_lock);
+    return 1;
+}
+#endif
+
 void s2_touch_barrier(unsigned serial)
 {
+#ifdef VOID_ANDROID_APP
+    if (decoration_barrier(serial)) return;
+#endif
 #ifdef VOID_HAS_CASTAWAY
     if (s2_is_castaway()) { cs_touch_barrier(serial); return; }
 #endif
@@ -5792,6 +6159,7 @@ void s2_touch_barrier(unsigned serial)
     unsigned context = s2_touch_context();
     if (!(context & S2_TOUCH_LOADING) && root && void_vm_readable(root, 0x5C) && void_vm_readable(MEM32(root), 0xC0)) {
         hit = touch_input_pick(root, x, y);
+        if (context == S2_TOUCH_TOWN && s2_touch_tool() == 7) hit = touch_under_description(root, hit, x, y, 0xE8, 0);
         if (hit) {
             unsigned modes = S2_TOUCH_CAS | S2_TOUCH_TOWN | S2_TOUCH_LIVE | S2_TOUCH_BUY | S2_TOUCH_BUILD;
             unsigned blockers = S2_TOUCH_MODAL | S2_TOUCH_OPTIONS | S2_TOUCH_CHOOSER | S2_TOUCH_LOT_INFO;

@@ -1,5 +1,5 @@
 """Check the desktop-only capture helper against a real Mesa EGL/GLES pbuffer."""
-import os,subprocess,tempfile
+import os,shutil,subprocess,tempfile
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -59,11 +59,13 @@ int main(void){
 
 def main():
     if os.name!='posix':raise SystemExit('Run in Linux/WSL with Mesa EGL/GLES development libraries')
+    cc=shutil.which('clang-18') or shutil.which('clang')
+    if not cc:raise SystemExit('Clang is required for the EGL fixture')
     with tempfile.TemporaryDirectory(prefix='s2-capture-') as temp:
         out=Path(temp);fixture=out/'fixture.c';fixture.write_text(FIXTURE)
         lib=out/'capture.so';exe=out/'fixture'
-        subprocess.run(['clang-18','-shared','-fPIC','-O2','-Wall','-Wextra','-Werror',str(ROOT/'tools/desktop/capture.c'),'-o',str(lib),'-ldl','-pthread','-lEGL','-lGLESv2'],check=True)
-        subprocess.run(['clang-18','-O2','-Wall','-Wextra','-Werror',str(fixture),'-o',str(exe),'-lEGL','-lGLESv2'],check=True)
+        subprocess.run([cc,'-shared','-fPIC','-O2','-Wall','-Wextra','-Werror',str(ROOT/'tools/desktop/capture.c'),'-o',str(lib),'-ldl','-pthread','-lEGL','-lGLESv2'],check=True)
+        subprocess.run([cc,'-O2','-Wall','-Wextra','-Werror',str(fixture),'-o',str(exe),'-lEGL','-lGLESv2'],check=True)
         env=dict(os.environ,EGL_PLATFORM='surfaceless',LIBGL_ALWAYS_SOFTWARE='1',LD_PRELOAD=str(lib),S2_DESKTOP_SHOT=str(out/'frame.ppm'),S2_DESKTOP_SHOT_REQUEST=str(out/'frame.request'))
         subprocess.run([str(exe)],env=env,check=True)
 

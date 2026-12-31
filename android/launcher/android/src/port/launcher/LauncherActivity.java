@@ -137,9 +137,13 @@ public final class LauncherActivity extends Activity {
     private List<MisplacedSaves.Finding> misplacedPending;
 
     private LinearLayout gameActions;
+
     private LinearLayout modNotice;
+
     private ModCheck modCheck;
+
     private ModCheckScreen modScreen;
+
     private LinearLayout main, side, permissions, distributions, files, renderer, options, texturesBox, space, update, about, work;
     private final Map<Integer, TextView> notes = new HashMap<>();
     private final Map<Integer, LinearLayout> notices = new HashMap<>();
@@ -157,6 +161,8 @@ public final class LauncherActivity extends Activity {
         String requested = getIntent().getStringExtra(Launch.EXTRA_DISTRIBUTION);
         selected = spec.distribution(requested != null ? requested : last);
         if (selected == null) selected = spec.distributions.get(0);
+        String queuedTexturePlay = null;
+        boolean queuedPlayRequest = false;
         autoLaunchPending = state == null && Work.current == null;
         playRequestedPending = state == null && getIntent().getBooleanExtra(Launch.EXTRA_PLAY, false);
         /* From the icon only: the game's own menu (Launch.openLauncher, also with play) shows the launcher. */
@@ -183,8 +189,25 @@ public final class LauncherActivity extends Activity {
             String savedArchive = state.getString("saveArchiveFile");
             restoreSaveFile = savedArchive == null ? null : new File(savedArchive);
             misplacedShown = state.getBoolean("misplacedShown");
+            /* A Play press during the first texture scan waits for the scan (texturePlay, the
+               CHECKING note) or for the file scan (playRequestedPending); the system often rotates
+               the screen in that window, and a recreation must not silently drop the request. */
+            queuedTexturePlay = state.getString("texturePlay");
+            String queuedId = state.getString("playDistribution");
+            Spec.Distribution requestedPlay = spec.distribution(queuedId != null ? queuedId : queuedTexturePlay);
+            if (requestedPlay != null) selected = requestedPlay;
+            queuedPlayRequest = state.getBoolean("playRequestedPending") && (queuedId == null || requestedPlay != null);
+            playRequestedPending |= queuedPlayRequest;
         }
         build();
+        if (queuedTexturePlay != null) {
+            Spec.Distribution queued = spec.distribution(queuedTexturePlay);
+            if (queued != null && queued == selected) {
+                texturePlay = queued;
+                texturePlayCheckingNote = true;
+                note(Texts.PLAY, Texts.t(this, Texts.CHECKING), false);
+            }
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             android.window.OnBackInvokedCallback back = this::finish;
             backCallback = back;
@@ -276,7 +299,7 @@ public final class LauncherActivity extends Activity {
         }, interrupted -> {
             installed = files;
             initializing = false;
-            if (selected == initial && useMigratedSelection) {
+            if (selected == initial && useMigratedSelection && !playRequestedPending && texturePlay == null) {
                 selected = initialDistribution(getIntent().getStringExtra(Launch.EXTRA_DISTRIBUTION));
                 promptedFiles = selected.id;
             }
@@ -319,6 +342,13 @@ public final class LauncherActivity extends Activity {
                 handler.post(() -> {
                     if (sequence != touchSequence) return;
                     touching = false;
+                    if (rebuildPending && !finishAfterLaunch && !isFinishing() && !isDestroyed()) {
+                        rebuildPending = false;
+                        refreshPending.clear();
+                        build();
+                        refresh(ALL_SECTIONS);
+                        return;
+                    }
                     int[] pending = refreshPending.stream().mapToInt(Integer::intValue).toArray();
                     refreshPending.clear();
                     if (pending.length != 0 && !finishAfterLaunch && !isFinishing() && !isDestroyed()) refresh(pending);
@@ -527,6 +557,8 @@ public final class LauncherActivity extends Activity {
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration) {
         super.onConfigurationChanged(configuration);
         if (ui != null && layoutWide != ui.wide()) {
+            // Replacing the root also removes View's posted click. Let ACTION_UP's click run first.
+            if (touching) { rebuildPending = true; return; }
             build();
             refresh();
         }
@@ -583,6 +615,11 @@ public final class LauncherActivity extends Activity {
             if (sourceFile != null) state.putString("saveArchiveFile", sourceFile.getAbsolutePath());
         }
         state.putBoolean("misplacedShown", misplacedShown && (misplacedDialog == null || !misplacedDialog.isShowing()));
+        if (playRequestedPending) {
+            state.putBoolean("playRequestedPending", true);
+            state.putString("playDistribution", selected.id);
+        }
+        if (texturePlay != null) state.putString("texturePlay", texturePlay.id);
     }
 
     @Override protected void onDestroy() {
@@ -605,7 +642,7 @@ public final class LauncherActivity extends Activity {
 
     /* ---------------------------------------------------------------- UI */
 
-    private boolean layoutWide;
+    private boolean layoutWide, rebuildPending;
 
     private void build() {
         layoutWide = ui.wide();
@@ -653,8 +690,11 @@ public final class LauncherActivity extends Activity {
         gameActions = holder(main);
         hooks.addLauncherActions(this, gameActions);
         gameActions.setVisibility(View.GONE);
+
         modNotice = holder(main);
+
         modNotice.setVisibility(View.GONE);
+
         renderer = holder(side);
         texturesBox = holder(side);
         options = holder(side);
@@ -834,8 +874,11 @@ public final class LauncherActivity extends Activity {
             case Texts.PERM_FILES: refreshPermissions(); break;
             case Texts.PLAY: refreshDistributions(idle); break;
             case Texts.GAME_FILES: {
+
                 refreshFiles(idle);
+
                 modCheckLine();
+
                 String conflict = idle ? installationConflict() : null;
                 if (conflict != null) note(conflict, true);
                 break;
@@ -1133,6 +1176,8 @@ public final class LauncherActivity extends Activity {
             selected = d;
             autoLaunchPending = false;
             playRequestedPending = true;
+            android.util.Log.i("Launcher", "Play queued during file scan: " + d.id);
+            note(Texts.PLAY, Texts.t(this, Texts.CHECKING), false);
             return;
         }
         if (!playReady()) return;
@@ -1285,7 +1330,7 @@ public final class LauncherActivity extends Activity {
                     || process.processName.equals(target)) continue;
             for (Spec.Distribution d : spec.distributions)
                 if (process.processName.equals(Launch.process(this, d))
-                        && (!Install.stories(d.id) || Launch.storiesOwnerAlive(this, d.id))) return process;
+                        && Launch.processRunning(this, d)) return process;
         }
         return null;
     }
@@ -1358,8 +1403,11 @@ public final class LauncherActivity extends Activity {
     }
 
     private boolean startEdition(Spec.Distribution d) {
+
         if (modCheck != null) modCheck.cancel();
+
         String renderer = effectiveRenderer(d);
+
         String problem = rendererProblem(d, renderer);
         if (problem != null) {
             note(Texts.PLAY, problem, true);
@@ -2413,7 +2461,9 @@ public final class LauncherActivity extends Activity {
             try {
                 new MountTransaction(sidecar, index).run((stagedSidecar, stagedIndex) -> {
                     StoredArchive.Plan plan = StoredArchive.plan(zip, part.root, part.part.needed);
+                    java.util.Map<String,Long> sizes = new java.util.HashMap<>();
                     for (StoredArchive.Item item : plan.items) {
+                        sizes.put(StoredArchive.key(item.path), item.entry.size);
                         if (item.stored()) continue;
                         file = item.path;
                         try (java.io.InputStream in = zip.open(item.entry)) {
@@ -2442,7 +2492,7 @@ public final class LauncherActivity extends Activity {
                                     throw new Failure(corrupt.crcMismatch ? Failure.CRC_MISMATCH : Failure.SIZE_MISMATCH, required);
                                 }
                             }
-                            hooks.verifyInstallation(LauncherActivity.this, served.distribution.id, served.part.id, identity);
+                            hooks.verifyMount(LauncherActivity.this, served.distribution.id, served.part.id, identity, sizes);
                         } finally { Install.delete(identity); }
                     }
                     check();
@@ -3095,6 +3145,12 @@ public final class LauncherActivity extends Activity {
         return localized.getString(id, args);
     }
 
+    /** The value "on" means: the default when that is on already, else the first one after "off". */
+    static String onValue(Spec.Option option) {
+        if (option.choices.isEmpty()) return "1";
+        return option.choices.indexOf(option.value) > 0 ? option.value : option.choices.get(1);
+    }
+
     private boolean optionEnabled(Spec.Option option) {
         String value = Launch.option(this, option);
         return !"0".equals(value) && !"false".equals(value);
@@ -3129,7 +3185,7 @@ public final class LauncherActivity extends Activity {
                 previous = heading;
                 values.addView(ui.toggle(Texts.of(this, option.title), Texts.of(this, option.hint), optionEnabled(option), on -> {
                     String current = Launch.option(this, option);
-                    String value = on ? (optionEnabled(option) ? current : option.choices.isEmpty() ? "1" : option.choices.get(1)) : "0";
+                    String value = on ? (optionEnabled(option) ? current : onValue(option)) : "0";
                     if (!State.put(this, State.CHOICES, EditionChoices.optionKey(option), value))
                         android.widget.Toast.makeText(this, Texts.t(this, Texts.E_SAVE_OPTION), android.widget.Toast.LENGTH_LONG).show();
                     populate[0].run();
@@ -3168,7 +3224,7 @@ public final class LauncherActivity extends Activity {
                 for (Spec.Option option : group) {
                     String existing = prefs.getProperty(EditionChoices.optionKey(option), option.value);
                     String value = on ? (!"0".equals(existing) && !"false".equals(existing) ? existing
-                        : option.choices.isEmpty() ? "1" : option.choices.get(1)) : "0";
+                        : onValue(option)) : "0";
                     prefs.setProperty(EditionChoices.optionKey(option), value);
                 }
             })) android.widget.Toast.makeText(this, Texts.t(this, Texts.E_SAVE_OPTION), android.widget.Toast.LENGTH_LONG).show();
@@ -3297,6 +3353,7 @@ public final class LauncherActivity extends Activity {
         if (textureScan == null || !textureSourceKey().equals(textureSource)) {
             if (!ready(d)) return false;
             texturePlay = d;
+            android.util.Log.i("Launcher", "Play queued during texture scan: " + d.id + " epoch=" + textureEpoch);
             texturePlayCheckingNote = true;
             note(Texts.PLAY, Texts.t(this, Texts.CHECKING), false);
             refresh(Texts.TEXTURES);
@@ -3433,6 +3490,7 @@ public final class LauncherActivity extends Activity {
         if (requested == null || requested != selected || textureScanning || textureScan == null
                 || !textureSource.equals(textureSourceKey()) || !hasWindowFocus() || isFinishing() || isDestroyed()) return;
         texturePlay = null;
+        android.util.Log.i("Launcher", "Queued Play resumed after texture scan: " + requested.id + " epoch=" + textureEpoch);
         clearTexturePlayCheckingNote();
         play(requested);
     }
@@ -3501,6 +3559,13 @@ public final class LauncherActivity extends Activity {
                 textureScanning = true;
                 TextureBackend backend = textures;
                 background(() -> {
+                    // QA-only timing control for reproducing Play/rotation races on a warm cache.
+                    String qa = getIntent().getStringExtra("userdata");
+                    int delay = getIntent().getIntExtra("qa_texture_scan_delay_ms", 0);
+                    if (qa != null && qa.matches("userdata-qa-g178-[A-Za-z0-9_-]{1,59}") && delay > 0) {
+                        android.util.Log.i("Launcher", "QA texture scan window: " + distribution.id + " epoch=" + epoch);
+                        Thread.sleep(Math.min(delay, 10000));
+                    }
                     File cache = Install.textureCacheRoot(this, spec, distribution, root);
                     return withTextureArchive(distribution, (index, fd) -> backend.scan(root, cache, index, fd));
                 }, scan -> textureScanFinished(source, epoch, scan), failure -> {
@@ -3647,9 +3712,9 @@ public final class LauncherActivity extends Activity {
         boolean cleanup = any && ready(selected);
         /* Deleting the player's profile does not depend on cleanup categories or installed game files. */
         boolean userData = "legacy".equals(selected.id);
-        boolean restoreNeighborhoods = userData || "castaway".equals(selected.id);
         boolean saveImport = "legacy".equals(selected.id) || "castaway".equals(selected.id)
             || "petstories".equals(selected.id) || "lifestories".equals(selected.id);
+        boolean restoreNeighborhoods = saveImport;
         if (!cleanup && !restoreNeighborhoods && !saveImport) return;
         LinearLayout card = section(space, Texts.SPACE);
         if (saveImport && spec.allFilesAccess && !Storage.allFiles(this)) {
@@ -3685,11 +3750,17 @@ public final class LauncherActivity extends Activity {
             Ui.enable(restore, idle && !playing);
             if (playing && visible) handler.postDelayed(refreshRestoreAvailability, 1000);
             card.addView(ui.buttons(restore));
+            String outcome = lastBackupNote();
+            if (outcome != null) card.addView(ui.label(outcome, 13, Ui.WARNING));
         }
         if (importSaves != null && exportSaves != null) card.addView(ui.buttons(importSaves, exportSaves));
+
         else if (importSaves != null) card.addView(ui.buttons(importSaves));
+
         addModCheck(card, idle);
+
     }
+
 
     /** Profile walks run only on a worker, after the first launcher frame. */
     private void scheduleSaveScan() {
@@ -3878,60 +3949,117 @@ public final class LauncherActivity extends Activity {
 
     /* --------------------------------------------------------- mod check */
 
+
+
     /** One instance per edition; switching editions cancels the previous check quietly. */
+
     private ModCheck modCheck() {
+
         if (modCheck == null || !modCheck.edition().equals(selected.id)) {
+
             if (modCheck != null) modCheck.cancel();
+
             modCheck = new ModCheck(this, selected.id, qaProfile(),
+
                 () -> handler.post(this::modCheckChanged));
+
         }
+
         return modCheck;
+
     }
+
+
 
     private String qaProfile() {
+
         String requested = getIntent().getStringExtra("userdata");
+
         return requested != null && requested.matches("userdata-qa-[A-Za-z0-9_-]{1,64}") ? requested : null;
+
     }
+
+
 
     private void modCheckChanged() {
+
         modCheckLine();
+
         if (!isFinishing() && !isDestroyed()) refresh(Texts.SPACE);
+
     }
+
+
 
     /** The one quiet line on the main screen, only when there are new problems; nothing otherwise. */
+
     private void modCheckLine() {
+
         if (modNotice == null || isFinishing() || isDestroyed()) return;
+
         ModCheck check = modCheck();
+
         if (visible && !finishAfterLaunch) check.startAutomatic();
+
         int problems = check.problemCount();
+
         modNotice.removeAllViews();
+
         if (problems <= 0) { modNotice.setVisibility(View.GONE); return; }
+
         TextView line = ui.label(ModCheckTexts.plural(this, ModCheckTexts.MAIN, problems), 13, Ui.WARNING);
+
         line.setContentDescription(ModCheckTexts.plural(this, ModCheckTexts.MAIN, problems) + ". "
+
             + ModCheckTexts.t(this, ModCheckTexts.TITLE));
+
         line.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+
         line.setFocusable(true);
+
         line.setOnClickListener(v -> openModCheck(false));
+
         modNotice.addView(line);
+
         modNotice.setVisibility(View.VISIBLE);
+
     }
+
+
 
     private void addModCheck(LinearLayout card, boolean idle) {
+
         if (!ModCheck.supported(selected.id)) return;
+
         ModCheck check = modCheck();
+
         TextView button = ui.button(ModCheckTexts.t(this, ModCheckTexts.CHECK), Ui.SECONDARY, () -> openModCheck(true));
+
         Ui.enable(button, (idle && !scanningFiles) || check.running());
+
         card.addView(ui.buttons(button));
+
         String line = check.statusLine(this);
+
         if (!line.isEmpty()) card.addView(ui.label(line, 12, ui.muted));
+
     }
 
+
+
     private void openModCheck(boolean scan) {
+
         if (modScreen != null && modScreen.showing()) return;
+
         modScreen = new ModCheckScreen(this, ui, modCheck());
+
         modScreen.show();
+
         if (scan) modCheck().startScan();
+
     }
+
+
 
     private File saveProfile(String edition) {
         String requested = getIntent().getStringExtra("userdata");
@@ -3961,18 +4089,39 @@ public final class LauncherActivity extends Activity {
         }
     }
 
+    /** Every edition restores its own profile's generations (SUM4-4-F3), including a QA profile's. */
     private NeighborhoodBackup neighborhoodBackup() {
-        boolean castaway = "castaway".equals(selected.id);
-        String folder = castaway ? "Sims2/castaway-userdata" : "Sims2/userdata";
-        return new NeighborhoodBackup(new File(android.os.Environment.getExternalStorageDirectory(), folder), castaway);
+        String requested = getIntent().getStringExtra("userdata");
+        if (requested != null && !requested.matches("userdata-qa-[A-Za-z0-9_-]{1,64}")) requested = null;
+        File root = new File(android.os.Environment.getExternalStorageDirectory(), "Sims2");
+        return new NeighborhoodBackup(SaveImport.profile(root, selected.id, requested), selected.id);
+    }
+
+    /** What the last neighborhood backup attempt of this profile left behind (SUM4-4-F4): a
+     *  partial, skipped or failed attempt is not silent any more. Null: nothing to report. */
+    private String lastBackupNote() {
+        try {
+            java.util.Properties outcome = neighborhoodBackup().lastOutcome();
+            String status = outcome.getProperty("status", "");
+            if (status.equals("complete") || status.equals("no-source") || status.isEmpty()) return null;
+            if (status.equals("partial")) return Texts.t(this, Texts.BACKUP_PARTIAL);
+            if (status.equals("held")) return Texts.t(this, Texts.BACKUP_HELD);
+            if (status.equals("low-space")) return Texts.t(this, Texts.BACKUP_LOW_SPACE);
+            if (status.equals("failed")) {
+                String detail = outcome.getProperty("detail", "");
+                return Texts.fmt(this, Texts.BACKUP_FAILED, Texts.t(this, Texts.BACKUP_FAILED_REASON));
+            }
+            return null;
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     private boolean gameProcessAlive() {
         android.app.ActivityManager manager = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
         for (Spec.Distribution distribution : spec.distributions) {
             String process = Launch.process(this, distribution);
-            if (process != null && Launch.alive(manager, process)
-                    && (!Install.stories(distribution.id) || Launch.storiesOwnerAlive(this, distribution.id))) return true;
+            if (process != null && Launch.processRunning(this, distribution)) return true;
         }
         return false;
     }
@@ -3984,7 +4133,24 @@ public final class LauncherActivity extends Activity {
             return;
         }
         NeighborhoodBackup backup = neighborhoodBackup();
-        java.util.List<NeighborhoodBackup.Manifest> generations = backup.generations();
+        setBusy(Texts.SPACE, Texts.t(this, Texts.CHECKING));
+        background(() -> {
+            try (NeighborhoodBackup.Guard guard = NeighborhoodBackup.tryLock(getFilesDir())) {
+                if (guard == null || gameProcessAlive()) throw new IOException(Texts.t(this, Texts.GAME_RUNNING));
+                backup.recoverRestore();
+                return backup.generations();
+            }
+        }, generations -> {
+            setBusy(Texts.SPACE, null);
+            showNeighborhoodGenerations(backup, generations);
+        }, failure -> {
+            setBusy(Texts.SPACE, null);
+            android.util.Log.w("Launcher", "Neighborhood backup inspection", failure);
+            note(Texts.SPACE, Texts.t(this, Texts.RESTORE_NEIGHBORHOODS_FAILED), true);
+        });
+    }
+
+    private void showNeighborhoodGenerations(NeighborhoodBackup backup, java.util.List<NeighborhoodBackup.Manifest> generations) {
         if (generations.isEmpty()) {
             note(Texts.SPACE, Texts.t(this, Texts.SAVE_NO_BACKUP), false);
             return;
@@ -4016,7 +4182,13 @@ public final class LauncherActivity extends Activity {
                 background(() -> {
                     try (NeighborhoodBackup.Guard lock = NeighborhoodBackup.tryLock(getFilesDir())) {
                         if (lock == null || gameProcessAlive()) return false;
-                        backup.restore(manifest);
+                        NeighborhoodBackup.Progress progress=new NeighborhoodBackup.Progress();
+                        int[] last={-1};
+                        backup.restore(manifest,progress,()->{
+                            int percent=progress.planned==0?0:(int)Math.min(100,100.0*progress.copied/progress.planned);
+                            if(percent==last[0])return;last[0]=percent;
+                            handler.post(()->note(Texts.SPACE,Texts.t(this,Texts.RESTORING_NEIGHBORHOODS)+" "+percent+"%",false));
+                        });
                     }
                     return true;
                 }, done -> {

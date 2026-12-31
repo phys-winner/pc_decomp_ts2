@@ -174,7 +174,9 @@ typedef struct s2r_draw {
     const void *up_vertices, *up_indices;
     uint32_t up_stride, up_vertex_bytes, up_index_bytes;
     int up_index32;
-    int ui;                           /* the game draws its interface (UI FSR 1 filters its 2D reads) */
+    int ui;                           /* the game draws its interface on the screen */
+    float ui_clamp[4];                /* with ui_filter: the limits of stage 0's coordinates (port_fog) */
+    int ui_filter;                    /* S2R_UI_*: how the pixel shader reads stage 0 of this draw; 0: as it is */
 } s2r_draw;
 
 /* ----------------------------------------------------------- backend */
@@ -206,7 +208,7 @@ typedef struct s2r_backend {
     int (*blit)(s2r_device *d, const s2r_target *src, const uint32_t *sr, const s2r_target *dst, const uint32_t *dr,
         int linear);
     void (*fill)(s2r_device *d, const s2r_target *dst, const uint32_t *rect, uint32_t color);
-    void (*present)(s2r_device *d);
+    int (*present)(s2r_device *d);          /* confirmed display; 0 still completes the frame */
     void *(*query_create)(s2r_device *d, uint32_t type);
     void (*query_issue)(s2r_device *d, s2r_query *q, uint32_t flags);
     /* 1 with *value when the answer is there (occlusion: visible samples, event: 1); `flush` D3DGETDATA_FLUSH. */
@@ -214,6 +216,8 @@ typedef struct s2r_backend {
     void (*query_destroy)(s2r_device *d, s2r_query *q);
     void (*backbuffer)(s2r_device *d);                /* the back buffer image changed (CreateDevice, Reset) */
     void (*finish)(s2r_device *d);                    /* everything recorded so far has completed on the GPU */
+    /* The present's scene filters (or a linear resize) from `src` into the whole of `dst` (s2r_ui.c); 0: not done. */
+    int (*upscale)(s2r_device *d, s2r_image *src, s2r_image *dst);
 } s2r_backend;
 
 extern const s2r_backend s2r_gles_backend;
@@ -289,7 +293,7 @@ void s2r_draw_note(s2r_device *d, const char *reason);
 
 /* s2r_draw.c: the draw packet from the device state */
 void s2r_draw_primitive(s2r_device *d, uint32_t type, uint32_t start, uint32_t vertex_count, uint32_t prims, int indexed,
-    int32_t base_vertex, uint32_t min_index, const void *up_vertices, uint32_t up_stride, const void *up_indices,
+    int32_t base_vertex, uint32_t min_index, uint32_t num_vertices, const void *up_vertices, uint32_t up_stride, const void *up_indices,
     int up_index32);
 uint32_t s2r_prim_vertices(uint32_t type, uint32_t prims);
 /* The image bound to a sampler stage (NULL: none) and its texture kind. */
@@ -345,20 +349,41 @@ void s2r_ff_uniforms_fill(s2r_device *d, const s2r_draw *draw, s2r_ff_uniforms *
  * alpha reference, fog colour, VPOS fix, fog parameters. */
 typedef struct s2r_port_block { float flip[4], alpha[4], fog_color[4], vpos[4], fog[4]; } s2r_port_block;
 /* port_vpos: xy MojoShader's vposFlip, z Direct3D pixels per stored pixel (VPOS under the render
-   scale), w the UI filter (3: EASU, -1: none). */
+   scale), w the UI filter (S2R_UI_*, -1: none). */
 void s2r_port_block_fill(s2r_device *d, const s2r_draw *draw, float target_scale, uint32_t target_h, s2r_port_block *p);
 
-/* s2r_filter.c: the present's scene filters and UI FSR 1 as GLSL for both backends */
+/* s2r_ui.c: the interface at the display's resolution over a scene of a lower render scale */
+int s2r_ui_split(void);                    /* its image stands for the back buffer now */
+int s2r_ui_filtered(void);
+s2r_image *s2r_ui_target(void);
+s2r_image *s2r_ui_depth(const s2r_device *d);
+void s2r_ui_forget_depth(const d3d_surface *s);
+void s2r_ui_mirror_clear(s2r_device *d, uint32_t count, const int32_t *rects, uint32_t flags, float z, uint32_t stencil);
+void s2r_ui_mirror_draw(s2r_device *d, const s2r_draw *draw);
+void s2r_ui_before_draw(s2r_device *d, int ui);
+void s2r_ui_before_clear(s2r_device *d, int ui, uint32_t flags, uint32_t count, const int32_t *rects);
+int s2r_ui_overwrite(s2r_device *d, const d3d_surface *dst, const uint32_t *rect);
+void s2r_ui_return(s2r_device *d, const char *why);
+void s2r_ui_drop(s2r_device *d);
+void s2r_ui_presented(void);
+void s2r_ui_release(s2r_device *d);
+
+/* s2r_filter.c: the present's scene filters as GLSL for both backends */
 enum { S2R_FILTER_EASU, S2R_FILTER_RCAS, S2R_FILTER_FXAA, S2R_FILTER_LINEAR, S2R_FILTER_COPY, S2R_FILTER_COUNT };
 const char *s2r_filter_vertex(int vulkan);
 char *s2r_filter_fragment(int which, int vulkan);          /* malloc'ed */
 const char *s2r_filter_name(int which);
 /* The passes the launcher's choices ask for at the present (into output-size images). */
 int s2r_filter_chain(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, int passes[3]);
-/* A pixel shader with its 2D reads through EASU in interface draws (malloc'ed; NULL: unchanged). */
+/* A pixel shader with the 2D reads of its sampler 0 through the interface filter (malloc'ed; NULL: unchanged).
+ * Only draws with ui_filter use this variant (S2R_VARIANT_UI in both backends): the scene keeps the plain shader. */
 char *s2r_ui_filter_source(const char *src);
-/* The launcher's UI FSR 1 and MSAA (sims2_settings.c), for the backends. */
-int s2r_ui_fsr(void);
+enum { S2R_UI_EASU = 3, S2R_UI_SGSR = 5,
+    S2R_UI_OPAQUE = 8, S2R_UI_PREMUL = 16 };
+/* Bits 32..36 distinguish the filter kernel and alpha handling in both stage caches. */
+#define S2R_VARIANT_UI ((uint64_t)31 << 32)
+static inline uint64_t s2r_ui_variant(int mode) { return (uint64_t)mode << 32; }
+/* The launcher's MSAA (sims2_settings.c), for the backends. */
 int s2r_msaa_samples(void);
 extern int s2r_tilesafe; /* debug.sims2.tilesafe=1, fixed for the renderer's lifetime */
 /* The render scale's targets: the stored size changed (contents lost, as after a reset). */
@@ -371,6 +396,7 @@ void s2r_pace(void);
 /* The builtin shaders (s2r_shaderlib.h S2R_BUILTIN_*): GLSL ES body, SPIR-V words; NULL when missing. */
 const char *s2r_builtin_gles(int which);
 const uint32_t *s2r_builtin_spirv(int which, uint32_t *words);
+const uint32_t *s2r_builtin_spirv_for(int which, int ui, uint32_t *words);
 /* The app cache folder (Vulkan pipeline cache, SPIR-V of device translations). */
 const char *s2r_cache_dir(void);
 

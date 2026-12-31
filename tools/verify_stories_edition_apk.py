@@ -191,7 +191,7 @@ def check(path, output):
             assert set(games[edition]["gameFilesHint"]) == set(spec["app"]["languages"])
             assert all("TSData" in hint for hint in games[edition]["gameFilesHint"].values())
             shared_host = {"adaptive_ui", "screen_resolution", "frame_rate_limit", "render_aa", "render_msaa", "render_upscaler",
-                           "ui_fsr", "fps_counter", "adpf", "adreno6_sysmem", "mesa_gralloc_linear"}
+                           "ui_fsr", "fps_counter", "adpf", "adreno6_sysmem", "mesa_gralloc_linear", "audio_cubic"}
             for option in spec["options"]:
                 if option["key"] in shared_host:
                     assert edition in option.get("only", []), option
@@ -269,7 +269,22 @@ def check(path, output):
                                for name in runtime.namelist() if name.startswith(("petstories/", "lifestories/"))}
             expected = {f"{edition}/TSBin/{stories.EDITIONS[edition][3]}" for edition in enabled}
             if "lifestories" in enabled: expected.add("lifestories/TSBin/ijl15.dll")
-            assert set(runtime_stories) == expected
+            # runtime_files emits a guarded pair only for a recognized stock shader.
+            # Verify its exact transformation and all other stored resources.
+            for edition in enabled:
+                folder = f"{edition}/TSData/Res/Materials/"
+                material, guard = folder + "Materials.package", folder + ".Materials.package.source"
+                if material in runtime_stories or guard in runtime_stories:
+                    import dbpf
+                    from dbpf_gate import check_package
+                    from build_shadow_fix import SHADOW_KEY, shadow_material
+                    assert material in runtime_stories and guard in runtime_stories, edition
+                    stock = dbpf.Package.from_bytes(runtime.read(guard), guard)
+                    fixed = shadow_material(stock.read_all()[SHADOW_KEY])
+                    check_package(runtime.read(material), material, original=stock,
+                                  expected_changes={SHADOW_KEY: fixed}, exact_unchanged=True)
+                    expected.update((material, guard))
+            assert set(runtime_stories) == expected, set(runtime_stories) ^ expected
             for edition in enabled:
                 config = json.loads((build.ROOT / "config" / stories.EDITIONS[edition][2]).read_text(encoding="utf-8"))
                 assert runtime_stories[f"{edition}/TSBin/{stories.EDITIONS[edition][3]}"]["sha256"] == config["sha256"]

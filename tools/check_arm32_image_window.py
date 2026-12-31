@@ -19,13 +19,15 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cc', default='zig cc')
+    parser.add_argument('--out', type=Path, default=ROOT / 'build/test/arm32-image-window')
     args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
     memory = (ROOT / 'android/host/memory.c').read_text(encoding='utf-8')
     vm = memory[memory.index('#define PAGES'):memory.index('/* ---------------------------------------------------------------- heaps */')]
     top = re.search(r'^#define GUEST_USER_TOP (\S+)',
                     (ROOT / 'android/host/host.h').read_text(encoding='utf-8'), re.M)[1]
     fixture = (ROOT / 'tools/fixtures/arm32_image_window.c').read_text(encoding='utf-8')
-    with tempfile.TemporaryDirectory(prefix='sims2-arm32-window-') as name:
+    with tempfile.TemporaryDirectory(prefix='sims2-arm32-window-', dir=args.out) as name:
         scratch = Path(name)
         (scratch / 'sys').mkdir()
         for header in ('mman.h', 'prctl.h'):

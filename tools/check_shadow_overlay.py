@@ -42,7 +42,7 @@ def admission():
 
 def native():
     text = (ROOT / 'android/host/files.c').read_text()
-    helper = text[text.index('static int shadow_overlay_matches('):text.index('static void scan_overlay(')]
+    helper = text[text.index('static int early_game_path('):text.index('static void scan_overlay(')]
     prelude = r'''
 #include <stdio.h>
 #include <stdlib.h>

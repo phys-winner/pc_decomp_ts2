@@ -12,6 +12,9 @@
  * exactly as on Windows. */
 #include "host.h"
 #include "guest_jmp.h"
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #define EH_MAGIC_VC6 0x19930520u
 #define EH_MAGIC_VC7 0x19930521u
@@ -128,6 +131,80 @@ static void bind_catch_object(uint32_t handler, uint32_t ct, uint32_t obj, uint3
     }
 }
 
+/* Only on the Legacy SimAntics catch, before the original reset. Keep the
+ * last few catches so the first Jobs failure can report its predecessor
+ * even if another Sim threw in between. The guest machine serializes this. */
+static void log_sim_error(uint32_t ebp)
+{
+    static int reported;
+    static struct { uint32_t thread, sim; char detail[256]; } recent[16];
+    static unsigned next;
+#ifdef __ANDROID__
+    char enabled[PROP_VALUE_MAX] = "";
+    int trace = __system_property_get("debug.s2.simerror", enabled) == 1 && enabled[0] == '1';
+#else
+    int trace = void_verbose;
+#endif
+    if (reported && !trace) return;
+    if (ebp < 0x1C || !void_vm_readable(ebp - 0x1C, 8)) return;
+    uint32_t th = MEM32(ebp - 0x18);
+    if (!void_vm_readable(th, 0x1CA) || MEM32(th) != 0xA0DCF30Cu) return;
+    unsigned sim = MEM16(th + 0x1C8), error = MEM16(ebp - 0x1C);
+    uint32_t first = MEM32(th + 0x1C), end = MEM32(th + 0x20);
+    unsigned tree = 0, node = 0, jobs = 0;
+    char stack[160] = "";
+    size_t used = 0;
+    for (unsigned i = 0; i < 8 && end > first && end - first >= 4; ++i) {
+        end -= 4;
+        if (!void_vm_readable(end, 4)) break;
+        uint32_t frame = MEM32(end);
+        if (!frame || !void_vm_readable(frame, 14)) break;
+        unsigned id = MEM16(frame + 8), pc = MEM16(frame + 12);
+        if (!i) { tree = id; node = pc; }
+        if (id == 0x256C) jobs = 1;
+        used += snprintf(stack + used, sizeof stack - used, " %04X:%u@%04X", id, pc, (unsigned)MEM16(frame + 10));
+    }
+    if (trace)
+        void_log("[sim-error] sim=%04X thread=%08X error=%04X tree=%04X node=%u steps=%u",
+                 sim, th, error, tree, node, MEM32(th + 0xC));
+    if (reported) return;
+
+    /* Sim thread = object + 4. A05304B0 indexes 12-byte vectors of shorts. */
+    uint32_t arrays = MEM32(th + 0x194), limit = MEM32(th + 0x198);
+    uint32_t cursors = MEM32(th + 0x1A0), cursors_end = MEM32(th + 0x1A4);
+    int index = -1, count = -1, x = -1, y = -1;
+    if (cursors && cursors_end >= cursors && cursors_end - cursors >= 10 && void_vm_readable(cursors, 10))
+        index = (int16_t)MEM16(cursors + 8);
+    if (arrays && limit >= arrays && limit - arrays >= 60 && void_vm_readable(arrays, 60)) {
+        uint32_t begin = MEM32(arrays + 48), last = MEM32(arrays + 52), cap = MEM32(arrays + 56);
+        if (last >= begin && cap >= last && !((last - begin) & 1)) {
+            count = (int)((last - begin) / 2);
+            if (count >= 2 && begin && void_vm_readable(begin, 4)) {
+                x = MEM16(begin);
+                y = MEM16(begin + 2);
+            }
+        }
+    }
+    char detail[256];
+    snprintf(detail, sizeof detail, "error=%04X steps=%u array4=%d head=%d,%d index=%d top-first=%s",
+             error, MEM32(th + 0xC), count, x, y, index, stack);
+    if (jobs && error == 0x1C && tree == 0x21E5 && node == 1) {
+        const char *prior = "none in last 16 catches";
+        for (unsigned i = 1; i <= 16; ++i) {
+            unsigned k = (next - i) & 15;
+            if (recent[k].thread == th && recent[k].sim == sim) { prior = recent[k].detail; break; }
+        }
+        reported = 1;
+        void_log("[sim-jobs] Legacy sim=%04X thread=%08X prior={%s} current={%s}", sim, th, prior, detail);
+        void_log_flush();
+    } else {
+        unsigned k = next++ & 15;
+        recent[k].thread = th;
+        recent[k].sim = sim;
+        strcpy(recent[k].detail, detail);
+    }
+}
+
 static int dispatch(uint32_t obj, uint32_t info)
 {
     uint32_t top = MEM32(g_fs_base);
@@ -158,6 +235,7 @@ static int dispatch(uint32_t obj, uint32_t info)
                 bind_catch_object(h, ct, obj, ebp);
                 uint32_t prev_obj = g_eh_obj, prev_info = g_eh_info;
                 g_eh_obj = obj; g_eh_info = info;
+                if (MEM32(h + 12) == 0xA0577951u) log_sim_error(ebp);
                 uint32_t resume = call_funclet(MEM32(h + 12), ebp);
                 g_eh_obj = prev_obj; g_eh_info = prev_info;
                 /* The catch returned: continue in the frame's own function,

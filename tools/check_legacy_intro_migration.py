@@ -13,9 +13,11 @@ SOURCES = {
  public static final int FLAG_ACTIVITY_NEW_TASK=1;public java.util.Map<String,Object> extras=new java.util.HashMap<>();
  public Intent setClassName(String p,String a){return this;}public Intent addFlags(int f){return this;}
  public Intent putExtra(String k,String v){extras.put(k,v);return this;}public Intent putExtra(String k,boolean v){extras.put(k,v);return this;}
+ public String getStringExtra(String k){return (String)extras.get(k);}
  public boolean getBooleanExtra(String k,boolean fallback){Object v=extras.get(k);return v==null?fallback:(Boolean)v;}}''',
 'android/app/Activity.java':'''package android.app;public class Activity extends android.content.Context {
  public android.content.Intent intent;public Activity(java.io.File f){super(f);}public String getPackageName(){return "org.sims2.port";}
+ public android.content.Intent getIntent(){return intent==null?new android.content.Intent():intent;}
  public void startActivity(android.content.Intent i){intent=i;}}''',
 'port/launcher/PortHooks.java':'package port.launcher;class PortHooks {void prepare(android.app.Activity a,String d,android.content.Intent i){}}',
 'port/launcher/Work.java':'package port.launcher;class Work {static void warn(String s,Throwable e){}}',
@@ -55,10 +57,10 @@ class LegacyIntroCheck {
   assert State.put(c,State.CHOICES,"intro.global","0");migrate(c);assert value(c).equals("0");
   c=context();ini(c,"[General]\\nSkipIntro=false");migrate(c);assert value(c).equals("0");
   assert new String(Files.readAllBytes(new File(profile(c),"TS2Extender.ini").toPath()),"UTF-8").endsWith("false");
-  c=context();zip(c,"[General]\\nSkipIntro=false");migrate(c);assert value(c).equals("0");
-  c=context();zip(c,"[General]\\nSkipIntro=false","TSBin\\\\TS2Extender.ini");migrate(c);assert value(c).equals("0");
+  c=context();zip(c,"[General]\\nSkipIntro=false");migrate(c);assert value(c)==null;
+  c=context();zip(c,"[General]\\nSkipIntro=false","TSBin\\\\TS2Extender.ini");migrate(c);assert value(c)==null;
   c=context();zip(c,"[General]\\nSkipIntro=true");ini(c,"[General]\\nSkipIntro=false");migrate(c);assert value(c).equals("0");
-  c=context();profile(c);migrate(c);assert value(c).equals("1"); // old enabled Extender default
+  c=context();profile(c);migrate(c);assert value(c)==null; // runtime default only
   c=context();ini(c,"[General]\\nSkipIntro=false");
   assert State.update(c,State.CHOICES,v->{v.setProperty("last","castaway");v.setProperty("intro.legacy","0");v.setProperty("intro.castaway","1");});
   migrate(c);assert value(c).equals("1");assert State.get(c,State.CHOICES,"intro.legacy",null).equals("0");
@@ -80,7 +82,7 @@ class LegacyIntroCheck {
   assert State.update(activity,State.CHOICES,v->{v.setProperty("intro.global","1");for(Spec.Distribution d:Spec.INSTANCE.distributions)v.setProperty("intro."+d.id,"0");});
   for(Spec.Distribution d:Spec.INSTANCE.distributions){LaunchStartCheck.start(activity,d,"gles",new PortHooks());assert activity.intent.getBooleanExtra("skipIntro",false);}
   System.out.println("PASS actual launch intents in all four editions use global intro choice despite conflicting retained legacy keys");
-  System.out.println("PASS legacy intro import: shared choices preserved, existing MRU migration first, INI > ZIP > old default, bounded reads/retry, all old keys/files retained ("+cases+" scenarios)");
+  System.out.println("PASS legacy intro import: shared choices preserved, existing MRU migration first, only explicit loose INI stored, bounded reads/retry, all old keys/files retained ("+cases+" scenarios)");
  }
 }'''
 }

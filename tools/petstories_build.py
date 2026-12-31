@@ -1,4 +1,24 @@
 """ABI selection local to Pet Stories builders; shared build defaults stay intact."""
+import re
+
+
+def included_fragments(source, root, flags):
+    """Follow quoted implementation includes from the selected source, overlay first if local."""
+    includes = [root / flag[2:] for flag in flags if flag.startswith('-I') and len(flag) > 2]
+    pending, found = [source], set()
+    while pending:
+        parent = pending.pop()
+        for name in re.findall(r'^\s*#\s*include\s*"([^"\n]+\.(?:inc|c))"', parent.read_text(encoding="utf-8"), re.M):
+            path = next(((folder / name).resolve() for folder in (parent.parent, *includes)
+                         if (folder / name).is_file()), None)
+            if path is None:
+                raise FileNotFoundError(f"Included fragment missing: {parent}: {name}")
+            if path not in found:
+                found.add(path)
+                pending.append(path)
+    return sorted(found)
+
+
 def configure_abi(build, abi):
     if abi not in ('arm64', 'arm32'):
         raise ValueError(abi)

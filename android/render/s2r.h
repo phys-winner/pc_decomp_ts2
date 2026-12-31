@@ -50,7 +50,7 @@ int s2r_process_begin(void);
 void s2r_process_end(void);
 
 void s2r_draw_call(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32_t vertex_count, uint32_t prim_count,
-    int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index, const void *up_vertices,
+    int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index, uint32_t num_vertices, const void *up_vertices,
     uint32_t up_stride, const void *up_indices, int up_index32);
 void s2r_clear(d3d_device *d, uint32_t count, const uint32_t *rects, uint32_t flags, uint32_t color, float z,
     uint32_t stencil);
@@ -58,7 +58,10 @@ void s2r_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, const uint
 void s2r_fill(d3d_surface *dst, const uint32_t *rect, uint32_t color);
 void s2r_read_surface(d3d_surface *src, uint32_t dst_mem, uint32_t dst_pitch);
 int s2r_read_rgba(d3d_surface *s, const uint32_t *rect, float *out);
-void s2r_present(d3d_device *d, uint64_t game_cpu_ns, uint64_t game_wait_ns, uint64_t syncs, uint64_t rt_wait_ns);
+/* Render thread only. A loading picture can outlive its Android surface. */
+int s2r_keep_loading(int loading);
+int s2r_replay_loading(void);
+int s2r_present(d3d_device *d, uint64_t game_cpu_ns, uint64_t game_wait_ns, uint64_t syncs, uint64_t rt_wait_ns);
 /* Approximate atomic snapshots of native GLES retained cache entries. */
 void s2r_gles_cache_stats(uint64_t *entries, uint64_t *creates, uint64_t *deletes, uint64_t *overflow,
     uint64_t *programs, uint64_t *stages);

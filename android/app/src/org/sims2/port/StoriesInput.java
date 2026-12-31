@@ -4,6 +4,7 @@ package org.sims2.port;
 final class StoriesInput {
     private static native long call(int operation,long[] args,byte[] text);
     private static native Object query(int operation,long[] args);
+    static int[] nativeCursorFrame(int previous){return (int[])query(71,new long[]{previous});}
     static void nativeKey(int vk,boolean down){call(1,new long[]{vk,(down?1:0)},null);}
     static void nativeMouseButton(int button,boolean down){call(2,new long[]{button,(down?1:0)},null);}
     static void nativeMouseMove(float x,float y,boolean relative){call(3,new long[]{Float.floatToRawIntBits(x),Float.floatToRawIntBits(y),(relative?1:0)},null);}
@@ -12,7 +13,7 @@ final class StoriesInput {
     static int nativeTouchContext(){return (int)call(6,new long[]{},null);}
     static boolean nativeTouchRewards(){return call(7,new long[]{},null)!=0;}
     static int nativeTouchHitKind(float x,float y){return (int)call(8,new long[]{Float.floatToRawIntBits(x),Float.floatToRawIntBits(y)},null);}
-    static boolean nativeCsPoint(float x,float y,int detents,long epoch){return call(9,new long[]{Float.floatToRawIntBits(x),Float.floatToRawIntBits(y),detents,epoch},null)!=0;}
+    static boolean nativeCsPoint(float x,float y,int detents,long epoch,long expected){return call(9,new long[]{Float.floatToRawIntBits(x),Float.floatToRawIntBits(y),detents,epoch,expected},null)!=0;}
     static void nativeCsCancelPoint(){call(10,new long[]{},null);}
     static int nativeCsDragBegin(int key,float x,float y,long epoch){return (int)call(11,new long[]{key,Float.floatToRawIntBits(x),Float.floatToRawIntBits(y),epoch},null);}
     static void nativeCsDragSample(int id,int phase,float x,float y,float dx,float dy){call(12,new long[]{id,phase,Float.floatToRawIntBits(x),Float.floatToRawIntBits(y),Float.floatToRawIntBits(dx),Float.floatToRawIntBits(dy)},null);}

@@ -16,7 +16,8 @@ gl = (ROOT / 'android/host/d3d9_gl.c').read_text()
 helpers = gl[gl.index('typedef struct { GLint size; GLenum type; GLboolean norm; } attr_format;'):gl.index('static int bgra_of(')]
 start = gl.index('int d3d_process_inputs(')
 actual = gl[start:gl.index('\n}\n', start) + 3]
-source = '#include "d3d9_internal.h"\nstatic GLuint process_temp[16];\nstatic int process_temp_count;\n' + helpers + actual + r'''
+# Freestanding clang skips the system stdint.h used by the NDK fenv.h.
+source = 'typedef unsigned int __uint32_t;\n#include "d3d9_internal.h"\nstatic GLuint process_temp[16];\nstatic int process_temp_count;\n' + helpers + actual + r'''
 static d3d_device device;
 static d3d_decl decl;
 static d3d_buffer buffer;

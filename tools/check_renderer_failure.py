@@ -38,8 +38,8 @@ class State {
 class Spec {
  long rendererFailureWindowMs=30000;
  static class Distribution {String id="game";}
- static class Mode {String title="Vulkan";}
- Mode mode(String id){return new Mode();}
+ static class Mode {String title="Vulkan";boolean vk;boolean vulkanKind(){return vk;}}
+ Mode mode(String id){if(id.equals("missing"))return null;Mode m=new Mode();m.vk=id.equals("vulkan");return m;}
 }
 class Launch {
  static String build(android.content.Context c){return "test";}
@@ -58,6 +58,9 @@ class DialogCheck {
  static void ensureLog(StringBuilder b){}
  static void add(StringBuilder b,String k,Object v){b.append(k).append(": ").append(v).append('\n');}
  static void addTime(StringBuilder b,String k,long v){add(b,k,v);}
+ static String phase(Context context,boolean presented){return presented?"after":"before";}
+ static RendererFailure fallback(Spec spec,Properties launch){return crashOffer(spec,launch,42,123456);}
+ static Explanation nativeDialog(RendererFailure offer){return nativeCrash(null,true,11,new StringBuilder(),"test",offer);}
  /* METHODS */
  /* TEXT */
  static Explanation dialog(RendererFailure f){return renderer(null,new Spec(),f,new StringBuilder(),"test");}
@@ -68,6 +71,13 @@ public class RendererFailureCheck {
  }
  public static void main(String[] args)throws Exception {
   State.dir=new File(args[0]);
+  Properties crash=new Properties();crash.setProperty("renderer","vulkan");
+  RendererFailure offer=DialogCheck.fallback(new Spec(),crash);
+  assert offer!=null&&offer.inRules&&!offer.answered&&offer.renderer.equals("vulkan");
+  assert DialogCheck.nativeDialog(offer).renderer==offer;
+  crash.setProperty(RendererFailure.ANSWERED,"1");assert DialogCheck.fallback(new Spec(),crash).answered;
+  for(String mode:new String[]{"gles","missing",""}){crash.setProperty("renderer",mode);assert DialogCheck.fallback(new Spec(),crash)==null;}
+  assert DialogCheck.nativeDialog(null).renderer==null;
   for(String kind:new String[]{"start","lost","runtime"}) for(long since:new long[]{0,1,30001,600000}) {
    RendererFailure f=record(kind,since,"vkQueueSubmit failed (VkResult -2; frame 120 serial 300; system driver)");
    assert f.kind.equals("runtime")&&f.inRules(since,30000):kind+" "+since;
@@ -122,6 +132,7 @@ def main():
     root = ROOT / 'android/launcher/android/src/port/launcher'
     source = (root / 'Failure.java').read_text(encoding='utf-8')
     methods = '\n'.join(block(source, marker) for marker in (
+        'private static RendererFailure crashOffer(', 'private static Explanation nativeCrash(',
         'private static Explanation renderer(', 'private static Text rendererReason(',
         'private static boolean has(', 'private static Explanation explain(', 'private static String[] advice('))
     harness = CHECK.replace('/* METHODS */', methods).replace('/* TEXT */', block(source, 'private enum Text'))
@@ -133,10 +144,14 @@ def main():
         context = out / 'android/content/Context.java'
         context.parent.mkdir(parents=True)
         context.write_text('package android.content; public class Context {}', encoding='utf-8')
+        constants = out / 'android/system/OsConstants.java'
+        constants.parent.mkdir(parents=True)
+        constants.write_text('package android.system;public class OsConstants {public static final int SIGSEGV=11,SIGBUS=7,SIGABRT=6,SIGILL=4,SIGFPE=8;}',encoding='utf-8')
+        harness = harness.replace('import android.content.Context;', 'import android.content.Context;import android.system.OsConstants;')
         check = out / 'RendererFailureCheck.java'
         check.write_text(harness, encoding='utf-8')
         subprocess.run([str(JAVA_HOME / 'bin/javac.exe'), '-encoding', 'UTF-8', '-d', str(out),
-                        str(context), str(root / 'RendererFailure.java'), str(check)], check=True)
+                        str(context), str(constants), str(root / 'RendererFailure.java'), str(check)], check=True)
         subprocess.run([str(JAVA_HOME / 'bin/java.exe'), '-ea', '-cp', str(out),
                         'port.launcher.RendererFailureCheck', str(out)], check=True)
 

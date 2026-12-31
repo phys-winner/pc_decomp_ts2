@@ -72,6 +72,12 @@ def prepare_sources(build, sources, enabled):
     return result
 
 
+def object_response(path, objects):
+    """Keep ordered object paths off the Windows process command line."""
+    path.write_text(''.join(f'"{Path(obj).as_posix()}"\n' for obj in objects), encoding='utf-8')
+    return '@' + str(path)
+
+
 def check_disk(directory):
     free = shutil.disk_usage(directory).free
     if free < 15 << 30:
@@ -182,10 +188,10 @@ def build_library(build, abi, jobs=4, directory=None):
     if not library.exists() or old.get('fingerprint') != fingerprint or old.get('sha256') != build.sha_file(library):
         free = check_disk(directory)
         command = [str(build.CLANGXX), '--target=' + triple, '-shared', '-static-libstdc++', '-fuse-ld=lld',
-            '-Wl,--no-undefined', '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,-z,max-page-size=16384',
+            '-Wl,--no-undefined', '-Wl,--threads='+str(min(jobs,4)), '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,-z,max-page-size=16384',
             '-Wl,--pack-dyn-relocs=android', '-Wl,-soname,' + NAME, '-Wl,-rpath,${ORIGIN}',
             '-Wl,--version-script=' + str(root / 'android/support/shader_support.map'),
-            *[str(t[1]) for t in tasks], '-o', str(library), '-lm', '-ldl', '-pthread']
+            object_response(directory/'link.rsp', (t[1] for t in tasks)), '-o', str(library), '-lm', '-ldl', '-pthread']
         (directory / 'link-command.json').write_text(json.dumps(command, indent=2) + '\n', encoding='utf-8')
         result = subprocess.run(command, cwd=root, capture_output=True, text=True, encoding='utf-8', errors='replace')
         (directory / 'link.log').write_text(result.stdout + result.stderr, encoding='utf-8')

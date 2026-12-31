@@ -18,6 +18,56 @@ def function(source, signature):
     return source[start:source.index('\n}\n', start) + 3]
 
 
+def translate_capture(base, source, shader):
+    # The SPV1 capture embeds the original VS even when the optional render
+    # diagnostics have been pruned. Re-run the software VS translation.
+    from build_shaderlib import CLANG_CL, MOJO, MOJO_DEFINES, MOJO_SOURCES, host_environment
+
+    header = (ROOT / 'android/host/d3d9_internal.h').read_text()
+    code = base / 'translate.c'
+    code.write_text(r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mojoshader.h"
+''' + '\n'.join(line for line in header.splitlines() if line.startswith(
+        ('#define FOURCC(', '#define D3D_SOFTWARE_VS_CONSTANTS '))) + '\n' +
+                    function(source, 'static int relative_base(') +
+                    function(source, 'static uint8_t *with_synthetic_ctab(') +
+                    'static const uint8_t vs[] = {' + ','.join(map(str, shader)) + '};\n' + r'''
+static const MOJOSHADER_parseData *parse(const uint8_t *bytes, uint32_t size) {
+    return MOJOSHADER_parse(MOJOSHADER_PROFILE_GLSLES3, "main", bytes, size,
+                            NULL, 0, NULL, 0, NULL, NULL, NULL);
+}
+int main(void) {
+    const MOJOSHADER_parseData *pd = parse(vs, sizeof vs);
+    if (!pd || pd->error_count) return 1;
+    int lo = relative_base(pd);
+    MOJOSHADER_freeParseData(pd);
+    if (lo != 90) return 2;
+    uint32_t size;
+    uint8_t *patched = with_synthetic_ctab(vs, sizeof vs, 0, lo, D3D_SOFTWARE_VS_CONSTANTS, &size);
+    if (!patched) return 3;
+    pd = parse(patched, size);
+    if (!pd || pd->error_count || !pd->output) return 4;
+    fwrite(pd->output, 1, pd->output_len, stdout);
+    MOJOSHADER_freeParseData(pd);
+    free(patched);
+    return 0;
+}
+''')
+    env, linker = host_environment()
+    exe = base / 'translate.exe'
+    subprocess.run([CLANG_CL, '/nologo', '/std:c11', '/clang:--target=x86_64-pc-windows-msvc',
+                    '/clang:-Wno-int-conversion', '/I' + str(MOJO), '/I' + str(ROOT / 'android/runtime'),
+                    *('/D' + d for d in MOJO_DEFINES), code, *(MOJO / f for f in MOJO_SOURCES),
+                    '/c'], cwd=base, env=env, check=True)
+    subprocess.run([linker, '/nologo', 'translate.obj', *[Path(f).stem + '.obj' for f in MOJO_SOURCES], '/OUT:' + str(exe)],
+                   cwd=base, env=env, check=True)
+    return subprocess.check_output([exe], text=True)
+
+
 def main():
     source = (ROOT / 'android/host/d3d9_shader.c').read_text()
     definitions = '\n'.join(function(source, signature) for signature in (
@@ -82,13 +132,16 @@ __declspec(dllexport) int check_output(void *elements, int count, uint32_t *stri
         dll.check_masks.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
         dll.check_output.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32)]
         try:
-            for path in sorted(CAPTURE.parent.glob('call_*.vs.bin')):
-                shader = path.read_bytes()
+            declarations, embedded, _ = capture(CAPTURE)
+            shaders = {p: p.read_bytes() for p in sorted(CAPTURE.parent.glob('call_*.vs.bin'))}
+            shaders[CAPTURE] = embedded
+            for path, shader in shaders.items():
                 masks = (ctypes.c_uint8 * 3)()
                 dll.check_masks(ctypes.create_string_buffer(shader), len(shader), masks)
                 assert list(masks) == [7, 7, 3], (path.name, list(masks))
             # Reconstruct raw Mojo output from the diagnostic rendering variant.
-            glsl = CAPTURE.with_suffix('.glsl').read_text()
+            diagnostic = CAPTURE.with_suffix('.glsl')
+            glsl = diagnostic.read_text() if diagnostic.exists() else translate_capture(base, source, embedded)
             glsl = '\n'.join(line for line in glsl.splitlines() if 'vpHalfPixel' not in line and not line.startswith('vec4 vs_rel('))
             glsl = re.sub(r'vs_rel\(((?:[^()]|\([^()]*\))*)\)', r'vs_uniforms_vec4[\1]', glsl)
             ptr = dll.check_source(glsl.encode(), 8102, 0, 0)
@@ -126,7 +179,6 @@ void main() { gl_Position = vec4(vs_i4); if (vs_b7) gl_Position.x = 0.0; }
                 assert patched.index('bool pv_b(') < patched.index('void main()')
             finally:
                 dll.check_free(ptr)
-            declarations, _, _ = capture(CAPTURE)
             packed = b''.join(ELEMENT.pack(*e) for e in declarations[1])
             stride = ctypes.c_uint32()
             assert dll.check_output(ctypes.create_string_buffer(packed), 3, ctypes.byref(stride)) and stride.value == 32
@@ -137,7 +189,7 @@ void main() { gl_Position = vec4(vs_i4); if (vs_b7) gl_Position.x = 0.0; }
         finally:
             ctypes.windll.kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
             ctypes.windll.kernel32.FreeLibrary(dll._handle)
-    print('ProcessVertices actual C helpers: 8 captured masks, float/int/bool GLSL, DEF preservation and output declarations PASS')
+    print(f'ProcessVertices actual C helpers: {len(shaders)} captured masks, float/int/bool GLSL, DEF preservation and output declarations PASS')
 
 
 if __name__ == '__main__':

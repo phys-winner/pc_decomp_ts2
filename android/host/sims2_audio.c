@@ -21,6 +21,10 @@
  * unchanged. DirectSound itself is not provided any more. */
 #include "host.h"
 #include <stdlib.h>
+#include "snd_cubic.h"
+#ifdef VOID_ANDROID_APP
+#include "movie_clock.h"
+#endif
 
 #ifdef S2_LIFESTORIES_AUDIO
 #include "lifestories_audio.h"
@@ -102,12 +106,20 @@ void sub_A00E9C68(void)
     }
     uint32_t low = MEM16(SND_RATE_MIN), high = MEM16(SND_RATE_MAX);
     if (!low || low > high) { low = 11025; high = 48000; }
+#ifdef VOID_ANDROID_APP
+    movie_clock_install();
+#endif
     uint32_t rate = void_audio_open(low, high);
     MEM16(SND_RATE) = MEM16(SNAPSHOT(SND_RATE)) = (uint16_t)rate;
-    /* Both games leave SND's library-default interpolation at 25 (linear),
+#ifdef S2_LIFESTORIES_AUDIO
+    /* The selector stores this SSE entry in processor+24; every invocation is
+     * indirect. Original scalar reference: 00F69161; selector: 00F6802E. */
+    void_dispatch_add(0x00F69230u, s2_snd_cubic);
+#endif
+    /* All editions leave SND's library-default interpolation at 25 (linear),
      * independently of their sound preset. Four-point is selected at >=50.
      * Only opt into cubic when requested; preserve explicit quality values. */
-    if (!s2_is_lifestories() && MEM8(SND_CONFIG + 0x1Cu) == 25) {
+    if (MEM8(SND_CONFIG + 0x1Cu) == 25) {
         const char *cubic = getenv("PORT_OPTION_AUDIO_CUBIC");
         if (cubic && cubic[0] == '1' && cubic[1] == '\0') {
             MEM8(SND_CONFIG + 0x1Cu) = MEM8(SND_SNAPSHOT + 0x1Cu) = 100;
@@ -223,31 +235,7 @@ void sub_A00EA0DD(void)
 void sub_A00EF830_lifted(void);
 void sub_A00EF830(void)
 {
-    static int logged;
-    int32_t count = (int32_t)ARG(0);
-    if (count > 0 && !logged) {
-        logged = 1;
-        void_log("[snd] native cubic kernel active (original scalar PCM parity)");
-    }
-    const float *source = (const float *)GPTR(ARG(1));
-    float *output = (float *)GPTR(ARG(2));
-    uint32_t position_ptr = ARG(3), fraction_ptr = ARG(4);
-    uint32_t position = MEM32(position_ptr), phase = MEM32(fraction_ptr) >> 16;
-    uint32_t step = (ARG(5) << 16) | (ARG(6) >> 16);
-    for (int32_t i = 0; i < count; ++i) {
-        float t = (float)phase * 1.5258e-5f; /* original scalar phase coefficient */
-        const float *at = source + position;
-        float a = 0.5f * (3.0f * (at[0] - at[1]) - at[-1] + at[2]);
-        float b = at[-1] + 2.0f * at[1] - 0.5f * (5.0f * at[0] + at[2]);
-        float c = 0.5f * (at[1] - at[-1]);
-        output[i] = at[0] + t * (c + t * (b + t * a));
-        phase += step;
-        position += phase >> 16;
-        phase &= 0xFFFFu;
-    }
-    MEM32(position_ptr) = position;
-    MEM32(fraction_ptr) = phase << 16;
-    g_esp += 4;                       /* cdecl; the caller removes seven args */
+    s2_snd_cubic();
 }
 
 #endif

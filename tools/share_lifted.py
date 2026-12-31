@@ -374,7 +374,14 @@ def audit(snapshot):
     # points at the snapshot so no transformation reads a live generated TU.
     spec = importlib.util.spec_from_file_location("shs_frozen_build", snapshot/"tools/build_android.py")
     build = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(build)
+    # The census belongs to all editions, even when the first root to
+    # request it is Legacy. build_android reads this flag at import time.
+    argv = sys.argv
+    try:
+        sys.argv = [arg for arg in argv if arg != "--no-castaway"]
+        spec.loader.exec_module(build)
+    finally:
+        sys.argv = argv
     build.ROOT = snapshot
     build.GENERATED = snapshot/"generated"
     build.OUT = snapshot.parent/"transformed"
@@ -460,7 +467,10 @@ def scan_file(name):
         # The Stories builders apply this rewrite too: such a body keeps its own copy, a shared one would lose the fix.
         # A tree without the rewrite has nothing to compare.
         transformed = getattr(build, "x87_control_word", lambda text: text)(transformed)
-        transformed = getattr(build, "cache_locks", lambda text, module: text)(transformed, "petstories" if edition == "PS" else "lifestories")
+        module = "petstories" if edition == "PS" else "lifestories"
+        for hook in ("cache_locks", "setting_handlers"):
+            if hasattr(build, hook):
+                transformed = getattr(build, hook)(transformed, module)
         def raw_iat(match):
             if int(match[1],16) in build._shs_iat:
                 return match[0].replace(b"RECOMP_ITAIL",b"PETSTORIES_ITAIL_RAW" if edition=="PS" else b"LIFESTORIES_ITAIL_RAW",1)

@@ -16,13 +16,14 @@ prelude = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#define unusable(what) abort()
 #include <string.h>
 #define LOGVK(...) ((void)0)
 typedef struct { int unused; } vk_mem;
 '''
 state = r'''
 static struct {
-    VkDevice dev;
+    VkDevice dev; VkPhysicalDeviceProperties props;
     int has_aniso; float max_aniso;
     struct {uint64_t key; VkSampler s;} samplers[256]; int sampler_count;
     uint32_t serial,completed;
@@ -34,6 +35,7 @@ static VkResult vkCreateSampler(VkDevice dev,const VkSamplerCreateInfo *ci,const
     (void)dev;(void)a;
     assert(ci->sType==VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
     assert(ci->mipLodBias>-16 && ci->mipLodBias<16);
+    assert(ci->mipLodBias<=V.props.limits.maxSamplerLodBias);
     *s=(VkSampler)(uintptr_t)++created;alive[created]=1;++live;if(live>peak)peak=live;
     return VK_SUCCESS;
 }
@@ -56,6 +58,7 @@ static VkSampler select(unsigned n){
     return sampler_for(ss,8,0,n/1024);
 }
 int main(void){
+    V.props.limits.maxSamplerLodBias=16.f;
     V.serial=1;
     for(unsigned n=0;n<256;++n)assert(select(n));
     assert(live==256 && V.sampler_count==256);
@@ -75,6 +78,12 @@ int main(void){
         assert(live<=768 && V.sampler_count==256);
     }
     V.completed=V.serial;deferred_run(0);assert(live==256 && !V.deferred_count && peak<=1280);
+    // A low device limit must clamp before both key generation and creation.
+    V.props.limits.maxSamplerLodBias=2.f;
+    ++V.serial;
+    VkSampler clamped=select(128);
+    assert(select(129)==clamped && select(1023)==clamped && select(127)!=clamped);
+    V.completed=V.serial;deferred_run(0);
     for(unsigned n=0;n<256;++n)vkDestroySampler(V.dev,V.samplers[n].s,NULL);
     assert(!live && created==destroyed);free(V.deferred);
     printf("PASS production Vulkan sampler cache: overflow hits cached, LRU draw selection safe, retirement waits for completed submission; %u allocations fully reclaimed, peak %u\n",created,peak);

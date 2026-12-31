@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 
 import build_android
 from castaway_drag_sites import apply
+from check_virtual_query import function
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST = ROOT / 'android/host'
@@ -76,7 +77,7 @@ def main():
     transport = transport.replace('static void timers_post_due(void);\nstatic void timer_delivered(uint32_t hwnd, uint32_t id);', '')
     transport += cut(user, 'static int matches(', '/* The Android layer\'s input reaches')
     transport += cut(user, 'static void message_returned(', 'WINAPI_EXPORT(U32, TranslateMessage, 1)')
-    transport += cut(user, 'WINAPI_EXPORT(U32, SetCursorPos, 2)', '/* ---------------------------------------------------------- resources */')
+    transport += function(user, 'WINAPI_EXPORT(U32, SetCursorPos, 2)')
     transport += cut(user, 'WINAPI_EXPORT(U32, SetCapture, 1)', 'WINAPI_EXPORT(U32, GetCapture, 0)')
     inp = (HOST / 'input.c').read_text()
     transport = inp[inp.index('static pthread_mutex_t input_lock'):]+ '\n' + transport

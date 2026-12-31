@@ -31,6 +31,7 @@ typedef struct { uint32_t msg, wp, lp; } posted_t;
 static posted_t delivered[1024];
 static uint32_t delivered_count, destination;
 static uint32_t void_window_main(void) { return 123; }
+static int void_post_input_click(uint32_t h,uint32_t p,uint32_t k,unsigned s){return 0;}
 static void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     destination=hwnd; posts_unlocked += lock_depth == 0;
     delivered[delivered_count++]=(posted_t){msg,wp,lp};

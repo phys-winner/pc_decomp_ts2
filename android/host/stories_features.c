@@ -7,6 +7,7 @@
 #include "settings_policy.h"
 #include "settings_commit.h"
 #include "stories_scale.h"
+#include "scene_start.h"
 #include "ui_panels.h"
 #include <math.h>
 #include <stdatomic.h>
@@ -51,6 +52,7 @@ static uint32_t loading_window;
 static uint32_t movie_window, movie_image;
 static unsigned movie_opening;
 static int movie_visible;
+int s2_stories_movie_visible(void) { return movie_opening || movie_visible; }
 int s2_stories_loading(void) { return atomic_load(&loading_cover); }
 int s2_stories_picture_ready(void) { return atomic_load(&picture_ready) && !atomic_load(&loading_cover); }
 static int option_true(const char *key)
@@ -65,6 +67,7 @@ void s2_stories_display_init(const char *profile)
 {
     char path[1400];
     snprintf(path,sizeof path,"%s/Documents/Electronic Arts/%s/Config/userProps.xml",profile,s2_profile_game_name());
+    s2_policy_option_overrides();
     s2_setting_migrate_profile(path);
     char *text=s2_xml_read(path,NULL);
     s2_stories_scale_start(s2_policy_ui_scale(property_int(text,"s2UIScale",300)));
@@ -79,6 +82,8 @@ void s2_stories_display_init(const char *profile)
         if(!s2_xml_update(path,&change,1))void_log("[settings] preserving Stories startup XML update failed");
     }
     free(text);
+    void_log("[settings] render scale %d%%, interface filter %d, FXAA %d, render upscaler %d",
+        s2_policy_render_scale(),s2_policy_ui_filter(),s2_policy_aa(),s2_policy_upscaler());
     void_log("[stories-display] %s desktop=%dx%d UI=%d%% (render storage follows physical display)",binding()->edition,w,h,s2_stories_scale_value());
 }
 
@@ -451,6 +456,10 @@ static double adaptive_factor=1.0;
 static _Thread_local unsigned adaptive_scene_depth;
 static _Thread_local uint32_t adaptive_scene_window;
 double s2_stories_ui_factor(void){return adaptive_factor;}
+/* A window of the interface paints now, and not the 3D window inside its tree. Without the proof of
+ * where the 3D window paints (scene_start.c) nothing counts as interface: the picture stays whole. */
+int s2_stories_ui_drawing(void)
+{return s2_scene_paint_known()&&!s2_scene_painting()&&!adaptive_scene_depth&&(drawing_depth||s2_font_drawing());}
 int s2_stories_ui_scaled_draw(void)
 {return adaptive_factor>1.0&&!adaptive_scene_depth&&(drawing_depth||s2_font_drawing());}
 

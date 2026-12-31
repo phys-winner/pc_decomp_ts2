@@ -64,6 +64,12 @@ void void_readcache_flush_key(uint64_t k){(void)k;}
 ssize_t void_readcache_pread(int fd,uint64_t k,void *o,size_t n,off_t at){(void)fd;(void)k;(void)o;(void)n;(void)at;return -2;}
 /* Downloads validation is covered by check_downloads_guard.py. These
  * fixtures use ordinary files outside a profile, never a package/direct read. */
+typedef struct {int damaged_candidate;struct stat checked_stat;unsigned char damaged_magic[4];} package_path;
+static package_path *package_record(const char *p,int create){(void)p;(void)create;assert(0);return NULL;}
+static int damaged_metadata_old(const struct stat *st){(void)st;assert(0);return 0;}
+static void damaged_package_record(const char *p,off_t size,const unsigned char *h,ssize_t n,const struct stat *st){
+ (void)p;(void)size;(void)h;(void)n;(void)st;assert(0);
+}
 static int package_prepare(const char *p,int fd,struct stat *st,off_t *size){(void)p;(void)fd;(void)st;(void)size;return 0;}
 static const char *profile_data_relative(const char *p){(void)p;return NULL;}
 static int refuse_download(const char *p){(void)p;return 0;}
@@ -193,7 +199,7 @@ int main(void){
 
 def main():
     source=(ROOT/'android/host/files.c').read_text(encoding='utf-8')
-    find_type=source[source.index('typedef struct {\n    char **names;'):source.index('static void find_destroy')]
+    find_type=function(source, 'int s2_gallery_marker_name(')+source[source.index('typedef struct {\n    char **names;'):source.index('static void find_destroy')]
     # A forward declaration starts each two-function slice (it runs to the
     # end of the function after it); the definitions follow by full header.
     names=('const char *void_overlay_path(', 'static int normalize(', 'static int resolve_component(', 'static char *to_host_uncounted(',

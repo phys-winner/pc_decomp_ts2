@@ -119,7 +119,7 @@ def main():
     by_key = {option['key']: option for option in options}
     audio_cubic = by_key['audio_cubic']
     assert audio_cubic['type'] == 'bool' and audio_cubic['default'] == '0'
-    assert audio_cubic['only'] == ['legacy', 'castaway']  # Same global key and native mixer option.
+    assert audio_cubic['only'] == ['legacy', 'castaway', 'petstories', 'lifestories']  # Same global key and native mixer option.
     assert '#include "sims2_audio.c"' in (ROOT / 'android/host/sims2_castaway_audio.c').read_text(encoding='utf-8')
     assert audio_cubic['title']['en'] == 'Cubic audio interpolation'
     assert audio_cubic['hint']['en'] == 'Improves resampling quality, but can hurt performance.'

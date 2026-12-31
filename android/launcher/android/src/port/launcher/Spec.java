@@ -101,6 +101,7 @@ final class Spec {
         String key, type, value, extra, presentFolder, storageKey;
         Object groupTitle, groupHint;
         int defaultMinRamGiB;
+        List<String> defaultOffGpu = new ArrayList<>();
         boolean arm64Only, rendererSetting, launcherOnly;
         Object title, hint;
         /* A bool option's question before the first start while it is off and the player never set
@@ -317,6 +318,7 @@ final class Spec {
             option.type = o.optString("type", "bool");
             option.value = String.valueOf(o.opt("default") != null ? o.opt("default") : "");
             option.defaultMinRamGiB = o.optInt("defaultMinRamGiB", 0);
+            strings(o.optJSONArray("defaultOffGpu"), option.defaultOffGpu);
             option.arm64Only = o.optBoolean("arm64Only", false);
             option.rendererSetting = o.optBoolean("rendererSetting", false);
             option.launcherOnly = o.optBoolean("launcherOnly", false);

@@ -25,6 +25,7 @@ CHECK = r'''
 #define BOX 0x19000u
 #define PARENT 0x1B000u
 #define CHILD 0x1D000u
+#define DESC 0x1C000u
 uint32_t cases,queries;
 static void empty(uint32_t window,uint32_t head){
  MEM32(window+0xA0)=head;MEM32(window+0xA4)=0;MEM32(head)=head;MEM32(head+4)=head;
@@ -34,9 +35,16 @@ static void setup(void){
  memset(GPTR(BOX),0,0x200);memset(GPTR(PARENT),0,0x200);memset(GPTR(CHILD),0,0x200);
  MEM32(BOX)=0xA0E89208;MEM32(BOX+0x10)=0x2AAB8CC1;MEM32(BOX+0x58)=PARENT;
  MEM32(PARENT)=0xA0DE3704;MEM32(PARENT+0x10)=0xC9615A3F;MEM32(PARENT+0x58)=0x12000;
- empty(BOX,0x1F000);empty(PARENT,0x1F010);picked=BOX;
+ empty(BOX,0x1F000);empty(PARENT,0x1F010);picked=BOX;under=0;
 }
 static int pick(void){++queries;return s2_touch_pick(700,500);}
+/* The description of the item in the hand: right under the root, no id, a picture and a text in it, over the town. */
+static void described(void){
+ setup();typed(0x15000,0x15200,0x15400,0x15600,".?AVcTSUserToolPlaceNewLot@@");
+ memset(GPTR(DESC),0,0x200);MEM32(DESC)=0xA0E54498;MEM32(DESC+0x58)=0x12000;MEM32(DESC+0xE8)=0x103;empty(DESC,0x1F020);
+ memset(GPTR(CHILD),0,0x200);MEM32(CHILD)=0xA0E54498;MEM32(CHILD+0x10)=0x8001;MEM32(CHILD+0x58)=DESC;MEM32(CHILD+0xE8)=3;empty(CHILD,0x1F030);
+ picked=CHILD;under=0x13000;
+}
 static uint32_t transition(void){setup();picked=0x13000;unsigned first=pick();picked=BOX;return(first<<16)|(unsigned)pick();}
 uint32_t selftest(void){
 #if !HAS_TOWN_FIX
@@ -93,6 +101,15 @@ uint32_t selftest(void){
   MEM32(table-4)=0x22000;MEM32(0x2200C)=0x22200;memcpy(GPTR(0x22208),".?AVcGZWinBtn@@",15);
   REQUIRE((pick()&3)==1 && !bad);MEM32(table-4)=old;++cases;
  }
+ described();REQUIRE(pick()==2 && !bad && MEM32(DESC+0xE8)==0x103);++cases; /* What lies under it, and it is visible again. */
+ described();picked=DESC;REQUIRE(pick()==2 && !bad);++cases;
+ described();typed(PARENT,0x22000,0x22200,0x22400,".?AVcGZWinBtn@@");MEM32(PARENT+0x58)=0x21000;under=PARENT;REQUIRE((pick()&3)==1 && !bad);++cases;
+ described();typed(0x15000,0x15200,0x15400,0x15600,".?AVcTSUserToolStandardAction@@");REQUIRE((pick()&3)==1 && !bad);++cases;
+ described();context=S2_TOUCH_BUY;REQUIRE((pick()&3)==1 && !bad);++cases;
+ described();context=S2_TOUCH_TOWN|S2_TOUCH_MODAL;REQUIRE((pick()&3)==1 && !bad);++cases;
+ described();MEM32(DESC+0x10)=0xC9615A3F;REQUIRE((pick()&3)==1 && !bad);++cases;
+ described();MEM32(DESC+0x58)=PARENT;REQUIRE((pick()&3)==1 && !bad);++cases;
+ described();MEM32(DESC)=0xA0DE3704;REQUIRE((pick()&3)==1 && !bad);++cases;
  setup();REQUIRE(!touch_town_callout(BOX,0x21000));++cases;
  setup();win_manager=0;REQUIRE(!touch_town_callout(BOX,0x12000));++cases;
  return 0;
@@ -111,7 +128,7 @@ def source(touch_source, current):
         edge = ' || touch_town_callout(hit, root)'
         assert touch.count(edge) == 1
         touch = touch.replace(edge, '')
-    prelude = T.PRELUDE.replace('static void drive(void);', 'static uint32_t picked;\nstatic void drive(void);')
+    prelude = T.PRELUDE.replace('static void drive(void);', 'static uint32_t picked,under;\nstatic void drive(void);')
     prelude += 'uint64_t void_monotonic_ns(void){return 1000000000ull;}\n'
     prelude = prelude.replace('return a>=0x10000 && (uint64_t)a+n<=0x30000;',
         'return (a>=0x10000 && (uint64_t)a+n<=0x30000) || (a>=0xA0000000 && (uint64_t)a+n<=0xA1210000);')
@@ -135,13 +152,13 @@ def source(touch_source, current):
     actual += function(camera, 'int s2_camera_ground_delta(')
     actual += ''.join(function(core, sig) for sig in ('void void_regs_save(', 'void void_regs_load('))
     actual += '\n'.join(line for line in touch.splitlines() if not line.startswith('#include'))
-    actual += ''.join(function(u, sig) for sig in ('static queue_t *queue_for(', 'static void queue_post(', 'static void queue_push(',
-        'void void_post_message(', 'static int matches(', 'static int queue_first(', 'static int queue_take(', 'static void store_msg(',
+    actual += ''.join(function(u, sig) for sig in ('static queue_t *queue_for(', 'static int queue_post(', 'static void queue_push(',
+        'int void_post_input_click(', 'void void_post_message(', 'static int matches(', 'static int queue_first(', 'static int queue_take(', 'static void store_msg(',
         'static void message_returned(', 'static uint32_t send_message_owned(', 'static uint32_t send_message(', 'static uint32_t dispatch_message('))
     actual += ''.join(function(i, sig) for sig in ('static void pend(', 'int void_input_touch_barrier(', 'void void_input_pump('))
     utility = T.CHECK[:T.CHECK.index('uint32_t void_call_guest(')]
     callbacks = function(T.CHECK, 'uint32_t void_call_guest(')
-    callbacks += function(T.CHECK, 'uint32_t void_call_guest_this(').replace('return 0x13000;', 'return picked;').replace('if(va==0xA067AD3Au)', 'if(va==0xA067BE89u||va==0xA067B182u){return 0;}if(va==0xA067AD3Au)')
+    callbacks += function(T.CHECK, 'uint32_t void_call_guest_this(').replace('return 0x13000;', 'return under&&!(MEM32(0x1C0E8)&1)?under:picked;').replace('if(va==0xA067AD3Au)', 'if(va==0xA067BE89u||va==0xA067B182u){return 0;}if(va==0xA067AD3Au)')
     forward = 'static void queue_push(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);\n'
     forward += 'static void message_returned(void);\nstatic uint32_t send_message(uint32_t,uint32_t,uint32_t,uint32_t);\n'
     return f'#define HAS_TOWN_FIX {int(current)}\n' + prelude + state + forward + actual + utility + callbacks + function(T.CHECK, 'static void reset(') + CHECK

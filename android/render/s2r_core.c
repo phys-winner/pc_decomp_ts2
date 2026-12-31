@@ -227,6 +227,8 @@ s2r_image *s2r_surface_image(d3d_surface *s)
 {
     if (!s) return NULL;
     if (s->container) return s2r_texture_image(s->container);
+    /* the interface's own image stands for the back buffer (s2r_ui.c) */
+    if (s2r_ui_split() && s2r_dev->dev && s == s2r_dev->dev->backbuffer) return s2r_ui_target();
     s2r_image *img = (s2r_image *)s->s2r;
     return img && img->backend ? img : NULL;
 }
@@ -243,12 +245,17 @@ int s2r_surface_target(d3d_surface *s, s2r_target *out)
     return out->img != NULL;
 }
 
+/* The swapchain does not own this picture. The guest overwrites its back
+ * buffer during the first scene paints, even when Present is deferred. */
+static s2r_image loading_image;
+static int replay_loading;
+
 s2r_image *s2r_backbuffer_image(s2r_device *d)
 {
+    if (replay_loading) return &loading_image;
     return d->dev ? s2r_surface_image(d->dev->backbuffer) : NULL;
 }
 
-int s2r_ui_fsr(void) { return s2_ui_fsr(); }
 
 /* The launcher's MSAA for the scene (the screen-sized targets): 0, 2 or 4 samples. */
 int s2r_msaa_samples(void)
@@ -271,12 +278,16 @@ static uint32_t stored(uint32_t size, float scale) { return scale > 0.0f ? d3d_s
 static int preserve_scaled_contents;
 
 /* Stories retains screen-sized colour targets (notably neighbourhood terrain
- * caches) between frames. A scale change is not a guest device Reset: keep
- * those pixels until the game next repaints them instead of presenting black. */
+ * caches) between frames. Create-a-Sim also restores the room's packed depth
+ * and stencil with StretchRect before drawing the live model. Losing that depth
+ * on a resize hides the Sim until the camera moves. Keep both with nearest
+ * sampling, as for the game's own copies. Multisample depth cannot be resolved
+ * this way. */
 static s2r_image *scaled_contents(s2r_image *img)
 {
     return preserve_scaled_contents && img && img->backend && img->screen_sized &&
-        !img->depth_stencil && !img->compressed_dxt && img->kind == S2R_TEX_2D && img->levels == 1 ? img : NULL;
+        (!img->depth_stencil || (img->has_stencil && !s2r_msaa_samples())) &&
+        !img->compressed_dxt && img->kind == S2R_TEX_2D && img->levels == 1 ? img : NULL;
 }
 
 static void restore_scaled_contents(s2r_image *old, s2r_image *img)
@@ -285,7 +296,7 @@ static void restore_scaled_contents(s2r_image *old, s2r_image *img)
     s2r_target src = {.img = old}, dst = {.img = img};
     uint32_t rect[4] = {0, 0, old->d3d_width, old->d3d_height};
     if (!s2r_dev->be->blit(s2r_dev, &src, rect, &dst, rect, 0))
-        S2R_LOG("could not retain scaled colour target %ux%u", old->d3d_width, old->d3d_height);
+        S2R_LOG("could not retain scaled %s target %ux%u", old->depth_stencil ? "depth" : "colour", old->d3d_width, old->d3d_height);
 }
 
 /* After a present: a changed render scale (the game's option, Reset) gives every screen-sized
@@ -295,6 +306,7 @@ void s2r_scale_follow(s2r_device *d)
     if (!d->dev) return;
     float was = d3d_scaled_applied();
     float scale = d3d_screen_scale(d->dev->pp[0]);
+    if (scale != was) { s2r_ui_return(d, NULL); s2r_ui_release(d); }
     preserve_scaled_contents = scale != was && s2_edition()->preserve_scaled_targets;
     int n = d3d_scaled_retarget(scale);
     preserve_scaled_contents = 0;
@@ -423,6 +435,10 @@ void s2r_texture_upload(d3d_texture *t, uint32_t face, uint32_t level, uint32_t 
 {
     s2r_image *img = s2r_texture_image(t);
     if (!img || !w || !h || level >= img->levels) return;
+    if (s2r_dev->frame != t->upload_frame) {
+        t->upload_run = s2r_dev->frame - t->upload_frame <= 6u ? t->upload_run + 1u : 0u;
+        t->upload_frame = s2r_dev->frame;
+    }
     /* DXT levels the launcher converted to ETC2/ASTC go up as they are (the image may be created again) */
     if (!img->compressed_dxt && t->fmt->block_bytes) {
         if (s2r_texcache_upload(t, face, level, x, y, w, h, data, pitch)) return;
@@ -500,8 +516,13 @@ void s2r_surface_storage(d3d_surface *s)
 
 void s2r_surface_release(d3d_surface *s)
 {
+    s2r_ui_forget_depth(s);
     s2r_image *img = (s2r_image *)s->s2r;
     if (!img) return;
+    if (img->is_backbuffer) {
+        if (!preserve_scaled_contents) s2r_ui_drop(s2r_dev);
+        s2r_ui_release(s2r_dev);
+    }
     if (img->backend) s2r_dev->be->image_destroy(s2r_dev, img);
     --stat_surfaces;
     stat_surface_bytes -= img->bytes;
@@ -643,7 +664,7 @@ void s2r_flush(void)
 
 /* ------------------------------------------------------------ operations */
 void s2r_draw_call(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32_t vertex_count, uint32_t prim_count,
-    int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index, const void *up_vertices,
+    int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index, uint32_t num_vertices, const void *up_vertices,
     uint32_t up_stride, const void *up_indices, int up_index32)
 {
     s2r_dev->dev = d;
@@ -654,7 +675,7 @@ void s2r_draw_call(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uin
             d->rt[2] ? "2" : "-", d->rt[3] ? "3" : "-");
     }
     s2r_draw_primitive(s2r_dev, primitive, indexed ? start_index : start_vertex, vertex_count, prim_count, indexed,
-        (int32_t)base_vertex, min_index, up_vertices, up_stride, up_indices, up_index32);
+        (int32_t)base_vertex, min_index, num_vertices, up_vertices, up_stride, up_indices, up_index32);
 }
 
 void s2r_clear(d3d_device *d, uint32_t count, const uint32_t *rects, uint32_t flags, uint32_t color, float z,
@@ -662,16 +683,40 @@ void s2r_clear(d3d_device *d, uint32_t count, const uint32_t *rects, uint32_t fl
 {
     s2r_dev->dev = d;
     s2r_trace_poll(s2r_dev);
+    s2r_dev->frame = d->frame;
     int32_t local[64 * 4];
     if (count > 64) count = 64;
     for (uint32_t i = 0; i < count * 4; ++i) local[i] = (int32_t)rects[i];
+    s2r_ui_before_clear(s2r_dev, d->ui_draw, flags, count, local);
+    if (s2r_trace_frame && (flags & 6u) && d->rt[0] == d->backbuffer)
+        S2R_LOG("backbuffer clear flags=%u rects=%u vp %u,%u %ux%u ui %d split %d", flags, count,
+            d->st.viewport[0], d->st.viewport[1], d->st.viewport[2], d->st.viewport[3], d->ui_draw, s2r_ui_split());
+    if (flags & 6u) s2r_ui_mirror_clear(s2r_dev, count, local, flags, z, stencil);
     s2r_dev->be->clear(s2r_dev, count, local, flags, color, z, stencil);
+}
+
+static int surface_rect_valid(const d3d_surface *s, const uint32_t *r)
+{
+    return r[0] < r[2] && r[1] < r[3] && r[2] <= s->width && r[3] <= s->height;
 }
 
 void s2r_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, const uint32_t *dr, uint32_t filter)
 {
     s2r_target a, b;
+    if (!surface_rect_valid(src, sr) || !surface_rect_valid(dst, dr)) {
+        static unsigned skipped;
+        if (skipped++ < 8) S2R_LOG("StretchRect invalid rectangle fmt=%u %ux%u level=%u rect=%u,%u..%u,%u "
+            "-> fmt=%u %ux%u level=%u rect=%u,%u..%u,%u",
+            src->format, src->width, src->height, src->level, sr[0], sr[1], sr[2], sr[3],
+            dst->format, dst->width, dst->height, dst->level, dr[0], dr[1], dr[2], dr[3]);
+        return;
+    }
     if (!s2r_surface_target(src, &a) || !s2r_surface_target(dst, &b)) return;
+    int replace = src != dst && s2r_ui_overwrite(s2r_dev, dst, dr);
+    if (replace) {
+        b.img = (s2r_image *)dst->s2r;
+        if (!b.img || !b.img->backend) return;
+    }
     if (s2r_trace_frame)
         S2R_LOG("StretchRect src=%p %ux%u level %u rect %u,%u..%u,%u scale %.6f -> dst=%p %ux%u level %u rect %u,%u..%u,%u scale %.6f filter %u",
             (void *)a.img, src->width, src->height, a.level, sr[0], sr[1], sr[2], sr[3], s2r_scale_of(a.img),
@@ -680,12 +725,20 @@ void s2r_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, const uint
         static int logged;
         if (logged++ < 8) S2R_LOG("StretchRect %ux%u format %u -> %ux%u format %u not supported", src->width, src->height,
             src->format, dst->width, dst->height, dst->format);
+        return;
     }
+    if (replace) s2r_ui_drop(s2r_dev);
+    if (src != dst) s2r_ui_forget_depth(dst);
 }
 
 void s2r_fill(d3d_surface *dst, const uint32_t *rect, uint32_t color)
 {
     s2r_target t;
+    /* Fill has no success result. Preserve the picture before handing it back. */
+    if (s2r_ui_overwrite(s2r_dev, dst, rect)) {
+        s2r_ui_return(s2r_dev, NULL);
+        s2r_ui_drop(s2r_dev);
+    }
     if (!s2r_surface_target(dst, &t)) return;
     s2r_dev->be->fill(s2r_dev, &t, rect, color);
 }
@@ -694,9 +747,11 @@ void s2r_fill(d3d_surface *dst, const uint32_t *rect, uint32_t color)
 static int read_gpu(d3d_surface *s, const uint32_t *rect, uint8_t **out, s2r_image **image)
 {
     s2r_target t;
+    if (!surface_rect_valid(s, rect)) return 0;
     if (!s->fmt || s->fmt->depth || !s2r_surface_target(s, &t) || t.img->compressed_dxt || t.img->native_internal) return 0;
     uint32_t w = rect[2] - rect[0], h = rect[3] - rect[1];
     uint32_t pitch = s2r_gpu_pitch(t.img, w);
+    if (!pitch || h > UINT32_MAX / pitch) return 0;
     uint8_t *buf = (uint8_t *)malloc((size_t)pitch * h);
     if (!buf) return 0;
     float k = s2r_scale_of(t.img);
@@ -787,16 +842,63 @@ void s2r_read_surface(d3d_surface *src, uint32_t dst_mem, uint32_t dst_pitch)
     }
 }
 
-void s2r_present(d3d_device *d, uint64_t game_cpu_ns, uint64_t game_wait_ns, uint64_t syncs, uint64_t rt_wait_ns)
+/* Sample only loading screens, at most four times a second. Copy the
+ * composed image (including a split UI), with the same scale but no MSAA. */
+int s2r_keep_loading(int loading)
+{
+    static uint64_t copied;
+    s2r_device *d = s2r_dev;
+    s2r_image *src = loading ? s2r_backbuffer_image(d) : NULL;
+    s2r_image *dst = &loading_image;
+    if (dst->backend && (!src || dst->width != src->width || dst->height != src->height ||
+        dst->d3dfmt != src->d3dfmt || dst->d3d_width != src->d3d_width || dst->d3d_height != src->d3d_height)) {
+        d->be->image_destroy(d, dst);
+        memset(dst, 0, sizeof *dst);
+    }
+    if (!src) return 0;
+    uint64_t now = s2r_now_ns();
+    if (dst->backend && now - copied < 250000000ull) return 1;
+    if (!dst->backend) {
+        if (!s2r_image_describe(dst, S2R_TEX_2D, src->width, src->height, 1, 1, src->d3dfmt, D3DUSAGE_RENDERTARGET, 0)) return 0;
+        dst->scale = src->scale;
+        dst->d3d_width = src->d3d_width;
+        dst->d3d_height = src->d3d_height;
+        if (!d->be->image_create(d, dst)) return 0;
+    }
+    s2r_target from = { .img = src }, to = { .img = dst };
+    uint32_t rect[4] = { 0, 0, src->d3d_width, src->d3d_height };
+    if (!d->be->blit(d, &from, rect, &to, rect, 0)) {
+        s2r_keep_loading(0);
+        return 0;
+    }
+    copied = now;
+    return 1;
+}
+
+/* Refit and rotate for the current window through the normal backend.
+ * No guest Present occurred, so leave UI, frame and scale accounting alone. */
+int s2r_replay_loading(void)
+{
+    if (!loading_image.backend) return 0;
+    replay_loading = 1;
+    int displayed = s2r_dev->be->present(s2r_dev);
+    replay_loading = 0;
+    if (displayed && void_android_frame_presented) void_android_frame_presented();
+    return displayed;
+}
+
+int s2r_present(d3d_device *d, uint64_t game_cpu_ns, uint64_t game_wait_ns, uint64_t syncs, uint64_t rt_wait_ns)
 {
     s2r_dev->dev = d;
     s2r_dev->frame = d->frame;
-    s2r_dev->be->present(s2r_dev);
+    int displayed = s2r_dev->be->present(s2r_dev);
+    s2r_ui_presented();
     s2r_scale_follow(s2r_dev);
     d3d_texcache_report();
     s2r_frame_presented(s2r_dev, game_cpu_ns, game_wait_ns, syncs, rt_wait_ns);
     void_hud_present();
-    if (void_android_frame_presented) void_android_frame_presented();
+    if (displayed && void_android_frame_presented) void_android_frame_presented();
+    return displayed;
 }
 
 /* --------------------------------------------------------- startup / JNI */

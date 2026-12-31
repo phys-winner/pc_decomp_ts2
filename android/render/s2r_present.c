@@ -9,6 +9,7 @@
  * passes, streamed vertices, uploads). */
 #include "s2r_internal.h"
 #include "../host/sims2_settings.h"
+#include "../host/settings_policy.h"
 #include <errno.h>
 #include <time.h>
 
@@ -96,6 +97,7 @@ static void long_frame_log(s2r_device *d, uint64_t now, uint64_t game_cpu_ns, ui
         }
     }
     if (!enabled) return;
+    if (!(d->frame % 8)) s2_policy_test_update();
     uint64_t cpu = thread_cpu_ns();
     uint32_t hits = 0, lib = 0;
     uint64_t lib_ns = 0;

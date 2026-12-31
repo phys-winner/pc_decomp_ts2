@@ -22,18 +22,19 @@ public class ExitCheck {
 static class NeighborhoodBackup {boolean hasLoadFailure(File files){return false;}void finishSession() throws IOException {}}
 NeighborhoodBackup neighborhoodSession;File getFilesDir(){return new File("files");}
 static class NeighborhoodRecovery {static void clear(Object c){}static int records;static void record(Object c,File f,String s){assert f.getName().equals("userdata-qa-check");assert s.equals("N001");++records;}}
-static class R {static class string {static final int image_mismatch=1,engine_start_failed=2,neighborhood_load_failed=3;}}
+static class R {static class string {static final int image_mismatch=1,engine_start_failed=2,neighborhood_load_failed=3,castaway_engine_missing=4;}}
 static class State {
 ''' + method(state, '    static long getLong(Properties values, String key, long fallback)') + '''
 }
 static class Launch {
 String reason;int exit=-1,opened;
-void failed(String r){reason=r;}void exiting(int c,String n){assert n==null;exit=c;}
+void engineStopped(){} void failed(String r){reason=r;}void exiting(int c,String n){assert n==null;exit=c;}
 String distribution(){return "legacy";}
 static void openLauncher(ExitCheck a,String d){assert d.equals("legacy");++a.launch.opened;}
 ''' + method(launch, '    static String refusal(Properties launch, String build)') + '''
 }
 Launch launch=new Launch();String text(int id){return Integer.toString(id);}
+    static class GameAlert { void onExit(Launch launch) {} } final GameAlert gameAlert=new GameAlert();
 File base=new File("Sims2");static class Intent {String getStringExtra(String s){return "userdata-qa-check";}}
 Intent getIntent(){return new Intent();}String userdataName(String s){return s;}String nativeNeighborhoodFailure(){return "N001";}
 boolean isCastaway(){return false;}

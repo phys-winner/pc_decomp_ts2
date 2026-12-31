@@ -66,12 +66,44 @@ def check_lifecycle():
     source = (ROOT / 'android/app/src/org/sims2/port/GameActivity.java').read_text(encoding='utf-8')
     methods = '\n'.join(method(source, signature) for signature in (
         '    @Override public void onUserInteraction(', '    private void neighborhoodPlayerInput(',
+        '    private boolean surfaceDown(', '    @Override public boolean dispatchTouchEvent(',
         '    @Override protected void onStop(', '    @Override protected void onResume(',
     ))
+    methods = methods.replace('android.view.', '').replace('android.graphics.', '')
     fixture = r'''
-class Parent { public void onUserInteraction(){} protected void onStop(){} protected void onResume(){} }
+class Parent {
+    public void onUserInteraction(){} protected void onStop(){} protected void onResume(){}
+    Runnable dispatch;
+    public boolean dispatchTouchEvent(MotionEvent e){dispatch.run();return true;}
+}
+class InputDevice { static final int SOURCE_TOUCHSCREEN=1,SOURCE_STYLUS=2,SOURCE_MOUSE=4; }
+class MotionEvent {
+    static final int ACTION_DOWN=0,ACTION_UP=1,ACTION_POINTER_DOWN=5,ACTION_CANCEL=3,TOOL_TYPE_FINGER=1;
+    int source=1,tool=1;
+    int getActionMasked(){return ACTION_DOWN;} int getDeviceId(){return 1;} int getSource(){return source;}
+    boolean isFromSource(int s){return (source&s)==s;} int getToolType(int i){return tool;}
+    float getRawX(){return 120;}float getRawY(){return 90;}
+}
+class Rect {boolean contains(int x,int y){return x==120&&y==90;}}
+class View {
+    static final int VISIBLE=0;
+    int getVisibility(){return VISIBLE;} boolean getGlobalVisibleRect(Rect r){return true;}
+}
+class Touch extends View {
+    Runnable save;
+    boolean drawingBusy(){return true;}
+    boolean deferDrawingSave(Runnable mark){save=mark;return true;}
+    void finishDrawingSave(){if(save!=null)save.run();save=null;}
+}
 class GameActivity extends Parent {
-    boolean started=true,firstFrame=true,owner=true,focus=true,cs,result=true;
+    boolean resumed,started=true,firstFrame=true,owner=true,focus=true,cs,result=true;
+    Touch touch=new Touch();boolean overlay;
+    void nativePreviewContact(boolean active){}
+    class Root {
+        int getChildCount(){return overlay?3:2;}
+        View getChildAt(int i){return i==0?touch:i==1?gamepad:new View();}
+    }
+    Root root=new Root();
     Object neighborhoodSession=new Object(); static GameActivity active;
     int inputs,backgrounds,foregrounds,resumes;
     String neighborhoodFrameworkEvent="HOME",neighborhoodLastIgnoredEvent="";
@@ -81,11 +113,25 @@ class GameActivity extends Parent {
     boolean nativeNeighborhoodActive(boolean interaction){assert !interaction;foregrounds++;return result;}
     void hideSystemUi(){} void updateFpsOverlay(){} void nativeTouchCameraContact(boolean on){}
     void nativePause(boolean on){if(!on)resumes++;} boolean inputOverlayOpen(){return false;}
-    static class Gamepad {void setEnabledInput(boolean b){}} Gamepad gamepad;
+    static class Gamepad extends View {void setEnabledInput(boolean b){} void hidePointer(){}} Gamepad gamepad=new Gamepad();
     static class Handler {void removeCallbacks(Runnable r){} void post(Runnable r){}}
     Handler controlHandler=new Handler(); Runnable updateControls=()->{};
     /* METHODS */
     public static void main(String[] args){
+        for(int i=0;i<5;i++){
+            GameActivity a=new GameActivity();a.cs=true;active=a;
+            MotionEvent event=new MotionEvent();
+            if(i==1)event.source=InputDevice.SOURCE_STYLUS;
+            if(i==2)event.source=InputDevice.SOURCE_MOUSE;
+            if(i==3)event.tool=2; // touchscreen pen
+            a.overlay=i==4;
+            boolean surface=i==0;
+            a.dispatch=()->{
+                assert a.inputs==(surface?0:1);
+                assert (a.touch.save!=null)==surface;
+            };
+            assert a.dispatchTouchEvent(event)&&a.inputs==1&&a.touch.save==null;
+        }
         for(boolean cs:new boolean[]{false,true}){
             GameActivity a=new GameActivity();a.cs=cs;active=a;
             a.neighborhoodPlayerInput("touch");assert a.inputs==1;

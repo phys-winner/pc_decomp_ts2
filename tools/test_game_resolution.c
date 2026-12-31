@@ -12,7 +12,7 @@
 /* settings_policy.c takes its mutex types from host.h, which this probe voids. */
 #include <pthread.h>
 #define VOID_HOST_H
-static uint32_t guest[128], g_eax, g_ecx, g_esp;
+static uint32_t guest[128], g_eax, g_ecx, g_esp, g_cur_func;
 #define GPTR(a) ((uint8_t *)guest + ((a) & 511u))
 #define MEM32(a) (*(uint32_t *)GPTR(a))
 #define MEM8(a) (*(uint8_t *)GPTR(a))
@@ -88,6 +88,8 @@ void s2_setting_property(void (*original)(void), int sso, uint32_t uint32_type)
 }
 /* stories_preview.c installs movement guards for the Stories editions only. */
 void s2_preview_hooks_init(void) {}
+int void_is_main_guest_thread(void) { return 1; }
+void s2_graphics_choices_tick(void) {}
 void s2_graphics_preset_init(const char *user_props) { (void)user_props; }
 int s2_graphics_preset_pending(void) { return 0; }
 /* Unreached while pending() is 0 and the fixture requests no Minimal Graphics. */
@@ -99,7 +101,7 @@ int s2_graphics_preset_apply(int on, int resume, s2_graphics_guard guard, void *
     assert(0);
     return 0;
 }
-int s2_graphics_preset_user_apply(int on, s2_graphics_guard guard, void *scope)
+int s2_graphics_preset_user_try(int on, s2_graphics_guard guard, void *scope)
 {
     (void)on; (void)guard; (void)scope;
     assert(0);

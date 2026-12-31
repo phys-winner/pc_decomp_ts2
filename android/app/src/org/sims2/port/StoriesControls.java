@@ -61,7 +61,7 @@ final class StoriesControls implements GameInput.Backend {
         handler.postDelayed(this,32);
     }};
     StoriesControls(Activity activity,Launch launch){
-        this.activity=activity;this.launch=launch;GamePreferences.initControls(activity);
+        this.activity=activity;this.launch=launch;
         root=new FrameLayout(activity);root.setBackgroundColor(Color.TRANSPARENT);
         touch=new TouchLayer(activity,true);root.addView(touch,new FrameLayout.LayoutParams(-1,-1));
         StylusInput pen=StylusInput.attach(touch);desktop=new DesktopInput(touch,pen);
@@ -130,7 +130,7 @@ final class StoriesControls implements GameInput.Backend {
             },this::closeToolWheel);
         root.addView(toolWheel,new FrameLayout.LayoutParams(-1,-1));
     }
-    void pause(){if(closed)return;closeToolWheel();if(cheats!=null)cheats.close();if(textEditor!=null)textEditor.dismiss();cameraDrag.cancel();running=false;handler.removeCallbacks(tick);if(GameInput.attached(this))touch.releaseAll();gamepad.release();desktop.release();buildButtons.release();if(fps!=null)fps.stop();popup.dismiss();}
+    void pause(){if(closed)return;if(GameInput.attached(this))touch.cancelDrawing();closeToolWheel();if(cheats!=null)cheats.close();if(textEditor!=null)textEditor.dismiss();cameraDrag.cancel();running=false;handler.removeCallbacks(tick);if(GameInput.attached(this))touch.releaseAll();gamepad.release();desktop.release();buildButtons.release();if(fps!=null)fps.stop();popup.dismiss();}
     private FrameLayout.LayoutParams fpsLayout(){
         FrameLayout.LayoutParams at=new FrameLayout.LayoutParams(-1,-1);
         at.setMargins(safe.left,safe.top,safe.right,safe.bottom);return at;
@@ -159,6 +159,7 @@ final class StoriesControls implements GameInput.Backend {
     boolean motion(MotionEvent event){return running&&gamepad.motion(event);}
     void back(){if(toolWheel!=null)closeToolWheel();else if(running)touch.back();}
 
+    @Override public int[] nativeCursorFrame(int previous){return StoriesInput.nativeCursorFrame(previous);}
     @Override public void nativeKey(int vk,boolean down){StoriesInput.nativeKey(vk,down);}
     @Override public void nativeMouseButton(int button,boolean down){StoriesInput.nativeMouseButton(button,down);}
     @Override public void nativeMouseMove(float x,float y,boolean relative){StoriesInput.nativeMouseMove(x,y,relative);}
@@ -167,7 +168,7 @@ final class StoriesControls implements GameInput.Backend {
     @Override public int nativeTouchContext(){return StoriesInput.nativeTouchContext();}
     @Override public boolean nativeTouchRewards(){return StoriesInput.nativeTouchRewards();}
     @Override public int nativeTouchHitKind(float x,float y){return StoriesInput.nativeTouchHitKind(x,y);}
-    @Override public boolean nativeCsPoint(float x,float y,int detents,long epoch){return StoriesInput.nativeCsPoint(x,y,detents,epoch);}
+    @Override public boolean nativeCsPoint(float x,float y,int detents,long epoch,long expected){return StoriesInput.nativeCsPoint(x,y,detents,epoch,expected);}
     @Override public void nativeCsCancelPoint(){StoriesInput.nativeCsCancelPoint();}
     @Override public int nativeCsDragBegin(int key,float x,float y,long epoch){return cameraDrag.begin(key,x,y,epoch);}
     @Override public void nativeCsDragSample(int id,int phase,float x,float y,float dx,float dy){cameraDrag.sample(id,phase,x,y,dx,dy);}
@@ -292,7 +293,7 @@ final class StoriesControls implements GameInput.Backend {
         ScrollView scroll=new ScrollView(activity);scroll.addView(content);
         AlertDialog settings=new AlertDialog.Builder(activity,R.style.PortDialog).setTitle(text(R.string.interface_settings)).setView(scroll).setPositiveButton(text(R.string.close),null).create();
         settings.setOnDismissListener(d->{dialog=false;touch.showTargetArea(0);focus(activity.hasWindowFocus());});
-        Button cheatsButton=new Button(activity);cheatsButton.setText("ru".equals(activity.getResources().getConfiguration().getLocales().get(0).getLanguage())?"Читы игры":"Game cheats");
+        Button cheatsButton=new Button(activity);cheatsButton.setText(text(R.string.cheat_title));
         cheatsButton.setOnClickListener(v->{settings.dismiss();handler.post(()->touchCheatsRequested());});content.addView(cheatsButton);
         settings.show();
     }

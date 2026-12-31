@@ -58,6 +58,26 @@ int main(void){
 '''
     compile_probe('gpu-timer', prelude + policy + actual + checks, {}, compiler_override=CLANG)
 
+    native = (ROOT / 'android/render/s2r_gles.c').read_text(encoding='utf-8')
+    names = ('mali_model(const char *renderer, const char *name)', 'mali_g51(const char *renderer)',
+             'mali_g51_r18(const char *renderer, const char *version)',
+             'mali_g76_r26(const char *renderer, const char *version)')
+    policies = '\n'.join(function(native, f'static int {name}\n') for name in names)
+    begin = function(native, 'static void gpu_timer_begin(s2r_device *d)\n')
+    assert 'if (mali_g51_r18(renderer, version) || mali_g76_r26(renderer, version)) G.gpu_state = -1;' in begin
+    assert begin.index('mali_g76_r26(') < begin.index('glGenQueries(6')
+    compile_probe('gpu-timer-native', '#include <assert.h>\n#include <stdio.h>\n#include <string.h>\n' + policies + r"""
+int main(void){
+ const char *r26="OpenGL ES 3.2 v1.r26p0-01eac0.66a0",*r18="OpenGL ES 3.2 v1.r18p0-01rel0";
+ assert(mali_g76_r26("Mali-G76 MC4",r26)&&mali_g76_r26("Mali-G76",r26));
+ assert(!mali_g76_r26("Mali-G76 MC4",r18)&&!mali_g76_r26("Mali-G76 MC4",NULL)&&!mali_g76_r26(NULL,r26));
+ assert(!mali_g76_r26("Mali-G768",r26)&&!mali_g76_r26("Mali-G51",r26)&&!mali_g76_r26("Adreno (TM) 618",r26));
+ assert(mali_g51_r18("Mali-G51",r18)&&!mali_g51_r18("Mali-G510",r18)&&!mali_g51_r18("Mali-G76 MC4",r18));
+ puts("PASS native renderer GPU timer guards: Mali-G51 r18p0 and Mali-G76 r26p0 only");
+ return 0;
+}
+""", {}, compiler_override=CLANG)
+
 
 if __name__ == '__main__':
     main()

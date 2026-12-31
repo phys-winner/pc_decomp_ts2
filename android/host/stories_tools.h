@@ -21,6 +21,15 @@ unsigned s2_decoration_tool_kind(uint32_t tool);
 /* Game thread, once per pump: a placed decoration that was picked up turns from its own angle and, when it was only turned,
  * stays in its place when it is put down. */
 void s2_decoration_hold(uint32_t tool);
+/* Only the revision and the low two state bits reach the UI. */
+enum { S2_DECO_HAND=1, S2_DECO_NEW, S2_DECO_PICKED };
+typedef struct { uint32_t tool, object, record; unsigned state; } s2_decoration;
+s2_decoration s2_decoration_read(uint32_t tool);
+int s2_decoration_delete(s2_decoration expected,int x,int y);
+void s2_decoration_publish(uint32_t tool);
+unsigned s2_decoration_token(void);
+unsigned s2_decoration_remove(unsigned token,int x,int y,uint64_t size,unsigned epoch,unsigned probe);
+int s2_decoration_result(unsigned serial);
 void s2_decoration_pump(const struct s2_control_binding *);     /* Castaway: finds the tool itself */
 /* What the original Ctrl and Shift do with a build tool, for the labels of the port's two buttons (BuildButtons.java).
  * Ctrl removes with every tool but the last two groups. Shift: whole room, whole room, rectangle, deck on the upper

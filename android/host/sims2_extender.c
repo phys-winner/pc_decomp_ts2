@@ -199,6 +199,15 @@ void s2_extender_init(const char *profile)
         read_ini(file);
         fclose(file);
     }
+    /* Explicit shared mod choices override a profile's old INI. No float quantization. */
+    orbit_camera = (int)s2_setting_extender("camera.enabled", orbit_camera);
+    orbit_x = s2_setting_extender("camera.x", orbit_x);
+    orbit_y = s2_setting_extender("camera.y", orbit_y);
+    shadow_quality = (int)s2_setting_extender("shadow_quality", shadow_quality);
+    imposter_quality = (int)s2_setting_extender("imposter_quality", imposter_quality);
+    if (s2_setting_extender("ocean_reflections", !!(s2_extender_flags & S2_EXTENDER_OCEAN)))
+        s2_extender_flags |= S2_EXTENDER_OCEAN;
+    else s2_extender_flags &= ~S2_EXTENDER_OCEAN;
     if (assets && *assets) {
         for (unsigned i = 0; i < sizeof package_names / sizeof package_names[0]; ++i) {
             len = snprintf(package_paths[i], sizeof package_paths[i], "%s/%s", assets, package_names[i]);

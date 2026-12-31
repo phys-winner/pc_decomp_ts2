@@ -91,8 +91,10 @@ _FROZEN_HOT = {}
 
 def hot_manifest(root=None):
     root = Path(root or RUNTIME.parents[2]).resolve()
-    paths = {'B': root / 'build/pgo/hot-functions.txt', 'CS': root / 'build/pgo/castaway.hot.txt',
-             'PS': root / 'build/pgo/petstories.hot.txt', 'LS': root / 'build/pgo/lifestories.hot.txt'}
+    import stories_pgo_transfer
+    directory = stories_pgo_transfer.directory(root)
+    paths = {'B': root / 'build/pgo/hot-functions.txt', 'CS': directory / 'castaway.hot.txt',
+             'PS': directory / 'petstories.hot.txt', 'LS': directory / 'lifestories.hot.txt'}
     for edition in ('PS','LS'):
         choice = os.environ.get('STORIES_PGO_' + edition, os.environ.get('STORIES_PGO', '')).strip()
         if choice not in ('', '0', 'off', 'generate'):

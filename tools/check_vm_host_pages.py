@@ -2,10 +2,12 @@
 
 The probe is built only. Running it on a device belongs to the caller.
 """
+import argparse
 import ctypes
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 import build_android as B
 
@@ -54,9 +56,10 @@ typedef uint32_t pthread_mutex_t;
 #define MADV_DONTNEED 4
 #define _SC_PAGESIZE 2
 static int errno;
-static uint32_t fixture_page=4096, fail_protect, fail_advise, protect_calls, advise_calls, invalid_calls;
+static uint32_t fixture_page=4096, fail_protect, fail_advise, fail_map, protect_calls, advise_calls, invalid_calls;
+static uint32_t map_calls, unmap_calls, oracle_error;
 static uint64_t data_zero_bytes;
-static uint8_t bytes[0x40000];
+static uint8_t bytes[0x40000], file_bytes[0x40000];
 static uint32_t physical_prot[0x40000/4096];
 #define GPTR(a) (bytes+(uint32_t)(a))
 static long sysconf(int n) { return fixture_page; }
@@ -84,13 +87,17 @@ static int madvise(void *p,size_t n,int advice) {
     memset(p,0,n);return 0;
 }
 static void *mmap(void *p,size_t n,int prot,int flags,int fd,off_t off) {
+    ++map_calls;
     if(n==0x100000000ull)return p;
+    if(fd>=0 && fail_map && !--fail_map) { errno=12;return MAP_FAILED; }
     uint64_t at=(uintptr_t)p-(uintptr_t)bytes,rounded=(n+fixture_page-1)&~(uint64_t)(fixture_page-1);
     if((at&(fixture_page-1)) || (off&(fixture_page-1)) || at+rounded>sizeof bytes) { ++invalid_calls;return MAP_FAILED; }
-    memset(p,0,rounded);for(uint32_t q=(uint32_t)at/fixture_page;q<(at+rounded)/fixture_page;++q)physical_prot[q]=prot;
+    memset(p,0,rounded);
+    if(fd==7)for(size_t i=0;i<n;++i)((uint8_t *)p)[i]=file_bytes[off+i];
+    for(uint32_t q=(uint32_t)at/fixture_page;q<(at+rounded)/fixture_page;++q)physical_prot[q]=prot;
     return p;
 }
-static int munmap(void *p,size_t n) { return 0; }
+static int munmap(void *p,size_t n) { ++unmap_calls;return 0; }
 '''
 CASES = r'''
 static uint32_t scenarios(void) {
@@ -137,15 +144,65 @@ static uint32_t scenarios(void) {
 }
 '''
 EXTRA = r'''
-__declspec(dllexport) uint32_t check(uint32_t page) {
-    fixture_page=page;fail_protect=protect_calls=advise_calls=invalid_calls=0;
+static uint32_t mapped_scenarios(void) {
+    /* Same calls as the Windows oracle, plus data, metadata and host-call invariants. */
+    uint32_t old;
+    memset(file_bytes,0x71,sizeof file_bytes);
+    for(int access=0;access<3;++access) {
+        int writable=access!=2, shared=access!=1;
+        uint32_t view=void_vm_map_file(7,0,0x18000,writable,shared);
+        REQUIRE(view==0x10000 && MEM8(view)==0x71 && MEM8(view+0x10000)==0x71);
+        REQUIRE(alloc_file_backed[view>>16]);
+        REQUIRE(void_vm_protect(view+4096,4096,0x104,&old));
+        uint64_t generation=void_vm_generation();
+        uint32_t maps=map_calls, unmaps=unmap_calls, protects=protect_calls, advises=advise_calls;
+        for(int op=0;op<6;++op) {
+            uint32_t at=view+(op==1?4096:op==4?0x10000:0);
+            uint32_t size=op==2 || op==3 ? 0 : op==5 ? 0x18000 : 4096;
+            error=0;
+            REQUIRE(!void_vm_free(at,size,op==3?0x8000:0x4000));
+            REQUIRE(error==oracle_error);
+            REQUIRE(void_vm_generation()==generation);
+            REQUIRE(maps==map_calls && unmaps==unmap_calls && protects==protect_calls && advises==advise_calls);
+            REQUIRE(MEM8(view)==0x71 && MEM8(view+0x10000)==0x71 && file_bytes[0]==0x71);
+            for(uint32_t p=view>>12;p<(view+0x18000)>>12;++p)REQUIRE(page_state[p]==ST_COMMIT);
+            REQUIRE(page_protect[(view>>12)+1]==0x104);
+        }
+        REQUIRE(!void_vm_readable(view+4096,1));
+        REQUIRE(void_vm_unmap_file(view));
+        REQUIRE(!alloc_file_backed[view>>16] && !void_vm_readable(view,1));
+    }
+    /* Reject the whole request before touching its anonymous prefix or mapped tail. */
+    REQUIRE(void_vm_alloc(0x10000,0x10000,0x3000,4)==0x10000);
+    MEM8(0x10000)=0x42;
+    REQUIRE(void_vm_map_file(7,0,0x18000,1,1)==0x20000);
+    uint64_t generation=void_vm_generation();
+    REQUIRE(!void_vm_free(0x10000,0x11000,0x4000) && error==oracle_error);
+    REQUIRE(void_vm_generation()==generation && MEM8(0x10000)==0x42 && MEM8(0x20000)==0x71);
+    REQUIRE(page_state[0x10]==ST_COMMIT && page_state[0x20]==ST_COMMIT);
+    REQUIRE(void_vm_free(0x10000,0,0x8000));
+    REQUIRE(void_vm_unmap_file(0x20000));
+    fail_map=1;
+    REQUIRE(!void_vm_map_file(7,0,0x18000,1,1));
+    REQUIRE(!alloc_file_backed[1] && page_state[0x10]==ST_FREE && !granule_used[1]);
+    REQUIRE(void_vm_map_file(7,0,0x18000,1,0)==0x10000);
+    REQUIRE(void_vm_unmap_file(0x10000));
+    /* Materialized ZIP/direct-read views use anonymous VM and keep their cleanup route. */
+    REQUIRE(void_vm_alloc(0x10000,4096,0x3000,4)==0x10000);
+    REQUIRE(void_vm_unmap_file(0x10000));
+    return 0;
+}
+__declspec(dllexport) uint32_t check(uint32_t page,uint32_t expected_error) {
+    fixture_page=page;oracle_error=expected_error;
+    fail_protect=protect_calls=advise_calls=invalid_calls=map_calls=unmap_calls=fail_map=0;
     memset(bytes,0,sizeof bytes);memset(physical_prot,0,sizeof physical_prot);
     memset(page_state,0,sizeof page_state);memset(page_protect,0,sizeof page_protect);
     memset(page_alloc,0,sizeof page_alloc);memset(alloc_protect,0,sizeof alloc_protect);
-    memset(granule_used,0,sizeof granule_used);
+    memset(granule_used,0,sizeof granule_used);memset(alloc_file_backed,0,sizeof alloc_file_backed);
     data_zero_bytes=0;fail_advise=0;
     uint32_t result=scenarios();if(result)return result;
     REQUIRE(!invalid_calls);
+    result=mapped_scenarios();if(result)return result;
     REQUIRE(void_vm_alloc(0x20000,0x10000,0x2000,4)==0x20000);
     fail_protect=1;
     REQUIRE(!void_vm_alloc(0x21000,4096,0x1000,4));
@@ -184,7 +241,7 @@ __declspec(dllexport) uint32_t check(uint32_t page) {
         REQUIRE(void_vm_map_file(7,4096,4096,1,1)==0 && error==87);
         REQUIRE(void_vm_map_file(7,65536,4096,1,1)==0x10000);
         MEM8(0x10000)=0x99;
-        REQUIRE(!void_vm_free(0x10000,4096,0x4000) && MEM8(0x10000)==0x99);
+        REQUIRE(!void_vm_free(0x10000,4096,0x4000) && error==87 && MEM8(0x10000)==0x99);
         REQUIRE(void_vm_unmap_file(0x10000));
     }
     REQUIRE(!invalid_calls);
@@ -208,8 +265,52 @@ static void void_log(const char *fmt,...) { va_list ap;va_start(ap,fmt);vprintf(
 '''
 
 
+def windows_mapped_oracle():
+    """Use this host's Windows kernel, never an emulator's guessed error codes.
+
+    https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile
+    """
+    from ctypes import wintypes as W
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileMappingW.argtypes = [W.HANDLE, ctypes.c_void_p, W.DWORD, W.DWORD, W.DWORD, W.LPCWSTR]
+    kernel.CreateFileMappingW.restype = W.HANDLE
+    kernel.MapViewOfFile.argtypes = [W.HANDLE, W.DWORD, W.DWORD, W.DWORD, ctypes.c_size_t]
+    kernel.MapViewOfFile.restype = ctypes.c_void_p
+    kernel.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, W.DWORD]
+    kernel.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.argtypes = [W.HANDLE]
+    rows = []
+    for access in (2, 1, 4):
+        mapping = kernel.CreateFileMappingW(W.HANDLE(-1), None, 4, 0, 0x18000, None)
+        assert mapping
+        try:
+            for offset, size, kind in ((0, 4096, 0x4000), (4096, 4096, 0x4000),
+                                       (0, 0, 0x4000), (0, 0, 0x8000),
+                                       (0x10000, 4096, 0x4000), (0, 0x18000, 0x4000)):
+                view = kernel.MapViewOfFile(mapping, access, 0, 0, 0x18000)
+                assert view
+                try:
+                    ctypes.set_last_error(0)
+                    ok = bool(kernel.VirtualFree(view + offset, size, kind))
+                    error = ctypes.get_last_error()
+                    assert not ok and error == 87, (access, offset, size, kind, ok, error)
+                    assert ctypes.c_ubyte.from_address(view).value == 0
+                    rows.append(dict(access=access, offset=offset, size=size, type=kind, error=error))
+                finally:
+                    assert kernel.UnmapViewOfFile(view)
+        finally:
+            assert kernel.CloseHandle(mapping)
+    return rows
+
+
 def main():
+    global OUT
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, default=OUT)
+    args = parser.parse_args()
+    OUT = args.out.resolve()
     OUT.mkdir(parents=True, exist_ok=True)
+    oracle = windows_mapped_oracle()
     cfile, obj, dll = (OUT / ('fixture' + suffix) for suffix in ('.c', '.obj', '.dll'))
     cfile.write_text('#define VM_FIXTURE 1\n' + FIXTURE + COMMON + VM + CASES + EXTRA)
     subprocess.run([str(B.CLANG), '--target=x86_64-pc-windows-msvc', '-O2', '-fno-builtin',
@@ -217,11 +318,11 @@ def main():
     subprocess.run([str(B.CLANG.with_name('ld.lld.exe')), '-flavor', 'link', '/dll', '/noentry',
                     '/out:' + str(dll), str(obj)], check=True)
     lib = ctypes.CDLL(str(dll))
-    lib.check.argtypes = [ctypes.c_uint32]
+    lib.check.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
     lib.check.restype = ctypes.c_uint32
     try:
         for page in (4096, 16384):
-            result = lib.check(page)
+            result = lib.check(page, oracle[0]['error'])
             assert result == 0, (page, 'fixture C line', result)
     finally:
         ctypes.windll.kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
@@ -236,11 +337,14 @@ int main(void) {
 ''')
     subprocess.run([str(B.CLANG), *B.HOST_FLAGS, '-Wl,-z,max-page-size=16384',
                     '-Wl,-z,common-page-size=16384', str(probe), '-o', str(OUT / 'probe')], check=True)
+    subprocess.run([sys.executable, '-X', 'utf8', '-B', str(B.ROOT / 'tools/check_arm32_image_window.py'),
+                    '--out', str(OUT / 'arm32')], check=True)
     (OUT / 'results.json').write_text(json.dumps({'simulated_host_pages': [4096, 16384], 'pass': True,
         'checks': 'actual VM C: unaligned commit/protect/decommit, exact 4K metadata, sibling and guard data, '
                   'zero recommit, physical union, multi-run failure rollback, mapped-view preservation',
+        'windows_mapped_oracle': oracle, 'arm32_image_window_pass': True,
         'native_probe': str(OUT / 'probe'), 'native_probe_executed': False}, indent=2) + '\n')
-    print('PASS actual C on simulated 4/16 KiB hosts; Android probe built:', OUT / 'probe')
+    print('PASS actual C on simulated 4/16 KiB hosts, Windows mapped-view differential and ARM32 image windows; Android probe built:', OUT / 'probe')
 
 
 if __name__ == '__main__':

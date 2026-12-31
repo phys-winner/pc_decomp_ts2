@@ -53,15 +53,17 @@ void s2_game_resolution(int *w, int *h) { s2_stories_resolution(w, h); }
 /* Guest windows use the selected logical canvas without the CS root transform. */
 double s2_stories_ui_factor(void);
 int s2_stories_ui_scaled_draw(void);
+int s2_stories_ui_drawing(void);
 double s2_ui_factor(void) { return s2_stories_ui_factor(); } /* 1.0 without the adaptive interface */
 int s2_render_scale(void) { return s2_policy_render_scale(); }
 int s2_fps_limit(void) { return s2_policy_fps_limit(); }
 int s2_render_upscaler(void) { return s2_policy_upscaler(); }
 int s2_render_aa(void) { return s2_policy_aa(); }
 int s2_render_msaa(void) { return s2_policy_msaa(); }
-int s2_ui_drawing(void) { return 1; }
+int s2_ui_drawing(void) { return s2_stories_ui_drawing(); }
 int s2_ui_scaled_draw(void) { return s2_stories_ui_scaled_draw(); }
-int s2_ui_fsr(void) { return 0; } /* Global intent retained; native scene/UI classification is unproved. */
+int s2_ui_filter(void) { return s2_policy_test_filter(s2_policy_ui_filter()); }
+int s2_ui_fsr(void) { return s2_policy_ui_filter()==1; }
 int s2_ui_scene_hold_allowed(void) { return s2_controls_scene_hold(); }
 int s2_touch_camera_projection(float projection[3]) { return s2_controls_camera_projection(projection); }
 void s2_load_present(uint64_t work_ns) { (void)work_ns; }

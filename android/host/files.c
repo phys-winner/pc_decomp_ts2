@@ -20,6 +20,7 @@
 #include <fnmatch.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/statvfs.h>
@@ -41,6 +42,35 @@ typedef struct { const char *win; char host[1024]; } mount_t;
 static mount_t mounts[8];
 static int mount_count;
 static char game_root[1024], data_root[1024];
+
+/* Runtime-owned descriptor accounting: live and peak counts of the host
+ * descriptors this file layer keeps for the guest - file and directory
+ * handles, mapping objects, duplicated neighborhood views, the package probe
+ * pool, write-back duplicates. The process's other descriptors (audio,
+ * driver, log, the launcher's archive mount) are excluded by construction:
+ * this measures file-layer pressure and leaks, not total descriptor usage.
+ * A live count that only grows across repeated load/save cycles is a leak.
+ * The iostat reporter prints both (void_fs_handle_stats). */
+static uint32_t fs_live_fds, fs_peak_fds;
+
+void void_fs_fd_opened(void)
+{
+    uint32_t n = __atomic_add_fetch(&fs_live_fds, 1u, __ATOMIC_RELAXED);
+    uint32_t peak = __atomic_load_n(&fs_peak_fds, __ATOMIC_RELAXED);
+    while (n > peak && !__atomic_compare_exchange_n(&fs_peak_fds, &peak, n, 1u,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+void void_fs_fd_closed(void)
+{
+    __atomic_sub_fetch(&fs_live_fds, 1u, __ATOMIC_RELAXED);
+}
+
+void void_fs_handle_stats(uint32_t *live, uint32_t *peak)
+{
+    if (live) *live = __atomic_load_n(&fs_live_fds, __ATOMIC_RELAXED);
+    if (peak) *peak = __atomic_load_n(&fs_peak_fds, __ATOMIC_RELAXED);
+}
 typedef struct game_path_log { char *path; struct game_path_log *next; } game_path_log_t;
 static game_path_log_t *refused_paths;
 static game_path_log_t *created_paths;
@@ -116,10 +146,23 @@ static void add_mount(const char *win, const char *host_fmt, const char *base)
 
 int void_files_init(const char *game, const char *data)
 {
+    /* The game root must exist before anything is created: the mounts below
+     * include the root itself, so a wrong or untranslated path would otherwise
+     * be silently materialized here and only fail at the stat further down.
+     * (Ordering idea from B's void_files_init; see THIRD_PARTY_NOTICES.md.)
+     * A launcher-mounted game archive provides the root without a directory
+     * on disk, so only its sidecar and descriptors matter there; writable
+     * userdata directories under the data root are still created after this
+     * check passes, unchanged for every edition. */
+    if (!s2_zip_init(game)) return 0;
+    struct stat root_status;
+    if (!s2_zip_mounted() && (stat(game, &root_status) || !S_ISDIR(root_status.st_mode))) {
+        void_log("[void] game root %s is missing", game);
+        return 0;
+    }
     snprintf(game_root, sizeof game_root, "%s", game);
     snprintf(data_root, sizeof data_root, "%s", data);
     snprintf(cwd, sizeof cwd, "%s", s2_game_bin());
-    if (!s2_zip_init(game)) return 0;
     /* Longest prefixes first. */
     add_mount("C:\\Users\\Player\\AppData\\Local\\Temp", "%s/Temp", data);
     add_mount("C:\\Users\\Player\\Documents", "%s/Documents", data);
@@ -953,9 +996,10 @@ static void package_note_created(const char *path, int fd)
         ++p->mutation;
         /* Retain the inode: an externally unlinked file must not grant its
          * writable capability to an unrelated file reusing the inode number. */
-        if (p->created_fd >= 0) close(p->created_fd);
+        if (p->created_fd >= 0) { close(p->created_fd); void_fs_fd_closed(); }
         p->created_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
         p->created = p->created_fd >= 0;
+        if (p->created) void_fs_fd_opened();
         p->dev = st.st_dev; p->ino = st.st_ino;
         p->direct_size = -1;
         p->unusable = 0;
@@ -966,7 +1010,7 @@ static void package_note_removed(const char *path)
 {
     package_path *p = package_record(path, 0);
     if (!p) return;
-    if (p->created_fd >= 0) close(p->created_fd);
+    if (p->created_fd >= 0) { close(p->created_fd); void_fs_fd_closed(); }
     p->created_fd = -1;
     p->created = p->checked = 0;
     p->direct_size = -1;
@@ -981,7 +1025,7 @@ static void package_note_moved(const char *from, const char *to)
     package_path *target = package_record(to, 1);
     if (target) {
         ++target->mutation;
-        if (target->created_fd >= 0) close(target->created_fd);
+        if (target->created_fd >= 0) { close(target->created_fd); void_fs_fd_closed(); }
         target->created_fd = source->created_fd;
         source->created_fd = -1;
         target->created = 1; target->dev = st.st_dev; target->ino = st.st_ino;
@@ -1174,12 +1218,14 @@ static void package_keep_probe(package_path *p, int fd, const unsigned char *byt
     }
     if (p->probe_fd >= 0) {
         close(p->probe_fd); free(p->prefix);
+        void_fs_fd_closed();
         package_probes[p->probe_slot] = NULL;
     }
     unsigned slot = package_probe_next++ % package_probe_limit;
     package_path *old = package_probes[slot];
-    if (old) { close(old->probe_fd); free(old->prefix); old->probe_fd = old->probe_slot = -1; old->prefix = NULL; old->prefix_size = 0; }
+    if (old) { close(old->probe_fd); free(old->prefix); void_fs_fd_closed(); old->probe_fd = old->probe_slot = -1; old->prefix = NULL; old->prefix_size = 0; }
     p->probe_fd = fd; p->probe_slot = (int)slot; p->prefix = NULL; p->prefix_size = 0;
+    if (fd >= 0) void_fs_fd_opened();
     if (got > 0 && (p->prefix = malloc((size_t)got))) { memcpy(p->prefix, bytes, (size_t)got); p->prefix_size = (size_t)got; }
     package_probes[slot] = p;
 }
@@ -1209,6 +1255,7 @@ static void package_forget(const char *path)
     if (!p) return;
     if (p->probe_fd >= 0) {
         close(p->probe_fd); free(p->prefix);
+        void_fs_fd_closed();
         package_probes[p->probe_slot] = NULL;
         p->probe_fd = p->probe_slot = -1; p->prefix = NULL; p->prefix_size = 0;
     }
@@ -1317,9 +1364,13 @@ static int package_prepare(const char *path, int fd, struct stat *result, off_t 
         }
     }
     struct stat identity, current;
-    int cacheable = old_size >= 0 && !fstat(fd, &identity) &&
-        identity.st_dev == st.st_dev && identity.st_ino == st.st_ino &&
-        (!own_fd ? (current = identity, 1) : !stat(path, &current)) &&
+    int same_fd = old_size >= 0 && !fstat(fd, &identity) &&
+        identity.st_dev == st.st_dev && identity.st_ino == st.st_ino;
+    /* A refresh can outlive a rename. Keep the measurement on the open
+     * descriptor but never publish the old inode's size under the new name. */
+    int refresh = same_fd && (direct || st.st_size != old_size);
+    int cacheable = same_fd &&
+        (!own_fd && !refresh ? (current = identity, 1) : !stat(path, &current)) &&
         current.st_dev == st.st_dev && current.st_ino == st.st_ino &&
         (!own_fd || !result || (requested.st_dev == st.st_dev && requested.st_ino == st.st_ino));
     void_blocking_end();
@@ -1329,7 +1380,11 @@ static int package_prepare(const char *path, int fd, struct stat *result, off_t 
         return 0;
     }
     if (!cacheable) {
-        if (own_fd && direct_result) *direct_result = -1;
+        if (!own_fd && same_fd && direct && direct_result) *direct_result = measured;
+        if (same_fd && refresh) {
+            dircache_changed(path);
+            void_readcache_changed(path);
+        }
         if (own_fd && fd >= 0) close(fd);
         package_forget(path);
         return 0;
@@ -1610,7 +1665,7 @@ JNIEXPORT jboolean JNICALL Java_org_sims2_port_GameActivity_nativeNeighborhoodBa
     const char *pending_path = "";
     for (file_t *f = live_files; f; f = f->file_next) {
         if (!neighborhood_path(f->host_path) || neighborhood_scratch(f->host_path)) continue;
-        if (f->neighborhood_pending > neighborhood_save_sequence || f->wlen || f->werr) {
+        if (f->neighborhood_pending > neighborhood_save_sequence || f->wlen || f->werr || f->gallery_write_failed) {
             ++pending;
             pending_path = f->host_path;
         } else if (f->neighborhood_pending) ++historical;
@@ -1710,6 +1765,9 @@ static int sync_file_data(int fd, uint64_t *ns)
     int result;
     do { result = fsync(fd); } while (result < 0 && errno == EINTR);
     int error = result < 0 ? errno : 0;
+    /* These say that the storage has no fsync at all, not that data was lost;
+     * a save must not fail there. EIO, ENOSPC, EDQUOT and the rest are real. */
+    if (error == EINVAL || error == ENOSYS || error == EOPNOTSUPP) error = 0;
     if (ns) *ns += void_stat_now() - start;
     return error;
 }
@@ -1803,7 +1861,7 @@ void void_files_neighborhood_save_result(int success)
     int durable = files_flush_writes() && !neighborhood_mapping_count() && !neighborhood_inflight;
     for (file_t *f = live_files; f; f = f->file_next) {
         if (!neighborhood_path(f->host_path) || neighborhood_scratch(f->host_path)) continue;
-        if (f->werr || f->wlen) durable = 0;
+        if (f->werr || f->wlen || f->gallery_write_failed) durable = 0;
         if (file_can_sync(f) && sync_file_data(f->fd, NULL)) durable = 0;
     }
     if (durable) {
@@ -2140,11 +2198,11 @@ static void file_destroy(void_object *o)
     file_unlist(f);
     free(f->wbuf);
     free(f->package_prefix);
-    if (f->direct_read_fd >= 0 && f->direct_read_fd != f->fd) close(f->direct_read_fd);
+    if (f->direct_read_fd >= 0 && f->direct_read_fd != f->fd) { close(f->direct_read_fd); void_fs_fd_closed(); }
     f->wbuf = NULL;
     int source_close_failed = 0;
     if (f->fd >= 0 && !f->std_stream) {
-        VSTAT_BEGIN(start); source_close_failed = close(f->fd); VSTAT_END(start, VS_CLOSE, 0);
+        VSTAT_BEGIN(start); source_close_failed = close(f->fd); void_fs_fd_closed(); VSTAT_END(start, VS_CLOSE, 0);
     }
     if (gallery_bytes) {
         if (source_close_failed) gallery_export_failure("source close failed");
@@ -2169,6 +2227,7 @@ static uint32_t file_handle(int fd, char *host_path, int std_stream)
     f->direct_read_fd = -1;
     f->direct_size = -1;
     f->fd = fd;
+    if (fd >= 0 && !std_stream) void_fs_fd_opened();
     f->std_stream = std_stream;
     f->host_path = host_path;
     if (f->host_path) {
@@ -2287,6 +2346,7 @@ static int file_open_now(file_t *f, uint32_t h)
         if (fd < 0) {
             void_blocking_begin();
             fd = open(path, flags, 0664);
+            if (fd >= 0) void_fs_fd_opened();     /* a fresh open enters runtime ownership */
             e = errno;
             void_blocking_end();
         }
@@ -2298,7 +2358,7 @@ static int file_open_now(file_t *f, uint32_t h)
         int same_path = f->host_path && !strcmp(path, f->host_path);
         free(path);
         if (!f->lazy || !same_path || (f->lazy_flags & ~O_DIRECT) != (flags & ~O_DIRECT)) {
-            if (fd >= 0) close(fd);
+            if (fd >= 0) { close(fd); void_fs_fd_closed(); }
             continue;
         }
         if (fd < 0) {
@@ -2309,6 +2369,7 @@ static int file_open_now(file_t *f, uint32_t h)
         if (f->lazy_pos && lseek(fd, f->lazy_pos, SEEK_SET) < 0) {
             e = errno;
             close(fd);
+            void_fs_fd_closed();
             errno = e;
             return -1;
         }
@@ -2390,6 +2451,7 @@ static int file_direct_reader(file_t *f)
     void_blocking_end();
     if (fd < 0) { errno = e; return -1; }
     if (f->direct_read_fd >= 0) { close(fd); return f->direct_read_fd; }
+    void_fs_fd_opened();                     /* stored as the handle's direct reader */
     return f->direct_read_fd = fd;
 }
 
@@ -3103,6 +3165,16 @@ static uint32_t delete_file(const char *path)
 WINAPI_EXPORT(K32, DeleteFileA, 1) { char *p = void_astr_utf8(ARG(0)); uint32_t r = delete_file(p); free(p); return r; }
 WINAPI_EXPORT(K32, DeleteFileW, 1) { char *p = void_wstr_utf8(ARG(0)); uint32_t r = delete_file(p); free(p); return r; }
 
+/* A later successful fsync cannot repair a short DBPF write. WriteFile,
+ * SetEndOfFile and FlushFileBuffers already retain that failure on the handle. */
+static int neighborhood_source_error(const char *path)
+{
+    for (file_t *f = live_files; f; f = f->file_next)
+        if (!strcmp(f->host_path, path) && (f->werr || f->gallery_write_failed))
+            return f->werr ? f->werr : EIO;
+    return 0;
+}
+
 static int sync_move_source(const char *path, const struct stat *source, uint64_t *ns)
 {
     for (file_t *f = live_files; f; f = f->file_next) {
@@ -3225,6 +3297,7 @@ static uint32_t move_file(const char *from, const char *to, int replace)
                     goto done;
                 }
                 f->fd = fd;
+                void_fs_fd_opened();
                 f->lazy = 0;
                 if ((f->lazy_flags & O_ACCMODE) != O_RDONLY) {
                     f->writable = 1;
@@ -3241,11 +3314,21 @@ static uint32_t move_file(const char *from, const char *to, int replace)
                 int error = errno;
                 if (error != ENOENT)
                     log_sync_failure_once(&source_sync_failed, "rename source stat", error);
+                if (neighborhood_path(b)) {
+                    void_set_last_error(void_errno_to_win32(error));
+                    goto done;
+                }
             } else if (S_ISREG(source.st_mode)) {
                 sync_move = 1;
-                int error = sync_move_source(a, &source, &sync_ns);
+                int saving = neighborhood_path(b);
+                int error = saving ? neighborhood_source_error(a) : 0;
+                if (!error) error = sync_move_source(a, &source, &sync_ns);
                 if (error) sync_ok = 0;
                 log_sync_failure_once(&source_sync_failed, "rename source fsync", error);
+                if (saving && error) {
+                    void_set_last_error(void_errno_to_win32(error));
+                    goto done;
+                }
             }
         }
         /* Never replace a concurrently imported package after an absent-path
@@ -3668,7 +3751,7 @@ typedef struct { int fd; uint64_t size; uint32_t protect; uint64_t written_key; 
 static void mapping_destroy(void_object *o)
 {
     mapping_t *m = (mapping_t *)o->data;
-    if (m->fd >= 0) close(m->fd);
+    if (m->fd >= 0) { close(m->fd); void_fs_fd_closed(); }
     if (m->written_key) void_readcache_changed_key(m->written_key);
 }
 
@@ -3685,9 +3768,16 @@ WINAPI_EXPORT(K32, CreateFileMappingA, 6)
         char path[1100];
         snprintf(path, sizeof path, "%s/Temp/.mapping-XXXXXX", data_root);
         fd = mkstemp(path);
-        if (fd < 0 || !size) { if (fd >= 0) close(fd); void_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        if (fd >= 0) void_fs_fd_opened();
+        if (fd < 0 || !size) {
+            if (fd >= 0) { close(fd); void_fs_fd_closed(); }
+            void_set_last_error(ERROR_INVALID_PARAMETER_); return 0;
+        }
         unlink(path);
-        if (ftruncate(fd, (off_t)size)) { close(fd); void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0; }
+        if (ftruncate(fd, (off_t)size)) {
+            close(fd); void_fs_fd_closed();
+            void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0;
+        }
     } else {
         void_object *object __attribute__((cleanup(release_file_operation))) = void_handle_acquire(file, VOID_OBJ_FILE);
         file_t *f = object ? object->data : NULL;
@@ -3714,10 +3804,11 @@ WINAPI_EXPORT(K32, CreateFileMappingA, 6)
             direct_read = f->direct_size >= 0;
             int source = direct_read ? file_direct_reader(f) : f->fd;
             fd = source < 0 ? -1 : dup(source);
+            if (fd >= 0) void_fs_fd_opened();
             struct stat st;
             if (fd < 0 || fstat(fd, &st)) {
                 int error = errno;
-                if (fd >= 0) close(fd);
+                if (fd >= 0) { close(fd); void_fs_fd_closed(); }
                 void_set_last_error(void_errno_to_win32(error));
                 return 0;
             }
@@ -3727,6 +3818,7 @@ WINAPI_EXPORT(K32, CreateFileMappingA, 6)
                 uint32_t page = protect & 0xFFu;
                 if (size > INT64_MAX || (page != 0x04u && page != 0x40u) || ftruncate(fd, (off_t)size)) {
                     close(fd);
+                    void_fs_fd_closed();
                     void_set_last_error(ERROR_ACCESS_DENIED_);
                     return 0;
                 }
@@ -3817,13 +3909,14 @@ WINAPI_EXPORT(K32, MapViewOfFile, 5)
         if (!view) { void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0; }
         view->fd = dup(m->fd);
         if (view->fd < 0) { free(view); void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0; }
+        void_fs_fd_opened();                     /* the view keeps its own descriptor */
     }
     uint32_t va = void_mem_diag_enabled
         ? void_md_vm_map_file(m->fd, offset, (uint32_t)size, writable, shared, __FILE__, __LINE__, g_cur_func)
         : void_vm_map_file(m->fd, offset, (uint32_t)size, writable, shared);
     if (view) {
         if (va) { view->address = va; view->next = neighborhood_views; neighborhood_views = view; }
-        else { close(view->fd); free(view); }
+        else { close(view->fd); void_fs_fd_closed(); free(view); }
     }
     VLOG("[void] MapViewOfFile(%08X, off %llX, %llX) = %08X", ARG(0), (unsigned long long)offset,
         (unsigned long long)size, va);
@@ -3848,6 +3941,7 @@ WINAPI_EXPORT(K32, UnmapViewOfFile, 1)
                 "%s", "(unmapped shared writable view)");
         }
         close(view->fd);
+        void_fs_fd_closed();
         free(view);
         break;
     }
@@ -3973,6 +4067,53 @@ WINAPI_EXPORT(K32, GetFileInformationByHandle, 2)
     return 1;
 }
 
+/* Loose templates need the same publication boundary as s2_zip_copy.
+ * Never truncate a live package before the replacement is complete. */
+static int neighborhood_copy(int in, int direct, const char *dest, int exclusive)
+{
+    char temp[2048];
+    int lock = -1, out, error = 0;
+    if (exclusive) {
+        /* Reserve the profile's scratch slot, never the final name. The guest
+         * machine is held here. flock also serializes other engine processes
+         * and the kernel releases it on death. Reclaim a killed writer's
+         * stage before allocating any space, even after a successful link. */
+        lock = open(data_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (lock < 0) return errno;
+        if (flock(lock, LOCK_EX | LOCK_NB)) { error = errno; goto done; }
+        snprintf(temp, sizeof temp, "%s/.s2-neighborhood-copy.part", data_root);
+        if (unlink(temp) && errno != ENOENT) { error = errno; goto done; }
+        out = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    } else {
+        if (snprintf(temp, sizeof temp, "%s.copy-XXXXXX", dest) >= (int)sizeof temp) return ENAMETOOLONG;
+        out = mkstemp(temp);
+    }
+    if (out < 0) { error = errno; goto done; }
+    error = copy_fd_contents(in, out, direct);
+    if (!error) error = sync_file_data(out, NULL);
+    if (close(out) && !error) error = errno;
+    if (!error && exclusive) {
+        if (!syscall(__NR_renameat2, AT_FDCWD, temp, AT_FDCWD, dest, 1u)) goto done;
+        error = errno;
+        if (error == ENOSYS || error == EINVAL || error == EOPNOTSUPP || error == EPERM) {
+            if (!link(temp, dest)) { unlink(temp); error = 0; goto done; }
+            error = errno;
+            if (error == EPERM || error == EOPNOTSUPP || error == ENOSYS || error == EINVAL) {
+                /* Old emulated storage: recheck the real entry under the
+                 * reservation. Never trust a cached miss or follow a symlink.
+                 * Only cooperating publishers can be serialized here. */
+                struct stat st;
+                error = !lstat(dest, &st) ? EEXIST : errno == ENOENT ? 0 : errno;
+            }
+        }
+    }
+    if (!error && rename(temp, dest)) error = errno;
+    if (error) unlink(temp);
+done:
+    if (lock >= 0) close(lock);
+    return error;
+}
+
 static uint32_t copy_file_uncounted(const char *from, const char *to, int fail_if_exists);
 static uint32_t copy_file(const char *from, const char *to, int fail_if_exists)
 {
@@ -4051,6 +4192,21 @@ static uint32_t copy_file_uncounted(const char *from, const char *to, int fail_i
         close(in);
         if (bypass < 0) { void_set_last_error(void_errno_to_win32(error)); goto done; }
         in = bypass;
+    }
+    if (neighborhood_path(b)) {
+        int error = neighborhood_source_error(a);
+        if (!error) error = neighborhood_copy(in, direct, b, fail_if_exists);
+        close(in);
+        if (error) void_set_last_error(void_errno_to_win32(error));
+        else {
+            for (file_t *f = live_files; f; f = f->file_next)
+                if (!strcmp(f->host_path, b)) f->delete_on_close = 0;
+            package_forget(b);
+            dircache_created(b, 0);
+            void_readcache_changed(b);
+            r = 1;
+        }
+        goto done;
     }
     int out = package_open_destination(b, O_WRONLY | O_CREAT | (fail_if_exists ? O_EXCL : O_TRUNC));
     if (out < 0) { close(in); void_set_last_error(void_errno_to_win32(errno)); goto done; }

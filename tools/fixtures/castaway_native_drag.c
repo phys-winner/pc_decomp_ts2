@@ -63,6 +63,7 @@ static void s2_touch_pump(void) {}
 int s2_touch_cs_packet_start(unsigned s, int x, int y) { (void)s; (void)x; (void)y; assert(0); return 0; }
 static void s2_touch_cs_invalidate(void) {}
 static void s2_touch_cs_drop_marker(unsigned s) { (void)s; }
+void s2_touch_cs_drop_point(unsigned s) { (void)s; assert(0); }
 /* The adapter fixture contains no editors. CS text owner/focus behavior is
  * tested separately with the production text and owner implementation. */
 void s2_cs_text_native_changed(void) {}
@@ -349,7 +350,8 @@ static void reset(unsigned k)
     windows[0] = (window_t){.hwnd=HWND, .alive=1, .visible=1, .thread=7, .w=1280, .h=720,
                             .x=30, .y=40, .wndproc=0x0066FD40, .userdata=0x100};
     window_count = 1; main_window = focus_window = HWND; capture_window = drag_capture = 0;
-    memset(queues, 0, sizeof queues); queue_count = 0; pending_count = 0;
+    memset(queues, 0, sizeof queues); queue_count = 0; pending_count = 0; pending_releases = 0; pending_cancel = 0;
+    memset(mouse_buttons, 0, sizeof mouse_buttons);
     memset(vk_down, 0, sizeof vk_down);
     MEM32(M) = refs[0].vt; MEM32(R+8) = refs[1].vt; MEM32(S) = refs[2].vt;
     MEM8(M+0x1C8) = 1; MEM32(R+0x24) = W;

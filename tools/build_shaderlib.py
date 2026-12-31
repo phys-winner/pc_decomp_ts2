@@ -13,13 +13,14 @@ devices saw, and everything after the bytecode happens here on the PC:
         `adb shell setprop debug.s2.shaderdump 1` fills with what the library
         lacks: <hash>.vs|ps (bytecode) and <hash>.ps.<types>.types (a ps_1_x
         sampler-type map the device needed), into generated/shaders/capture
-        (hashes are checked). Castaway profiles use castaway-userdata[-qa-NAME];
+        (hashes are checked). Stories profiles prefix userdata[-qa-NAME] with
+        castaway-, petstories- or lifestories-;
     python -X utf8 -B tools/build_shaderlib.py build [--force]
         translates every shader once with tools/shaderlib/s2_shaderc.c
         (MojoShader plus android/render/s2r_translate.c, the code the
         renderers run on the device for a shader the library lacks), compiles
         the Vulkan forms with glslc of the pinned NDK (pixel shaders twice:
-        plain and with the UI FSR 1 reads of android/render/s2r_uifilter.c)
+        plain and with the interface filter's reads, android/render/s2r_uifilter.c)
         and writes one file: GLSL ES text for OpenGL ES, SPIR-V words for
         Vulkan, the facts the renderers need per shader (inputs, samplers,
         constant packing), and the fixed-function and present shaders
@@ -97,10 +98,13 @@ def dump_check(name, data):
 
 
 # ------------------------------------------------------------------ capture
+PROFILE = re.compile(r"(?:(?:castaway|petstories|lifestories)-)?userdata(?:-qa-[A-Za-z0-9_-]{1,64})?")
+
+
 def capture(serial, profile):
     """<profile>/shaderdump of a device into generated/shaders/capture."""
-    if not re.fullmatch(r"(?:castaway-)?userdata(-qa-[A-Za-z0-9_-]{1,64})?", profile):
-        raise SystemExit("PROFILE: [castaway-]userdata or [castaway-]userdata-qa-NAME")
+    if not PROFILE.fullmatch(profile):
+        raise SystemExit("PROFILE: [castaway-|petstories-|lifestories-]userdata[-qa-NAME]")
     remote = f"/sdcard/Sims2/{profile}/shaderdump"
     listing = subprocess.run([str(ADB), "-s", serial, "shell", f"ls {remote}"], capture_output=True, text=True)
     names = [n.strip() for n in listing.stdout.split() if DUMP_NAME.fullmatch(n.strip())]
@@ -162,7 +166,7 @@ def tool_sources():
 def build_tool():
     sources = tool_sources()
     digest = hashlib.sha256()
-    for path in sources + [RENDER / "s2r_translate.h", ROOT / "android/host/fsr1.h"] + sorted(MOJO.glob("*.h")) + \
+    for path in sources + [RENDER / "s2r_translate.h", RENDER / "sgsr1.h", ROOT / "android/host/fsr1.h"] + sorted(MOJO.glob("*.h")) + \
             sorted((MOJO / "profiles").glob("*.h")) + [ROOT / "android/runtime/mojoshader_version.h"]:
         digest.update(path.name.encode() + b"\0" + path.read_bytes())
     digest.update(json.dumps(MOJO_DEFINES).encode())
@@ -191,7 +195,7 @@ def build_tool():
 
 
 def translate(tool, jobs, name):
-    """jobs: (pixel, types, path), pixel "ui" for the UI FSR 1 rewrite; the tool's JSON records in order."""
+    """jobs: (pixel, types, path), pixel "ui" for the interface filter rewrite; the tool's JSON records in order."""
     listing = WORK / f"{name}.txt"
     stage = {0: "vs", 1: "ps", False: "vs", True: "ps", "ui": "ui"}
     listing.write_text("".join(f"{stage[p]} {t:x} {path}\n" for p, t, path in jobs), encoding="utf-8")
@@ -250,7 +254,7 @@ def inputs_digest():
     for path in captured:
         digest.update(path.name.encode() + b"\0" + path.read_bytes())
     for path in sorted(SHADERS.glob("*")) + [RENDER / "s2r_spec.h", Path(__file__), ROOT / "tools/build_android.py"] + \
-            tool_sources() + [RENDER / "s2r_translate.h", ROOT / "android/host/fsr1.h"]:
+            tool_sources() + [RENDER / "s2r_translate.h", RENDER / "sgsr1.h", ROOT / "android/host/fsr1.h"]:
         digest.update(path.name.encode() + b"\0" + path.read_bytes())
     return captured, digest.hexdigest()
 
@@ -323,7 +327,7 @@ def build(force=False):
     for old in spv_dir.glob("*"):
         old.unlink()
     work = []
-    ui_jobs, ui_owners = [], []   # the UI FSR 1 form of every pixel shader's Vulkan text (s2r_uifilter.c)
+    ui_jobs, ui_owners = [], []   # the interface filter's form of every pixel shader's Vulkan text (s2r_uifilter.c)
     for i, (s, r) in enumerate(entries):
         text = "#version 450\n" + r["glsl"]
         work.append(("frag" if r["pixel"] else "vert", text, spv_dir / f"{i:04d}.glsl", r, "spv"))
@@ -431,7 +435,7 @@ def build(force=False):
               "rejected": [{"shader": f"{s['hash']:016x}", "error": e} for s, e in rejected]}
     (WORK / "report.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     print(f"shader library: {len(entries)} entries from {len(shaders)} shaders ({len(rejected)} not translated), "
-          f"UI FSR 1 SPIR-V for {with_ui} of {pixel_entries} pixel entries"
+          f"interface-filter SPIR-V for {with_ui} of {pixel_entries} pixel entries"
           f"{f' ({ui_failed} without a port block)' if ui_failed else ''}, {LIBRARY.stat().st_size / 1e6:.2f} MB")
     return LIBRARY
 

@@ -17,11 +17,16 @@ def main():
         root = Path(directory)
         library = root / 'engine.so'
         library.write_bytes(data)
+        original_read_bytes = Path.read_bytes
+
+        def bounded_read_bytes(path):
+            assert path != library, 'whole engine read'
+            return original_read_bytes(path)
         with patch.object(apk, 'CHUNK', block), patch.object(apk, 'NATIVE_XZ', root / 'cache'):
             for bcj in ('arm64', 'armthumb'):
                 for low_memory in (False, True):
                     if low_memory:
-                        with patch.object(Path, 'read_bytes', side_effect=AssertionError('whole engine read')):
+                        with patch.object(Path, 'read_bytes', bounded_read_bytes):
                             result = apk.compress_library(library, bcj, low_memory=True)
                     else:
                         result = apk.compress_library(library, bcj)
@@ -35,8 +40,11 @@ def main():
                             assert stream.startswith(b'\xfd7zXZ\0')
                     decoded = subprocess.check_output([tool, '--decompress', '--stdout', str(packed)])
                     assert decoded == data
-                    with patch.object(apk, 'xz_tool', side_effect=AssertionError('cache recompressed')), \
-                         patch.object(Path, 'read_bytes', side_effect=AssertionError('cached whole engine read')):
+                    # Resolving/hashing the encoder and reading its recipe stamp are
+                    # cache validation; a hit must still spawn no encoder or decoder.
+                    with patch.object(apk.subprocess, 'Popen', side_effect=AssertionError('cache subprocess')), \
+                         patch.object(apk.subprocess, 'run', side_effect=AssertionError('cache recompressed')), \
+                         patch.object(Path, 'read_bytes', bounded_read_bytes):
                         assert apk.compress_library(library, bcj, low_memory=low_memory) == result
 
             changed = root / 'changed.so'

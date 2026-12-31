@@ -1,5 +1,7 @@
 /* Execute the production owner/camera modules; only guest and OS boundaries are mocked. */
 #include <assert.h>
+/* The NDK stdatomic.h depends on Android headers unavailable on this host. */
+#define atomic_compare_exchange_strong(p,e,v) __c11_atomic_compare_exchange_strong(p,e,v,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,10 +13,16 @@ typedef int pthread_cond_t;
 #define PTHREAD_MUTEX_INITIALIZER 0
 #define PTHREAD_COND_INITIALIZER 0
 static int pthread_mutex_lock(int *p){assert(!*p);*p=1;return 0;}
+static int pthread_mutex_trylock(int *p){return *p?1:pthread_mutex_lock(p);}
 static int pthread_mutex_unlock(int *p){assert(*p);*p=0;return 0;}
 static int pthread_cond_broadcast(int *p){(void)p;return 0;}
+static int wait_timeout;
 static int pthread_cond_timedwait(int *p,int *lock,const struct timespec *t){(void)p;(void)t;assert(*lock);
-    extern void (*wait_serves)(void);if(wait_serves){wait_serves();return 0;}return 1;}
+    extern void (*wait_serves)(void);if(wait_serves){wait_serves();return wait_timeout;}return 1;}
+static int pthread_cond_wait(int *p,int *lock){
+    extern void (*wait_serves)(void);(void)p;assert(*lock&&wait_serves&&wait_timeout);
+    wait_timeout=0;wait_serves();return 0;
+}
 void (*wait_serves)(void);
 #ifndef CLOCK_REALTIME
 #define CLOCK_REALTIME 0
@@ -82,6 +90,17 @@ static uint64_t input_generation=1;
 static int change_input_during_pick,expire_during_pick;
 static uint64_t void_input_generation(void){return input_generation;}
 static int void_input_point_if_generation(int x,int y,int detents,uint64_t generation);
+static unsigned drawing_marker;
+static int reject_marker;
+void s2_controls_drawing_drop(unsigned);
+static int void_input_drawing_barrier(unsigned serial,uint64_t *generation){
+    drawing_marker=serial;*generation=input_generation;
+    if(reject_marker==2)s2_controls_drawing_drop(serial);
+    return reject_marker!=1;
+}
+static int void_input_drawing_edge(int x,int y,int press,uint64_t *generation,uint32_t *keys){
+    *keys=0;return press?void_input_point_if_generation(x,y,0,*generation):input_generation==*generation;
+}
 static uint32_t next_hit=SCENE;static int picked_x,picked_y;
 static int pie_item_at_point,pie_label_only;
 static int near_button_hit;
@@ -94,11 +113,14 @@ static void s2_setting_hooks_init(void);
 static int void_files_neighborhood_active(int interaction){assert(interaction==1);return 1;}
 static int16_t void_input_key_state(uint32_t key){(void)key;return 0;}
 static unsigned key_downs,key_ups;
+#define VOID_KEY_DRAW_PAIR 0x21Cu
 #define VOID_KEY_CANCEL_TOOL 0x21Bu /* input.h */
 static void void_input_key(uint32_t vk,int down){assert(vk==0x74);if(down)key_downs++;else{assert(key_downs==key_ups+1);key_ups++;}}
 static unsigned help_shows;
 static void help_original(void){help_shows++;g_eax=0;g_esp+=4;}
 static int input_active_mock,shared_scale_mock=300,resize_ok_mock=1,resize_count_mock;
+static int batch_open_mock;
+static int s2_setting_batch_open(void){return batch_open_mock;}
 static int void_input_active(void){return input_active_mock;}
 static int void_is_main_guest_thread(void){return 1;}
 static void s2_physical_size(int *w,int *h){*w=2424;*h=1080;}
@@ -120,13 +142,25 @@ static uint32_t caf_reframed;
 void s2_stories_caf_reframe(uint32_t editor){caf_reframed=editor;}
 static unsigned view_deletes,view_delete_flags;
 static void view_delete_case(void){assert(g_ecx==VIEW&&!observed.view&&MEM32(g_esp+4)==view_delete_flags);++view_deletes;g_eax=0xABCDEF01;g_esp+=8;}
+void s2_graphics_choices_tick(void){}
 int s2_graphics_preset_pending(void){return 0;}
 int s2_graphics_preset_desired(void){return 0;}
 int s2_graphics_preset_active(void){return 0;}
 int s2_graphics_preset_apply(int on,int resume,s2_graphics_guard guard,void *scope)
 {(void)on;(void)resume;return guard&&guard(scope);}
+static unsigned cold_mode,cold_calls;
 int s2_graphics_preset_user_apply(int on,s2_graphics_guard guard,void *scope)
-{return s2_graphics_preset_apply(on,0,guard,scope);}
+{
+    if(cold_mode){
+        ++cold_calls;
+        assert(guard(scope));
+        now+=UINT64_C(900000000);
+        if(cold_mode==2)++input_generation;
+        if(cold_mode==3)++observed.epoch;
+        if(cold_mode==4)MEM32(MANAGER+binding->manager_capture)=BUTTON;
+    }
+    return s2_graphics_preset_apply(on,0,guard,scope);
+}
 static void s2_setting_hooks_init(void){} /* Settings dispatch/store is exercised separately. */
 const s2_cheat_binding *s2_cheat_registry_binding(void){return 0;}
 unsigned s2_cheat_registry_run(const s2_cheat_binding *b,const char *command,char ***rows,unsigned *count,s2_cheat_guard guard,void *scope)
@@ -433,7 +467,7 @@ static void panel_children(uint32_t w,uint32_t at,const uint32_t *child,unsigned
 }
 static struct request panel_scroll(int amount)
 {
-    struct request r=command(S2_OP_nativeTouchScroll);r.args[0]=bits(515.f/1279);r.args[1]=bits(425.f/719);r.args[2]=amount;
+    struct request r=command(S2_OP_nativeTouchScroll);r.args[0]=bits(515.f/1280);r.args[1]=bits(425.f/720);r.args[2]=amount;
     r.args[3]=observed.context;r.args[4]=(int64_t)observed.size;r.args[5]=observed.epoch;return r;
 }
 static void panel_cases(const s2_control_binding *b)
@@ -447,9 +481,9 @@ static void panel_cases(const s2_control_binding *b)
     panel_children(ROOT,LISTS,&hud,1);panel_children(HUD,LISTS+0x100,&strip,1);panel_children(STRIP,LISTS+0x200,buttons,5);
     s2_controls_pump();assert(observed.context==S2_TOUCH_LIVE);
     next_hit=buttons[1]; /* the finger is on the fourth tab */
-    struct request pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(515.f/1279);pick.args[1]=bits(425.f/719);pick.args[2]=bits(48.f/1280);
+    struct request pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(515.f/1280);pick.args[1]=bits(425.f/720);pick.args[2]=bits(48.f/1280);
     process(&pick);assert((pick.result&(512|256|65536|3))==(512|65536|1));
-    pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(480.f/1279);pick.args[1]=bits(425.f/719);pick.args[2]=bits(48.f/1280);
+    pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(480.f/1280);pick.args[1]=bits(425.f/720);pick.args[2]=bits(48.f/1280);
     process(&pick);assert(!(pick.result&512)); /* beside the strip: the enlarged target must not promise a swipe */
     struct request r=panel_scroll(1);process(&r);assert(r.result&&clicks==kept+1&&cursor_x==515&&cursor_y==341); /* closed, down: the first */
     r=panel_scroll(-1);process(&r);assert(r.result&&clicks==kept+2&&cursor_y==451);                              /* closed, up: the last */
@@ -465,19 +499,25 @@ static void panel_cases(const s2_control_binding *b)
         uint32_t panels[]={STRIP,PAGE};panel_window(PAGE,0x10A4A60,0x2E9E02BA,HUD,338,322,529,469);panel_children(HUD,LISTS+0x100,panels,2);
         panel_window(BUTTON,b->menu_button_vt,0x9601,ROOT,527,416,547,434);uint32_t tops[]={HUD,BUTTON};panel_children(ROOT,LISTS,tops,2);
         next_hit=PAGE;near_button_hit=1;
-        pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(515.f/1279);pick.args[1]=bits(425.f/719);pick.args[2]=bits(48.f/1280);
-        process(&pick);assert((pick.result&3)==1&&fabsf(pick.point[1]*1279-515)<1&&fabsf(pick.point[2]*719-424)<1);
+        pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(515.f/1280);pick.args[1]=bits(425.f/720);pick.args[2]=bits(48.f/1280);
+        process(&pick);assert((pick.result&3)==1&&fabsf(pick.point[1]*1280-515)<1&&fabsf(pick.point[2]*720-424)<1);
         MEM32(PAGE+0x58)=ROOT; /* the same page as a panel of its own: it is no overlay of the strip */
-        pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(515.f/1279);pick.args[1]=bits(425.f/719);pick.args[2]=bits(48.f/1280);
-        process(&pick);assert((pick.result&3)==1&&fabsf(pick.point[1]*1279-537)<1);
+        pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(515.f/1280);pick.args[1]=bits(425.f/720);pick.args[2]=bits(48.f/1280);
+        process(&pick);assert((pick.result&3)==1&&fabsf(pick.point[1]*1280-537)<1);
         near_button_hit=0;panel_children(ROOT,LISTS,&hud,1);panel_children(HUD,LISTS+0x100,&strip,1);
     }
 
     panel_window(PANEL,0x1134B60,0xF15C6B85,ROOT,0,272,190,472);panel_window(BUTTON,b->menu_button_vt,0x2001,PANEL,7,368,67,393);
-    next_hit=BUTTON;pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(30.f/1279);pick.args[1]=bits(380.f/719);pick.args[2]=bits(48.f/1280);
+    for(unsigned floor_id=0x2000;floor_id<=0x2001;++floor_id){
+    floor_button_used=floor_button_touched=0;MEM32(BUTTON+0x10)=floor_id;MEM32(PANEL+0x58)=ROOT;
+    next_hit=BUTTON;pick=command(S2_OP_nativeTouchUiPick);pick.args[0]=bits(30.f/1280);pick.args[1]=bits(380.f/720);pick.args[2]=bits(48.f/1280);
     MEM32(PANEL+0x10)=0x4BDEFFAB;process(&pick);assert(!floor_button_used); /* portraits use the id 2000 too */
-    MEM32(PANEL+0x10)=0xF15C6B85;pick.result=0;process(&pick);assert((pick.result&65536)&&!floor_button_used); /* touched, not yet used */
+    MEM32(PANEL+0x10)=0;pick.result=0;process(&pick);assert(!floor_button_touched); /* not under the main HUD */
+    MEM32(PANEL+0x58)=HUD;MEM32(HUD+0x10)=0x480E8304;
+    MEM32(PANEL+0x10)=b->edition==S2_EDITION_LS?0:0xF15C6B85;
+    pick.result=0;process(&pick);assert((pick.result&65536)&&floor_button_touched&&!floor_button_used); /* touched, not yet used */
     floor_click(0,0);floor_click(1,1);assert(!floor_button_used);floor_click(0,1);assert(floor_button_used==1);
+    }
 
     static const uint32_t ids[2][2]={{0x37D986A2,0xCC607036},{0x17D986A3,0xA3}};
     unsigned context=observed.context;uint32_t panel=PANEL,tool=TOOLS;
@@ -530,6 +570,18 @@ static void preview_cases(const s2_control_binding *b)
     MEM32(OWNER+t->owner_router)=ROUTER;MEM32(ROUTER)=t->router_vt;MEM32(TOOL_SLOT)=TOOL;
     MEM32(TOOL)=t->object_vt;MEM32(TOOL+t->selection_primary)=HAND;MEM32(TOOL+t->selection_alternate)=ALT_HAND;
     MEM32(HAND)=MEM32(ALT_HAND)=t->hand_vt;
+    /* A cleared catalogue returns to idle Hand: neither covering modifier
+     * applies. A held object and an unproved selector retain the old mode. */
+    MEM8(TOOL+t->selector_flag)=0;
+    MEM32(HAND+t->hand_state)=MEM32(HAND+t->hand_object)=0;
+    assert(s2_build_tool_mode(TOOL)==S2_BUILD_PLAIN);
+    MEM32(HAND+t->hand_state)=1;MEM32(HAND+t->hand_object)=HELD;
+    assert(s2_build_tool_mode(TOOL)==S2_BUILD_REMOVE);
+    MEM8(TOOL+t->selector_flag)=1;
+    MEM32(ALT_HAND+t->hand_state)=MEM32(ALT_HAND+t->hand_object)=0;
+    assert(s2_build_tool_mode(TOOL)==S2_BUILD_PLAIN);
+    MEM32(ALT_HAND)=0;assert(s2_build_tool_mode(TOOL)==S2_BUILD_REMOVE);
+    MEM32(ALT_HAND)=t->hand_vt;MEM8(TOOL+t->selector_flag)=0;
     MEM32(HAND+t->hand_state)=MEM32(ALT_HAND+t->hand_state)=1;
     MEM32(HAND+t->hand_object)=MEM32(ALT_HAND+t->hand_object)=HELD;MEM32(HELD)=0x1234;
     MEM32(t->object_vt+4)=ADDREF;MEM32(t->object_vt+8)=RELEASE;
@@ -554,6 +606,45 @@ static void preview_cases(const s2_control_binding *b)
         uint32_t vt=build[n][b->edition-S2_EDITION_CS];if(!vt)continue;
         MEM32(TOOL)=vt;s2_controls_pump();
         assert(observed.context==S2_TOUCH_BUILD&&(uint32_t)shown_tool_token==build[n][3]&&s2_build_tool_kind(TOOL)==build[n][3]);
+        if(build[n][3]==3||build[n][3]==4){
+            unsigned count=clicks;
+            uint64_t before_time=now, before_generation=input_generation;
+            int64_t xy[]={bits(.3f),bits(.4f),0,observed.epoch};
+            uint32_t lp,keys;
+            assert(!drawing_submit(xy,shown_tool_token+(1ULL<<32)));
+            reject_marker=1;assert(!drawing_submit(xy,shown_tool_token)&&!drawing_ticket);
+            reject_marker=2;assert(drawing_submit(xy,shown_tool_token)&&!drawing_ticket);
+            reject_marker=0;
+            assert(drawing_submit(xy,shown_tool_token)&&drawing_ticket);
+            assert(!drawing_submit(xy,shown_tool_token));
+            unsigned stale=drawing_marker;
+            drawing_ticket=0;s2_controls_pump();assert(clicks==count);
+            assert(drawing_submit(xy,shown_tool_token));
+            now+=UINT64_C(4000000000);s2_controls_pump();
+            assert(drawing_ticket==drawing_marker&&clicks==count); /* still behind prior messages */
+            s2_controls_drawing_drop(stale);
+            assert(!s2_controls_drawing_take(stale,0,&lp,&keys));
+            assert(s2_controls_drawing_take(drawing_marker,0,&lp,&keys));
+            assert(s2_controls_drawing_take(drawing_marker,1,&lp,&keys));
+            assert(!s2_controls_drawing_take(drawing_marker,1,&lp,&keys)&&clicks==count+1);
+            assert(drawing_submit(xy,shown_tool_token));drawing.expiry=now;
+            s2_controls_pump();assert(!drawing_ticket&&clicks==count+1);
+            for(unsigned change=0;change<5;++change){
+                assert(drawing_submit(xy,shown_tool_token));
+                if(change==0)++input_generation;
+                if(change==1)MEM32(TOOL)=0;
+                int moved=s2_controls_drawing_take(drawing_marker,0,&lp,&keys);
+                assert(moved==(change>=2));
+                if(change==2)shown_tool_token+=1ULL<<32;
+                if(change==3)drawing_ticket=0;
+                if(change==4)change_input_during_pick=1;
+                assert(!s2_controls_drawing_take(drawing_marker,1,&lp,&keys)&&clicks==count+1);
+                s2_controls_drawing_drop(drawing_marker);
+                change_input_during_pick=0;
+                MEM32(TOOL)=vt;s2_controls_pump();
+            }
+            clicks=count;now=before_time;input_generation=before_generation;
+        }
         unsigned stable_build=s2_build_mode_shown();
         MEM32(MANAGER+b->manager_capture)=ROOT; s2_controls_pump();
         assert(!shown_tool_token && s2_build_mode_shown()==stable_build);
@@ -701,6 +792,7 @@ static void scale_cases(void)
     s2_controls_pump();s2_stories_scale_start(300);shared_scale_mock=150;
     struct request scale=command(S2_OP_nativeSetUiScale);scale.args[0]=200;process(&scale);assert(!scale.result&&!resize_count_mock&&s2_stories_scale_value()==300);
     scale.args[0]=150;input_active_mock=1;process(&scale);input_active_mock=0;assert(!scale.result&&!resize_count_mock);
+    batch_open_mock=1;process(&scale);batch_open_mock=0;assert(!scale.result&&!resize_count_mock&&s2_stories_scale_value()==300);
     resize_ok_mock=0;process(&scale);assert(!scale.result&&resize_count_mock==1&&s2_stories_scale_value()==300);resize_ok_mock=1;
     unsigned epoch=observed.epoch;process(&scale);assert(scale.result&&resize_count_mock==2&&s2_stories_scale_value()==150&&observed.epoch!=epoch);
     scale=command(S2_OP_nativeSetUiScale);scale.args[0]=150;_putenv_s("S2_UI_SCALE","250");process(&scale);assert(!scale.result&&s2_stories_scale_value()==250&&resize_count_mock==2);_putenv_s("S2_UI_SCALE","");
@@ -717,6 +809,17 @@ static void pointer_cases(void)
     a[0]=bits(1.5f);a[1]=bits(-3.f);pointer_input(S2_OP_nativeMouseMove,a);
     assert(cursor_x==1279&&cursor_y==0&&di_x==-400+1279&&di_y==419-719);
     a[0]=bits(-.1f);a[1]=bits(1.2f);pointer_input(S2_OP_nativeMouseWarp,a);assert(cursor_x==0&&cursor_y==719);
+    /* Ground/object chooser confirmation uses integer pixels. The following
+     * normalized mouse path must preserve every one, especially the right
+     * half where the old w-1 transform shifted a point onto a neighbour. */
+    for(int px=0;px<1280;px++){
+        a[0]=bits(px/1280.f);a[1]=bits(499.f/720);a[2]=0;
+        pointer_input(S2_OP_nativeMouseWarp,a);assert(cursor_x==px&&cursor_y==499);
+    }
+    for(int py=0;py<720;py++){
+        a[0]=bits(950.f/1280);a[1]=bits(py/720.f);a[2]=0;
+        pointer_input(S2_OP_nativeMouseWarp,a);assert(cursor_x==950&&cursor_y==py);
+    }
     a[0]=bits(NAN);a[1]=bits(.5f);cursor_x=7;cursor_y=9;pointer_input(S2_OP_nativeMouseMove,a);pointer_input(S2_OP_nativeMouseWarp,a);
     assert(cursor_x==7&&cursor_y==9); // not finite: ignored
     cursor_x=3;cursor_y=715;di_x=di_y=0;
@@ -747,11 +850,44 @@ int s2_setting_java_bind(JNIEnv *env,jobject activity){(void)env;(void)activity;
 jboolean Java_org_sims2_port_GameActivity_nativeNeighborhoodActive(JNIEnv *env,jclass c,jboolean on){(void)env;(void)c;return on;}
 jboolean Java_org_sims2_port_GameActivity_nativeNeighborhoodBackground(JNIEnv *env,jclass c){(void)env;(void)c;return 0;}
 static jlong wire_args[8];static jsize wire_count;static float wire_point[3];
+static jint cursor_previous;static unsigned cursor_calls;
+jintArray s2_cursor_sample_jni(JNIEnv *env,jint previous){(void)env;cursor_previous=previous;++cursor_calls;return (jintArray)(uintptr_t)0x7151;}
 static jsize JNICALL jni_length(JNIEnv *env,jarray a){(void)env;(void)a;return wire_count;}
 static void JNICALL jni_longs(JNIEnv *env,jlongArray a,jsize at,jsize n,jlong *out){(void)env;(void)a;assert(!at&&n==wire_count);memcpy(out,wire_args,(size_t)n*sizeof *out);}
 static jfloatArray JNICALL jni_new_floats(JNIEnv *env,jsize n){(void)env;assert(n==3);return (jfloatArray)wire_point;}
 static void JNICALL jni_floats(JNIEnv *env,jfloatArray a,jsize at,jsize n,const jfloat *in){(void)env;(void)a;assert(!at&&n==3);memcpy(wire_point,in,sizeof wire_point);}
 static struct request served;
+/* The timed wait expires while the owner still holds the local result.
+ * The next wake publishes it, even after the 500 ms admission deadline. */
+static void serve_cold_preset(void)
+{
+    assert(control_lock&&request.operation==S2_OP_nativeSetMinimalGraphics);
+    if(request.state==1){
+        request.state=2;served=request;control_lock=0;
+        if(cold_mode==5)now=request.expiry;
+        process(&served);
+        control_lock=1;wait_timeout=1;
+    }else{
+        assert(request.state==2);served.state=3;request=served;
+        if(cold_mode==6)invalidate_locked();
+    }
+}
+static void cold_preset_cases(void)
+{
+    uint64_t saved_time=now,saved_input=input_generation;
+    int64_t on[]={1};
+    assert(!wait_serves&&!exchange(S2_OP_nativeSetMinimalGraphics,on,1,NULL)&&!request.state);
+    wait_serves=serve_cold_preset;
+    for(cold_mode=1;cold_mode<=6;++cold_mode){
+        unsigned prior=cold_calls;
+        int64_t result=exchange(S2_OP_nativeSetMinimalGraphics,on,1,NULL);
+        assert(result==(cold_mode==1||cold_mode==6));
+        assert(cold_calls==prior+(cold_mode!=5)&&!request.state&&!wait_timeout);
+        MEM32(MANAGER+binding->manager_capture)=0;
+    }
+    cold_mode=0;wait_serves=NULL;now=saved_time;input_generation=saved_input;s2_controls_pump();
+    puts("PASS cold preset receipt, late queue rejection, input/epoch/capture loss and post-commit wake");
+}
 static void serve(void)
 {
     assert(control_lock&&request.state==1);request.state=2;served=request;control_lock=0;process(&served);
@@ -795,7 +931,7 @@ static void view_case_run(const struct view_case *c)
         assert(fabsf(real(served.args[2])*w*fit-48)<1);
         JAVA(nativeTouchTargets,x,y,24);near_point(picked_x,picked_y,gx,gy);
         const unsigned clicked=clicks;
-        assert(JAVA(nativeCsPoint,x,y,0,epoch));near_point(cursor_x,cursor_y,gx,gy);assert(clicks==clicked+1);
+        assert(JAVA(nativeCsPoint,x,y,0,epoch,shown_tool_token));near_point(cursor_x,cursor_y,gx,gy);assert(clicks==clicked+1);
         JAVA(nativeTouchScroll,x,y,1,mode,area,epoch);near_point(picked_x,picked_y,gx,gy);
         JAVA(nativeTouchFling,x,y,1,mode,area,epoch,1);near_point(picked_x,picked_y,gx,gy);
         observed.context=S2_TOUCH_BUY;
@@ -843,7 +979,7 @@ static void view_case_run(const struct view_case *c)
         next_hit=BUTTON;
         assert(!JAVA(nativeTouchHitKind,x,y)&&picked_x<0);
         JAVA(nativeTouchUiPick,x,y,bits(48.f/c->window_w));assert(!wire_point[0]&&picked_x<0);
-        assert(!JAVA(nativeCsPoint,x,y,0,observed.epoch)&&!JAVA(nativeTouchTooltip,x,y,0)&&picked_x<0);
+        assert(!JAVA(nativeCsPoint,x,y,0,observed.epoch,shown_tool_token)&&!JAVA(nativeTouchTooltip,x,y,0)&&picked_x<0);
         assert(JAVA(nativeTouchFillRoom,x,y,FILL_TOKEN,S2_TOUCH_BUILD,(int64_t)observed.size,observed.epoch)==S2_SLIDER_REJECTED);
         /* Mouse and pen: the cursor waits at the edge, the press and its release do not arrive. */
         JAVA(nativeMouseMove,x,y,0);JAVA(nativeMouseButton,0,1);JAVA(nativeMouseButton,0,0);
@@ -900,8 +1036,18 @@ int main(void)
     assert(!_putenv_s("PORT_DISTRIBUTION","petstories"));
 #endif
     assert(s2_controls_args_valid(S2_OP_nativeTouchCamera,5)&&!s2_controls_args_valid(S2_OP_nativeTouchCamera,4));
-    assert(!s2_controls_args_valid(0,0)&&!s2_controls_args_valid(S2_OP_nativeTouchTooltip+1,0));
+    assert(!s2_controls_args_valid(0,0)&&!s2_controls_args_valid(S2_OP_nativeCursorFrame+1,0));
+    assert(s2_controls_args_valid(S2_OP_nativeCursorFrame,1)&&!s2_controls_args_valid(S2_OP_nativeCursorFrame,0)&&!s2_controls_args_valid(S2_OP_nativeCursorFrame,2));
+    {JNIEnv env=&jni_table;wire_count=1;wire_args[0]=(jint)0xF1234567u;
+     assert(input_query(&env,NULL,S2_OP_nativeCursorFrame,(jlongArray)wire_args)==(jobject)(uintptr_t)0x7151);
+     assert(cursor_calls==1&&(uint32_t)cursor_previous==0xF1234567u);
+     wire_count=0;assert(!input_query(&env,NULL,S2_OP_nativeCursorFrame,(jlongArray)wire_args)&&cursor_calls==1);}
     assert(raw_ui_hit(.5f,.5f)==(1|4)&&!raw_ui_hit(-.1f,.5f));
+    /* No owner pump between expiry and the next finger pick. */
+    drawing.id=drawing_ticket=77;drawing.expiry=now+1;
+    assert(JAVA(nativeTouchUiPick,bits(.5f),bits(.5f),bits(.03f))&&wire_point[0]==-1);
+    ++now;
+    assert(JAVA(nativeTouchUiPick,bits(.5f),bits(.5f),bits(.03f))&&wire_point[0]==(1|4)&&!drawing_ticket);
     paused=1;assert(!raw_ui_hit(.5f,.5f));paused=0;
     memory=calloc(1,BYTES);assert(memory);
     const s2_control_binding *b=s2_controls_binding();assert(b);
@@ -1010,7 +1156,7 @@ int main(void)
     MEM32(BUTTON)=b->button_vt;MEM32(BUTTON+0x24)=394;MEM32(BUTTON+0x28)=270;MEM32(BUTTON+0x2C)=414;MEM32(BUTTON+0x30)=290;
     near_button_hit=1;next_hit=SCENE;struct request snap=command(S2_OP_nativeTouchUiPick);
     snap.args[0]=bits(.3f);snap.args[1]=bits(.4f);snap.args[2]=bits(48.f/1280);process(&snap);
-    assert(snap.result==(1|65536)&&fabsf(snap.point[1]-404.f/1279)<.00001f);
+    assert(snap.result==(1|65536)&&fabsf(snap.point[1]-404.f/1280)<.00001f);
     MEM32(BUTTON+0x10)=0x27D7258F;snap.result=0;process(&snap);assert(snap.result==2);MEM32(BUTTON+0x10)=0;
     MEM32(BUTTON+0xD8)=1;snap.result=0;process(&snap);assert(snap.result==2);MEM32(BUTTON+0xD8)=3;
     { // A loading screen: a touch query is refused at once, it neither waits nor times out into a new epoch.
@@ -1025,7 +1171,7 @@ int main(void)
         for(unsigned m=0;m<4;++m)for(unsigned i=0;i<6;++i){
             observed.context=modes[m]|S2_TOUCH_OPTIONS;MEM32(BUTTON+0x10)=ids[i];next_hit=BUTTON;leave.result=0;process(&leave);
             int exit=i<3?m==i:m==3;assert(((leave.result&131072)!=0)==exit);
-            if(exit)assert(fabsf(leave.point[1]-404.f/1279)<.00001f&&fabsf(leave.point[2]-280.f/719)<.00001f);
+            if(exit)assert(fabsf(leave.point[1]-404.f/1280)<.00001f&&fabsf(leave.point[2]-280.f/720)<.00001f);
         }
         { // The rewards panel is a Buy context with or without the drawer: the Live button leaves it, no other one does.
             const s2_tool_scope kept_scope=shown_scope;shown_scope.owner=OWNER;
@@ -1073,7 +1219,7 @@ int main(void)
     MEM32(LABEL+4)=MANAGER;MEM32(LABEL+0x58)=ROW;MEM32(LABEL+0xD8)=3;MEM32(LABEL+0x10)=0xCB93E6FCu;
     MEM32(LABEL+0x24)=390;MEM32(LABEL+0x28)=278;MEM32(LABEL+0x2C)=410;MEM32(LABEL+0x30)=298;
     struct request near=command(S2_OP_nativeTouchUiPick);near.args[0]=bits(.3f);near.args[1]=bits(.4f);near.args[2]=bits(48.f/1280);
-    pie_label_only=1;process(&near);assert(near.result==(1|32768)&&fabsf(near.point[1]-400.f/1279)<.00001f);
+    pie_label_only=1;process(&near);assert(near.result==(1|32768)&&fabsf(near.point[1]-400.f/1280)<.00001f);
     MEM32(LABEL+0x10)=0;near.result=0;process(&near);assert(!near.result);MEM32(LABEL+0x10)=0xCB93E6FCu;
     pie_label_only=0;process(&near);assert(!near.result); // Label identity cannot bypass the original native item hit.
     // Empty-pie cancellation uses a real sibling scene recipient and retains
@@ -1083,7 +1229,7 @@ int main(void)
     MEM32(b->scene_vt+b->root_pick_slot)=0x500600;void_dispatch_add(0x500600,original);
     MEM32(BUTTON+0x24)=300;MEM32(BUTTON+0x28)=200;MEM32(BUTTON+0x2C)=500;MEM32(BUTTON+0x30)=400;MEM32(BUTTON+0xF0)=30;
     near.result=0;process(&near);assert(near.result==(1|16384)&&!pie_refs);
-    int outside_x=(int)lroundf(near.point[1]*1279),outside_y=(int)lroundf(near.point[2]*719);
+    int outside_x=(int)lroundf(near.point[1]*1280),outside_y=(int)lroundf(near.point[2]*720);
     assert(outside_x<270||outside_x>=530||outside_y<170||outside_y>=430);
     MEM32(OS+8)=BUTTON;near.result=0;process(&near);assert(!near.result&&!pie_refs);
     MEM32(OS+8)=SCENE;MEM32(ROOT+0x54)=0; // No surviving recipient: cancellation must fail closed.
@@ -1092,7 +1238,7 @@ int main(void)
     pointer_cases();
     preview_cases(b);target_owner_cases(b);freeze_cases(b);caf_cases(b,1);scale_cases();fill_owner_cases(b);
     next_hit=SCENE;s2_controls_cancel();assert(s2_controls_epoch()!=epoch);process(&pan);assert(!pan.result&&sets==before);
-    s2_controls_pump();struct request point=command(S2_OP_nativeCsPoint);point.args[0]=bits(.3f);point.args[1]=bits(.4f);point.args[3]=observed.epoch;process(&point);assert(clicks==1);
+    s2_controls_pump();struct request point=command(S2_OP_nativeCsPoint);point.args[0]=bits(.3f);point.args[1]=bits(.4f);point.args[3]=observed.epoch;point.args[4]=shown_tool_token;process(&point);assert(clicks==1);
     MEM32(TOOL_SLOT)=0;
     struct request targets=command(S2_OP_nativeTouchTargets);targets.args[0]=bits(.3f);targets.args[1]=bits(.4f);targets.args[2]=48;
     process(&targets);assert(!targets.result&&clicks==1); // No invented scan result without a valid typed original tool.
@@ -1117,6 +1263,7 @@ int main(void)
     g_ecx=SCENE;void_dispatch_find(MEM32(b->scene_vt+b->window_destroy_slot))();assert(!observed.scene&&s2_controls_epoch()!=point.epoch);
     point.result=0;process(&point);assert(!point.result&&clicks==1);
     printf("PASS %s production owner: camera pan/yaw/pinch/pitch, native setter, capture/modal/pause/expiry/epoch guards, HUD hold/pie, original point and destruction invalidation\n",s2_edition()->distribution);
+    cold_preset_cases();
     unsigned timeout_epoch=s2_controls_epoch();int64_t where[]={bits(.3f),bits(.4f)};
     assert(!exchange(S2_OP_nativeTouchHitKind,where,2,NULL));assert(request.state==0&&s2_controls_epoch()!=timeout_epoch);
     binding=&editions[0];catalog_cases(binding);widget_cases(binding,0);text_cases(binding,0);caf_cases(binding,0); // Actual CS binding uses the identical transaction core.

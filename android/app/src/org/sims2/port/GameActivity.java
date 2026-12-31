@@ -56,7 +56,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     static native boolean nativeTouchRewards();
     private static native boolean nativeTouchPhoto();
     static native int nativeTouchHitKind(float x,float y);
-    static native boolean nativeCsPoint(float x,float y,int detents,long epoch);
+    static native boolean nativeCsPoint(float x,float y,int detents,long epoch,long expected);
     static native void nativeCsCancelPoint();
     static native int nativeCsDragBegin(int key,float x,float y,long epoch);
     static native void nativeCsDragSample(int id,int phase,float x,float y,float dx,float dy);
@@ -89,6 +89,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     static native long nativeTouchHeightObject(float x,float y,long tool,int context,long gameSize,long layoutEpoch,int direction);
     static native int nativeTouchFillKind();
     static native int nativeBuildToolMode();
+    static native int nativeDecorationToken();
+    static native int nativeRemoveDecoration(int token,float x,float y,long gameSize,long layoutEpoch,int probe);
+    static native int nativeDecorationResult(int serial);
     static native boolean nativeTouchTooltip(float x,float y,boolean hold);
     static native long nativeTouchFillRoom(float x,float y,long tool,int context,long gameSize,long layoutEpoch);
     static native long nativeTouchFillRoomStatus(int serial);
@@ -125,7 +128,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private boolean firstFrame;
     private static native long nativeHudState();
     private static native void nativeRenderer(int mode,String libraries,String cache);
-    private boolean started;
+    // engineOwner reserves preparation. Only a successful nativeStart owns gameplay JNI.
+    private boolean started, resumed;
+    private volatile boolean startupCancelled;
+    private Thread backupWorker; // Only while inside the interruptible mirror, guarded by this.
     private TouchLayer touch;
     private GamepadLayer gamepad;
     private float preferredRefreshRate;
@@ -133,16 +139,37 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static GameActivity active;
     // Retained across activity destruction: the native engine and its JNI owner live until process exit.
     private static GameActivity engineOwner;
+    private GameActivity retryAfterCleanup; // UI thread only, before Launch.attach or profile access.
 
     private boolean returnToEngineOwner() {
         GameActivity owner = engineOwner;
         if (owner == null || owner == this) return false;
+        if (!owner.started && owner.startupCancelled) {
+            if (owner.retryAfterCleanup != null && !owner.retryAfterCleanup.isDestroyed())
+                owner.retryAfterCleanup.finish();
+            owner.retryAfterCleanup = this;
+            return true;
+        }
         boolean resumed = !owner.isDestroyed() && !owner.isFinishing()
             && Launch.moveGameTaskToFront(this, owner.getClass().getName(), owner.getTaskId());
         if (!resumed) Launch.openLauncher(this, distributionId());
         finish();
         return true;
     }
+
+    private void releaseStartup() {
+        if (engineOwner != this) return;
+        engineOwner = null;
+        GameActivity retry = retryAfterCleanup;
+        retryAfterCleanup = null;
+        if (retry != null && !retry.startupCancelled && !retry.isFinishing() && !retry.isDestroyed())
+            retry.recreate();
+    }
+
+    private void checkPreparation() throws java.io.InterruptedIOException {
+        if (startupCancelled) throw new java.io.InterruptedIOException("Engine startup cancelled");
+    }
+
     private AlertDialog settingsDialog,textDialog,cheatDialog;
     private WorldTargetMenu targetMenu;
     private int cheatSerial;
@@ -156,7 +183,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private Button raiseButton,lowerButton;
     private Runnable heightRepeat;
     private LinearLayout photoControls;
-    private Button rotateButton,placeButton,cancelButton,helpButton,toolsButton;
+    private Button rotateButton,rotateLeftButton,placeButton,cancelButton,helpButton,toolsButton;
     private BuildButtons buildButtons;
     private CheckBox testingCheats;
     private FpsOverlay fpsOverlay;
@@ -192,6 +219,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         showModsHint();
         showTimeHint();
         showFloorHint();
+        showDecorationHint();
         if(textSerial!=0)handleTextReceipt(nativeTouchReplaceTextStatus(textSerial));
         if(cheatSerial!=0)handleCheatReceipt(nativeCheatsStatus(cheatSerial));
         if(settingsDialog!=null&&scaleStatus!=null)scaleStatus.setText(text(R.string.scale_status,desiredScale,nativeTouchUiScale()));
@@ -286,7 +314,15 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
     private boolean cheatUi(){return cheatDialog!=null||cheatSerial!=0||toolMenu!=null;}
     private boolean cheatRussian(){return "ru".equals(strings.getResources().getConfiguration().getLocales().get(0).getLanguage());}
-    private String cheatText(String en,String ru){return cheatRussian()?ru:en;}
+    private String[] cheatGroupNames(){return text(R.string.cheat_groups).split("\\|",-1);}
+    private String cheatTitle(CheatCommands.Command command){
+        return command.name.equalsIgnoreCase("testingcheatsenabled")?text(R.string.cheat_developer)+" ("+command.name+")":command.title(cheatRussian());
+    }
+    private String cheatHelp(CheatCommands.Command command){
+        if(cheatRussian())return command.help(true);
+        return cheatTitle(command)+(command.name.equalsIgnoreCase("testingcheatsenabled")?"\n\n"+text(R.string.cheat_developer_help):"")
+                +(command.help.isEmpty()?"":"\n\n"+text(R.string.cheat_original_help)+"\n"+command.help);
+    }
     private boolean cheatMenuValid(){return active==this&&started&&nativeTouchContext()==cheatMenuContext&&
             nativeTouchGameSize()==cheatMenuSize&&nativeTouchLayoutEpoch()==cheatMenuEpoch;}
     private void showCheats(){
@@ -320,23 +356,23 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         return new AlertDialog.Builder(this,R.style.PortDialog).setTitle(title).setNegativeButton(text(R.string.close),null);
     }
     private void showCheatGroups(){
-        String[] groups=CheatCommands.groups(cheatRussian()),labels=groups.clone();
+        String[] groups=cheatGroupNames(),labels=groups.clone();
         int[] counts=new int[groups.length];for(CheatCommands.Command command:cheats)counts[command.group()]++;
         for(int i=0;i<labels.length;i++)labels[i]+=" ("+counts[i]+")";
-        showCheatDialog(cheatBuilder(cheatText("Game cheats","Читы игры"))
+        showCheatDialog(cheatBuilder(text(R.string.cheat_title))
                 .setItems(labels,(d,which)->showCheatGroup(which))
-                .setNeutralButton(cheatText("Console","Консоль"),(d,which)->showCheatConsole("","")));
+                .setNeutralButton(text(R.string.cheat_console),(d,which)->showCheatConsole("","")));
     }
     private void showCheatGroup(int group){
         java.util.List<CheatCommands.Command> items=new java.util.ArrayList<>();
         for(CheatCommands.Command command:cheats)if(command.group()==group)items.add(command);
-        String[] labels=new String[items.size()];for(int i=0;i<labels.length;i++)labels[i]=items.get(i).title(cheatRussian());
-        showCheatDialog(cheatBuilder(CheatCommands.groups(cheatRussian())[group]).setItems(labels,(d,which)->{
-            CheatCommands.Command command=items.get(which);showCheatConsole(command.input,command.help(cheatRussian()));
-        }).setNeutralButton(cheatText("All groups","Все группы"),(d,which)->showCheatGroups()));
+        String[] labels=new String[items.size()];for(int i=0;i<labels.length;i++)labels[i]=cheatTitle(items.get(i));
+        showCheatDialog(cheatBuilder(cheatGroupNames()[group]).setItems(labels,(d,which)->{
+            CheatCommands.Command command=items.get(which);showCheatConsole(command.input,cheatHelp(command));
+        }).setNeutralButton(text(R.string.cheat_all_groups),(d,which)->showCheatGroups()));
     }
     private void showCheatConsole(String initial,String originalHelp){
-        AlertDialog.Builder builder=cheatBuilder(cheatText("Game console","Консоль игры"));
+        AlertDialog.Builder builder=cheatBuilder(text(R.string.cheat_console_title));
         LinearLayout content=new LinearLayout(builder.getContext());content.setOrientation(LinearLayout.VERTICAL);
         int padding=Math.round(16*getResources().getDisplayMetrics().density);content.setPadding(padding,padding,padding,padding);
         EditText entry=new EditText(builder.getContext());entry.setTextColor(Color.BLACK);entry.setSingleLine(true);
@@ -344,21 +380,32 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         entry.setImeOptions(EditorInfo.IME_ACTION_DONE|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         entry.setFilters(new InputFilter[]{new InputFilter.LengthFilter(128)});entry.setText(initial);entry.setSelection(entry.length());content.addView(entry);
         TextView help=new TextView(builder.getContext());help.setTextColor(Color.BLACK);
-        help.setText(originalHelp.isEmpty()?cheatText("Enter a game command. Select a cheat in the list to read its original syntax.","Введите команду игры. Выберите чит в списке, чтобы прочитать его исходный синтаксис.")
+        help.setText(originalHelp.isEmpty()?text(R.string.cheat_console_hint)
                 :originalHelp);content.addView(help);
         ScrollView scroll=new ScrollView(builder.getContext());scroll.addView(content);
-        builder.setView(scroll).setPositiveButton(cheatText("Execute","Выполнить"),null)
-                .setNeutralButton(cheatText("All groups","Все группы"),(d,which)->showCheatGroups());
+        builder.setView(scroll).setPositiveButton(text(R.string.cheat_execute),null)
+                .setNeutralButton(text(R.string.cheat_all_groups),(d,which)->showCheatGroups());
         showCheatDialog(builder);
         final AlertDialog dialog=cheatDialog;if(dialog==null)return;
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
-            if(cheatSerial!=0||!cheatMenuValid())return;
+            if(cheatDialog!=dialog||!dialog.isShowing()||cheatSerial!=0||!cheatMenuValid())return;
             String command=entry.getText().toString().trim();
             if(command.isEmpty()||command.indexOf('\0')>=0||command.indexOf('\n')>=0||command.indexOf('\r')>=0){entry.setError(text(R.string.invalid_text));return;}
             cheatCatalogRequest=false;handleCheatReceipt(nativeCheatsRequest(command));
         });
+        bindCheatSubmit(entry,dialog);
+    }
+    private void bindCheatSubmit(EditText entry,AlertDialog dialog){
+        Runnable submit=()->{if(cheatDialog==dialog&&dialog.isShowing())dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();};
         entry.setOnEditorActionListener((v,action,event)->{if(action!=EditorInfo.IME_ACTION_DONE)return false;
-            if(cheatDialog==dialog)dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();return true;});
+            submit.run();return true;});
+        // Hardware Enter otherwise falls through to TextView's focus navigation.
+        // Consume its pair and repeats; the same enabled Execute button owns admission.
+        entry.setOnKeyListener((v,key,event)->{
+            if(key!=android.view.KeyEvent.KEYCODE_ENTER&&key!=android.view.KeyEvent.KEYCODE_NUMPAD_ENTER)return false;
+            if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&event.getRepeatCount()==0)submit.run();
+            return true;
+        });
     }
     private void handleCheatReceipt(long receipt){
         int status=(int)receipt&255,serial=(int)(receipt>>>32);
@@ -368,9 +415,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if(status==2&&cheatCatalogRequest&&cheatMenuValid()){
             cheats=CheatCommands.parse(nativeCheatsRows(serial));showCheatGroups();return;
         }
-        String message=status==2?cheatText("Command sent to the game","Команда передана игре")
-                :status==5?cheatText("Command cancelled before execution","Команда отменена до выполнения")
-                :status==6?text(R.string.wait_command):cheatText("The game could not accept the command. Check its syntax and the current game mode.","Игра не приняла команду. Проверьте синтаксис и текущий режим игры.");
+        String message=status==2?text(R.string.cheat_command_sent)
+                :status==5?text(R.string.cheat_command_cancelled)
+                :status==6?text(R.string.wait_command):text(R.string.cheat_command_rejected);
         touchNotice(message);
         if(cheatDialog!=null){
             Button execute=cheatDialog.getButton(AlertDialog.BUTTON_POSITIVE);if(execute!=null)execute.setEnabled(true);
@@ -415,14 +462,18 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private void createObjectControls(FrameLayout root){
         float density=getResources().getDisplayMetrics().density;
         objectControls=new LinearLayout(this);objectControls.setOrientation(LinearLayout.VERTICAL);objectControls.setVisibility(View.GONE);
-        rotateButton=objectButton(text(R.string.rotate),"↻");placeButton=objectButton(text(R.string.place),"✓");cancelButton=objectButton(text(R.string.cancel),"×");
+        rotateLeftButton=objectButton(text(R.string.rotate_left),"↺");rotateButton=objectButton(text(R.string.rotate),"↻");placeButton=objectButton(text(R.string.place),"✓");cancelButton=objectButton(text(R.string.cancel),"×");
         android.graphics.drawable.GradientDrawable rotateBackground=objectControlBackground(density);
         rotateBackground.setColor(Color.rgb(35,60,112));
         rotateButton.setBackground(rotateBackground);rotateButton.setTextColor(Color.WHITE);
+        android.graphics.drawable.GradientDrawable leftBackground=objectControlBackground(density);
+        leftBackground.setColor(Color.rgb(35,60,112));
+        rotateLeftButton.setBackground(leftBackground);rotateLeftButton.setTextColor(Color.WHITE);
+        rotateLeftButton.setContentDescription(text(R.string.rotate_left));rotateLeftButton.setVisibility(View.GONE);
         rotateButton.setContentDescription(text(R.string.rotate));
         objectCost=new TextView(this);objectCost.setTextColor(Color.WHITE);objectCost.setTextSize(16);objectCost.setGravity(android.view.Gravity.CENTER);
         objectControls.addView(objectCost);
-        for(Button button:new Button[]{rotateButton,placeButton,cancelButton}){
+        for(Button button:new Button[]{rotateLeftButton,rotateButton,placeButton,cancelButton}){
             LinearLayout.LayoutParams layout=new LinearLayout.LayoutParams(Math.round(52*density),Math.round(48*density));
             layout.leftMargin=layout.rightMargin=Math.round(4*density);objectControls.addView(button,layout);
         }
@@ -439,6 +490,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
         FrameLayout.LayoutParams heightLayout=new FrameLayout.LayoutParams(-2,-2,android.view.Gravity.RIGHT|android.view.Gravity.TOP);
         heightLayout.rightMargin=heightLayout.topMargin=Math.round(8*density);root.addView(heightControls,heightLayout);
+        rotateLeftButton.setOnClickListener(v->{if(active==this&&started)touch.rotateDecorationLeft();refreshObjectControls();});
         rotateButton.setOnClickListener(v->{if(active==this&&started)touch.rotateObjectPreview();refreshObjectControls();});
         placeButton.setOnClickListener(v->{if(active==this&&started){if(touch.townLotControlsVisible())touch.placeTownLot();else touch.placeObjectPreview();}refreshObjectControls();});
         cancelButton.setOnClickListener(v->{if(active==this&&started){if(touch.townLotControlsVisible())touch.cancelTownLot();else touch.cancelObjectPreview();}refreshObjectControls();});
@@ -504,7 +556,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         toolsLayout.rightMargin=toolsLayout.bottomMargin=Math.round(8*density);root.addView(toolsButton,toolsLayout);
         toolsButton.setOnClickListener(v->showToolMenu());
         toolsButton.setOnLongClickListener(v->{showToolMenu();return true;});
-        buildButtons=new BuildButtons(this,()->active==this&&started);
+        buildButtons=new BuildButtons(this,()->active==this&&started,()->{touch.removeDecoration();refreshObjectControls();});
         FrameLayout.LayoutParams buildLayout=new FrameLayout.LayoutParams(-2,-2,android.view.Gravity.TOP|android.view.Gravity.LEFT);
         buildLayout.leftMargin=buildLayout.topMargin=Math.round(8*density);root.addView(buildButtons,buildLayout);
         photoControls=new LinearLayout(this);
@@ -606,7 +658,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if(!toolMenuValid())return;
         releaseBuildButtons();
         touch.setBlocked(true);if(gamepad!=null)gamepad.setEnabledInput(false);
-        toolMenu=ToolWheel.create(this,root.getHeight(),action->true,this::objectButton,selected->{
+        toolMenu=ToolWheel.create(this,root.getHeight(),action->!isCastaway()||action!=ToolWheel.ANGLE_45,this::objectButton,selected->{
             boolean valid=toolMenuValid();int mode=toolMenuContext;long size=toolMenuSize,epoch=toolMenuEpoch;
             closeToolMenu();
             if(valid&&!nativeTouchToolMenu(selected,mode,size,epoch))touchNotice(text(R.string.choose_tool));
@@ -661,7 +713,14 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         raiseButton.setEnabled(height);lowerButton.setEnabled(height);
         placeButton.setVisibility(View.VISIBLE);cancelButton.setVisibility(View.VISIBLE);
         int mode=nativeTouchContext();
-        buildButtons.refresh(controlsAllowed&&firstFrame&&touch.buildMode(mode));
+        int decoration=controlsAllowed&&firstFrame?touch.decoration():0;
+        if(decoration==TouchLayer.DECORATION_HAND||decoration==TouchLayer.DECORATION_PICKED)buildButtons.refreshDecoration(touch.removesDecorations());
+        else buildButtons.refresh(controlsAllowed&&firstFrame&&touch.buildMode(mode));
+        boolean bothWays=townLot&&decoration>=TouchLayer.DECORATION_NEW;
+        if(bothWays!=(rotateLeftButton.getVisibility()==View.VISIBLE)){
+            rotateLeftButton.setVisibility(bothWays?View.VISIBLE:View.GONE);
+            rotateButton.setContentDescription(text(bothWays?R.string.rotate_right:R.string.rotate));
+        }
         boolean developerCheats=nativeTestingCheats();
         if(!developerCheats&&testingCheats.isChecked())testingCheats.setChecked(false);
         boolean cheatToggle=controlsAllowed&&firstFrame&&developerCheats&&mode==TouchLayer.LIVE;
@@ -685,7 +744,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             GamePreferences.markTargetRadiusHintShown();
         }
         touch.showTargetArea(targetArea?GamePreferences.targetRadius():0);
-        boolean tools=active==this&&started&&!inputOverlayOpen()&&!isCastaway()&&GamePreferences.showGameTools()&&
+        boolean tools=active==this&&started&&!inputOverlayOpen()&&GamePreferences.showGameTools()&&
                 (mode==TouchLayer.BUY||mode==TouchLayer.BUILD);
         toolsButton.setVisibility(tools?View.VISIBLE:View.GONE);
         int cost=visible?nativeTouchObjectCost():-1;
@@ -832,7 +891,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             active.stopFpsOverlay();
             active.closeTargetMenu();
             active.cancelTextSession();
-            if (active.touch != null) { touch.takePendingCommand(active.touch); active.touch.releaseAll(); active.touch.releaseLocal(); }
+            if (active.touch != null) {
+                if(active.started){touch.takePendingCommand(active.touch);active.touch.releaseAll();}
+                active.touch.releaseLocal();
+            }
         }
         active = this;
         requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -912,19 +974,12 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                     getApplicationInfo().nativeLibraryDir,getCacheDir().getAbsolutePath());
         }catch(LinkageError|java.io.IOException failure){launch.failed(failure.getMessage());Launch.openLauncher(this,launch.distribution());finish();return;}
         engineOwner = this; // Includes resource preparation, before a second activity can enter.
-        started = true;
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         if(android.os.Build.VERSION.SDK_INT>=29)root.setForceDarkAllowed(false);
         SurfaceView surface = new SurfaceView(this);graphicsView=surface;
         surface.getHolder().addCallback(this);
         root.addView(surface, new FrameLayout.LayoutParams(-1, -1));
-        root.addView(touch, new FrameLayout.LayoutParams(-1, -1));
-        desktop=new DesktopInput(touch,StylusInput.attach(touch));
-        gamepad=new GamepadLayer(this,touch);root.addView(gamepad,new FrameLayout.LayoutParams(-1,-1));
-        ((android.hardware.input.InputManager)getSystemService(Context.INPUT_SERVICE)).registerInputDeviceListener(gamepad,controlHandler);
-        createObjectControls(root);
-        root.setOnApplyWindowInsetsListener((view,insets)->{applySafeInsets(insets);return insets;});
         loadingView=new LinearLayout(this);loadingView.setOrientation(LinearLayout.VERTICAL);loadingView.setGravity(android.view.Gravity.CENTER);
         loadingView.setBackgroundColor(Color.BLACK);
         android.widget.ProgressBar spinner=new android.widget.ProgressBar(this);loadingView.addView(spinner);
@@ -997,27 +1052,45 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         boolean backupEnabled = GamePreferences.backUpNeighborhoods(
                 launch.option(GamePreferences.NEIGHBORHOOD_BACKUPS));
         new Thread(()->{
+            String[] previousSession = {null};
+            boolean[] sessionBegun = {false};
             NeighborhoodBackup.Guard lock = null;
+            boolean posted = false;
+            String problem = null;
             try{
+                checkPreparation();
+                GamePreferences.verifyStartup(this, launch);
+                checkPreparation();
+                GamePreferences.prepareControls(this);
+                checkPreparation();
                 if (neighborhoodBackup != null) {
                     lock = waitForBackupLock();
+                    checkPreparation();
                     neighborhoodBackup.recoverRestore();
+                    checkPreparation();
                     if (backupEnabled) {
                         String held = neighborhoodBackup.holdReason(neighborhoodBackup.hasLoadFailure(getFilesDir()));
                         if (held == null) backUpNeighborhoods(neighborhoodBackup, loadingText);
                         else SessionLog.append(new File(data, SessionLog.LOG), "Neighborhood backup held: " + held);
+                        Launch.backupNotice(this, neighborhoodBackup);
                     }
+                    checkPreparation();
                     java.util.List<NeighborhoodBackup.Manifest> backupGenerations = neighborhoodBackup.generations();
                     neighborhoodGenerations = backupGenerations;
-                    neighborhoodBackup.beginSession();
+                    checkPreparation();
+                    previousSession[0] = neighborhoodBackup.beginSession();
+                    sessionBegun[0] = true;
                     neighborhoodSession = neighborhoodBackup;
                 }
-                GalleryHygiene.run(this, galleryProfile);
+                checkPreparation();
                 if (!castaway) {
                     Sims2PackInstaller.installPending(data, new File(data, SessionLog.LOG));
+                    checkPreparation();
                     scanMods(data);
                 }
+                checkPreparation();
                 File resources=GameAssets.prepare(getAssets(),getFilesDir());
+                checkPreparation();
                 if(castaway&&!new File(resources,GameAssets.CASTAWAY_EXE).isFile())
                     throw new IOException("This build is missing the Castaway Stories runtime (SimsCS.exe).");
                 File extender = null;
@@ -1025,7 +1098,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 if(!castaway)try {
                     android.system.Os.setenv("S2_TS2_EXTENDER_ASSETS", "", true);
                     if (useExtender) extender = ExtenderAssets.prepare(this, data);
-                    if (extender != null) {
+                    // The native Extender reads the effective loose/ZIP preference.
+                    if(!startupCancelled&&useExtender&&!qa&&org.sims2.port.launcher.OriginalTasteCompat.useIntroFallback(this))
+                        android.system.Os.unsetenv("PORT_SKIP_INTRO");
+                    if (!startupCancelled && extender != null) {
                         android.system.Os.setenv("S2_TS2_EXTENDER_ASSETS", extender.getAbsolutePath(), true);
                         loadedSplash = ExtenderAssets.splash(extender, data);
                     }
@@ -1033,12 +1109,14 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                     android.util.Log.w("Sims2", "TS2 Extender ZIP: " + failure);
                     runOnUiThread(() -> touchNotice("TS2 Extender ZIP: " + failure.getMessage()));
                 }
+                checkPreparation();
                 final ExtenderAssets.Splash splash = loadedSplash;
                 final NeighborhoodBackup.Guard startupLock = lock;
                 runOnUiThread(()->{
                     boolean engineStarted = false;
+                    String startError = null;
                     try {
-                        if(active!=this||isFinishing())return;
+                        if(startupCancelled||active!=this||isFinishing()||isDestroyed())return;
                         if (splash != null) {
                             android.widget.ImageView image = new android.widget.ImageView(this);
                             image.setImageBitmap(splash.image);
@@ -1048,28 +1126,50 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                             loadingView.removeAllViews();
                             loadingView.addView(image, new LinearLayout.LayoutParams(-1, Math.round(height * splash.coverage)));
                         }
+                        launch.engineStarting();
                         engineStarted = nativeStart(game.getAbsolutePath(), data.getAbsolutePath(),
                                 resources.getAbsolutePath(), args, new File(settings, "verbose").exists());
-                        if (engineStarted) return; // The process guard is retained until the engine exits.
-                        launch.failed(text(R.string.engine_start_failed));
-                        Launch.openLauncher(this,launch.distribution());
-                        finish();
+                        if (engineStarted) {
+                            started = true;
+                            GalleryHygiene.run(this, galleryProfile);
+                            attachGameControls();
+                            return; // The process guard is retained until the engine exits.
+                        }
+                        startError = text(R.string.engine_start_failed);
+                    } catch (IOException failure) {
+                        startError = text(R.string.engine_start_failed);
                     } finally {
                         if (!engineStarted) {
-                            if(engineOwner==this)engineOwner=null;
-                            closeBackupLock(startupLock);
+                            abandonStartup(neighborhoodBackup,startupLock,sessionBegun[0],previousSession[0],startError);
                         }
                     }
                 });
-                lock = null; // The posted callback now owns the lock.
-            }catch(java.io.IOException failure){runOnUiThread(()->{
-                if(engineOwner==this)engineOwner=null;
-                if(active!=this||isFinishing()||isDestroyed())return;
-                launch.failed(failure.getMessage());Launch.openLauncher(this,launch.distribution());finish();
-            });} finally {
-                closeBackupLock(lock);
+                posted = true; // The posted callback now owns the lock.
+            }catch(java.io.IOException failure){
+                problem = failure.getMessage() == null ? failure.toString() : failure.getMessage();
+            } finally {
+                if (!posted) cleanupStartup(neighborhoodBackup,lock,sessionBegun[0],previousSession[0],problem);
             }
         },"Port resources").start();
+    }
+
+    private void attachGameControls() {
+        // surfaceCreated may already have run during the backup.
+        SurfaceHolder holder=graphicsView.getHolder();
+        if(holder.getSurface().isValid())surfaceCreated(holder);
+        root.addView(touch, new FrameLayout.LayoutParams(-1, -1));
+        desktop=new DesktopInput(touch,StylusInput.attach(touch));
+        gamepad=new GamepadLayer(this,touch);root.addView(gamepad,new FrameLayout.LayoutParams(-1,-1));
+        ((android.hardware.input.InputManager)getSystemService(Context.INPUT_SERVICE)).registerInputDeviceListener(gamepad,controlHandler);
+        createObjectControls(root);
+        root.setOnApplyWindowInsetsListener((view,insets)->{applySafeInsets(insets);return insets;});
+        loadingView.bringToFront();
+        root.requestApplyInsets();
+        boolean focused=resumed&&hasWindowFocus()&&!inputOverlayOpen();
+        touch.setBlocked(!focused);
+        gamepad.setEnabledInput(focused);
+        nativePause(!resumed);
+        if(resumed)controlHandler.post(updateControls);
     }
 
     /** Called only by Port resources, with the loading screen already visible. The other game's
@@ -1078,7 +1178,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         final long deadline = android.os.SystemClock.elapsedRealtime() + 30_000;
         boolean waiting = false;
         while (true) {
-            if (active != this || isFinishing() || isDestroyed() || Thread.currentThread().isInterrupted())
+            if (startupCancelled || active != this || isFinishing() || isDestroyed() || Thread.currentThread().isInterrupted())
                 throw new java.io.InterruptedIOException("Engine startup cancelled");
             NeighborhoodBackup.Guard lock = NeighborhoodBackup.tryLock(getFilesDir());
             if (lock != null) return lock;
@@ -1099,6 +1199,35 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    private void reportStartupFailure(String error) {
+        launch.failed(error);
+        runOnUiThread(()->{
+            if(active!=this||isFinishing()||isDestroyed())return;
+            new android.app.AlertDialog.Builder(this).setTitle(R.string.engine_start_failed).setMessage(error)
+                    .setPositiveButton(android.R.string.ok,(dialog,which)->{Launch.openLauncher(this,launch.distribution());finish();})
+                    .setOnCancelListener(dialog->{Launch.openLauncher(this,launch.distribution());finish();}).show();
+        });
+    }
+
+    private void abandonStartup(NeighborhoodBackup backup,NeighborhoodBackup.Guard lock,
+            boolean begun,String previous,String error) {
+        new Thread(()->cleanupStartup(backup,lock,begun,previous,error),"Cancel startup").start();
+    }
+
+    private void cleanupStartup(NeighborhoodBackup backup,NeighborhoodBackup.Guard lock,
+            boolean begun,String previous,String error) {
+        try {
+            if (begun) backup.abandonSession(previous);
+        } catch (IOException | RuntimeException failure) {
+            android.util.Log.w("Sims2","Cannot abandon backup session",failure);
+        } finally {
+            closeBackupLock(lock);
+            launch.engineStopped();
+            runOnUiThread(this::releaseStartup);
+        }
+        if (!startupCancelled && error != null) reportStartupFailure(error);
+    }
+
     private static void closeBackupLock(NeighborhoodBackup.Guard lock) {
         if (lock == null) return;
         try { lock.close(); }
@@ -1112,6 +1241,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         runOnUiThread(() -> loadingText.setText(text(R.string.neighborhood_backup_progress, 0)));
         String status;
         try {
+            synchronized(this){
+                if(startupCancelled)return;
+                backupWorker=Thread.currentThread();
+            }
             status = backup.mirror(30_000, progress, () -> {
                 int percent = progress.planned == 0 ? 100 : (int) (100.0 * progress.copied / progress.planned);
                 if (percent == lastPercent[0]) return;
@@ -1123,6 +1256,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         } catch (IOException | SecurityException failure) {
             status = "skipped: " + failure;
         } finally {
+            // Back can also arrive during the initial scan, before progress.
+            // End the interruptible region before rollback and guard release.
+            synchronized(this){backupWorker=null;}
+            Thread.interrupted();
             runOnUiThread(() -> loadingText.setText(text(R.string.loading)));
         }
         android.util.Log.i("Sims2", "Neighborhood backup " + status + ", "
@@ -1130,7 +1267,13 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 + (android.os.SystemClock.elapsedRealtime() - start) + " ms");
     }
 
+    private final GameAlert gameAlert = new GameAlert();
+    public final void nativeGameAlert(String edition, byte[] text, boolean fatal) {
+        gameAlert.receive(this, launch, edition, text, fatal);
+    }
+
     protected final void nativeExited(int code){
+        if (launch != null) launch.engineStopped();
         NeighborhoodBackup session = neighborhoodSession;
         if (code == 0 && session != null) {
             try {
@@ -1141,13 +1284,14 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             }
         }
         boolean castaway=isCastaway();
-        if(castaway&&code==77)launch.failed("This build does not include the Castaway Stories engine.");
+        if(castaway&&code==77)launch.failed(text(R.string.castaway_engine_missing));
         else if(code==65||code==66||(castaway&&code==67))launch.failed(text(R.string.engine_start_failed));
         else if(code==67)launch.failed(text(R.string.image_mismatch));
         else if(code==68){
             NeighborhoodRecovery.record(this,new File(base,(castaway?"castaway-":"")+userdataName(getIntent().getStringExtra("userdata"))),nativeNeighborhoodFailure());
             launch.failed(text(R.string.neighborhood_load_failed));
         }
+        gameAlert.onExit(launch);
         launch.exiting(code,null);
         if((code>=65&&code<=68)||(castaway&&code==77))Launch.openLauncher(this,launch.distribution());
     }
@@ -1190,13 +1334,12 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 ||inputOverlayOpen()||textSerial!=0||(nativeTouchContext()&(TouchLayer.LOADING|TouchLayer.MODAL))!=0)return;
         DamagedPackageNotice.Notice notice=damagedPackageNotice.poll();
         if(notice==null)return;
-        boolean russian="ru".equals(java.util.Locale.getDefault().getLanguage());
         AlertDialog.Builder builder=new AlertDialog.Builder(this,R.style.PortDialog);
         TextView help=new TextView(builder.getContext());
-        help.setText(notice.message(russian,galleryProfile.getName()));help.setTextColor(Color.BLACK);
+        help.setText(notice.message(text(R.string.damaged_packages_text,notice.count,galleryProfile.getName())));help.setTextColor(Color.BLACK);
         int padding=Math.round(20*getResources().getDisplayMetrics().density);help.setPadding(padding,padding,padding,padding);
         android.widget.ScrollView scroll=new android.widget.ScrollView(builder.getContext());scroll.addView(help);
-        settingsDialog=builder.setTitle(russian?"Повреждённые .package":"Damaged .package files")
+        settingsDialog=builder.setTitle(text(R.string.damaged_packages_title))
                 .setView(scroll).setPositiveButton(text(R.string.done),null).create();
         settingsDialog.setOnDismissListener(d->{
             settingsDialog=null;
@@ -1270,6 +1413,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             GamePreferences.markFloorHintShown();
         }
     }
+    /** Neither how to pick up a placed decoration nor that it can be removed shows in the game's own panel. */
+    private void showDecorationHint(){
+        if(!firstFrame||!hasWindowFocus()||inputOverlayOpen()||textSerial!=0||touch.decoration()!=TouchLayer.DECORATION_HAND)return;
+        if(GamePreferences.takeDecorationHint(getIntent().hasExtra("userdata")))touchNotice(text(R.string.decoration_hint));
+    }
     private void showTouchSettings(){
         if(active!=this||!started||inputOverlayOpen()||textSerial!=0)return;
         touch.setBlocked(true);
@@ -1305,7 +1453,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
         org.sims2.port.launcher.PortOptions.append(this,content,launch,backupSummary);
         content.addView(help);
-        Button cheatsButton=new Button(dialogContext);cheatsButton.setText("ru".equals(strings.getResources().getConfiguration().getLocales().get(0).getLanguage())?"Читы игры":"Game cheats");
+        Button cheatsButton=new Button(dialogContext);cheatsButton.setText(text(R.string.cheat_title));
         cheatsButton.setOnClickListener(v->{settingsDialog.dismiss();controlHandler.post(()->touchCheatsRequested());});content.addView(cheatsButton);
         ScrollView scroll=new ScrollView(dialogContext);scroll.addView(content);
         settingsDialog=builder.setTitle(text(R.string.interface_settings)).setView(scroll).setPositiveButton(text(R.string.close),null).create();
@@ -1385,13 +1533,27 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     @Override public void onWindowFocusChanged(boolean hasFocus){
         super.onWindowFocusChanged(hasFocus);
         updateFpsOverlay();
+        if(!hasFocus&&started&&ownsInput()&&touch!=null)touch.cancelDrawing();
         if(!hasFocus){closeTargetMenu();releaseBuildButtons();}
         if(gamepad!=null)gamepad.setEnabledInput(hasFocus&&active==this&&!inputOverlayOpen());
         if(active!=this&&active!=null){if(touch!=null)touch.releaseLocal();return;}
-        if(touch!=null){if(started)touch.setBlocked(!hasFocus||inputOverlayOpen());else touch.releaseLocal();}
+        // releaseLocal permanently retires a layer. Keep it unattached and
+        // reusable while the preparation screen owns focus.
+        if(started&&touch!=null)touch.setBlocked(!hasFocus||inputOverlayOpen());
         if(hasFocus&&active==this)hideSystemUi();
     }
-    @Override public void onBackPressed(){if(!started){Launch.openLauncher(this,launch.distribution());finish();return;}if(targetMenu!=null){closeTargetMenu();return;}if(toolMenu!=null){closeToolMenu();return;}if(active==this&&cheatUi()){nativeCheatsCancel();if(cheatDialog!=null)cheatDialog.dismiss();return;}if(active==this)touch.back();hideSystemUi();}
+    @Override public void onBackPressed(){
+        if(!started){
+            synchronized(this){
+                startupCancelled=true;
+                if(backupWorker!=null)backupWorker.interrupt();
+            }
+            if(engineOwner!=this && launch!=null)Launch.openLauncher(this,launch.distribution());
+            else android.util.Log.i("Sims2","Back cancelled engine preparation");
+            finish();
+            return;
+        }
+        if(targetMenu!=null){closeTargetMenu();return;}if(toolMenu!=null){closeToolMenu();return;}if(active==this&&cheatUi()){nativeCheatsCancel();if(cheatDialog!=null)cheatDialog.dismiss();return;}if(active==this)touch.back();hideSystemUi();}
     @Override public void surfaceCreated(SurfaceHolder holder){
         if(!started||active!=this)return;Surface surface=holder.getSurface();
         if(android.os.Build.VERSION.SDK_INT>=30)surface.setFrameRate(preferredRefreshRate,Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
@@ -1410,6 +1572,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)trimControls();super.onTrimMemory(level);
     }
     @Override protected void onPause(){
+        resumed=false;
+        if(started&&ownsInput()&&touch!=null)touch.cancelDrawing();
         if(started&&!isCastaway())nativePreviewContact(false);
         releaseBuildButtons();stopHeightRepeat();
         controlHandler.removeCallbacks(updateControls);
@@ -1417,7 +1581,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         closeTargetMenu();
         if(gamepad!=null)gamepad.setEnabledInput(false);
         if(started){if(ownsInput()){nativeCheatsCancel();cancelTextSession();touch.releaseAll();nativePause(true);}else touch.releaseLocal();}
-        if (neighborhoodSession != null) GalleryHygiene.run(this, galleryProfile);
+        if (started && neighborhoodSession != null) GalleryHygiene.run(this, galleryProfile);
         super.onPause();
     }
     @Override public void onUserInteraction(){
@@ -1430,6 +1594,18 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             if("outside input dispatch".equals(neighborhoodFrameworkEvent))
                 android.util.Log.i("Sims2","Neighborhood framework callback caller",new Throwable("onUserInteraction outside player dispatch"));
         }
+    }
+    private boolean surfaceDown(android.view.MotionEvent event){
+        if(root==null||inputOverlayOpen())return false;
+        int x=(int)event.getRawX(),y=(int)event.getRawY();
+        android.graphics.Rect bounds=new android.graphics.Rect();
+        for(int i=root.getChildCount()-1;i>=0;i--){
+            android.view.View child=root.getChildAt(i);
+            if(child==gamepad)continue;
+            if(child.getVisibility()==android.view.View.VISIBLE&&child.getGlobalVisibleRect(bounds)&&bounds.contains(x,y))
+                return child==touch;
+        }
+        return false;
     }
     private void neighborhoodPlayerInput(String source){
         if(started&&firstFrame&&ownsInput()&&hasWindowFocus()&&neighborhoodSession!=null
@@ -1444,7 +1620,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         super.onStop();
     }
     @Override protected void onResume(){
-        super.onResume();hideSystemUi();
+        super.onResume();resumed=true;hideSystemUi();
         if(started&&firstFrame&&ownsInput()&&neighborhoodSession!=null
                 &&!nativeNeighborhoodActive(false))throw new IllegalStateException("Cannot rearm neighborhood session");
         updateFpsOverlay();
@@ -1452,6 +1628,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if(started&&active==this){nativeTouchCameraContact(false);nativePause(false);controlHandler.removeCallbacks(updateControls);controlHandler.post(updateControls);}
     }
     @Override protected void onDestroy(){
+        if(!started)startupCancelled=true;
         if(damagedPackageNotice!=null)damagedPackageNotice.close();
         releaseBuildButtons();stopHeightRepeat();
         controlHandler.removeCallbacks(updateControls);
@@ -1505,9 +1682,25 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             if(event.getActionMasked()==android.view.MotionEvent.ACTION_DOWN
                     &&(event.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)
                         ||event.isFromSource(android.view.InputDevice.SOURCE_STYLUS)
-                        ||event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)))neighborhoodPlayerInput(neighborhoodFrameworkEvent);
+                        ||event.isFromSource(android.view.InputDevice.SOURCE_MOUSE))){
+                String source=neighborhoodFrameworkEvent;
+                // The save marker takes the machine lock. A rapid Castaway
+                // DOWN waiting behind a drawing point must still admit a
+                // second finger before the guest resumes. Keep the marker
+                // with that DOWN, before its first accepted input.
+                boolean finger=event.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)
+                        &&!event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
+                        &&!event.isFromSource(android.view.InputDevice.SOURCE_STYLUS)
+                        &&event.getToolType(0)==android.view.MotionEvent.TOOL_TYPE_FINGER;
+                // The stylus, desktop router and controls above the surface can
+                // act before TouchLayer, including on DOWN itself.
+                if(!isCastaway()||!finger||touch==null||!touch.drawingBusy()||!surfaceDown(event)
+                        ||!touch.deferDrawingSave(()->neighborhoodPlayerInput(source)))
+                    neighborhoodPlayerInput(source);
+            }
             if(gamepad!=null)gamepad.hidePointer();
-            return super.dispatchTouchEvent(event);
+            try{return super.dispatchTouchEvent(event);}
+            finally{if(touch!=null)touch.finishDrawingSave();}
         }finally{neighborhoodFrameworkEvent=previous;}
     }
 }

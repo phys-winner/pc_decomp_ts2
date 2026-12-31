@@ -27,7 +27,7 @@ def check_castaway_backbuffer(settings, renderer):
     functions += [line for line in settings.splitlines() if line.startswith(
         ('int s2_render_scale(', 'void s2_physical_size('))]
     functions += [function(renderer, signature) for signature in (
-        'float d3d_screen_scale(', 'uint32_t d3d_scaled_size(')]
+        'float d3d_screen_scale_at(', 'float d3d_screen_scale(', 'uint32_t d3d_scaled_size(')]
     functions += [function(presenter, 'void s2r_fit(')]
     functions += [function(device, signature) for signature in (
         'static void set_default_viewport(', 'static int bind_surface(',
@@ -35,7 +35,7 @@ def check_castaway_backbuffer(settings, renderer):
         'uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, uint32_t pp, uint32_t *out)\n{')]
     fixture = (ROOT / 'tools/fixtures/castaway_backbuffer.c').read_text(encoding='utf-8')
     # MSVC's recording boundary models the optional weak symbol as a nullable callback.
-    production='\n'.join(functions).replace('    extern void s2_stories_input_backbuffer(uint32_t, uint32_t) __attribute__((weak));\n','')
+    production='#define s2_policy_test_scale(x) (x)\n'+'\n'.join(functions).replace('    extern void s2_stories_input_backbuffer(uint32_t, uint32_t) __attribute__((weak));\n','')
     fixture = fixture.replace('/* INSERT PRODUCTION FUNCTIONS */', production)
     with tempfile.TemporaryDirectory(prefix='sims2-cs-profile-') as directory:
         base = Path(directory)
@@ -54,11 +54,29 @@ def check_castaway_backbuffer(settings, renderer):
         assert not fresh.exists(), 'Device normalization must not synthesize a user profile'
 
 
+def check_split_transfers():
+    gl = (ROOT / 'android/render/s2r_gles.c').read_text(encoding='utf-8')
+    vk = (ROOT / 'android/render/s2r_vulkan.c').read_text(encoding='utf-8')
+    alloc = function(gl, 'static int gl_image_create(')
+    assert alloc.index('if (!t) return 0;') < alloc.index('gl_format(')
+    storage = alloc[alloc.index('glRenderbufferStorage('):alloc.index('img->backend = t;')]
+    assert 'if (gl_check("depth surface")' in storage and 'return 0;' in storage
+    passes = function(gl, 'static GLuint run_filters(')
+    assert passes.index('glCheckFramebufferStatus(') < passes.index('glDrawArrays(')
+    assert 'return gl_check("present filters") ? 0 : result;' in passes
+    assert 'return !gl_check("StretchRect");' in function(gl, 'static int gl_blit(')
+    wait = function(vk, 'static int fence_done(')
+    assert 'VK_TIMEOUT' in wait and 'slot->serial' in wait and '"scene" : "present"' in wait
+    print('PASS interface transfer error propagation and Vulkan timeout diagnostics')
+
+
 def main():
+    check_split_transfers()
     audio_probe.ROOT=ROOT/'build/gen114/parityport/out/host-fixtures'
     settings = (ROOT / 'android/host/sims2_settings.c').read_text(encoding='utf-8')
     renderer = (ROOT / 'android/host/d3d9_gl.c').read_text(encoding='utf-8')
     prelude = '''
+#define s2_policy_test_scale(x) (x)
 typedef unsigned int uint32_t;
 static int phys_w,phys_h,render_scale,ui_scale;
 static struct {uint32_t max_texture;} d3d_gl_limits;
@@ -67,7 +85,7 @@ static struct {uint32_t max_texture;} d3d_gl_limits;
         ('int s2_render_scale(', 'void s2_physical_size(')))
     source += '\n' + function(settings, 'void s2_game_resolution(')
     source += '\n' + '\n'.join(function(renderer, signature) for signature in (
-        'float d3d_screen_scale(', 'uint32_t d3d_scaled_size('))
+        'float d3d_screen_scale_at(', 'float d3d_screen_scale(', 'uint32_t d3d_scaled_size('))
     source += r'''
 #define REQUIRE(c) do{if(!(c))return __LINE__;}while(0)
 static unsigned check(void){

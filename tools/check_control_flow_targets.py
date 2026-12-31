@@ -526,6 +526,10 @@ def scan(name, report, write_seeds=False):
                           for r in generic if r['kind'] in {'direct','jump-table',
                             'relative-jump-table','declared-table','stored-code-pointer'}
                           and int(r['target'],16) not in implemented_or_decodable]
+    rejected_direct_edges = len(unresolved_generic)
+    from control_flow_reviews import reviewed_dead_edges
+    unresolved_generic, reviewed_dead, review_errors = reviewed_dead_edges(
+        name, img, directory, unresolved_generic, root=ROOT)
     generic = [r for r in generic if int(r['target'], 16) in implemented_or_decodable]
     rejected_thunks = [r for r in rows if int(r['target'], 16) not in implemented_or_decodable]
     unresolved += [dict(source=r['source'], thunk=r['thunk'], target=r['target'],
@@ -555,6 +559,8 @@ def scan(name, report, write_seeds=False):
                    relative_tables=len(relative_tables),
                    thunk_source_contexts=len(rows), unresolved=len(unresolved),
                    unresolved_generic_edges=len(unresolved_generic),
+                   rejected_direct_edges=rejected_direct_edges,
+                   reviewed_dead_edges=len(reviewed_dead), review_errors=len(review_errors),
                    missing_thunk_targets=len(missing_thunks), missing_generic_targets=len(missing_generic),
                    missing_confirmed_generic_targets=len(confirmed_generic),
                    generic_targets_for_review=len(missing_generic-confirmed_generic),
@@ -565,6 +571,7 @@ def scan(name, report, write_seeds=False):
                    seconds=round(time.monotonic()-began, 1))
     write_json(report/f'{name}.json', dict(summary=summary, thunks=rows, generic_missing=generic,
                                          unresolved=unresolved, unresolved_generic=unresolved_generic,
+                                         reviewed_dead=reviewed_dead, review_errors=review_errors,
                                          excluded_sources=excluded,
                                          rejected_generic_targets=invalid, rejected_thunks=rejected_thunks,
                                          relative_tables=relative_tables))

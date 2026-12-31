@@ -145,7 +145,7 @@ int s2_targets_scan(const s2_target_access *a,int x,int y,int radius,uint64_t ex
     uint32_t scratch = void_galloc(64);
     if (!scratch) return 0;
     uint64_t began = void_monotonic_ns();
-    unsigned rays = 0;
+    unsigned rays = 0;int partial=0;
     int coarse = !expected && kind == 1 && a->coarse;
 #if defined(__GNUC__) || defined(__clang__)
     extern int s2_touch_target_scan_mode(void) __attribute__((weak));
@@ -154,6 +154,12 @@ int s2_targets_scan(const s2_target_access *a,int x,int y,int radius,uint64_t ex
     int width=a->width,height=a->height;
     int distances[S2_WORLD_TARGET_LIMIT], ground_distance = radius * radius + 1, success = 0;
     s2_world_target ground = {0};
+    /* A partial query must already own publishable, original-service checked
+     * candidates. Deferring that work until after the soft ray deadline lets
+     * one expensive availability check consume the entire publication reserve.
+     * Cache rejected identities too: the next mesh ray must not repeat it. */
+    uint64_t rejected[S2_WORLD_TARGET_LIMIT];unsigned rejected_count=0;
+    uint64_t eligibility_ns=0,names_ns=0;
     double factor = a->factor;
     if (!(factor >= 1 && factor <= 8)) goto done;
     /* radius is the Base device/backbuffer disk. Guest samples are the bins
@@ -181,9 +187,13 @@ int s2_targets_scan(const s2_target_access *a,int x,int y,int radius,uint64_t ex
      * The grid is in guest bins, so duplicate physical pixels never cast
      * duplicate rays. Editing tools retain their existing dense sampling. */
     for (int pass = coarse ? 0 : 1; pass < (coarse ? 3 : 2); ++pass) {
-      if (pass == 2 && out->count < 2) break;
+      if (pass == 2 && out->count + rejected_count < 2) break;
       int extent = pass ? guest_radius : 0;
-      for (int dy = -extent; dy <= extent; ++dy) for (int dx = -extent; dx <= extent; ++dx) {
+      /* Centre first, then outward rings: a time-limited query keeps the
+       * nearest evidence instead of only the top-left portion of the disk. */
+      for (int shell = 0; shell <= extent; ++shell)
+      for (int dy = -shell; dy <= shell; ++dy)
+      for (int dx = -shell; dx <= shell; dx += (dy==-shell||dy==shell)?1:2*shell) {
         if (coarse && pass && !dx && !dy) continue;
         int gx = cx + dx, gy = cy + dy, x0, x1, y0, y1;
         if (gx < 0 || gy < 0 || !target_guest_bin(gx, factor, &x0, &x1) || !target_guest_bin(gy, factor, &y0, &y1)) continue;
@@ -203,6 +213,10 @@ int s2_targets_scan(const s2_target_access *a,int x,int y,int radius,uint64_t ex
         if (coarse && ((pass == 1 && !sparse_point) || (pass == 2 && sparse_point))) continue;
         if ((int)(sx / factor) != gx || (int)(sy / factor) != gy) continue;
         if (!target_same(a,kind)) goto done;
+        if(!expected&&kind==1&&a->scan_until&&void_monotonic_ns()>=a->scan_until){
+            if(!rays)goto done;
+            partial=1;goto sampled;
+        }
         /* UI hit testing is logical. The original scene ray consumes pixels;
          * delegate directly as 005DC876/88C do after the checked tool+4 bind.
          * This also preserves the exact pixel inside a logical UI-scale bin. */
@@ -229,42 +243,45 @@ int s2_targets_scan(const s2_target_access *a,int x,int y,int radius,uint64_t ex
         }
         if(!key) continue;
         unsigned i=0; while(i<out->count && out->items[i].key!=key) ++i;
-        if(i==out->count){if(out->count>=S2_WORLD_TARGET_LIMIT-1) goto done; ++out->count;distances[i]=radius*radius+1;}
-        if(distance<distances[i]){out->items[i]=(s2_world_target){.key=key,.x=sx,.y=sy,.anchor_x=sx,.anchor_y=sy};distances[i]=distance;}
+        if(i==out->count){
+            if(out->count>=S2_WORLD_TARGET_LIMIT-1) goto sampled;
+            if(kind==1){
+                unsigned denied=0;while(denied<rejected_count&&rejected[denied]!=key)++denied;
+                if(denied<rejected_count)continue;
+                uint64_t check_began=void_monotonic_ns();int eligible=target_eligible(a,key);
+                eligibility_ns+=void_monotonic_ns()-check_began;
+                if(!target_same(a,kind))goto done;
+                if(!eligible){
+                    if(rejected_count>=S2_WORLD_TARGET_LIMIT)goto sampled;
+                    rejected[rejected_count++]=key;continue;
+                }
+            }
+            out->items[i]=(s2_world_target){.key=key,.x=sx,.y=sy,.anchor_x=sx,.anchor_y=sy};
+            /* Name once, while there is still scan budget. Keep it when a
+             * later ray supplies a nearer pixel for this same identity. */
+            uint64_t name_began=void_monotonic_ns();target_name(b,&out->items[i],scratch+16);
+            names_ns+=void_monotonic_ns()-name_began;
+            if(!target_same(a,kind)||!target_key_valid(b,key))goto done;
+            ++out->count;distances[i]=distance;
+        }else if(distance<distances[i]){
+            out->items[i].x=out->items[i].anchor_x=sx;
+            out->items[i].y=out->items[i].anchor_y=sy;distances[i]=distance;
+        }
     }
     }
-    /* The original action service tests the current selected Sim against
-     * each cTSObject. Keep unavailable objects out of the chooser. */
+sampled:;
+    /* Eligibility and names were collected with each distinct identity, so
+     * reaching the soft deadline leaves only cheap identity/owner fences. */
     unsigned objects=out->count;
-    if(kind==1 && out->count){
-        uint32_t actor=void_call_guest(b->actor_get,0,NULL,0);
-        uint32_t simulator=void_call_guest(b->app_get,0,NULL,0);
-        uint32_t getter=target_method(b,simulator,0x3C);
-        uint32_t service=getter ? void_call_guest_this(getter,simulator,0,NULL) : 0;
-        uint32_t test=target_method(b,service,0x48);
-        if(!actor || !test) {
-            if(target_scan_logs++<16) void_log("[targets] action service actor=%08X service=%08X test=%08X",actor,service,test);
-            goto done;
-        }
-        unsigned count=0;
-        for(unsigned i=0;i<out->count;++i){
-            if(!target_same(a,kind) || !target_key_valid(b,out->items[i].key)) goto done;
-            uint32_t args[]={actor,(uint32_t)out->items[i].key};
-            if(void_call_guest_this(test,service,2,args)&255){out->items[count]=out->items[i];distances[count++]=distances[i];}
-        }
-        out->count=count;
-    }
     for(unsigned i=1;i<out->count;++i){
         s2_world_target item=out->items[i];int distance=distances[i];unsigned j=i;
         while(j && distance<distances[j-1]){out->items[j]=out->items[j-1];distances[j]=distances[j-1];--j;}
         out->items[j]=item;distances[j]=distance;
     }
-    if(!out->count || (out->count>1 && ground.key)) out->items[out->count++]=ground.key ? ground :
+    if(!out->count || (ground.key && (out->count>1 || (kind==1 && ground_distance==0)))) out->items[out->count++]=ground.key ? ground :
         (s2_world_target){.x=x,.y=y,.anchor_x=x,.anchor_y=y};
     if(out->count>1) for(unsigned i=0;i<out->count;++i){
         if(out->items[i].key && out->items[i].key!=UINT64_MAX) {
-            if(!target_key_valid(b,out->items[i].key)) goto done;
-            target_name(b,&out->items[i],scratch+16);
             if(!target_key_valid(b,out->items[i].key)) goto done;
         }
         if(!target_same(a,kind)) goto done;
@@ -272,8 +289,9 @@ int s2_targets_scan(const s2_target_access *a,int x,int y,int radius,uint64_t ex
     if(target_scan_logs++<16) void_log("[targets] kept mode=%u radius=%d objects=%u kept=%u scale=%.3f",a->context,device_radius,objects,out->count,factor);
     success=1;
 done:
-    if (target_scan_logs++ < 48) void_log("[targets] cost rays=%u elapsed=%.3f ms confirm=%d sparse=%d",
-        rays, (void_monotonic_ns() - began) / 1000000.0, expected != 0, coarse);
+    if (target_scan_logs++ < 48) void_log("[targets] cost rays=%u elapsed=%.3f ms confirm=%d sparse=%d partial=%d eligible=%.3f names=%.3f rejected=%u",
+        rays, (void_monotonic_ns() - began) / 1000000.0, expected != 0, coarse, partial,
+        eligibility_ns/1000000.0,names_ns/1000000.0,rejected_count);
     success=success && target_same(a,kind);
     void_gfree(scratch);
     if(!success) out->count=0;

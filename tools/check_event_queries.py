@@ -91,12 +91,21 @@ def host_status():
 typedef unsigned int uint32_t;
 typedef unsigned int GLuint;
 typedef unsigned int GLenum;
-typedef struct {uint32_t type,ended;void *fence;} d3d_query;
+typedef unsigned long long uint64_t;
+typedef struct {struct {uint32_t viewport[4];} st;} device;
+typedef struct {uint32_t type,ended,gl;void *fence,*s2r;device *dev;} d3d_query;
 typedef struct {d3d_query *q;int wait,ready;GLuint any;} result_args;
 #define NULL ((void *)0)
 struct timespec { long long tv_sec,tv_nsec; };
-static int s2r_on(void){return 0;}
-static int s2r_query_answer(d3d_query *q,int wait,int *visible){(void)q;(void)wait;(void)visible;return 0;}
+typedef struct {uint32_t samples;} s2r_query;
+static int renderer_enabled;
+static int s2r_on(void){return renderer_enabled;}
+static uint64_t s2r_now_ns(void){return 0;}
+static int read_samples(void *dev,s2r_query *q,uint32_t *value,int flush){
+    (void)dev;(void)flush;*value=q->samples;return 1;
+}
+static struct backend {int (*query_result)(void *,s2r_query *,uint32_t *,int);} be={read_samples};
+static struct renderer {struct backend *be;uint64_t query_wait_ns;} renderer={&be},*s2r_dev=&renderer;
 static int nanosleep(const struct timespec *a,struct timespec *b){(void)a;(void)b;return 0;}
 #define GL_SYNC_FLUSH_COMMANDS_BIT 1
 #define GL_ALREADY_SIGNALED 0x911A
@@ -123,10 +132,24 @@ static GLenum glClientWaitSync(void *f,uint32_t flags,unsigned long long timeout
 static void glGetQueryObjectuiv(uint32_t q,GLenum key,GLuint *out){(void)q;(void)key;*out=1;}
 static void d3d_rt_sync(void (*f)(void *),void *p){++syncs;f(p);}
 '''
-    # Unused occlusion branches still need their exact field names to compile.
-    prelude = prelude.replace('uint32_t type,ended;', 'uint32_t type,ended,gl;struct {struct {uint32_t viewport[4];} st;} *dev;')
-    actual = function(source, 'static void run_query_result(') + function(source, 'static uint32_t query_getdata_sync(')
+    core = (ROOT / 'android/render/s2r_core.c').read_text(encoding='utf-8')
+    actual = (function(core, 'int s2r_query_answer(') + function(source, 'static void run_query_result(')
+              + function(source, 'static uint32_t query_getdata_sync('))
     check = r'''
+/* Non-precise Vulkan results carry visibility only. Check both the renderer
+ * boundary and what synchronous D3D GetData actually writes. */
+__declspec(dllexport) uint32_t occlusion(uint32_t samples){
+    static device d;
+    static s2r_query sq;
+    d.st.viewport[2]=640;d.st.viewport[3]=480;
+    query.dev=&d;query.type=9;query.ended=1;query.s2r=&sq;sq.samples=samples;
+    renderer_enabled=1;int visible=-1;
+    int ready=s2r_query_answer(&query,0,&visible);
+    words[1]=0xAAAAu;
+    uint32_t result=query_getdata_sync(&query,4,4,0);
+    renderer_enabled=0;
+    return ready!=1 || visible!=(samples!=0) || result!=D3D_OK || words[1]!=(samples?640*480:0);
+}
 __declspec(dllexport) uint32_t check(uint32_t s,uint32_t fence,uint32_t ended,uint32_t out,uint32_t size,uint32_t flags,uint32_t pending){
     query.type=8;query.fence=fence?(void *)1:0;query.ended=ended;status=s;waits=syncs=bad=0;
     pending_ns=pending;
@@ -150,6 +173,10 @@ __declspec(dllexport) uint32_t check(uint32_t s,uint32_t fence,uint32_t ended,ui
         library = ctypes.CDLL(str(dll)); library.check.argtypes = [ctypes.c_uint32]*7
         cases = 0
         try:
+            library.occlusion.argtypes = [ctypes.c_uint32]
+            for samples in (0, 1, 17, 0xFFFFFFFF):
+                assert library.occlusion(samples) == 0, samples
+            print('PASS actual renderer and synchronous D3D occlusion visibility for four backend values')
             for status in (0x911A, 0x911B, 0x911C, 0x911D):
                 for fence in (0, 1):
                     for ended in (0, 1):

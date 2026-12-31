@@ -18,6 +18,14 @@
 #define sub_00D04A80_lifted sub_00C93830_lifted  /* strchr */
 #define sub_00D05190 sub_00C93FF0
 #define sub_00D05190_lifted sub_00C93FF0_lifted  /* strcspn */
+#define sub_00CFFD48 sub_00C8ECD8
+#define sub_00CFFD48_lifted sub_00C8ECD8_lifted  /* float to 64-bit integer (_ftol2) */
+#define sub_00E2DB74 sub_00DC14B6
+#define sub_00E2DB74_lifted sub_00DC14B6_lifted  /* Type 1 font encoding search */
+#define sub_00CAF050 sub_00C441B0
+#define sub_00CAF050_lifted sub_00C441B0_lifted  /* material variable lookup */
+#define sub_00CEC210 sub_00C7B3D0
+#define sub_00CEC210_lifted sub_00C7B3D0_lifted  /* material tokens */
 #define sub_00D069A6 sub_00C95806
 #define sub_00D069A6_lifted sub_00C95806_lifted  /* CRT thread data */
 #define sub_00D00BFA sub_00C8FB9A
@@ -106,6 +114,14 @@ static inline uint32_t stories_va(uint32_t address)
 #define sub_00D04A80_lifted sub_00C27AE0_lifted  /* strchr */
 #define sub_00D05190 sub_00C281F0
 #define sub_00D05190_lifted sub_00C281F0_lifted  /* strcspn */
+#define sub_00CFFD48 sub_00C22E18
+#define sub_00CFFD48_lifted sub_00C22E18_lifted  /* float to 64-bit integer (_ftol2) */
+#define sub_00E2DB74 sub_00D50535
+#define sub_00E2DB74_lifted sub_00D50535_lifted  /* Type 1 font encoding search */
+#define sub_00CAF050 sub_00BD53D0
+#define sub_00CAF050_lifted sub_00BD53D0_lifted  /* material variable lookup */
+#define sub_00CEC210 sub_00C0F4B0
+#define sub_00CEC210_lifted sub_00C0F4B0_lifted  /* material tokens */
 #define sub_00D069A6 sub_00C299E1
 #define sub_00D069A6_lifted sub_00C299E1_lifted  /* CRT thread data */
 #define sub_00D00BFA sub_00C23CCA

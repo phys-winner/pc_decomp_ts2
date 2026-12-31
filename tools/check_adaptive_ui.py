@@ -17,6 +17,11 @@ static uint64_t ui_fit_linger_until,now;
 static double ui_applied_factor=1;
 static int minimal_requested=-1,minimal_resume,minimal_startup,minimal_applications;
 static int minimal_applying,minimal_reenter,minimal_success,minimal_last_on,minimal_last_resume;
+static int void_is_main_guest_thread(void){return 1;}
+static uint64_t minimal_retry;
+static int s2_graphics_preset_pending(void){return 0;}
+static int s2_graphics_preset_desired(void){return 0;}
+static void s2_graphics_choices_tick(void){assert(minimal_applying);}
 void s2_fit_tick(void);
 static int apply_minimal_graphics(int on,int resume) {
  assert(minimal_applying&&(!resume||!minimal_resume));
@@ -93,7 +98,7 @@ int main(void){
  MEM32(1600+4)=fixture_manager;MEM32(1600+0x58)=1200;MEM32(1600+0xE8)=1;
  MEM32(1200+4)=fixture_manager;MEM32(1200+0x58)=1000;MEM32(1200+0xE8)=1;
  s2_fit_tick();assert(ui_fit_chooser==2000&&minimal_resume&&minimal_applications==1);
- minimal_success=1;
+ now+=1000000000;minimal_success=1;
  s2_fit_tick();assert(ui_fit_chooser==2000&&!minimal_resume&&minimal_applications==2);
  MEM32(1200+0xE8)=0;ui_chooser_attach_depth=1;s2_fit_tick();assert(ui_fit_chooser==2000);
  ui_chooser_attach_depth=0;s2_fit_tick();assert(!ui_fit_chooser);
@@ -148,15 +153,15 @@ int main(void){
  s2_fit_tick();assert(!minimal_applications&&minimal_requested==1&&minimal_resume);
  ui_fit_option=2000;s2_fit_tick();assert(minimal_applications==1&&minimal_requested==1&&minimal_resume);
  assert(minimal_last_on==1&&minimal_last_resume==1);
- minimal_success=1;s2_fit_tick();assert(minimal_applications==2&&minimal_requested==-1&&!minimal_resume);
+ now+=1000000000;minimal_success=1;s2_fit_tick();assert(minimal_applications==2&&minimal_requested==-1&&!minimal_resume);
  assert(minimal_last_on==1&&minimal_last_resume==1);
  minimal_requested=0;minimal_success=0;s2_fit_tick();assert(minimal_requested==0&&minimal_applications==3);
  assert(!minimal_last_on&&!minimal_last_resume);
- minimal_success=1;s2_fit_tick();assert(minimal_requested==-1&&minimal_applications==4);
+ now+=1000000000;minimal_success=1;s2_fit_tick();assert(minimal_requested==-1&&minimal_applications==4);
  ui_fit_option=0;minimal_startup=1;minimal_success=0;s2_fit_tick();assert(minimal_startup&&minimal_applications==4);
  ui_fit_town_loading=2000;s2_fit_tick();assert(minimal_startup&&minimal_applications==5);
  assert(minimal_last_on==1&&!minimal_last_resume);
- minimal_success=1;s2_fit_tick();assert(!minimal_startup&&minimal_applications==6);
+ now+=1000000000;minimal_success=1;s2_fit_tick();assert(!minimal_startup&&minimal_applications==6);
  minimal_startup=1;minimal_reenter=1;s2_fit_tick();assert(!minimal_startup&&!minimal_reenter&&!minimal_applying&&minimal_applications==7);
  puts("PASS production adaptive UI and minimal graphics: startup waits for configuration, saved preset keeps its snapshot, failed on/off requests retry, bounded transforms and guest ABI");
  return 0;
@@ -199,7 +204,7 @@ if __name__ == '__main__':
     source = Path(__file__).resolve().parents[1].joinpath('android/host/sims2_settings.c').read_text(encoding='utf-8')
     actual = '\n'.join(function(source, name) for name in [
         'static double ui_bounded_factor(', 'void s2_game_resolution(', 'static int ui_measure_modal(', 'uint32_t s2_ui_pick(', 'static double ui_desired_factor(', 'static void ui_reposition_card(',
-        'static void ui_sync_chooser(', 'void s2_fit_tick(', 'void sub_A05CA399(void)\n{',
+        'static void ui_sync_chooser(', 'static void graphics_tick(', 'void s2_fit_tick(', 'void sub_A05CA399(void)\n{',
         'void sub_A05C0B82(void)\n{', 'void sub_A0C47EFC(void)\n{', 'void sub_A0C44B8C(void)\n{', 'void sub_A0C42D84(void)\n{'])
     actual += '\n' + next(line for line in source.splitlines() if line.startswith('void s2_fit_scene_attached('))
     compile_probe('adaptive-ui', PRELUDE + actual + CHECK, {})

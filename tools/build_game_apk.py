@@ -23,6 +23,8 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import lzma
+import build_identity
 import os
 from pathlib import Path
 import shutil
@@ -87,13 +89,23 @@ def strip_library(library, output):
     return output
 
 
-def compress_library(library, bcj="arm64", low_memory=False):
+def compress_library(library, bcj="arm64", low_memory=False, profile=None):
     """XZ with an ARM branch filter and word-aligned LZMA literals (lc=0, lp=2), a CHUNK-sized
     dictionary and one independent stream per CHUNK, which the device unpacks in
     parallel straight into the mapped library file. Cached by content.
     low_memory streams sequentially with a dictionary capped at 16 MiB.
     bcj is the xz filter name: arm64, or armthumb for armeabi-v7a.
     Returns (path, sha256, unpacked size, comma-separated stream sizes)."""
+    profile = profile or os.environ.get("FULL_NATIVE_COMPRESSION", "release")
+    if profile not in ("release", "fast"):
+        raise ValueError("Native compression profile must be release or fast")
+    preset = "1" if profile == "fast" else "9e"
+    dictionary = min(CHUNK, 16 << 20) if low_memory or profile == "fast" else CHUNK
+    compressor = Path(xz_tool())
+    with compressor.open("rb") as handle:
+        compressor_sha = hashlib.file_digest(handle, "sha256").hexdigest()
+    recipe = dict(requested_encoder_sha256=compressor_sha, profile=profile, preset=preset, dictionary=dictionary, chunk=CHUNK,
+                  bcj=bcj, lc=0, lp=2, pb=2, check="crc32")
     hasher, size = hashlib.sha256(), 0
     with library.open("rb") as source:
         for data in iter(lambda: source.read(1 << 20), b""):
@@ -103,18 +115,31 @@ def compress_library(library, bcj="arm64", low_memory=False):
         raise ValueError("Cannot compress an empty native library")
     digest = hasher.hexdigest()
     cache = NATIVE_XZ if bcj == "arm64" else NATIVE_XZ / bcj
-    out = cache / f"{library.name}.{digest[:16]}.{CHUNK >> 20}m-lp2{'.lm16' if low_memory else ''}.xz"
+    recipe_key = hashlib.sha256(json.dumps(recipe,sort_keys=True).encode()).hexdigest()[:16]
+    out = cache / f"{library.name}.{digest[:16]}.r{recipe_key}.xz"
     table = out.with_suffix(".sizes")
+    legacy = cache / f"{library.name}.{digest[:16]}.{CHUNK >> 20}m-lp2{'.lm16' if low_memory else ''}.xz"
+    legacy_stamp = legacy.with_suffix(".verified.json")
+    migrated = False
+    encoded_now = False
+    if not (out.is_file() and table.is_file()) and profile == "release" and legacy.is_file() and legacy.with_suffix(".sizes").is_file():
+        prior = json.loads(legacy_stamp.read_bytes()) if legacy_stamp.is_file() else None
+        if prior is None or prior.get("recipe") == recipe:
+            # Bootstrap only the historical release recipe. Its actual stream
+            # boundaries and decoded SHA are proved below before publication.
+            cache.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(legacy,out)
+            shutil.copyfile(legacy.with_suffix(".sizes"),table)
+            migrated = True
     if not (out.is_file() and table.is_file()):
         cache.mkdir(parents=True, exist_ok=True)
-        for old in cache.glob(f"{library.name}.*"):
-            old.unlink()
         tool = xz_tool()
+        encoded_now = True
 
         part = out.with_suffix(".part")
         if low_memory:
             command = [tool, "--stdout", "--" + bcj,
-                       f"--lzma2=preset=9e,dict={min(CHUNK, 16 << 20)},lc=0,lp=2,pb=2",
+                       f"--lzma2=preset={preset},dict={dictionary},lc=0,lp=2,pb=2",
                        "--check=crc32", "--threads=1"]
             sent, sent_size, sizes = hashlib.sha256(), 0, []
             try:
@@ -158,7 +183,7 @@ def compress_library(library, bcj="arm64", low_memory=False):
                 raise RuntimeError(f"{library.name} changed while compressing")
 
             def pack(at):
-                return subprocess.run([tool, "--stdout", "--" + bcj, f"--lzma2=preset=9e,dict={CHUNK},lc=0,lp=2,pb=2",
+                return subprocess.run([tool, "--stdout", "--" + bcj, f"--lzma2=preset={preset},dict={dictionary},lc=0,lp=2,pb=2",
                                        "--check=crc32", "--threads=1"],
                                       input=data[at:at + CHUNK], capture_output=True, check=True).stdout
 
@@ -175,7 +200,72 @@ def compress_library(library, bcj="arm64", low_memory=False):
             part.unlink(missing_ok=True)
             pending.unlink(missing_ok=True)
             raise
-    return out, digest, size, table.read_text()
+    def file_sha(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    stream_table = table.read_text()
+    lengths = [int(x) for x in stream_table.split(",")]
+    if any(n <= 0 for n in lengths) or sum(lengths) != out.stat().st_size or len(lengths) != (size+CHUNK-1)//CHUNK:
+        raise ValueError("Invalid native XZ stream table")
+    actual = dict(recipe=recipe, source_sha256=digest, source_bytes=size,
+                  xz_sha256=file_sha(out), sizes_sha256=file_sha(table))
+    stamp = out.with_suffix(".verified.json")
+    if stamp.is_file():
+        previous_stamp = json.loads(stamp.read_bytes())
+        if any(previous_stamp.get(k) != v for k,v in actual.items()):
+            raise ValueError("Native XZ cache bytes/recipe changed: "+str(out))
+    else:
+        decoded = hashlib.sha256(); decoded_size = 0
+        external_decoder = bcj == "arm64" and not hasattr(lzma, "FILTER_ARM64")
+        if external_decoder:
+            # Some Python builds ship liblzma older than the ARM64 BCJ filter.
+            # xz's stream index proves exact boundaries before external decode;
+            # successful concatenated decoding alone would not prove the table.
+            listing = subprocess.run([str(compressor), "--robot", "--list", "--verbose", str(out)],
+                                     capture_output=True, text=True, check=True).stdout
+            indexed = [line.split("\t") for line in listing.splitlines() if line.startswith("stream\t")]
+            offset = 0
+            if len(indexed) != len(lengths):
+                raise ValueError("Invalid native XZ stream boundary")
+            for number, (row, length) in enumerate(zip(indexed, lengths)):
+                if (int(row[3]) != offset or int(row[4]) != number*CHUNK or
+                        int(row[5]) != length or int(row[9]) != 0):
+                    raise ValueError("Invalid native XZ stream boundary")
+                if int(row[6]) != min(CHUNK, size-number*CHUNK):
+                    raise ValueError("Invalid native XZ decoded chunk length")
+                offset += length
+            if offset != out.stat().st_size:
+                raise ValueError("Invalid native XZ stream boundary")
+        with out.open("rb") as stream:
+            for number,length in enumerate(lengths):
+                before_stream = decoded_size
+                data = stream.read(length)
+                if external_decoder:
+                    block = subprocess.run([str(compressor), "--decompress", "--stdout", "--threads=1"],
+                                           input=data, capture_output=True, check=True).stdout
+                    decoded.update(block); decoded_size += len(block)
+                else:
+                    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+                    block = decoder.decompress(data, max_length=1 << 20)
+                    decoded.update(block); decoded_size += len(block)
+                    while not decoder.needs_input and not decoder.eof:
+                        block = decoder.decompress(b"", max_length=1 << 20)
+                        decoded.update(block); decoded_size += len(block)
+                    if not decoder.eof or decoder.unused_data:
+                        raise ValueError("Invalid native XZ stream boundary")
+                if decoded_size-before_stream != min(CHUNK,size-number*CHUNK):
+                    raise ValueError("Invalid native XZ decoded chunk length")
+        if decoded_size != size or decoded.hexdigest() != digest:
+            raise ValueError("Native XZ roundtrip mismatch")
+        actual["origin"] = "legacy release cache, decoded and boundary-verified" if migrated else "encoded with requested tool" if encoded_now else "unsealed cache, decoded and boundary-verified"
+        temporary = stamp.with_suffix(".part")
+        temporary.write_text(json.dumps(actual,sort_keys=True)+"\n",encoding="utf-8")
+        temporary.replace(stamp)
+        if migrated and not legacy_stamp.exists():
+            temporary = legacy_stamp.with_suffix(".part")
+            temporary.write_text(json.dumps(actual,sort_keys=True)+"\n",encoding="utf-8")
+            temporary.replace(legacy_stamp)
+    return out, digest, size, stream_table
 
 
 def build_unpacker(abi="arm64", stories=False, root=None):
@@ -302,6 +392,7 @@ def main():
     native_graph.add_arguments(parser)
     castaway_split.add_arguments(parser)
     parser.add_argument("--skip-native", action="store_true")
+    parser.add_argument("--native-compression", choices=("release", "fast"), help="Local fast xz; release recipe remains the default")
     parser.add_argument("--low-memory", action="store_true", help="One build job; stream engine compression sequentially with a 16 MiB dictionary")
     parser.add_argument("--java-only", action="store_true", help="no native library in the APK (see --push-lib)")
     parser.add_argument("--push-lib", action="store_true",
@@ -315,6 +406,11 @@ def main():
     parser.add_argument("--work-dir", type=Path, help="Isolated APK scratch directory under build/")
     stories_editions.arguments(parser)
     args = parser.parse_args()
+    if args.native_compression:
+        os.environ["FULL_NATIVE_COMPRESSION"] = args.native_compression
+    identity = build_identity.read(ROOT, with_commit=False)
+    if args.version_code is None: args.version_code = identity['version_code']
+    if args.version_name is None: args.version_name = identity['version_name']
     if args.work_dir is not None:
         OUT = args.work_dir.resolve()
     if args.version_code is not None and args.version_code < 1:
@@ -539,7 +635,7 @@ def main():
                                       lambda match: "android:" + attribute + "=" + quoteattr(str(value)), original, count=1)
             manifest = OUT / "AndroidManifest.xml"
             manifest.write_text(original, encoding="utf-8")
-        prepared = port_launcher.prepare(spec_path, manifest, OUT / "launcher")
+        prepared = build_identity.prepare_launcher(port_launcher, ROOT, spec_path, manifest, OUT / "launcher")
         assets = OUT / "assets"
         shutil.copytree(prepared["assets"], assets)
         if sharing is not None and not graphs:
@@ -637,6 +733,7 @@ def main():
         # which carry no LICENSE file: the license headers of the files the build compiles, each once.
         (assets / "licenses/glslang.txt").write_text(glslang_notice(), encoding="utf-8", newline="\n")
         shutil.copyfile(ROOT / "android/host/fsr1.h", assets / "licenses/fidelityfx-fsr1.txt")
+        shutil.copyfile(ROOT / "android/render/sgsr1.h", assets / "licenses/sgsr1.txt")
         # The launcher's texture converter (port.json "textures": TextureCache). arm32 is ETC2 only.
         probes = {}
         ndk = os.environ.get("ANDROID_NDK", str(NDK))

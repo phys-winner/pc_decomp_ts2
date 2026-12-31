@@ -133,7 +133,7 @@ int main(void) {
     return 0;
 }
 '''
-present = function(source, 'static void vk_present(')
+present = function(source, 'static int vk_present(' if 'static int vk_present(' in source else 'static void vk_present(')
 new = 'static void swapchain_refresh(void)\n{' in source
 if new:
     assert present.index('follow_window();') < present.index('swapchain_refresh();') < present.index('vkAcquireNextImageKHR(')
@@ -153,7 +153,7 @@ compile_probe('window-resize', prelude + '\n'.join(function(source, n) for n in 
               extra_flags=('/wd4152', '/wd4204', '/wd4221', '/wd4389', '/wd4018'))
 
 # OpenGL ES: EGL sizes the window's buffers itself and the picture is fitted to the surface's size at every present.
-gles = function((root / 'android/render/s2r_gles.c').read_text(encoding='utf-8'), 'static void gl_present(')
+gles = function((root / 'android/render/s2r_gles.c').read_text(encoding='utf-8'), 'static int gl_present(')
 assert gles.index('eglQuerySurface(G.display, surface, EGL_WIDTH') < gles.index('s2r_fit(') < gles.index('eglSwapBuffers(')
 # Nothing may pin the buffers' size, and no edition's activity restarts for a new size.
 for p in [*root.glob('android/host/*.c'), *root.glob('android/render/*.c'), *root.glob('android/app/src/**/*.java')]:

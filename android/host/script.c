@@ -26,6 +26,7 @@
  *   windowcheck batch|scalar|off|verify  A/B the host snapshot validator in place
  *   targetscan 0|1        compare dense/coarse Live tap area sampling
  *   windowprobe 0|1       compare per-probe anonymous-backing page reuse
+ *   namemap 0|1           compare lifted/native Legacy UI name lookups
  *   windowplan 0|1        compare eight-search/single-walk CS timer plans
  *   pieptd 0|1            compare guarded CS CRT thread-data hot path
  *   piefold 0|1           compare exact CS CRT ASCII case folding
@@ -282,6 +283,14 @@ static void run_event(const script_event *e)
         void_log("[script] CS return classification pruning %s", e->a ? "on" : "off");
         void_machine_leave();
 #endif
+    } else if (!strcmp(e->action, "namemap")) {
+        extern void s2_name_lookup_mode(int) __attribute__((weak));
+        if (s2_name_lookup_mode) {
+            void_machine_enter();
+            s2_name_lookup_mode(e->a != 0);
+            void_log("[script] UI name lookup %s", e->a ? "native" : "lifted");
+            void_machine_leave();
+        }
     } else if (!strcmp(e->action, "windowplan")) {
         if (s2_window_timer_plan) {
             void_machine_enter();

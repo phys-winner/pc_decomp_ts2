@@ -41,9 +41,9 @@ uint32_t s2_arm32_image_delta;
 #define _SC_PAGESIZE 1
 typedef int pthread_mutex_t;
 static const char *map_lines[16];
-static unsigned map_index, map_calls, unmap_calls, protect_calls;
+static unsigned map_index, map_calls, unmap_calls, protect_calls, fail_file_map;
 static uint32_t rejected_address, error, words[32];
-static uintptr_t protected_host;
+static uintptr_t protected_host, unmapped_host;
 static size_t protected_bytes;
 static int protected_mode;
 static FILE *test_fopen(const char *path, const char *mode) {
@@ -61,10 +61,14 @@ static void test_rewind(FILE *file) { (void)file;map_index=0; }
 #define rewind test_rewind
 static void *mmap(void *p,size_t n,int prot,int flags,int fd,long long off) {
     (void)n;(void)prot;(void)fd;(void)off;++map_calls;
-    assert(!(flags&MAP_FIXED)); /* No destructive Android map replacement. */
+    if(fd==7 && (flags&MAP_FIXED)) {
+        if(fail_file_map) { fail_file_map=0;return MAP_FAILED; }
+        return p; /* A file replaces only its own successful VM reservation. */
+    }
+    assert(!(flags&MAP_FIXED)); /* No destructive Android anonymous map replacement. */
     return (uintptr_t)p==rejected_address ? MAP_FAILED : p;
 }
-static int munmap(void *p,size_t n) { (void)p;(void)n;++unmap_calls;return 0; }
+static int munmap(void *p,size_t n) { unmapped_host=(uintptr_t)p;(void)n;++unmap_calls;return 0; }
 static int mprotect(void *p,size_t n,int mode) {
     ++protect_calls;protected_host=(uintptr_t)p;protected_bytes=n;protected_mode=mode;return 0;
 }
@@ -84,6 +88,44 @@ static void ht_init(void) {}
 #define MEM32(a) (*(uint32_t *)((uint32_t)(a)>=0x07000000u && (uint32_t)(a)<0x07000080u ? \
                   (void *)((uint8_t *)words+(uint32_t)(a)-0x07000000u) : (void *)ADDR(a)))
 #include "vm.inc"
+
+static void mapped_views(void) {
+    for(unsigned page=4096;page<=16384;page*=4) {
+        host_page=page;
+        for(unsigned access=0;access<3;++access) {
+            uint32_t view=void_vm_map_file(7,0,0x18000,access!=2,access!=1);
+            assert(view && view!=S2_ARM32_IMAGE_BASE && !s2_arm32_image_alias(view,0x18000));
+            assert(alloc_file_backed[view>>16]);
+            uint32_t old;
+            assert(void_vm_protect(view+4096,4096,0x104,&old));
+            unsigned maps=map_calls,unmaps=unmap_calls,protects=protect_calls;
+            uint64_t generation=void_vm_generation();
+            for(unsigned op=0;op<6;++op) {
+                uint32_t address=view+(op==1?4096:op==4?0x10000:0);
+                uint32_t size=(op==2 || op==3)?0:op==5?0x18000:4096;
+                error=0;
+                assert(!void_vm_free(address,size,op==3?0x8000:0x4000) && error==87);
+                assert(map_calls==maps && unmap_calls==unmaps && protect_calls==protects);
+                assert(void_vm_generation()==generation);
+                assert(page_state[view>>12]==ST_COMMIT && page_state[(view+0x10000)>>12]==ST_COMMIT);
+                assert(page_protect[(view>>12)+1]==0x104);
+            }
+            assert(void_vm_unmap_file(view));
+            assert(unmapped_host==ADDR(view) && !alloc_file_backed[view>>16]);
+            assert(!void_vm_readable(view,1));
+        }
+        fail_file_map=1;
+        assert(!void_vm_map_file(7,0,0x18000,1,1));
+        uint32_t view=void_vm_map_file(7,0,0x18000,1,0);
+        assert(view && alloc_file_backed[view>>16]);
+        assert(void_vm_unmap_file(view));
+        uint32_t anonymous=void_vm_alloc(0,4096,0x3000,4);
+        assert(anonymous && !alloc_file_backed[anonymous>>16]);
+        assert(void_vm_unmap_file(anonymous)); /* direct-read/ZIP materialized views */
+    }
+    host_page=4096;
+    puts("PASS: ARM32 mapped views on 4/16 KiB hosts: Windows free errors, guard/tail metadata, no host mutation, unmap, failed map retry, anonymous cleanup");
+}
 
 int main(void) {
     const uint32_t base=S2_ARM32_IMAGE_BASE,size=S2_ARM32_IMAGE_SIZE;
@@ -154,6 +196,7 @@ int main(void) {
     map_lines[0]="08000000-60000000 rw-p 00000000 00:00 0 host\n";
     map_lines[1]=NULL;
     assert(!s2_arm32_window_reserve() && map_calls==1); /* full low area fails safely */
+    mapped_views();
     puts("PASS: ARM32 ADDR/GVA edges, MEM helpers, early hold/adoption/fallback, aliases refused, image claim/query/protect/faults");
     return 0;
 }

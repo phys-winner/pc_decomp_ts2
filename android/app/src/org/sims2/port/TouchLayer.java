@@ -16,6 +16,7 @@ import java.util.Map;
 
 /** Native UI owns its gestures; selected objects use an explicit preview/placement step. */
 final class TouchLayer extends View {
+    java.util.function.Consumer<Boolean> hardwareCursor;
     /** Pure time-based touch camera policy. Native admission remains with the owner. */
     static final class CameraMotion {
         private float gain=1,retention;
@@ -165,6 +166,23 @@ final class TouchLayer extends View {
     private float downX,downY,lastX,lastY,camX,camY,camDistance,camAngle,zoomRest,turnRest,scrollRest;
     Runnable cancelStylus;
     private Click pending,pickupAnchor,backClick;
+    /* The original Stories UI may consume a catalog Up on its next update.
+     * Only the next stationary world tap can inherit that exact selection.
+     * No elapsed-time guess turns a navigation drag or a new key into build input. */
+    private CatalogSelection catalogSelection,originCatalog;
+    private final class CatalogSelection {
+        final long stamp,size,epoch,created=android.os.SystemClock.uptimeMillis();
+        final int mode,width,height;
+        CatalogSelection(Click click){
+            stamp=GameInput.inputSerial();size=click.size;epoch=click.epoch;
+            mode=click.mode;width=click.width;height=click.height;
+        }
+        boolean matches(){
+            return !blocked&&!retired&&android.os.SystemClock.uptimeMillis()-created<1000&&GameInput.inputSerial()==stamp&&getWidth()==width&&getHeight()==height
+                    &&GameInput.nativeTouchContext()==mode&&GameInput.nativeTouchGameSize()==size
+                    &&GameInput.nativeTouchLayoutEpoch()==epoch;
+        }
+    }
     private Preview preview;
     private final Paint timePaint=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint targetAreaPaint=new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -172,6 +190,10 @@ final class TouchLayer extends View {
     private boolean timeVisible;
     private int timeSpeed;
     private static final String[] TIME_LABELS={"Ⅱ","1×","2×","3×"};
+    private static final long HOLD_MS=450;
+    private boolean fillGesture(){
+        return (originFillKind==1||originFillKind==2)&&(originKind&3)==2&&(int)originToken==3&&originContext==BUILD;
+    }
     private final Runnable longPress=()->{
         if(retired||blocked||pointer<0||dragging||multi||consumed||commandSerial!=0)return;
         if(modifiedPress())return; // stays a press of the original tool, however long
@@ -193,8 +215,7 @@ final class TouchLayer extends View {
             pending.button=1;handler.postDelayed(pending.press,0);
             GameInput.nativeTouchTooltip(downX/getWidth(),downY/getHeight(),true);
         }
-        if((originFillKind==1||originFillKind==2)&&(originKind&3)==2&&(int)originToken==3
-                &&originContext==BUILD&&!held&&pending==null&&keys.isEmpty()&&stableOrigin()){
+        if(fillGesture()&&!held&&pending==null&&keys.isEmpty()&&stableOrigin()){
             fillArmed=true;consumed=true;
             GameInput.touchNotice(GameInput.text(R.string.fill_armed));
         }
@@ -223,6 +244,7 @@ final class TouchLayer extends View {
         return castaway&&value==0&&GameInput.mouseHeld()&&(heldWorld||held&&(originKind&3)==1||pending!=null&&pending.down&&pending.capturesWorld());
     }
     void syncContext(int value){
+        if(context!=value)drawingSerial=-1;
         if(ownPress(value))return;
         // The rewards tab of the Sim panel reports Buy, and the context is empty while the HUD changes size:
         // the caption of a tab swipe stays while the context is the one its own tab leads to.
@@ -243,6 +265,7 @@ final class TouchLayer extends View {
     /** The last mode and tool the game reported: the Stories games report neither while a pen or a mouse holds a button on the lot. */
     private int toolMode,toolUsed;
     void syncToolToken(long value){
+        if(token!=value)drawingSerial=-1;
         if(ownPress(value))return;
         if(value!=0||!GameInput.mouseHeld())toolUsed=(int)value;
         // A Hand pickup already has a world anchor. Adopt it without moving the mouse:
@@ -256,7 +279,7 @@ final class TouchLayer extends View {
             originToken=value;
             preview=new Preview(pickupAnchor.aimX,pickupAnchor.aimY);
         }
-        if(token!=value&&(fillArmed||(held&&(originKind&3)==2)||(pending!=null&&(pending.kind&3)==2&&(!pending.down||pending.capturesWorld())&&!pickup)||(cameraContact&&pointer>=0)))releaseAll();
+        if(token!=value&&(fillArmed||(held&&(originKind&3)==2)||(pending!=null&&(pending.kind&3)==2&&(!pending.down||pending.capturesWorld())&&!pickup&&pending.selection==null)||(cameraContact&&pointer>=0)))releaseAll();
         if(token!=value)pickupAnchor=null;
         token=value;tool=(int)value;
     }
@@ -275,7 +298,7 @@ final class TouchLayer extends View {
     void setBlocked(boolean value){if(value){swipeNotice=null;releaseAll();}blocked=retired||value;GameInput.touchObjectControlsChanged();}
     /** StylusInput: the pen is a mouse while this layer takes input; its hover waits for a finger gesture or click. */
     boolean acceptsStylus(){return !retired&&!blocked&&commandSerial==0;}
-    boolean fingerOwnsCursor(){return stream||pending!=null||held;}
+    boolean fingerOwnsCursor(){return stream||pending!=null||held||!drawingInput.isEmpty();}
     private long buildUntil;
     /** Build mode for the Remove and Shift buttons. The Stories games report no mode (0) while the original manager
      *  holds the mouse for a press, on a catalog button or on the lot, and until the game has worked off its release:
@@ -296,6 +319,7 @@ final class TouchLayer extends View {
     }
     void pollCommands(){
         if(retired)return;
+        pollRemoval();
         if(flinging&&!stableOrigin())stopFling();
         long receipt=GameInput.nativeTouchSwipeFeedback();
         if(!swipeBaseline){seenSwipe=receipt;swipeBaseline=true;}
@@ -337,16 +361,26 @@ final class TouchLayer extends View {
                 GameInput.text(R.string.rotate_unknown));
     }
     void takePendingCommand(TouchLayer previous){
+        removalSerial=previous.removalSerial;previous.removalSerial=0;
         commandSerial=previous.commandSerial;commandKind=previous.commandKind;commandStartedAt=previous.commandStartedAt;previous.commandSerial=0;previous.commandStartedAt=0;
         optionReturnContext=previous.optionReturnContext;rewardsShown=previous.rewardsShown;
     }
     void releaseLocal(){if(cancelStylus!=null)cancelStylus.run();swipeNotice=null;clear(false,false);retired=true;blocked=true;}
     void releaseAll(){
+        cancelDrawing();
         if(cancelStylus!=null)cancelStylus.run();
-        releaseFingerInput();
+        clear(!retired,toolDrags());
     }
     /** Pen takeover clears finger state while retaining a hover-origin right press. */
-    void releaseFingerInput(){clear(!retired,toolDrags());}
+    void releaseFingerInput(){cancelDrawing();clear(!retired,toolDrags());}
+    // Called before releasing other controls, which can advance inputSerial
+    // or block behind the stalled frame we are trying to cancel.
+    void cancelDrawing(){
+        if(retired)return;
+        withdrawDrawingPair();
+        cancelDrawingPoint();
+        dropDrawingInput();
+    }
     private static final int RELEASE_MS=150; // longer than a slow frame of the game
     private long worldEnd=-RELEASE_MS;private boolean worldCancelled;
     /** Any button of ours that has just come up, not only one of a drag on the lot. */
@@ -355,7 +389,15 @@ final class TouchLayer extends View {
      *  original gives such a press to the tool all the same. */
     private static boolean toolPress(int kind,int mode,int tool){return(mode&(BUY|BUILD))!=0&&((kind&3)==2?tool>=2:(kind&5)==5&&tool>=3);}
     private boolean toolDrags(){return heldWorld||pending!=null&&pending.down&&pending.capturesWorld();}
+    private static final int DRAW_PAIR=0x21C;
+    private long drawingSerial=-1;
+    private void withdrawDrawingPair(){
+        if(drawingSerial==GameInput.inputSerial())GameInput.nativeKey(DRAW_PAIR,false);
+        drawingSerial=-1;
+    }
     private void clear(boolean send,boolean escape){
+        catalogSelection=originCatalog=null;
+        dropDrawingInput();drawingPoint=false;
         stopCameraMotion();
         endShift();
         if(castaway){endCsDrag(CS_CANCEL);if(send)GameInput.nativeCsCancelPoint();}
@@ -374,6 +416,7 @@ final class TouchLayer extends View {
             for(int vk:keys.keySet())GameInput.nativeKey(vk,false);
             if(escape)GameInput.nativeKey(CANCEL,false);
         }
+        drawingSerial=-1;originRemoval=false;
         keys.clear();pending=pickupAnchor=null;preview=null;held=heldWorld=heldButton=dragging=camera=uiPan=false;
         timeVisible=false;invalidate();
         pointer=second=-1;consumed=multi=longPressed=false;
@@ -381,7 +424,11 @@ final class TouchLayer extends View {
     }
     void back(){
         if(retired||blocked||pending!=null&&pending==backClick)return; // The click of the last Back is still held.
+        cancelDrawing();
         BuildButtons.unlatch();
+        if(removeArmed){removeArmed=false;releaseAll();GameInput.touchObjectControlsChanged();return;}
+        // Escape opens the town's Options and leaves the decoration in the hand; Back does what the cross does.
+        if(decoration()>=DECORATION_NEW&&canCancelTownLot()){cancelTownLot();return;}
         stopCameraMotion();
         stopFling();
         cameraContact(false);
@@ -426,6 +473,15 @@ final class TouchLayer extends View {
             }
         }
         if(castaway){
+            // Stories Escape cancels a covering and opens Options in the same handler.
+            // The original Hand button drops just this selection, like Legacy's Hand shortcut.
+            if(pieMode==BUILD&&(int)GameInput.nativeTouchToolToken()==3&&GameInput.nativeTouchFillKind()!=0){
+                releaseAll();
+                // Clear while the catalogue is still idle: Hand starts an original UI capture.
+                GameInput.nativeTouchClearCatalog();
+                GameInput.nativeTouchToolMenu(0,pieMode,GameInput.nativeTouchGameSize(),GameInput.nativeTouchLayoutEpoch());
+                return;
+            }
             boolean choice=canCancelObject();
             releaseAll();GameInput.backEscape();controllerKey(ESC);
             if(choice)GameInput.nativeTouchClearCatalog();
@@ -488,7 +544,80 @@ final class TouchLayer extends View {
     private boolean townLotReady(){
         return townLotControlsVisible()&&!stream&&pending==null&&commandSerial==0&&keys.isEmpty()&&pointer<0&&!held;
     }
-    boolean canPlaceTownLot(){return townLotReady();}
+    boolean canPlaceTownLot(){
+        int shown=decoration(),now=GameInput.nativeDecorationToken();
+        return townLotReady()&&(shown<DECORATION_NEW||now!=0&&!justPlaced(now)&&(shown==DECORATION_NEW?now==decorationAimed:!decorationLeft));
+    }
+    /** S2_DECO_* in android/host/stories_tools.h: the idle Hand of the town's decorations, a new one and a placed one in the hand. */
+    static final int DECORATION_HAND=1,DECORATION_NEW=2,DECORATION_PICKED=3;
+    private int decorationShown,originDecoration;
+    /** The check mark clicks at the cursor. A new decoration needs a place from a finger first: as on a lot, the next copy, which
+     *  the game takes into the hand by itself, stands on the last one until it is moved. And the cursor leaves the decoration in
+     *  the hand when a finger uses the panel or moves the camera; the next tap in the town brings it back. */
+    private int decorationAimed,decorationPlaced;
+    private boolean decorationLeft,aimPending;
+    private long placedUntil;
+    private boolean originPreview; // This gesture moves a decoration in the hand; only the check mark puts it down.
+    /** The game has not taken the check mark's click yet, or it refused the place: both keep the token of that decoration. */
+    private boolean justPlaced(int state){return state==decorationPlaced&&android.os.SystemClock.uptimeMillis()<placedUntil;}
+    private void aimDecoration(boolean aimed){
+        if(decoration()<DECORATION_NEW)return;
+        // Flags, not tokens: a new layout gives the same decoration another token, and right after the check mark the next copy
+        // has none yet. decoration() takes the token of a new one as soon as it is there.
+        decorationLeft=!aimed;aimPending=aimed;decorationAimed=0;
+    }
+    private long decorationUntil;
+    private boolean removeArmed,originRemoval;
+    private int removalSerial,removalProbe;
+    private void removalRejected(){GameInput.touchNotice(GameInput.text(R.string.decoration_rejected));}
+    private void pollRemoval(){
+        if(removalSerial==0||retired)return;
+        int result=GameInput.nativeDecorationResult(removalSerial);
+        if(result==0)return; // Includes a started command, however slow. Never retry.
+        removalSerial=0;
+        if(result==2&&originRemoval&&stableOrigin()&&GameInput.nativeDecorationToken()==originDecoration){
+            // The engine hit the panel at both ends of this tap. Deliver a UI click only.
+            originKind=1;click(downX,downY);
+        }else if(result!=1)removalRejected();
+    }
+    private void submitRemoval(int state,float x,float y,long size,long epoch,int probe){
+        removalSerial=GameInput.nativeRemoveDecoration(state,x,y,size,epoch,probe);
+        if(removalSerial==0)removalRejected();
+        else pollRemoval();
+    }
+    /** What the town's decoration tool does now. The state is empty while the game holds the mouse for a press: as with the
+     *  buttons of Build mode, the last one is kept over that. */
+    int decoration(){
+        long now=android.os.SystemClock.uptimeMillis();boolean own=!retired&&!blocked;
+        int state=own&&GameInput.nativeTouchContext()==TOWN?GameInput.nativeDecorationToken():0,live=state&3;
+        if(live==DECORATION_HAND){decorationLeft=aimPending=false;decorationPlaced=0;}
+        else if(live==DECORATION_NEW&&aimPending&&!justPlaced(state)){decorationAimed=state;aimPending=false;}
+        if(live!=0){decorationShown=live;decorationUntil=now+500;}
+        else if(own&&now<decorationUntil&&GameInput.mouseHeld())decorationUntil=now+500;
+        else if(!own||now>=decorationUntil)decorationShown=0;
+        if(decorationShown!=DECORATION_HAND)removeArmed=false;
+        return decorationShown;
+    }
+    boolean removesDecorations(){return removeArmed;}
+    /** The Remove button of the town: the decoration in the hand, else a mode in which every tap removes one. */
+    void removeDecoration(){
+        if(retired||blocked)return;
+        pollRemoval();
+        if(removalSerial!=0){GameInput.touchNotice(GameInput.text(R.string.wait_command));return;}
+        if(removeArmed){removeArmed=false;return;}
+        int state=GameInput.nativeDecorationToken();
+        if((state&3)==DECORATION_HAND&&GameInput.nativeTouchContext()==TOWN)removeArmed=true;
+        else if((state&3)==DECORATION_PICKED&&townLotReady())
+            submitRemoval(state,0,0,GameInput.nativeTouchGameSize(),GameInput.nativeTouchLayoutEpoch(),0);
+        else removalRejected();
+    }
+    /** One tap in that mode. The engine picks and removes in one step, so a miss leaves nothing behind for a later tap. */
+    private void removeDecorationAt(float x,float y){
+        if(removeArmed&&removalProbe!=0&&stableOrigin()&&(originDecoration&3)==DECORATION_HAND&&GameInput.nativeDecorationToken()==originDecoration)
+            submitRemoval(originDecoration,x/originWidth,y/originHeight,originSize,originEpoch,removalProbe);
+        else removalRejected();
+    }
+    void rotateDecorationLeft(){if(decoration()>=DECORATION_NEW)rotateObjectPreview(1);}
     boolean canCancelTownLot(){
         return townLotControlsVisible()&&!stream&&commandSerial==0&&keys.isEmpty()&&pointer<0&&!held
                 &&(pending==null||pending.mode==TOWN);
@@ -496,6 +625,7 @@ final class TouchLayer extends View {
     void placeTownLot(){
         if(!canPlaceTownLot())return;
         consumed=true;
+        decorationPlaced=GameInput.nativeDecorationToken();placedUntil=android.os.SystemClock.uptimeMillis()+1000;
         // Press at the cursor the lot drag already left. The release is this Click, not a bare timer.
         pending=new Click(0,0,2,TOWN,GameInput.nativeTouchToolToken());
         pending.mouseDown(false);
@@ -586,7 +716,9 @@ final class TouchLayer extends View {
         if(tapTraceCount++<160)android.util.Log.i("Sims2","[tap-route] "+message);
     }
     private final class Click{
-        final float x,y;final int kind,mode;final long expected;boolean down;int button;
+        final float x,y;final int kind,mode;long expected;boolean down;int button;
+        CatalogSelection selection;
+        final long selectionDeadline=android.os.SystemClock.uptimeMillis()+1000;
         boolean shifted;
         final boolean controller=controllerDispatch;
         float aimX,aimY;
@@ -612,13 +744,15 @@ final class TouchLayer extends View {
             float scale=worldScale();
             float tx=target.x*scale+(width-(int)size*scale)*.5f;
             float ty=target.y*scale+(height-(int)(size>>>32)*scale)*.5f;
-            if(worldMatches())GameInput.nativeCsPoint(tx/width,ty/height,0,epoch);
+            if(worldMatches())GameInput.nativeCsPoint(tx/width,ty/height,0,epoch,expected);
         }
+        boolean drawingPair(){return button==0&&capturesWorld()&&((int)expected==3||(int)expected==4);}
         void mouseDown(boolean worldTap){
             shifted=worldTap&&mode==LIVE&&testingCheats&&GameInput.nativeTestingCheats();
             if(shifted)beginShift();
             if(button==0&&(kind&3)==2&&(int)expected==1&&(mode==BUY||mode==BUILD))pickupAnchor=this;
             tapTrace("down world="+worldTap+" kind="+kind+" mode="+mode+" expected="+Long.toHexString(expected)+" aim="+aimX+","+aimY);
+            if(drawingPair())GameInput.nativeKey(DRAW_PAIR,true);
             GameInput.nativeMouseButton(button,true);down=true;handler.postDelayed(release,90);
             // Asked for with the press: the engine shows it once the tap is over. The release may not come through here,
             // as the Stories games report another context while they hold the mouse, and that ends this click early.
@@ -627,9 +761,11 @@ final class TouchLayer extends View {
         Click(float x,float y,int kind,int mode,long expected){
             this(x,y,kind,mode,expected,null);
         }
-        Click(float x,float y,int kind,int mode,long expected,Preview placement){
-            this.x=x;this.y=y;aimX=x;aimY=y;this.kind=kind;this.mode=mode;this.expected=expected;
+        void retrySelection(){handler.postDelayed(press,16);}
+        Click(float x,float y,int kind,int mode,long expectedToken,Preview placement){
+            this.x=x;this.y=y;aimX=x;aimY=y;this.kind=kind;this.mode=mode;this.expected=expectedToken;
             this.placement=placement;
+            selection=(kind&3)==2&&placement==null?originCatalog:null;
             release=()->{
                 if(pending!=this)return;
                 if(placement!=null&&!placement.environmentMatches()){releaseAll();return;}
@@ -637,6 +773,9 @@ final class TouchLayer extends View {
                 GameInput.nativeMouseButton(button,false);
                 if(shifted)scheduleShiftLift();
                 down=false;pending=null;worldEnded(false);
+                drawingSerial=drawingPair()&&token==expected?GameInput.inputSerial():-1;
+                if(castaway&&button==0&&(int)expected==1&&(kind&65)==65&&(mode==BUY||mode==BUILD))
+                    catalogSelection=new CatalogSelection(this);
                 if(button==0&&(kind&MORE_BUTTON)!=0)GameInput.touchCheatMenuHint();
                 if((kind&16)!=0&&!blocked&&!retired)GameInput.touchTextRequested(x/getWidth(),y/getHeight());
             };
@@ -646,8 +785,29 @@ final class TouchLayer extends View {
                 if(getWidth()!=width||getHeight()!=height||GameInput.nativeTouchGameSize()!=size
                         ||GameInput.nativeTouchLayoutEpoch()!=epoch){pending=null;return;}
                 cameraContact(false);
+                if(selection!=null){
+                    if(!selection.matches()){pending=null;return;}
+                    long current=GameInput.nativeTouchToolToken();
+                    if((int)current==1){
+                        if(android.os.SystemClock.uptimeMillis()<selectionDeadline)retrySelection();
+                        else pending=null;
+                        return;
+                    }
+                    // A catalog object keeps the existing preview/Place confirmation path.
+                    // Only a newly selected drawing/terrain tool may consume this tap.
+                    if((int)current!=3&&(int)current!=4){pending=null;return;}
+                    expected=current;selection=null;
+                }
                 if(textLabel(kind)){
                     pending=null;GameInput.touchTextRequested(x/width,y/height);return;
+                }
+                // Both Stories scanners return just the exact pixel for a drawing tool.
+                // Submit to the owner's cancellable point queue without a synchronous scan.
+                if(castaway&&(kind&3)==2&&(mode==BUY||mode==BUILD)&&((int)expected==3||(int)expected==4)){
+                    pending=null;
+                    drawingPoint=worldMatches()&&GameInput.nativeCsPoint(x/width,y/height,0,epoch,expected);
+                    tapTrace("drawing point queued="+drawingPoint);
+                    return;
                 }
                 /* Hand (1), held object (2) and sledge (5) in Buy/Build: one
                  * original point at the finger. That places or picks up.
@@ -660,7 +820,7 @@ final class TouchLayer extends View {
                     // position can be confirmed as soon as the Hand becomes held.
                     if((int)expected==1)pickupAnchor=this;
                     pending=null;
-                    if(!GameInput.nativeCsPoint(x/width,y/height,0,epoch)&&(int)expected==1)pickupAnchor=null;
+                    if(!GameInput.nativeCsPoint(x/width,y/height,0,epoch,expected)&&(int)expected==1)pickupAnchor=null;
                     return;
                 }
                 if(castaway&&(kind&3)==2&&(mode&CAS)==0&&!(mode==TOWN&&(int)expected==TOWN_LOT_TOOL)){
@@ -714,7 +874,10 @@ final class TouchLayer extends View {
                         },50);
                         return;
                     }
-                }else point(x,y);
+                }
+                // A second tap on the same pixel is no motion: after a removal the Hand would click where it saw nothing left.
+                else if((kind&3)==2&&mode==TOWN&&decoration()==DECORATION_HAND)warp(x,y);
+                else point(x,y);
                 mouseDown(worldTap);
             };
         }
@@ -730,6 +893,7 @@ final class TouchLayer extends View {
         }
     }
     private void click(float x,float y){
+        if(tapMoved||dragging||multi||longPressed)originCatalog=null;
         pending=new Click(x,y,originKind,originContext,originToken);
         boolean liveWorld=originContext==LIVE&&(originKind&3)==2&&(originKind&(4|8|16|64))==0
                 &&(castaway||(int)originToken==0||(int)originToken==1);
@@ -750,13 +914,12 @@ final class TouchLayer extends View {
         if(blocked||retired||pointer>=0||pending!=null||commandSerial!=0)return;
         float px=x*getWidth(),py=y*getHeight();
         if(!right&&canUseObjectPreview()&&Math.hypot(px-preview.x,py-preview.y)<threshold){placeObjectPreview();return;}
-        boolean previousController=controllerDispatch;controllerDispatch=true;
+        boolean previousController=controllerDispatch,previousRight=controllerRight;controllerDispatch=true;controllerRight=right;
         try{
             long now=android.os.SystemClock.uptimeMillis();
             MotionEvent down=MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,px,py,0);onTouchEvent(down);down.recycle();
-            if(right){handler.removeCallbacks(longPress);longPress.run();consumed=true;}
             MotionEvent up=MotionEvent.obtain(now,now+1,MotionEvent.ACTION_UP,px,py,0);onTouchEvent(up);up.recycle();
-        }finally{controllerDispatch=previousController;}
+        }finally{controllerDispatch=previousController;controllerRight=previousRight;}
     }
     void controllerScroll(float x,float y,int amount){
         if(blocked||retired||pointer>=0)return;
@@ -985,7 +1148,139 @@ final class TouchLayer extends View {
         queuedTargetX=e.getX();queuedTargetY=e.getY();queuedTargetPointer=e.getPointerId(0);
         return true;
     }
+    private boolean drawingPoint;
+    private Runnable drawingSave;
+    boolean drawingBusy(){return !blocked&&!retired&&(drawingPoint||!drawingInput.isEmpty());}
+    boolean deferDrawingSave(Runnable mark){
+        if(!drawingBusy())return false;
+        drawingSave=mark;
+        return true;
+    }
+    // Belongs only to the current Activity dispatch until the surface takes it.
+    private Runnable takeDrawingSave(){
+        Runnable mark=drawingSave;
+        drawingSave=null;
+        return mark;
+    }
+    void finishDrawingSave(){
+        Runnable mark=takeDrawingSave();
+        if(mark!=null)mark.run();
+    }
+    private void cancelDrawingPoint(){
+        if(drawingPoint){
+            drawingPoint=false;
+            GameInput.nativeCsCancelPoint();
+            tapTrace("drawing point cancel");
+        }
+    }
+    // A rapid second gesture starts with DOWN. Its synchronous pick would
+    // prevent the UI from receiving POINTER_DOWN or Back during a long frame.
+    // Keep the original timestamps and pointer ids until the prior tap settles.
+    private static final long DRAW_WAIT_MS=15000;
+    private boolean controllerRight;
+    private final class DrawingDown {
+        final long tool=GameInput.nativeTouchToolToken(),size=GameInput.nativeTouchGameSize(),
+                epoch=GameInput.nativeTouchLayoutEpoch();
+        final int mode=GameInput.nativeTouchContext(),width=getWidth(),height=getHeight();
+        final CatalogSelection selection=catalogSelection;
+        long owner=GameInput.inputSerial();
+        boolean deferred;
+        boolean matches(long current){
+            return !blocked&&!retired&&owner==GameInput.inputSerial()&&mode==GameInput.nativeTouchContext()
+                    &&width==getWidth()&&height==getHeight()&&size==GameInput.nativeTouchGameSize()
+                    &&epoch==GameInput.nativeTouchLayoutEpoch()&&(tool==current||
+                    ((int)tool==1&&((int)current==3||(int)current==4)&&selection!=null
+                        &&selection==catalogSelection&&selection.matches()));
+        }
+    }
+    private final class DrawingEvent {
+        final MotionEvent event;
+        final DrawingDown down;
+        final boolean controller=controllerDispatch,right=controllerRight;
+        final Runnable save;
+        DrawingEvent(MotionEvent source,DrawingDown stamp,Runnable mark){
+            event=MotionEvent.obtain(source);down=stamp;save=mark;
+            if(stamp!=null)stamp.deferred=true;
+        }
+    }
+    private final java.util.ArrayDeque<DrawingEvent> drawingInput=new java.util.ArrayDeque<>();
+    private final Runnable retryDrawingInput=this::drainDrawingInput;
+    private void dropDrawingInput(){
+        handler.removeCallbacks(retryDrawingInput);
+        while(!drawingInput.isEmpty())drawingInput.remove().event.recycle();
+    }
+    // A previous queued tap may itself move the cursor or submit a point.
+    // Only advance stamps that still belonged to us before that dispatch.
+    private void advanceDrawingOwner(long before){
+        long after=GameInput.inputSerial();
+        if(before!=after)for(DrawingEvent item:drawingInput)
+            if(item.down!=null&&item.down.owner==before)item.down.owner=after;
+    }
+    private void drainDrawingInput(){
+        long fillDeadline=0;
+        while(!drawingInput.isEmpty()){
+            DrawingEvent item=drawingInput.remove();
+            boolean previous=controllerDispatch,keep=false;
+            long before=GameInput.inputSerial();
+            try{
+                controllerDispatch=item.controller;
+                if(android.os.SystemClock.uptimeMillis()-item.event.getEventTime()>DRAW_WAIT_MS){
+                    GameInput.logTouchDrop("[touch-drop] drawing input expired after "+DRAW_WAIT_MS+" ms");
+                    releaseAll();return;
+                }
+                if(item.down!=null&&!item.down.matches(GameInput.nativeTouchToolToken())){
+                    GameInput.logTouchDrop("[touch-drop] deferred drawing origin changed");
+                    while(!drawingInput.isEmpty()&&drawingInput.peek().down==null)drawingInput.remove().event.recycle();
+                    continue;
+                }
+                // The looper cannot run a scheduled hold between two replayed events.
+                // Earlier moves and second fingers must get their turn before the deadline.
+                if(fillDeadline!=0&&item.event.getEventTime()>=fillDeadline){
+                    fillDeadline=0;
+                    handler.removeCallbacks(longPress);
+                    if(!tapMoved)longPress.run();
+                }
+                if(!dispatchDrawing(item.event,item.down,item.save,item.right)){
+                    drawingInput.addFirst(item);keep=true;
+                    handler.postDelayed(retryDrawingInput,16);
+                    return;
+                }
+                if(item.down!=null&&stream&&fillGesture()&&!longPressed)fillDeadline=chordTime+HOLD_MS;
+                else if(item.event.getActionMasked()!=MotionEvent.ACTION_MOVE||tapMoved)fillDeadline=0;
+            }finally{
+                advanceDrawingOwner(before);controllerDispatch=previous;
+                if(!keep)item.event.recycle();
+            }
+        }
+    }
     @Override public boolean onTouchEvent(MotionEvent e){
+        int action=e.getActionMasked();
+        if(action==MotionEvent.ACTION_CANCEL){releaseAll();return true;}
+        if(action==MotionEvent.ACTION_POINTER_DOWN){
+            long before=GameInput.inputSerial();withdrawDrawingPair();cancelDrawingPoint();advanceDrawingOwner(before);
+        }
+        boolean down=action==MotionEvent.ACTION_DOWN;
+        Runnable save=down&&!controllerDispatch?takeDrawingSave():null;
+        DrawingDown stamp=down&&castaway?new DrawingDown():null;
+        if(!drawingInput.isEmpty()){
+            if(drawingInput.size()>=1024){
+                GameInput.logTouchDrop("[touch-drop] drawing queue full");releaseAll();return true;
+            }
+            drawingInput.add(new DrawingEvent(e,stamp,save));
+        }else if(!dispatchDrawing(e,stamp,save,controllerRight)){
+            drawingInput.add(new DrawingEvent(e,stamp,save));
+            handler.postDelayed(retryDrawingInput,16);
+        }
+        return true;
+    }
+    private boolean dispatchDrawing(MotionEvent e,DrawingDown stamp,Runnable save,boolean right){
+        if(!dispatchTouch(e,stamp,save))return false;
+        if(right&&e.getActionMasked()==MotionEvent.ACTION_DOWN){
+            handler.removeCallbacks(longPress);longPress.run();consumed=true;
+        }
+        return true;
+    }
+    private boolean dispatchTouch(MotionEvent e,DrawingDown stamp,Runnable save){
         if(e.getActionMasked()==MotionEvent.ACTION_DOWN)stopCameraMotion();
         // Before pending-click cancellation, camera contact, or any native input.
         if(deferQueuedTargetTap(e))return true;
@@ -1000,6 +1295,10 @@ final class TouchLayer extends View {
                 GameInput.logTouchDrop("[touch-drop] stale block cleared");setBlocked(false);
             }else{if(a==MotionEvent.ACTION_DOWN)logTouchDrop("blocked");return true;}
         }
+        if(a==MotionEvent.ACTION_DOWN&&removalSerial!=0){
+            pollRemoval();
+            if(removalSerial!=0){GameInput.touchNotice(GameInput.text(R.string.wait_command));return true;}
+        }
         // A STARTED owner command finishes once. Discard whole streams received while awaiting it.
         if(commandSerial!=0){
             if(a==MotionEvent.ACTION_DOWN&&android.os.SystemClock.uptimeMillis()-commandStartedAt>15000){
@@ -1010,7 +1309,10 @@ final class TouchLayer extends View {
         if(a!=MotionEvent.ACTION_DOWN&&velocity!=null)velocity.addMovement(e);
         if(a!=MotionEvent.ACTION_DOWN){trackChord(e);trackTap(e);}
         if(a==MotionEvent.ACTION_DOWN){
-            if(pending!=null){if((pending.kind&3)==1)pending.finishUi();else if(pending.capturesWorld())pending.finishWorld();else releaseAll();}
+            if(pending!=null){
+                if((pending.kind&3)==1)pending.finishUi();else if(pending.capturesWorld())pending.finishWorld();else releaseAll();
+                if(stamp!=null)stamp.owner=GameInput.inputSerial();
+            }
             // Finishing a text-field UI click may have opened the Android editor synchronously.
             if(retired||blocked)return true;
             if(pointer>=0||held)releaseAll();
@@ -1018,29 +1320,56 @@ final class TouchLayer extends View {
             preview=null;pickupAnchor=null;
             // Snapshots must follow the owner-thread FIFO fence.
             cameraContact((GameInput.nativeTouchContext()&(BLOCKERS|CAS|TEXT_FOCUS))==0);
-            float[] picked=GameInput.nativeTouchUiPick(e.getX()/getWidth(),e.getY()/getHeight(),48*density/getWidth());
-            originKind=picked==null?0:(int)picked[0];context=GameInput.nativeTouchContext();
+            // The display grace is not a license to consume a town tap. Pin the
+            // live Hand at DOWN. Its ordered probe replaces the blocking UI pick.
+            originDecoration=GameInput.nativeDecorationToken();
+            originRemoval=removeArmed&&(originDecoration&3)==DECORATION_HAND&&GameInput.nativeTouchContext()==TOWN;
+            if(!originRemoval)removeArmed=false;
+            float[] picked=originRemoval?null:GameInput.nativeTouchUiPick(e.getX()/getWidth(),e.getY()/getHeight(),48*density/getWidth());
+            if(castaway&&picked!=null&&picked[0]==-1){
+                cameraContact(false);releaseVelocity();return false;
+            }
+            long acceptedTool=castaway?GameInput.nativeTouchToolToken():0;
+            if(stamp!=null&&stamp.deferred&&!stamp.matches(acceptedTool)){
+                cameraContact(false);releaseVelocity();return true;
+            }
+            if(save!=null){
+                save.run();
+                if(stamp!=null&&stamp.deferred&&!stamp.matches(GameInput.nativeTouchToolToken())){
+                    cameraContact(false);releaseVelocity();return true;
+                }
+            }
+            drawingPoint=false;
+            boolean deferred=stamp!=null&&stamp.deferred;
+            originKind=originRemoval?2:picked==null?0:(int)picked[0];
+            context=deferred?stamp.mode:GameInput.nativeTouchContext();
             if(!castaway)syncToolToken(GameInput.nativeTouchToolToken());
             else {
-                long next=GameInput.nativeTouchToolToken();
+                long next=acceptedTool;
                 if((int)next==2&&next!=token||(context&(BUY|BUILD|CAS))!=0||next!=token&&((int)next==TOWN_LOT_TOOL||tool==TOWN_LOT_TOOL))syncToolToken(next);
             }
             if(retired||blocked){cameraContact(false);return true;}
             if(tapTraceCount<160)tapTrace("gesture down="+e.getX()+","+e.getY()+" kind="+originKind+" context="+context+" token="+Long.toHexString(token));
-            originContext=context;originToken=token;pointer=id;second=-1;
-            originSize=GameInput.nativeTouchGameSize();originEpoch=GameInput.nativeTouchLayoutEpoch();
-            originWidth=getWidth();originHeight=getHeight();originFillKind=GameInput.nativeTouchFillKind();
+            originContext=context;originToken=deferred?acceptedTool:token;pointer=id;second=-1;
+            originSize=deferred?stamp.size:GameInput.nativeTouchGameSize();
+            originEpoch=deferred?stamp.epoch:GameInput.nativeTouchLayoutEpoch();
+            originWidth=deferred?stamp.width:getWidth();originHeight=deferred?stamp.height:getHeight();
+            originFillKind=GameInput.nativeTouchFillKind();
+            originCatalog=castaway&&(originKind&3)==2&&catalogSelection!=null&&catalogSelection.matches()
+                    &&(int)originToken==1?catalogSelection:null;
+            catalogSelection=null;
             cameraMotion.begin(GamePreferences.cameraSensitivity(),GamePreferences.cameraInertia());
             cameraToolStamp=GameInput.nativeTouchToolToken();
             gestureX=lastX=e.getX();gestureY=lastY=e.getY();
             downX=picked==null?gestureX:picked[1]*getWidth();downY=picked==null?gestureY:picked[2]*getHeight();
-            scrollOwner=GameInput.nativeTouchScrollOwner();
+            removalProbe=originRemoval?GameInput.nativeRemoveDecoration(originDecoration,downX/originWidth,downY/originHeight,originSize,originEpoch,0):0;
+            scrollOwner=originRemoval?0:GameInput.nativeTouchScrollOwner();
             if(!castaway){
                 seenSwipe=GameInput.nativeTouchSwipeFeedback();swipeBaseline=true;
             }
             tapMoved=chooserPaged=floorSwipe=floorDone=false;dragging=consumed=multi=longPressed=camera=uiPan=fillArmed=cancelTap=objectTwist=catalogDrag=singleCamera=false;scrollRest=0;
             stream=true;trackChord(e);
-            cameraContact((originKind&3)==2&&navigation()&&(originContext&(BLOCKERS|CAS|TEXT_FOCUS))==0);
+            cameraContact(originCatalog==null&&(originKind&3)==2&&navigation()&&(originContext&(BLOCKERS|CAS|TEXT_FOCUS))==0);
             widgetSwipe=GamePreferences.uiSwipeControls()&&(originKind&(SWIPE_HORIZONTAL|SWIPE_VERTICAL))!=0;
             timeSpeed=(originKind>>>11)&3;timeVisible=false;invalidate();
             if(stopOnly){cameraContact(false);consumed=true;return true;}
@@ -1053,8 +1382,13 @@ final class TouchLayer extends View {
             // The HUD's transparent container (wants strip) pans like the lot; hovering it would leave a tooltip open.
             boolean hudBackground=(originKind&PAN_BACKGROUND)!=0&&navigation()&&(originContext&CAS)==0;
             if(((originKind&3)!=2||!navigation()||(originContext&CAS)!=0)&&!hudBackground)warp(downX,downY);
+            originPreview=(originKind&3)==2&&townLotGesture()&&decoration()>=DECORATION_NEW;
+            if(originPreview||(originKind&3)==1)aimDecoration(originPreview);
             if((originKind&3)==2&&tool==2&&(originContext==BUY||originContext==BUILD))previewObject(downX,downY);
-            if((originKind&PIE_ITEM)==0&&(!castaway||(originKind&3)!=2||originFillKind!=0))handler.postDelayed(longPress,450);
+            if((originKind&PIE_ITEM)==0&&(!castaway||(originKind&3)!=2||originFillKind!=0)){
+                long delay=deferred&&fillGesture()?Math.max(0,chordTime+HOLD_MS-android.os.SystemClock.uptimeMillis()):HOLD_MS;
+                handler.postDelayed(longPress,delay);
+            }
             GameInput.touchObjectControlsChanged();return true;
         }
         if(a==MotionEvent.ACTION_POINTER_DOWN){
@@ -1101,7 +1435,7 @@ final class TouchLayer extends View {
             boolean mixed=(c&(CAS|TEXT_FOCUS))==0&&(originContext&CAS)==0&&pending==null&&!held
                     &&(uiFirst||originWorld&&(h&3)==1);
             if(((originKind&3)==2&&(h&3)==2||mixed)&&cameraAllowed()&&((c&TEXT_FOCUS)==0||(c&CAS)!=0)){
-                camera=true;
+                camera=true;if(originPreview)aimDecoration(false);
                 // The first finger hovered a HUD element; leave it as a mouse would, or its tooltip stays.
                 // A held catalog object would follow the cursor, so only navigation tools move it.
                 if(!castaway||(originContext&CAS)!=0){
@@ -1235,13 +1569,23 @@ final class TouchLayer extends View {
                     worldEnded(false);
                     GameInput.nativeMouseButton(0,false);held=heldWorld=heldButton=false;
                 }
-                else if(!consumed&&!longPressed&&!multi&&(!tapMoved&&(e.getEventTime()-chordTime<450||(originKind&(PIE_ITEM|PIE_DISMISS))!=0||textLabel(originKind)||modifiedPress())
+                else if(!consumed&&!longPressed&&!multi&&(!tapMoved&&(e.getEventTime()-chordTime<HOLD_MS||(originKind&(PIE_ITEM|PIE_DISMISS))!=0||textLabel(originKind)||modifiedPress())
                         ||tool==2&&(originKind&3)==2
                         ||sloppyButton(e.getX(idx),e.getY(idx)))
                         &&(!dragging||(tool==2&&(originKind&3)==2)||sloppyButton(e.getX(idx),e.getY(idx)))){
                     if((originKind&3)==1)click(downX,downY);
+                    else if(originRemoval)removeDecorationAt(downX,downY);
                     else if(tool==2&&(originContext==BUY||originContext==BUILD))previewObject(e.getX(idx),e.getY(idx));
-                    else click(downX,downY);
+                    // A click would put the decoration down at once, and the check mark then a second one at the same place.
+                    else if(!originPreview||controllerDispatch)click(downX,downY);
+                    else{
+                        // On the item's description the first move only closes it; the decoration comes with the next one.
+                        float x=downX,y=downY;
+                        handler.postDelayed(()->{
+                            int now=GameInput.nativeDecorationToken();
+                            if(pointer<0&&decoration()==DECORATION_NEW&&now!=0&&now==decorationAimed&&canPlaceTownLot())warp(x,y);
+                        },150);
+                    }
                 }
                 pointer=-1;consumed=true;
             }

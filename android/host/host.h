@@ -390,6 +390,12 @@ uint32_t void_cwd_get(char *out, uint32_t cap);
 int void_cwd_set(const char *windows_path);
 uint32_t void_errno_to_win32(int e);
 int void_file_host_fd(uint32_t handle);
+/* Runtime-owned descriptor accounting (files.c; the iostat reporter displays it):
+ * live/peak counts of the descriptors the host keeps for guest files, mappings,
+ * duplicated views, the package probe pool and write-back duplicates. */
+void void_fs_fd_opened(void);
+void void_fs_fd_closed(void);
+void void_fs_handle_stats(uint32_t *live, uint32_t *peak);
 
 /* -------------------------------------------------------------- time */
 uint64_t void_now_100ns(void);       /* FILETIME epoch */

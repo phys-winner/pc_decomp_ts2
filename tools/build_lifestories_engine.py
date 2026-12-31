@@ -9,6 +9,8 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import object_reuse
+from petstories_build import included_fragments
 import shader_support
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"build/gen101/ls3"))
 from ls_common import locked
@@ -30,23 +32,6 @@ def load_build(abi="arm64"):
 
 
 b = load_build()
-
-
-def ls_included_fragments(source, seen=None):
-    # Included C bodies participate in the cache fingerprint just like headers.
-    import re
-    seen = set() if seen is None else seen
-    found = set()
-    for name in re.findall(r'^\s*#\s*include\s*"([^"\n]+\.(?:inc|c))"', source.read_text(encoding="utf-8"), re.M):
-        candidates = [source.parent / name, b.ROOT / "android/host" / name, b.RENDER_GEN / name, b.ROOT / "android/render" / name]
-        path = next((p.resolve() for p in candidates if p.is_file()), None)
-        if path is None:
-            raise FileNotFoundError(f"LS included fragment missing: {source}: {name}")
-        if path in seen:
-            continue
-        seen.add(path); found.add(path)
-        found.update(ls_included_fragments(path, seen))
-    return sorted(found)
 
 
 def main():
@@ -124,8 +109,8 @@ def main():
     for source, flags in sources:
         tag = hashlib.sha256(str(source).encode()).hexdigest()[:10]
         obj = out / "obj" / (source.stem + "-" + tag + ".o")
-        fragments = [(str(p), b.sha_file(p)) for p in ls_included_fragments(source)]
-        fp = hashlib.sha256(json.dumps([b.sha_file(source), fragments, digest, compiler, flags]).encode()).hexdigest()
+        fragments = [(str(p), b.sha_file(p)) for p in included_fragments(source, root, flags)]
+        fp = object_reuse.fingerprint([b.sha_file(source), fragments, digest, compiler, flags], root)
         jobs.append((source, obj, flags, fp))
     failures = []
     started = time.monotonic()
@@ -167,6 +152,7 @@ def main():
     command += lifted_flags
     import stories_pgo
     command += stories_pgo.link_flags(b, 'LS')
+    (out / "link-command.json").write_text(json.dumps(command, indent=2) + "\n", encoding="utf-8")
     result = subprocess.run(command, cwd=root, capture_output=True, text=True)
     (out / "link.log").write_text(result.stdout + result.stderr)
     print(result.stderr, flush=True)

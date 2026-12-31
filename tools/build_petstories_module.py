@@ -44,6 +44,7 @@ def copied_data_flag_sites(text):
 
 
 def compile_module(build, args):
+    import object_reuse
     preparation_started = time.monotonic()
     import share_lifted_build
     share_lifted_build.module_ready(build,args,'PS')
@@ -124,9 +125,9 @@ def compile_module(build, args):
     transforms_reused = 0
 
     def fingerprint(path, options, is_dispatch=False):
-        return hashlib.sha256(json.dumps([
+        return object_reuse.fingerprint([
             build.sha_file(path), dispatch_digest if is_dispatch else digest, compiler, options, sync_identity,
-        ]).encode()).hexdigest()
+        ], root)
 
     for source in sources:
         original = text = source.read_bytes()
@@ -147,6 +148,7 @@ def compile_module(build, args):
             for pc in audio_overrides:
                 text = text.replace(f"void sub_{pc}(void) {{".encode(), f"void sub_{pc}_lifted(void) {{".encode())
             text = build.cache_locks(text, "petstories")
+            text = build.setting_handlers(text, "petstories")
             # The lifter's known-IAT block resumes its own saved return PC.
             # Other PS tail transfers use the general host continuation bridge.
             def raw_iat(match):

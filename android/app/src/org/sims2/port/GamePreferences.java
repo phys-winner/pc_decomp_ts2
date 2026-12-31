@@ -64,8 +64,10 @@ public final class GamePreferences implements PortHooks {
     static void initControls(Context context){
         controlContext=context;controls=context.getSharedPreferences("controls",Context.MODE_PRIVATE);
         NativeSettings.initialize(context);
-        org.sims2.port.launcher.ControlChoices.migrate(context,controls);
-        org.sims2.port.launcher.OriginalTasteCompat.migrate(context);
+    }
+    /** Called once on the preparation worker, before either native engine starts. */
+    static void prepareControls(Context context){
+        org.sims2.port.launcher.ControlChoices.migrate(context,context.getSharedPreferences("controls",Context.MODE_PRIVATE));
     }
     private static boolean controlBoolean(String key,boolean fallback){
         return controlContext==null?fallback:"1".equals(org.sims2.port.launcher.ControlChoices.get(controlContext,key,fallback?"1":"0"));
@@ -96,6 +98,10 @@ public final class GamePreferences implements PortHooks {
     }
     static boolean takeTestingCheatsHint(boolean qa){
         return takeHint(qa?"qa_testing_cheats_hint_shown":"testing_cheats_hint_shown");
+    }
+    static boolean takeDecorationHint(boolean qa){
+        String key=qa?"qa_decoration_hint_shown":"decoration_hint_shown";
+        return !hintShown(key)&&takeHint(key);
     }
     private static boolean takeHint(String key){
         return controls!=null&&org.sims2.port.launcher.ControlChoices.hint(controlContext,controls,key,true);
@@ -381,28 +387,72 @@ public final class GamePreferences implements PortHooks {
         return at;
     }
 
-    @Override public java.util.List<String> missing(Context context, String distribution, String part, File folder) {
+    /** Core startup inputs in all four supplied archives. Locale overrides, font names,
+     * movies, Downloads and optional Legacy packs are deliberately not requirements.
+     * Only metadata is read; modified contents and additional files are accepted. */
+    static String[] requiredGameData(String distribution) {
+        String[] core = {"TSData/Sys/default.ini", "TSData/Res/Config/globalProps.xml",
+                "TSData/Res/Objects/objects.package", "TSData/Res/UI/ui.package",
+                "TSData/Res/Text/UIText.package"};
+        if (LEGACY.equals(distribution)) {
+            // EP9 is the active engine/data set. Earlier Base Sys/Text/Objects inputs
+            // are superseded; requiring them would reject working trimmed/modded data.
+            String[] paths = new String[core.length + 2];
+            for (int i = 0; i < core.length; ++i) paths[i] = "EP9/" + core[i];
+            paths[core.length] = "Base/TSData/Res/UI/ui.package";
+            paths[core.length + 1] = "Base/TSData/Res/UI/Fonts/FontStyle.ini";
+            return paths;
+        }
+        if (CASTAWAY.equals(distribution)) {
+            String[] paths = java.util.Arrays.copyOf(core, core.length + 2);
+            paths[core.length] = "TSData/Res/Sound/Island.package";
+            paths[core.length + 1] = "TSData/Res/UI/Fonts/FontStyle.ini";
+            return paths;
+        }
+        if (PETSTORIES.equals(distribution) || LIFESTORIES.equals(distribution)) {
+            String[] paths = java.util.Arrays.copyOf(core, core.length + 1);
+            paths[core.length] = "TSData/Res/UI/Fonts/FontStyle.ini";
+            return paths;
+        }
+        return new String[0];
+    }
+
+    static java.util.List<String> missingGameData(String distribution, File folder,
+            java.util.Map<String,Long> mounted) {
         java.util.List<String> absent = new java.util.ArrayList<>();
-        if (!"game".equals(part)) return absent;
-        String[] required = LEGACY.equals(distribution)
-            ? new String[] {"Base/TSData/", "EP9/TSData/", "EP9/TSData/Res/Config/globalProps.xml"}
-            : CASTAWAY.equals(distribution)
-                ? new String[] {"TSData/Res/Config/globalProps.xml", "TSData/Res/Sound/Island.package"}
-                : PETSTORIES.equals(distribution) || LIFESTORIES.equals(distribution)
-                    ? new String[] {"TSData/Res/Movies/" + (PETSTORIES.equals(distribution) ? "Sims_Pet_Stories_logo_whtie.movie" : "LifeStoriesLogo.movie"),
-                        "TSData/Res/Config/globalProps.xml", "TSData/Res/Objects/objects.package"}
-                    : new String[0];
-        for (String path : required) {
-            File file = installationChild(folder, path);
-            if (file == null || (path.endsWith("/") ? !file.isDirectory() || !file.canRead()
-                    : !file.isFile() || !file.canRead() || file.length() == 0)) absent.add(path);
+        for (String path : requiredGameData(distribution)) {
+            Long size = mounted == null ? null : mounted.get(path.toLowerCase(Locale.ROOT));
+            if (size != null && size > 0) continue;
+            File file = folder == null ? null : installationChild(folder, path);
+            if (file == null || !file.isFile() || !file.canRead() || file.length() == 0) absent.add(path);
         }
         return absent;
     }
 
+    @Override public java.util.List<String> missing(Context context, String distribution, String part, File folder) {
+        return "game".equals(part) ? missingGameData(distribution, folder, null) : java.util.Collections.emptyList();
+    }
+
+    private static void requireGameData(Context context, String distribution, File folder,
+            java.util.Map<String,Long> mounted) throws IOException {
+        java.util.List<String> absent = missingGameData(distribution, folder, mounted);
+        if (!absent.isEmpty()) throw new IOException(String.format(Locale.ROOT,
+                context.getString(R.string.game_data_incomplete), String.join("\n", absent)));
+    }
+
+    /** Also used by direct activity starts, on the preparation worker before engine startup. */
+    static void verifyStartup(Context context, Launch launch) throws IOException {
+        requireGameData(context, launch.distribution(), launch.folder("game"), launch.mountedGameFiles("game"));
+    }
+
     @Override public void verifyInstallation(Context context, String distribution, String part, File folder) throws IOException {
-        java.util.List<String> absent = missing(context, distribution, part, folder);
-        if (!absent.isEmpty()) throw new IOException(distribution + ": " + String.join(", ", absent));
+        if ("game".equals(part)) requireGameData(context, distribution, folder, null);
+    }
+
+    @Override public void verifyMount(Context context, String distribution, String part, File identity,
+            java.util.Map<String,Long> sizes) throws IOException {
+        if ("game".equals(part)) requireGameData(context, distribution, null, sizes);
+        else verifyInstallation(context, distribution, part, identity);
     }
 
     @Override public void reconcileGameData(Context context, java.util.List<File> roots) {
@@ -410,6 +460,7 @@ public final class GamePreferences implements PortHooks {
     }
 
     @Override public void migrate(Context context){
+        org.sims2.port.launcher.OriginalTasteCompat.recoverPending(context);
         org.sims2.port.launcher.PortOptions.migrateUpscaler(context);
         if(context.getSharedPreferences("controls",Context.MODE_PRIVATE).getBoolean("show_fps",false))
             Launch.adopt(context,Collections.singletonMap("option.fps_counter","1"));

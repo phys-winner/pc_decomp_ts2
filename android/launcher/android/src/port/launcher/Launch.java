@@ -144,6 +144,19 @@ public final class Launch {
         return archiveUnavailable ? Texts.t(activity, Texts.ARCHIVE_UNAVAILABLE) : null;
     }
 
+    /** Shown immediately, including when a full disk prevents durable outcome recording. */
+    public static void backupNotice(Context context, NeighborhoodBackup backup) {
+        String status = backup.lastOutcome().getProperty("status", "");
+        final int text = "low-space".equals(status) ? Texts.BACKUP_LOW_SPACE
+            : "partial".equals(status) ? Texts.BACKUP_PARTIAL
+            : "held".equals(status) ? Texts.BACKUP_HELD
+            : "failed".equals(status) ? Texts.BACKUP_FAILED : -1;
+        if (text < 0) return;
+        new Handler(Looper.getMainLooper()).post(() -> android.widget.Toast.makeText(context,
+            text == Texts.BACKUP_FAILED ? Texts.fmt(context, text, Texts.t(context, Texts.BACKUP_FAILED_REASON)) : Texts.t(context, text),
+            android.widget.Toast.LENGTH_LONG).show());
+    }
+
     /** The launcher's language tag for the game's own messages. */
     public String language() { return language(activity); }
 
@@ -240,6 +253,14 @@ public final class Launch {
         return p == null ? null : Install.folder(activity, spec, distribution, p);
     }
 
+    /** Stored entries are virtual files; compressed entries must still exist in the sidecar.
+     * Read the small index once on the preparation worker, never scan the data tree. */
+    public java.util.Map<String,Long> mountedGameFiles(String part) throws java.io.IOException {
+        Spec.Part p = distribution.part(part);
+        if (p == null || Install.mount(activity, distribution, p).isEmpty()) return null;
+        return StoredArchive.files(Install.archiveIndex(activity, distribution, p));
+    }
+
     /** A distribution's configured folder, also available to installation checks in game hooks. */
     public static File folder(Context context, String distribution, String part) {
         Spec spec = Spec.get(context);
@@ -267,11 +288,26 @@ public final class Launch {
         if (option.arm64Only && !android.os.Process.is64Bit()) return "0";
         String saved = State.get(context, State.CHOICES, EditionChoices.optionKey(option), null);
         if (saved != null) return saved;
+        if (!option.defaultOffGpu.isEmpty()) {
+            String renderer = Gpu.get(context).renderer;
+            if (gpuDefaultOff(option, renderer, renderer.isEmpty() ? Probe.report(context) : null)) return "0";
+        }
         if (option.defaultMinRamGiB <= 0) return option.value;
         ActivityManager manager = (ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
         if (manager != null) manager.getMemoryInfo(memory);
         return memoryDefault(option, memory.totalMem);
+    }
+
+    // Use the physical GPU for both renderers, including app-local Vulkan drivers.
+    // Match a whole model token (a driver may append a core count).
+    static boolean gpuDefaultOff(Spec.Option option, String renderer, Map<String, String> report) {
+        if (renderer.isEmpty() && report != null) renderer = report.getOrDefault("stock.device", "");
+        String name = renderer.trim();
+        for (String model : option.defaultOffGpu)
+            if (name.regionMatches(true, 0, model, 0, model.length()) &&
+                    (name.length() == model.length() || Character.isWhitespace(name.charAt(model.length())))) return true;
+        return false;
     }
 
     static String memoryDefault(Spec.Option option, long totalMem) {
@@ -828,20 +864,68 @@ public final class Launch {
         if (renderer != null && !renderer.isEmpty()) intent.putExtra(EXTRA_RENDERER, renderer);
         if (d.intro) intent.putExtra(EXTRA_SKIP_INTRO, "1".equals(State.get(launcher, State.CHOICES, EditionChoices.introKey(Spec.get(launcher), d), d.introDefault ? "1" : "0")));
         if (qaNoBc(launcher)) intent.putExtra("qa_no_bc", true);
+        String qa = launcher.getIntent().getStringExtra("userdata");
+        if (qa != null && qa.matches("userdata-qa-[A-Za-z0-9_-]{1,64}")) intent.putExtra("userdata", qa);
         hooks.prepare(launcher, d.id, intent);
         launcher.startActivity(intent);
     }
 
-    /** A live process alone is not resumable: its activity may have been destroyed. */
+    private static FileChannelOwner nativeOwner;
+
+    private static final class FileChannelOwner {
+        final java.nio.channels.FileChannel channel;
+        final Launch owner;
+        FileChannelOwner(Launch owner, java.nio.channels.FileChannel channel) { this.owner = owner; this.channel = channel; }
+    }
+
+    /** Claim only at the native-start boundary; merely loading an Activity class is not a game. */
+    public void engineStarting() throws java.io.IOException {
+      synchronized (Launch.class) {
+        if (nativeOwner != null) throw new java.io.IOException("A native engine already owns this process");
+        java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(
+            new File(State.folder(activity), "engine-" + distribution.id + ".owner").toPath(),
+            java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+        try {
+            if (channel.tryLock() == null) throw new java.io.IOException("A native engine is already running");
+            nativeOwner = new FileChannelOwner(this, channel);
+        } catch (java.io.IOException | RuntimeException error) { channel.close(); throw error; }
+      }
+    }
+
+    public void engineStopped() {
+      synchronized (Launch.class) {
+        FileChannelOwner owner = nativeOwner;
+        if (owner == null || owner.owner != this) return;
+        nativeOwner = null;
+        try { owner.channel.close(); } catch (java.io.IOException error) { android.util.Log.w("Launcher", "engine owner: " + error); }
+      }
+    }
+
+    static synchronized boolean engineOwnerAlive(Context context, String edition) {
+        File file = new File(State.folder(context), "engine-" + edition + ".owner");
+        if (!file.isFile()) return false;
+        try (java.io.RandomAccessFile owner = new java.io.RandomAccessFile(file, "r")) {
+            try (java.nio.channels.FileLock lock = owner.getChannel().tryLock(0, Long.MAX_VALUE, true)) { return lock == null; }
+            catch (java.nio.channels.OverlappingFileLockException liveHere) { return true; }
+        } catch (java.io.IOException | RuntimeException unavailable) { return true; } // Fail closed for save operations.
+    }
+
+    /** Native ownership keeps orphan engines protected; an active task also covers preparation. */
     static boolean processRunning(Context context, Spec.Distribution d) {
         ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
         String process = process(context, d);
         if (("petstories".equals(d.id) || "lifestories".equals(d.id)) && !storiesOwnerAlive(context, d.id)) return false;
-        return manager != null && process != null && alive(manager, process);
+        if (manager == null || process == null || !alive(manager, process)) return false;
+        if ("petstories".equals(d.id) || "lifestories".equals(d.id) || engineOwnerAlive(context, d.id)) return true;
+        try {
+            for (ActivityManager.AppTask task : manager.getAppTasks())
+                if (gameTask(context, task.getTaskInfo(), taskActivity(d))) return true;
+        } catch (RuntimeException unavailable) { return true; }
+        return false;
     }
 
     private static boolean gameTask(Context context, ActivityManager.RecentTaskInfo info, String activity) {
-        return info.numActivities > 0 && (gameComponent(context, info.baseActivity, activity)
+        return info.id >= 0 && info.numActivities > 0 && (gameComponent(context, info.baseActivity, activity)
             || gameComponent(context, info.topActivity, activity));
     }
 

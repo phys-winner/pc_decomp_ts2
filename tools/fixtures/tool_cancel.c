@@ -22,10 +22,10 @@ static void void_log(const char *format, ...) { (void)format; }
 typedef void (*void_fn)(void);
 static void dummy(void) { }
 static uint32_t absent;
-static void original_release(void), original_stairs(void);
-static struct { uint32_t va; void_fn fn; } hooks[2]; static unsigned hooked;
+static void original_release(void), original_stairs(void), original_active(void);
+static struct { uint32_t va; void_fn fn; } hooks[3]; static unsigned hooked;
 static void_fn void_dispatch_find(uint32_t va);
-static void void_dispatch_add(uint32_t va, void_fn fn) { assert(hooked < 2); hooks[hooked].va = va; hooks[hooked++].fn = fn; }
+static void void_dispatch_add(uint32_t va, void_fn fn) { assert(hooked < 3); hooks[hooked].va = va; hooks[hooked++].fn = fn; }
 static uint32_t s2_touch_tool_handler(void);
 static uint32_t void_call_guest(uint32_t va, int count, const uint32_t *args, int pops);
 static uint32_t void_call_guest_this(uint32_t va, uint32_t self, int count, const uint32_t *args);
@@ -38,7 +38,7 @@ enum { OWN = 0x1000, IFACE = OWN + 8, FIFO = OWN + 0x3C, TOOL = 0x2000, TOOL_TAB
 #define LEGACY (TEST_ED == S2_EDITION_BASE)
 #define R release_bindings[TEST_ED]
 static void_fn void_dispatch_find(uint32_t va)
-{ return !va || va == absent ? 0 : va == R.release ? original_release : va == R.stairs ? original_stairs : dummy; }
+{ return !va || va == absent ? 0 : va == R.release ? original_release : va == R.stairs ? original_stairs : va == inactive_bindings[TEST_ED].active ? original_active : dummy; }
 static unsigned built, own_releases, asked_while_marked, stairs_removed;
 /* The tools' own releases: the floor asks for the mark (then it only starts afresh), the wall for its "good drag". */
 static void own_release(uint32_t va, uint32_t tool, uint32_t point)
@@ -57,6 +57,52 @@ static void original_stairs(void) { ++stairs_removed; original_release(); } /* s
 static uint32_t manager = IFACE;
 static uint32_t s2_touch_tool_handler(void) { assert(LEGACY); return manager; }
 static unsigned down, dropped, commands, references, allocated;
+static void original_active(void) {
+    /* Original derived deactivation calls the common drag deactivation,
+     * which always clears "over ground". Bytes checked by check_tool_cancel. */
+    if(!MEM8(g_esp+4)){
+        uint32_t up=MEM32(MEM32(TOOL)+inactive_bindings[TEST_ED].up_slot);
+        if(up==R.release||up==R.stairs)MEM8(TOOL+R.ground)=0;
+    }
+    g_esp += 8;
+}
+static void deactivation(void)
+{
+    const inactive_binding *i = inactive_bindings + TEST_ED;
+    /* Held and just-released tap, or cancelled drag, then Escape/tool switch.
+     * Up may arrive arbitrarily late. SetActive(true) remains unchanged. */
+    for (unsigned capture = 0; capture < 2; ++capture) {
+        for (unsigned active = 0; active < 2; ++active) {
+            MEM32(TOOL) = TOOL_TABLE;
+            MEM32(TOOL_TABLE + i->up_slot) = R.release;
+            MEM8(TOOL + 0x10) = capture;
+            MEM32(TOOL + 0x1C) = 1;
+            MEM8(TOOL + R.mark) = 1;MEM8(TOOL+R.ground)=1;
+            g_ecx = TOOL; g_esp = 0x7000; MEM32(g_esp + 4) = active;
+            active_hook();
+            assert(g_esp == 0x7008 && g_ecx == TOOL);
+            assert(MEM8(TOOL + 0x10) == (active ? capture : 0));
+            assert(MEM32(TOOL + 0x1C) == active && MEM8(TOOL + R.mark) == active);
+            assert(MEM8(TOOL+R.ground)==active);
+            if(!active){
+                unsigned before=built;g_ecx=TOOL;g_esp=0x7000;MEM32(g_esp+4)=0x1234;
+                release_hook();assert(built==before&&g_esp==0x7008); // arbitrarily late original Up builds nothing
+            }
+        }
+    }
+    if(R.wall){
+        MEM32(TOOL)=R.wall;MEM32(R.wall+i->up_slot)=R.release;
+        MEM8(TOOL+R.good)=1;g_ecx=TOOL;g_esp=0x7000;MEM32(g_esp+4)=0;
+        active_hook();assert(!MEM8(TOOL+R.good));MEM32(TOOL)=TOOL_TABLE;
+    }
+    /* Non-drag tools use +mark for unrelated state; do not touch it. */
+    MEM32(TOOL_TABLE + i->up_slot) = 0x5000;
+    MEM8(TOOL + R.mark) = 42; MEM8(TOOL + 0x10) = 0;
+    g_ecx = TOOL; g_esp = 0x7000; MEM32(g_esp + 4) = 0;
+    active_hook(); assert(MEM8(TOOL + R.mark) == 42);
+    g_esp = 0x7000;
+    puts("deactivation relinquishes capture and resets only drag state: PASS");
+}
 /* sub_005A3535 and the wall tool of Life Stories: "Cancel" while the button is down marks the drag, the next press starts a new one. */
 static void event(uint32_t kind, uint32_t buttons)
 {
@@ -71,7 +117,10 @@ static uint32_t void_call_guest(uint32_t va, int count, const uint32_t *args, in
 }
 static uint32_t void_call_guest_this(uint32_t va, uint32_t self, int count, const uint32_t *args)
 {
-    if (va == B.take) { /* sub_005C995D: the next event, the next block after the last of one */
+    if (va == inactive_bindings[TEST_ED].ungrab) {
+        assert(self == TOOL && count == 0 && MEM8(TOOL + 0x10));
+        MEM8(TOOL + 0x10) = 0;
+    } else if (va == B.take) { /* sub_005C995D: the next event, the next block after the last of one */
         assert(self == FIFO && !count);
         if ((MEM32(FIFO) += 16) == MEM32(FIFO + 8)) {
             MEM32(FIFO + 12) += 4;
@@ -112,7 +161,7 @@ static void release(uint32_t va, uint32_t table, int marked, int ground)
 static void releases(void)
 {
     memset(memory, 0, sizeof memory); absent = R.stairs; s2_tool_release_init(); assert(!hooked); /* nothing by halves */
-    absent = 0; s2_tool_release_init(); s2_tool_release_init(); assert(hooked == 2);
+    absent = 0; s2_tool_release_init(); s2_tool_release_init(); assert(hooked == 3);
     MEM32(TOOL_TABLE + R.slot) = FLOOR_RELEASE; if (R.wall) MEM32(R.wall + R.slot) = WALL_RELEASE;
     for (unsigned stairs = 0; stairs < 2; ++stairs) {
         uint32_t va = stairs ? R.stairs : R.release;
@@ -162,7 +211,7 @@ static int cancel(void)
 { uint32_t esp = g_esp; int done = s2_tool_cancel(); assert(g_esp == esp && !references); return done; }
 int main(void)
 {
-    releases(); puts("the release of a cancelled drag builds nothing: PASS");
+    releases(); deactivation(); puts("the release of a cancelled drag builds nothing: PASS");
     for (unsigned first = 0; first < 8; ++first) { /* every place of the queue in its block */
         /* The usual case: the drag runs, nothing waits. The release builds nothing, the next drag builds. */
         start(first); queue(4); update(); queue(3); update(); assert(cancel() && commands == 1); queue(5); update(); assert(!built);

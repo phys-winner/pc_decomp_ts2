@@ -294,6 +294,11 @@ final class Failure extends IOException {
         Exit exit = Build.VERSION.SDK_INT >= 30 && started > 0 && process != null
             ? Exit.find(context, started, (int) pid, process) : null;
         if (exit != null && exit.normal()) return null;
+        /* A native end after the first frame on Vulkan with no renderer record (FTD218): the crash
+           bypassed port_renderer_failed, but the driver is the likeliest cause, and the player
+           should not have to find the renderer setting alone (VK155). One offer per start; a user
+           quit (exit 0), an external kill and a pre-frame death keep no offer. */
+        RendererFailure crashOffer = presented ? crashOffer(spec, launch, pid, started) : null;
         /* A fatal trap is exit 70 (REASON_EXIT_SELF). Any later dialog is a crash report. */
         logContext = context;
         logDistribution = d;
@@ -313,13 +318,13 @@ final class Failure extends IOException {
                 return javaCrash(context, presented, details, key);
             case ApplicationExitInfo.REASON_CRASH_NATIVE:
                 if (exit.status > 0 && exit.status <= 64) signal = exit.status;
-                return nativeCrash(context, presented, signal, details, key);
+                return nativeCrash(context, presented, signal, details, key, crashOffer);
             case ApplicationExitInfo.REASON_SIGNALED:
                 if (signal == 0 && javaCrash != null) return javaCrash(context, presented, details, key);
                 /* SIGKILL/SIGTERM without the engine's marker came from outside (a vendor task killer, a memory
                    manager): nothing points at the engine, the end stays unexplained. */
                 if (signal == 0 && (exit.status == OsConstants.SIGKILL || exit.status == OsConstants.SIGTERM)) break;
-                return nativeCrash(context, presented, signal != 0 ? signal : exit.status, details, key);
+                return nativeCrash(context, presented, signal != 0 ? signal : exit.status, details, key, crashOffer);
             case ApplicationExitInfo.REASON_ANR:
                 return anr(context, details, key);
             case ApplicationExitInfo.REASON_LOW_MEMORY:
@@ -333,7 +338,7 @@ final class Failure extends IOException {
         if (javaCrash != null) return javaCrash(context, presented, details, key);
         if (signal != 0) {
             addTime(details, "Native marker modified", Launch.crashFile(State.folder(context), d.id).lastModified());
-            return nativeCrash(context, presented, signal, details, key);
+            return nativeCrash(context, presented, signal, details, key, crashOffer);
         }
         /* Between the launcher's start record and the game process writing its pid the start is still on its way. */
         boolean starting = pid <= 0 && System.currentTimeMillis() - started < 60_000;
@@ -534,7 +539,23 @@ final class Failure extends IOException {
             details, key, null, Text.REPORT);
     }
 
-    private static Explanation nativeCrash(Context context, boolean presented, int signal, StringBuilder details, String key) {
+    /** The renderer-failure offer for a native end after the first frame (FTD218): the game never
+     *  reported a renderer failure, so the record is synthesized from the launch's renderer; only
+     *  a Vulkan renderer offers (its driver is the likeliest cause; GLES has usually no successor).
+     *  The player's saved choice stays until the player answers the offer. */
+    private static RendererFailure crashOffer(Spec spec, Properties launch, long pid, long started) {
+        String renderer = launch.getProperty("renderer", "");
+        Spec.Mode mode = spec.mode(renderer);
+        if (mode == null || !mode.vulkanKind()) return null;
+        RendererFailure offer = new RendererFailure(pid, RendererFailure.RUNTIME, renderer, started, -1,
+            "the game ended with a native crash after its first frame");
+        offer.inRules = true;
+        offer.answered = "1".equals(launch.getProperty(RendererFailure.ANSWERED));
+        return offer;
+    }
+
+    private static Explanation nativeCrash(Context context, boolean presented, int signal, StringBuilder details,
+                                           String key, RendererFailure offer) {
         Text cause;
         String name;
         if (signal == OsConstants.SIGSEGV) { cause = Text.SEGV; name = "SIGSEGV"; }
@@ -548,7 +569,7 @@ final class Failure extends IOException {
         String shortCause = Text.NATIVE_SHORT.get(context) + (name.isEmpty() ? "" : " (" + name + ")");
         Text[] advice = signal == OsConstants.SIGBUS ? new Text[] {Text.BUS_ADVICE, Text.REPORT} : new Text[] {Text.REPORT};
         return new Explanation(Text.GAME_TITLE.get(context), Text.NATIVE_CAUSE.get(context, phase(context, presented),
-            cause.get(context, signal)), shortCause, advice(context, advice), details.toString(), key, null);
+            cause.get(context, signal)), shortCause, advice(context, advice), details.toString(), key, offer);
     }
 
     private static String phase(Context context, boolean presented) {

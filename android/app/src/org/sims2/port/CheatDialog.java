@@ -31,8 +31,19 @@ final class CheatDialog {
     private int generation;
     CheatDialog(Activity activity,Owner owner){this.activity=activity;this.owner=owner;}
     private boolean current(){return !closed&&!activity.isFinishing()&&owner.current();}
+    private String text(int resource){
+        return activity.getString(resource);
+    }
     private boolean russian(){return "ru".equals(activity.getResources().getConfiguration().getLocales().get(0).getLanguage());}
-    private String text(String en,String ru){return russian()?ru:en;}
+    private String[] groupNames(){return text(R.string.cheat_groups).split("\\|",-1);}
+    private String title(CheatCommands.Command command){
+        return command.name.equalsIgnoreCase("testingcheatsenabled")?text(R.string.cheat_developer)+" ("+command.name+")":command.title(russian());
+    }
+    private String help(CheatCommands.Command command){
+        if(russian())return command.help(true);
+        return title(command)+(command.name.equalsIgnoreCase("testingcheatsenabled")?"\n\n"+text(R.string.cheat_developer_help):"")
+            +(command.help.isEmpty()?"":"\n\n"+text(R.string.cheat_original_help)+"\n"+command.help);
+    }
     void show(){
         if(busy)return;
         if(!current()){close();return;}
@@ -41,14 +52,14 @@ final class CheatDialog {
             String[] rows=owner.rows();
             main.post(()->{
                 if(serial!=generation||!current()){close();return;}busy=false;
-                if(rows==null){notice(text("The game could not open the command registry.","Игра не открыла список команд."));close();return;}
+                if(rows==null){notice(text(R.string.cheat_registry_error));close();return;}
                 commands=CheatCommands.parse(rows);groups();
             });
         },"game-cheat-registry").start();
     }
     private void notice(String message){Toast.makeText(activity,message,Toast.LENGTH_LONG).show();}
     private AlertDialog.Builder builder(String title){return new AlertDialog.Builder(activity,R.style.PortDialog)
-            .setTitle(title).setNegativeButton(activity.getString(R.string.close),null);}
+            .setTitle(title).setNegativeButton(text(R.string.close),null);}
     private void display(AlertDialog.Builder builder){
         if(!current()){close();return;}
         AlertDialog previous=dialog,next=builder.create();dialog=next;
@@ -57,22 +68,22 @@ final class CheatDialog {
         if(android.os.Build.VERSION.SDK_INT>=29)next.getWindow().getDecorView().setForceDarkAllowed(false);
     }
     private void groups(){
-        String[] names=CheatCommands.groups(russian()),labels=names.clone();int[] counts=new int[names.length];
+        String[] names=groupNames(),labels=names.clone();int[] counts=new int[names.length];
         for(CheatCommands.Command command:commands)counts[command.group()]++;
         for(int i=0;i<labels.length;i++)labels[i]+=" ("+counts[i]+")";
-        display(builder(text("Game cheats","Читы игры")).setItems(labels,(d,which)->group(which))
-                .setNeutralButton(text("Console","Консоль"),(d,which)->console("","")));
+        display(builder(text(R.string.cheat_title)).setItems(labels,(d,which)->group(which))
+                .setNeutralButton(text(R.string.cheat_console),(d,which)->console("","")));
     }
     private void group(int group){
         List<CheatCommands.Command> items=new ArrayList<>();
         for(CheatCommands.Command command:commands)if(command.group()==group)items.add(command);
-        String[] labels=new String[items.size()];for(int i=0;i<labels.length;i++)labels[i]=items.get(i).title(russian());
-        display(builder(CheatCommands.groups(russian())[group]).setItems(labels,(d,which)->{
-            CheatCommands.Command command=items.get(which);console(command.input,command.help(russian()));
-        }).setNeutralButton(text("All groups","Все группы"),(d,which)->groups()));
+        String[] labels=new String[items.size()];for(int i=0;i<labels.length;i++)labels[i]=title(items.get(i));
+        display(builder(groupNames()[group]).setItems(labels,(d,which)->{
+            CheatCommands.Command command=items.get(which);console(command.input,help(command));
+        }).setNeutralButton(text(R.string.cheat_all_groups),(d,which)->groups()));
     }
     private void console(String initial,String originalHelp){
-        AlertDialog.Builder builder=builder(text("Game console","Консоль игры"));
+        AlertDialog.Builder builder=builder(text(R.string.cheat_console_title));
         LinearLayout content=new LinearLayout(builder.getContext());content.setOrientation(LinearLayout.VERTICAL);
         int padding=Math.round(16*activity.getResources().getDisplayMetrics().density);content.setPadding(padding,padding,padding,padding);
         EditText entry=new EditText(builder.getContext());entry.setTextColor(Color.BLACK);entry.setSingleLine(true);
@@ -80,23 +91,21 @@ final class CheatDialog {
         entry.setImeOptions(EditorInfo.IME_ACTION_DONE|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         entry.setFilters(new InputFilter[]{new InputFilter.LengthFilter(128)});entry.setText(initial);entry.setSelection(entry.length());content.addView(entry);
         TextView help=new TextView(builder.getContext());help.setTextColor(Color.BLACK);
-        help.setText(originalHelp.isEmpty()?text("Enter a game command. Select a cheat in the list to read its original syntax.",
-                "Введите команду игры. Выберите чит в списке, чтобы прочитать его исходный синтаксис."):originalHelp);content.addView(help);
+        help.setText(originalHelp.isEmpty()?text(R.string.cheat_console_hint):originalHelp);content.addView(help);
         ScrollView scroll=new ScrollView(builder.getContext());scroll.addView(content);
-        builder.setView(scroll).setPositiveButton(text("Execute","Выполнить"),null)
-                .setNeutralButton(text("All groups","Все группы"),(d,which)->groups());
+        builder.setView(scroll).setPositiveButton(text(R.string.cheat_execute),null)
+                .setNeutralButton(text(R.string.cheat_all_groups),(d,which)->groups());
         display(builder);final AlertDialog shown=dialog;if(shown==null)return;
         shown.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             if(busy||!current())return;String command=entry.getText().toString().trim();
-            if(command.isEmpty()||command.indexOf('\0')>=0||command.indexOf('\n')>=0||command.indexOf('\r')>=0){entry.setError(activity.getString(R.string.invalid_text));return;}
+            if(command.isEmpty()||command.indexOf('\0')>=0||command.indexOf('\n')>=0||command.indexOf('\r')>=0){entry.setError(text(R.string.invalid_text));return;}
             busy=true;shown.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);int serial=++generation;
             new Thread(()->{
                 int status=owner.execute(command.getBytes(StandardCharsets.UTF_8));
                 main.post(()->{
                     if(serial!=generation)return;busy=false;
-                    notice(status==2?text("Command sent to the game","Команда передана игре"):
-                            text("The game could not accept the command. Check its syntax and the current game mode.",
-                                    "Игра не приняла команду. Проверьте синтаксис и текущий режим игры."));
+                    notice(status==2?text(R.string.cheat_command_sent)
+                            :text(R.string.cheat_command_rejected));
                     if(!current()){close();return;}
                     if(dialog==shown)shown.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
                 });

@@ -58,7 +58,16 @@ static unsigned tool_row(uint32_t tool,unsigned *mode)
     return 0;
 }
 unsigned s2_build_tool_kind(uint32_t tool){unsigned mode,kind=tool_row(tool,&mode);return kind?kind:s2_decoration_tool_kind(tool);}
-unsigned s2_build_tool_mode(uint32_t tool){unsigned mode=S2_BUILD_REMOVE;tool_row(tool,&mode);return mode;}
+unsigned s2_build_tool_mode(uint32_t tool)
+{
+    unsigned mode=S2_BUILD_REMOVE;tool_row(tool,&mode);
+    uint32_t selection,object;
+    /* Covering Back selects the original idle Hand. Ctrl/Shift do nothing
+     * there; preserve the modifier mode while an object is actually held. */
+    if(mode==S2_BUILD_REMOVE&&s2_tools_selection(s2_tools_binding(),tool,&selection,&object)==1)
+        return S2_BUILD_PLAIN;
+    return mode;
+}
 /* cTSUserToolPlopNeighborhoodObject. Its message handler (vt+28) turns the held decoration by 10 degrees for the game's own
  * ',' and '.' keys. Only flora and props carry an angle (Legacy A06B29FF asks vt+10 for 0 or 3); a new decoration is held
  * at once, a placed one after a click. The pointer alone is no hold: it is also the decoration under the cursor.
@@ -78,6 +87,21 @@ unsigned s2_decoration_tool_kind(uint32_t tool)
     if(!t||!void_vm_readable(tool+t->object,4)||!MEM8(tool+t->held))return 0;
     uint32_t object=tool_type(MEM32(tool+t->object));
     return object&&(object==t->flora||object==t->prop)?7:0;
+}
+/* An idle Hand may have a hover candidate. It is never a Delete target until
+ * the game's own press and release create an existing-object undo record. */
+s2_decoration s2_decoration_read(uint32_t tool)
+{
+    const struct decoration_tool *t=decoration_tool(tool);
+    s2_decoration none={0};
+    if(!t||!void_vm_readable(tool,t->object+12)||MEM8(tool+t->held+1))return none;
+    uint32_t product=MEM32(tool+t->object-4),object=MEM32(tool+t->object);
+    if(!MEM8(tool+t->held))return product?none:(s2_decoration){tool,object,0,S2_DECO_HAND};
+    if(!s2_decoration_tool_kind(tool))return none;
+    if(!MEM8(tool+t->held+2))return (s2_decoration){tool,object,0,S2_DECO_NEW};
+    uint32_t record=MEM32(tool+t->object+8);
+    if(product||!tool_type(record)||!tool_type(MEM32(tool+t->object+4))||!tool_type(MEM32(tool+t->object-8)))return none;
+    return (s2_decoration){tool,object,record,S2_DECO_PICKED};
 }
 /* Pressing the mouse moves the held decoration to the ground under the cursor. A click picks a tall one up by its top, whose
  * ground lies far behind it, and the finger never moves the mouse afterwards: without this a sign that was only turned would

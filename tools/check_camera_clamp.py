@@ -52,6 +52,7 @@ def main():
                     assert current == ((-1., -2., -3.) if initialized else target)
                     count += 1
     out = B.ROOT / 'build/20261028-ui/camera-clamp-x86.json'
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(dict(pass_=True, cases=count, original='A035B8C0 + A0B4AEB0 unmodified x86',
         boundary='Only world constraint predicate is replaced; original clamp, projection constraints and current/target setter execute.'), indent=2) + '\n')
     print('PASS original x86 camera clamp/current-target:', count)

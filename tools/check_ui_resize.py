@@ -81,7 +81,7 @@ def main():
     prelude = T.PRELUDE.replace('int layout_size_valid;} window_t;',
                                 'int layout_size_valid;int w,h;} window_t;')
     actual = ''.join(function(source, name) for name in ('static queue_t *queue_for(',
-        'static void queue_post(', 'static void queue_push(', 'void void_post_message(', 'static int matches(', 'static int queue_first(', 'static int queue_take(',
+        'static int queue_post(', 'static void queue_push(', 'void void_post_message(', 'static int matches(', 'static int queue_first(', 'static int queue_take(',
         'int s2_ui_scale_resize(', 'void s2_ui_scale_requested(', 'static void message_returned(', 'static uint32_t send_message_owned(', 'static uint32_t send_message('))
     cfile, binary = OUT / 'check.c', OUT / 'check.elf'
     cfile.write_text(prelude + state + CHECK + actual + 'static void drive(void) {}\n' + TEST)

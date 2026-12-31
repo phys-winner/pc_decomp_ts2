@@ -122,7 +122,7 @@ public abstract class StoriesActivity extends NativeActivity {
                 return insets;
             });
         } catch (java.io.IOException | android.system.ErrnoException | LinkageError error) {
-            if(!created&&prepared!=null)prepared.close(false);
+            if(!created&&prepared!=null)prepared.abandon(); // The engine never started: undo the session marker.
             launch.failed(error.getMessage());
             launch.releaseStories();
             restoreThroughEntry(error.toString());
@@ -219,7 +219,7 @@ public abstract class StoriesActivity extends NativeActivity {
         finally {
             // NativeActivity's app thread can stop before its detached guest
             // thread. Retain the process guard until storiesExited/_exit.
-            if(!hadNativeOwner&&prepared!=null)prepared.close(false);
+            if(!hadNativeOwner&&prepared!=null)prepared.abandon(); // created==false: the engine never ran.
             if (owner == this) owner = null;
             if (launch != null) launch.releaseStories();
         }
@@ -264,13 +264,21 @@ public abstract class StoriesActivity extends NativeActivity {
         android.os.Process.killProcess(android.os.Process.myPid());
     }
 
+    private final GameAlert gameAlert = new GameAlert();
+    public final void nativeGameAlert(String edition, byte[] text, boolean fatal) {
+        gameAlert.receive(this, launch, edition, text, fatal);
+    }
+
+    /** Runs on the engine thread, and the process ends as soon as it returns. Closing the controls touches views,
+     *  so that part goes to the UI thread: a view exception here would lose the exit record and the way back to the launcher. */
     public final void storiesExited(int code) {
-        if(prepared!=null)prepared.close(code==0);
+        if(prepared!=null)prepared.close(code==0); // The engine ran: a crash must keep the session guard.
         if (launch != null) {
-            if (controls != null) controls.close();
-            if (code != 0) launch.failed("Stories engine exited with code " + code + ".");
+            runOnUiThread(() -> { if (controls != null) controls.close(); });
+            if (code != 0) launch.failed(getString(R.string.stories_engine_exit_code, code));
             launch.releaseStories();
             if (owner == this) owner = null;
+            gameAlert.onExit(launch);
             launch.exiting(code, null);
         }
     }

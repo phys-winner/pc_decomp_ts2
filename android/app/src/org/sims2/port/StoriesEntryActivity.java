@@ -26,15 +26,19 @@ public abstract class StoriesEntryActivity extends Activity {
             this.id = id; this.edition = edition; this.requested = requested; this.renderer = renderer; this.epoch = epoch;
         }
         synchronized void cancel() {
-            if (consumed) return;
+            if (consumed || cancelled) return;
             cancelled = true;
-            if (worker != null) worker.interrupt();
-            if (result != null) result.close(false);
+            // The archive descriptor is independent of the save guard and can
+            // be released immediately, including during an uninterruptible unpack.
             if (launch != null) launch.releaseStories();
+            if (!done) {
+                if (worker != null) worker.interrupt();
+                return; // The preparation worker owns cleanup until it publishes done.
+            }
+            if (result != null) { result.abandon(); result = null; }
         }
     }
     private static Preparation preparing;
-    private static final Object WORK = new Object();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ProgressBar progress;
     private TextView message;
@@ -49,7 +53,10 @@ public abstract class StoriesEntryActivity extends Activity {
         // Only a completed handoff, authorized by a resumed entry, may override that stale ID.
         if (job == null || (!job.id.equals(id) && !job.handingOff) || !job.edition.equals(edition) || !job.done
                 || !job.handingOff || job.cancelled || job.consumed || job.failure != null || job.result == null) return null;
-        job.consumed = true;
+        synchronized (job) {
+            if (job.cancelled) return null;
+            job.consumed = true;
+        }
         preparing = null;
         return job;
     }
@@ -95,8 +102,8 @@ public abstract class StoriesEntryActivity extends Activity {
                         getIntent().getStringExtra(Launch.EXTRA_RENDERER), Launch.storiesRequestEpoch(this));
                 preparing = job;
                 final Preparation request = job;
-                request.worker = new Thread(() -> {
-                    synchronized (WORK) {
+                StoriesEngine.Prepared.IO.execute(() -> {
+                    synchronized (request) { request.worker = Thread.currentThread(); }
                         try {
                             if (request.cancelled) return;
                             String rendererProblem = request.renderer == null ? null
@@ -113,15 +120,22 @@ public abstract class StoriesEntryActivity extends Activity {
                                     percent -> request.backupPercent = percent);
                         } catch (Exception | LinkageError error) { request.failure = error; }
                         finally {
+                            boolean discard;
+                            StoriesEngine.Prepared abandoned;
                             synchronized (request) {
+                                request.worker = null;
+                                discard = request.cancelled || request.failure != null;
+                                abandoned = discard ? request.result : null;
+                                if (discard) request.result = null;
                                 request.done = true;
-                                if ((request.cancelled || request.failure != null) && request.result != null) request.result.close(false);
-                                if ((request.cancelled || request.failure != null) && request.launch != null) request.launch.releaseStories();
+                            }
+                            if (discard) {
+                                Thread.interrupted(); // Do not interrupt the marker rollback.
+                                if (abandoned != null) abandoned.abandonOnWorker();
+                                if (request.launch != null) request.launch.releaseStories();
                             }
                         }
-                    }
-                }, "stories-prepare-" + editionId());
-                request.worker.setDaemon(true); request.worker.start();
+                });
             }
         }
     }
@@ -153,7 +167,8 @@ public abstract class StoriesEntryActivity extends Activity {
                 if (job.failure != null) {
                     refused = true;
                     String reason = job.failure.getMessage() == null ? job.failure.toString() : job.failure.getMessage();
-                    if (job.launch != null) job.launch.failed(reason);
+                    Launch failed = job.launch;
+                    if (failed != null) StoriesEngine.Prepared.IO.execute(() -> failed.failed(reason));
                     job.cancel();
                     new AlertDialog.Builder(StoriesEntryActivity.this).setTitle(R.string.engine_start_failed).setMessage(reason)
                             .setPositiveButton(android.R.string.ok, (dialog, which) -> openLauncher())
@@ -180,6 +195,9 @@ public abstract class StoriesEntryActivity extends Activity {
                 progress.setIndeterminate(false); progress.setProgress(job.backupPercent * 10);
                 message.setText(getString(R.string.neighborhood_backup_progress, job.backupPercent));
             }
+            // The backup step reported its end (percent back to -1) or has not started: show the
+            // ordinary loading text again instead of a stale "Backing up 100%" (SUM4-4-F6).
+            else message.setText(GamePreferences.loadingText(getString(R.string.loading), editionId()));
             handler.postDelayed(this, 100);
         }
     };

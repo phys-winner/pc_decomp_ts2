@@ -100,7 +100,10 @@ int main(int argc, char **argv)
 #ifdef __ANDROID__
     char root[160] = "/data/local/tmp/sims2/downloads-guard-XXXXXX";
 #else
-    char root[160] = "/tmp/sims2-downloads-guard-XXXXXX";
+    char root[512];
+    const char *tmp = getenv("TMPDIR");
+    int n = snprintf(root,sizeof root,"%s/sims2-downloads-guard-XXXXXX",tmp && *tmp ? tmp : "/tmp");
+    assert(n > 0 && (size_t)n < sizeof root);
 #endif
     if(argc>2 && (!strcmp(argv[1],"bench") || !strcmp(argv[1],"fuse"))) {
         assert(!strcmp(argv[2],"/sdcard/Sims2/qa-fusetest"));
@@ -370,6 +373,14 @@ int main(int argc, char **argv)
 recomp_machine_t g_m;
 ptrdiff_t g_mem_base = VOID_GUEST_BASE;
 int void_mem_diag_enabled, void_verbose;
+/* There is no guest save service or dispatch table in this file fixture. */
+uint32_t s2_save_signal_server_global(void) { return 0; }
+int s2_save_signal_result(uint32_t caller,uint32_t service,uint32_t frame,uint32_t message)
+{ (void)caller;(void)service;(void)frame;(void)message;abort(); }
+void_fn void_dispatch_find(uint32_t va) { (void)va;abort(); }
+void void_dispatch_add(uint32_t va,void_fn fn) { (void)va;(void)fn;abort(); }
+void void_regs_save(void_regs *r) { (void)r;abort(); }
+void void_regs_load(const void_regs *r) { (void)r;abort(); }
 static uint32_t host_heap = 0x800000, host_error;
 static void_object *host_handles[4096];
 int void_guest_reserve(void) { return mmap((void *)VOID_GUEST_BASE, 64u<<20, PROT_READ|PROT_WRITE,
